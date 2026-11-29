@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.72
+
+- 输入框上方的分支标签跟随当前会话的工作目录。在 Orbit 内切换分支后立即更新，在终端切换后也会自动刷新。不同 worktree 分别显示自己的分支。
+- 点击聊天中的图片缩略图可打开大图预览，支持缩放和按 Esc 关闭。历史消息中的图片同样支持预览。
+
 ## v1.0.71
 
 - 内置 Pi 升级到 1.7.0。桌面终端可启动 Pi、恢复会话并显示运行状态。新增 OpenRouter 和 Radius 图片生成支持，通用设置可单独控制四种 Pi 通知。
