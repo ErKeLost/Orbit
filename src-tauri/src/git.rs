@@ -99,7 +99,33 @@ fn git_is_work_tree(root: &Path) -> bool {
 }
 
 fn git_head_branch(root: &Path) -> Option<String> {
-    git_stdout(root, &["symbolic-ref", "--short", "HEAD"]).filter(|branch| branch != "HEAD")
+    git_stdout(root, &["symbolic-ref", "--quiet", "HEAD"])
+        .and_then(|reference| reference.strip_prefix("refs/heads/").map(str::to_owned))
+}
+
+fn read_current_branch(root: &Path) -> Option<String> {
+    let head = git_run(
+        root,
+        &["rev-parse", "--is-inside-work-tree", "--symbolic-full-name", "--revs-only", "HEAD"],
+    )?;
+    let mut lines = head.lines();
+    if lines.next() != Some("true") {
+        return None;
+    }
+    match lines.next() {
+        Some("HEAD") => git_stdout(root, &["rev-parse", "--short", "HEAD"]),
+        Some(reference) => reference.strip_prefix("refs/heads/").map(str::to_owned),
+        // On an unborn branch there is a symbolic HEAD but no commit to resolve.
+        None => git_head_branch(root),
+    }
+}
+
+/// The composer refreshes HEAD without enumerating branches or reading the working tree.
+#[tauri::command]
+pub async fn git_current_branch(cwd: String) -> Result<Option<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || read_current_branch(&expand_home(&cwd)))
+        .await
+        .map_err(|err| err.to_string())
 }
 
 fn git_ref_exists(root: &Path, name: &str) -> bool {
@@ -314,12 +340,13 @@ pub async fn git_branches(cwd: String) -> Result<GitBranches, String> {
             return GitBranches::default();
         }
         let current_branch = git_head_branch(&root);
-        let head_sha = git_stdout(&root, &["rev-parse", "--short", "HEAD"]);
-        let detached = current_branch.is_none() && head_sha.is_some();
-        let current = current_branch.clone().or(head_sha);
+        let current = current_branch
+            .clone()
+            .or_else(|| git_stdout(&root, &["rev-parse", "--short", "HEAD"]));
+        let detached = current_branch.is_none() && current.is_some();
         let mut branches = Vec::new();
         let mut local = HashSet::new();
-        if let Some(text) = git_run(&root, &["for-each-ref", "--format=%(refname:short)\t%(HEAD)", "--sort=-committerdate", "refs/heads"]) {
+        if let Some(text) = git_run(&root, &["for-each-ref", "--format=%(refname:lstrip=2)\t%(HEAD)", "--sort=-committerdate", "refs/heads"]) {
             for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 let (name, head) = line.split_once('\t').unwrap_or((line, ""));
                 local.insert(name.to_string());
@@ -573,6 +600,43 @@ pub async fn delete_path(path: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_branch_tracks_nested_paths_and_linked_worktrees() {
+        let fixture = std::env::temp_dir().join(format!("orbit-branch-{}", uuid::Uuid::new_v4()));
+        let repo = fixture.join("repo");
+        let subdir = repo.join("nested");
+        std::fs::create_dir_all(&subdir).unwrap();
+        assert_eq!(read_current_branch(&subdir), None);
+        let bare = fixture.join("bare");
+        git_checked(&fixture, &["init", "--bare", "-b", "main", bare.to_str().unwrap()]).unwrap();
+        assert_eq!(read_current_branch(&bare), None);
+        git_checked(&repo, &["init", "-b", "main"]).unwrap();
+        assert_eq!(read_current_branch(&subdir).as_deref(), Some("main"));
+        git_checked(
+            &repo,
+            &[
+                "-c", "user.name=Orbit",
+                "-c", "user.email=orbit@example.invalid",
+                "-c", "commit.gpgsign=false",
+                "commit", "--allow-empty", "-m", "init",
+            ],
+        ).unwrap();
+
+        let linked = fixture.join("linked");
+        git_checked(
+            &repo,
+            &["worktree", "add", "-b", "feature/linked", linked.to_str().unwrap()],
+        ).unwrap();
+        assert_eq!(read_current_branch(&linked).as_deref(), Some("feature/linked"));
+        git_checked(&repo, &["switch", "-c", "feature/main"]).unwrap();
+        assert_eq!(read_current_branch(&subdir).as_deref(), Some("feature/main"));
+        assert_eq!(read_current_branch(&linked).as_deref(), Some("feature/linked"));
+        git_checked(&linked, &["switch", "--detach"]).unwrap();
+        assert_eq!(read_current_branch(&linked), git_stdout(&linked, &["rev-parse", "--short", "HEAD"]));
+        assert_eq!(read_current_branch(&subdir).as_deref(), Some("feature/main"));
+        std::fs::remove_dir_all(fixture).unwrap();
+    }
 
     #[test]
     fn numstat_counts_and_renames() {

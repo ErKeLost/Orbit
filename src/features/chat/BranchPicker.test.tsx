@@ -1,62 +1,117 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
-import { createRoot } from "react-dom/client";
-import { expect, test, vi } from "vitest";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { invoke } from "../../lib/native";
 import { useWorkspace } from "../../lib/store";
 import { BranchPicker } from "./BranchPicker";
 
-const git = vi.hoisted(() => ({
-  gitCheckout: vi.fn().mockResolvedValue(undefined),
-  gitCreateBranch: vi.fn().mockResolvedValue(undefined),
-  useGitBranches: () => ({ data: { branches: [
-    { name: "main", current: true },
-    { name: "feature", current: false },
-  ] } }),
-}));
-vi.mock("../../lib/git", () => git);
-vi.mock("../../lib/rpc", () => ({ queryClient: { invalidateQueries: vi.fn() } }));
+vi.mock("../../lib/native", () => ({ invoke: vi.fn() }));
+const native = vi.mocked(invoke);
+const original = useWorkspace.getState();
+let host: HTMLDivElement;
+let root: Root;
+let client: QueryClient;
+let branches: Record<string, string>;
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  useWorkspace.setState({ runtimeTarget: "desktop" });
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+  client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  branches = { "/repo": "main", "/worktree": "worktree-branch" };
+  native.mockImplementation(async (command, args) => {
+    const cwd = String(args?.cwd);
+    switch (command) {
+      case "git_current_branch": return branches[cwd];
+      case "git_branches": return { branches: ["main", "feature"].map(name => ({ name, current: branches[cwd] === name, remote: null })) };
+      case "git_checkout":
+      case "git_create_branch":
+        branches[cwd] = String(args?.name);
+        return branches[cwd];
+      default: throw new Error(`Unexpected Git command ${command}`);
+    }
+  });
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  client.clear();
+  host.remove();
+  useWorkspace.setState(original);
+  vi.resetAllMocks();
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+async function render(cwd = "/repo") {
+  await act(async () => root.render(<QueryClientProvider client={client}><BranchPicker key={cwd} cwd={cwd} /></QueryClientProvider>));
+  await act(async () => vi.advanceTimersByTimeAsync(10));
+}
+
+function trigger() {
+  return host.querySelector<HTMLButtonElement>("button");
+}
+
+async function openPicker() {
+  await act(async () => trigger()!.click());
+  await act(async () => vi.advanceTimersByTimeAsync(10));
+  return document.querySelector('[role="dialog"][aria-label="分支"]')!;
+}
 
 test("allows browsing branches while running and prevents checkout or creation by mouse and keyboard", async () => {
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  const idle = useWorkspace.getState().transcript;
-  const host = document.body.appendChild(document.createElement("div"));
-  const root = createRoot(host);
-  try {
-    useWorkspace.setState({ transcript: { ...idle, running: true } });
-    await act(async () => root.render(<BranchPicker cwd="/repo" current="main" />));
-    await act(async () => host.querySelector("button")!.click());
-    const dialog = document.querySelector('[role="dialog"][aria-label="分支"]')!;
-    const search = dialog.querySelector("input")!;
-    const feature = dialog.querySelector<HTMLButtonElement>('button[role="option"][aria-selected="false"]')!;
-    expect(feature.textContent).toBe("feature");
-    expect(feature.disabled).toBe(true);
-    await act(async () => feature.click());
-    const searchFor = async (value: string) => act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, value);
-      search.dispatchEvent(new Event("input", { bubbles: true }));
-    });
-    const enter = async () => act(async () => {
-      search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    });
-    await searchFor("feature");
-    expect(dialog.querySelectorAll('[role="option"]')).toHaveLength(1);
-    await enter();
-    expect(git.gitCheckout).not.toHaveBeenCalled();
+  useWorkspace.setState({ transcript: { ...original.transcript, running: true } });
+  await render();
+  const dialog = await openPicker();
+  const search = dialog.querySelector("input")!;
+  const feature = dialog.querySelector<HTMLButtonElement>('button[role="option"][aria-selected="false"]')!;
+  expect(feature.textContent).toBe("feature");
+  expect(feature.disabled).toBe(true);
+  await act(async () => feature.click());
+  const searchFor = async (value: string) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, value);
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const enter = async () => act(async () => {
+    search.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
+  await searchFor("feature");
+  expect(dialog.querySelectorAll('[role="option"]')).toHaveLength(1);
+  await enter();
+  expect(native).not.toHaveBeenCalledWith("git_checkout", expect.anything());
 
-    await searchFor("new-branch");
-    expect(dialog.textContent).toContain("没有匹配的分支");
-    expect(dialog.textContent).not.toContain("创建分支 new-branch");
-    await enter();
-    expect(git.gitCreateBranch).not.toHaveBeenCalled();
+  await searchFor("new-branch");
+  expect(dialog.textContent).toContain("没有匹配的分支");
+  expect(dialog.textContent).not.toContain("创建分支 new-branch");
+  await enter();
+  expect(native).not.toHaveBeenCalledWith("git_create_branch", expect.anything());
 
-    await act(async () => useWorkspace.setState({ transcript: idle }));
-    expect(dialog.textContent).toContain("创建分支 new-branch");
-    await searchFor("feature");
-    await enter();
-    expect(git.gitCheckout).toHaveBeenCalledWith("/repo", "feature", undefined);
-  } finally {
-    await act(async () => root.unmount());
-    host.remove();
-    useWorkspace.setState({ transcript: idle });
-    vi.unstubAllGlobals();
-  }
+  await act(async () => useWorkspace.setState({ transcript: original.transcript }));
+  expect(dialog.textContent).toContain("创建分支 new-branch");
+  await searchFor("feature");
+  await enter();
+  await act(async () => vi.advanceTimersByTimeAsync(10));
+  expect(native).toHaveBeenCalledWith("git_checkout", { cwd: "/repo", name: "feature", remote: null });
+  expect(trigger()?.textContent).toBe("feature");
+  expect(document.body.contains(dialog)).toBe(false);
+});
+
+test("refreshes the current branch while the picker is closed and keeps worktrees separate", async () => {
+  await render();
+  expect(trigger()?.textContent).toBe("main");
+  branches["/repo"] = "feature";
+  await act(async () => vi.advanceTimersByTimeAsync(1_010));
+  expect(trigger()?.textContent).toBe("feature");
+  expect(native).not.toHaveBeenCalledWith("git_branches", expect.anything());
+
+  const dialog = await openPicker();
+  expect(dialog.querySelector('[aria-selected="true"]')?.textContent).toBe("feature");
+  branches["/repo"] = "main";
+  await act(async () => vi.advanceTimersByTimeAsync(1_010));
+  expect(dialog.querySelector('[aria-selected="true"]')?.textContent).toBe("main");
+
+  await render("/worktree");
+  expect(trigger()?.textContent).toBe("worktree-branch");
 });

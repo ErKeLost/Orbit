@@ -14,7 +14,6 @@ import { base64ToBlob } from "../../lib/image-bytes";
 import { encodeBlobToBase64, encodeClipboardImage } from "../../lib/image-encode";
 import { shouldFocusComposer, shouldSubmitComposer } from "../../lib/composer";
 import { useMetrics } from "../../hooks/use-metrics";
-import { useGitBranches } from "../../lib/git";
 import { Popover } from "../../shared/ui/Popover";
 import { Modal } from "../../shared/ui/Modal";
 import { ImageLightbox } from "../../shared/ui/ImageLightbox";
@@ -355,9 +354,6 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
   const dialog = useWorkspace((state) => state.dialogs[0]);
   // 回合结束要不要把光标抢回来，取决于这个输入框是不是当前活动 pane 的。
   const activePane = useActiveWorkspace((workspace) => workspace.activePane);
-  // 分支名放在输入框上方左侧（和项目选择器同一行）：随时能看到当前 checkout，
-  // 点开就能查看分支，空闲时可切换或新建。
-  const branches = useGitBranches(project).data;
   const composerKey = connectionId || project;
   const tokens = useComposerTokens(project);
   const mentionLabels = tokens.index.labels;
@@ -746,7 +742,7 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
                 会话开始后（centered=false）撤下选择器——中途切范围等于打断会话。 */}
             {centered ? <ProjectPicker disabled={running} /> : null}
             {project && project !== homeDir ? <WorkspaceRoots projectFolder={project} disabled={running} /> : null}
-            <BranchPicker cwd={project} current={branches?.current ?? null} />
+            <BranchPicker key={project} cwd={project} />
             <div className="ml-auto flex shrink-0 items-center">
               <ContextMeter usage={context} compacting={compacting} />
             </div>

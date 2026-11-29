@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { gitCheckout, gitCreateBranch, useGitBranches, type GitBranchEntry } from "../../lib/git";
-import { queryClient } from "../../lib/rpc";
+import { useQueryClient } from "@tanstack/react-query";
+import { gitCheckout, gitCreateBranch, gitCurrentBranchKey, useGitBranches, useGitCurrentBranch, type GitBranchEntry } from "../../lib/git";
+import { notifyGitChanged } from "../../platform/tauri/fs";
 import { isSessionBusy, useWorkspace, useWorkspaceStore } from "../../lib/store";
 import { Popover } from "../../shared/ui/Popover";
 import { useLockOverscroll } from "../../shared/hooks/useLockOverscroll";
@@ -15,9 +16,12 @@ import { Check, GitBranch, Loader, Plus, Search } from "../../shared/ui/icons";
  *
  * 运行中仍可查看和搜索分支，只有空闲时才能 checkout 或新建分支。
  */
-export function BranchPicker({ cwd, current }: { cwd: string; current: string | null }) {
+export function BranchPicker({ cwd }: { cwd: string }) {
   const workspace = useWorkspaceStore();
+  const queryClient = useQueryClient();
   const locked = useWorkspace(isSessionBusy);
+  const { data: current } = useGitCurrentBranch(cwd);
+  const previousBranch = useRef(current);
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
@@ -26,7 +30,7 @@ export function BranchPicker({ cwd, current }: { cwd: string; current: string | 
   const root = useRef<HTMLDivElement>(null);
   const activeRef = useRef<HTMLButtonElement>(null);
   const lockOverscroll = useLockOverscroll<HTMLDivElement>();
-  const branches = useGitBranches(cwd, open).data;
+  const { data: branches, refetch: refetchBranches } = useGitBranches(cwd, open);
   const rows = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return (branches?.branches ?? []).filter((branch) => !needle || branch.name.toLowerCase().includes(needle));
@@ -38,21 +42,30 @@ export function BranchPicker({ cwd, current }: { cwd: string; current: string | 
     if (open) activeRef.current?.scrollIntoView({ block: "nearest" });
   }, [active, open]);
 
+  useEffect(() => {
+    if (open && !busy && previousBranch.current !== current) void refetchBranches();
+    previousBranch.current = current;
+  }, [busy, current, open, refetchBranches]);
+
   const refresh = () => Promise.all([
     queryClient.invalidateQueries({ queryKey: ["git", "branches", cwd] }),
     queryClient.invalidateQueries({ queryKey: ["git", "diff-stats", cwd] }),
     queryClient.invalidateQueries({ queryKey: ["git", "changed-files", cwd] }),
   ]);
 
-  const run = async (action: () => Promise<unknown>) => {
+  const run = async (action: () => Promise<string>) => {
     if (busy || isSessionBusy(workspace.getState())) return;
     setBusy(true);
     setError(null);
     try {
-      await action();
-      await refresh();
+      const nextBranch = await action();
+      const key = gitCurrentBranchKey(cwd);
+      await queryClient.cancelQueries({ queryKey: key });
+      queryClient.setQueryData(key, nextBranch);
+      notifyGitChanged(cwd);
       setOpen(false);
       setQuery("");
+      await refresh();
     } catch (reason) {
       setError(String(reason instanceof Error ? reason.message : reason));
     } finally {
@@ -60,8 +73,9 @@ export function BranchPicker({ cwd, current }: { cwd: string; current: string | 
     }
   };
 
+  const isCurrent = (branch: GitBranchEntry) => branch.remote == null && branch.name === current;
   const pick = (branch: GitBranchEntry) => {
-    if (branch.current) {
+    if (isCurrent(branch)) {
       setOpen(false);
       return;
     }
@@ -117,23 +131,24 @@ export function BranchPicker({ cwd, current }: { cwd: string; current: string | 
             {!branches ? <div className="px-2 py-3 text-xs text-ink-3">正在读取分支…</div> : null}
             {rows.map((row, index) => {
               const highlighted = index === active;
+              const selected = isCurrent(row);
               return (
                 <button
                   key={`${row.remote ?? "local"}:${row.name}`}
                   ref={highlighted ? activeRef : undefined}
                   type="button"
                   role="option"
-                  aria-selected={row.current}
-                  disabled={busy || (locked && !row.current)}
+                  aria-selected={selected}
+                  disabled={busy || (locked && !selected)}
                   onMouseDown={(event) => event.preventDefault()}
                   onMouseEnter={() => { if (!locked) setActive(index); }}
                   onClick={() => pick(row)}
                   className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-ui disabled:cursor-not-allowed disabled:opacity-60 ${
-                    (!locked && highlighted) || row.current ? "bg-selection text-ink-1" : "text-ink-1 enabled:hover:bg-fill"
+                    (!locked && highlighted) || selected ? "bg-selection text-ink-1" : "text-ink-1 enabled:hover:bg-fill"
                   }`}
                 >
-                  {row.current ? <Check className="size-3.5 shrink-0" strokeWidth={1.75} /> : <GitBranch className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} />}
-                  <span className={`min-w-0 flex-1 truncate ${row.current ? "font-medium" : ""}`}>{row.name}</span>
+                  {selected ? <Check className="size-3.5 shrink-0" strokeWidth={1.75} /> : <GitBranch className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} />}
+                  <span className={`min-w-0 flex-1 truncate ${selected ? "font-medium" : ""}`}>{row.name}</span>
                   {row.remote ? <span className="shrink-0 rounded bg-fill px-1.5 py-0.5 text-2xs text-ink-3">{row.remote}</span> : null}
                 </button>
               );

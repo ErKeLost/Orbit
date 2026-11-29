@@ -477,6 +477,7 @@ pub fn run() {
             git::git_range_context,
             git::git_pr_status,
             git::git_pr_create,
+            git::git_current_branch,
             git::git_branches,
             git::git_checkout,
             git::git_create_branch,

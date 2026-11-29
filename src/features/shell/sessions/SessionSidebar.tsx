@@ -4,7 +4,7 @@ import { useWorkspace } from "../../../lib/store";
 import { useProjects } from "../../../lib/projects";
 import { prefetchSession, renameSession, report } from "../../../lib/rpc";
 import { mergeProjectSessions, useProjectSessions } from "../../../hooks/use-project-sessions";
-import { useGitBranches } from "../../../lib/git";
+import { useGitCurrentBranch } from "../../../lib/git";
 import { useDragResize } from "../../../shared/hooks/useDragResize";
 import { useLockOverscroll } from "../../../shared/hooks/useLockOverscroll";
 import { CircleAlert, GitBranch, ListFilter, MessageSquare, Plus, Search } from "../../../shared/ui/icons";
@@ -140,10 +140,10 @@ function SessionsList({ cwd, query }: { cwd: string; query: string }) {
   const dialogs = useWorkspace((state) => state.dialogs.length);
   const projects = useProjects((state) => state.projects);
   const sessions = useProjectSessions(cwd);
-  const branches = useGitBranches(cwd).data;
+  const branch = useGitCurrentBranch(cwd, false).data;
   const merged = useMemo(() => mergeProjectSessions(cwd, sessions.data ?? [], liveSessions), [cwd, sessions.data, liveSessions]);
   const projectName = projects.find((project) => project.path === cwd)?.name ?? cwd.split("/").filter(Boolean).at(-1) ?? "";
-  const branchLabel = branches?.current ? `${projectName}/${branches.current}` : projectName;
+  const branchLabel = branch ? `${projectName}/${branch}` : projectName;
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return needle ? merged.sessions.filter((session) => sessionTitle(session).toLowerCase().includes(needle)) : merged.sessions;

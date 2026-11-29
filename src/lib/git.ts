@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useWorkspace } from "./store";
 import { usePageVisible } from "./page-visibility";
 import { mobileRuntime } from "./runtime";
+import { remoteCanInvoke } from "./remote-workspace";
 
 export type GitDiffStats = { files: number; additions: number; deletions: number };
 export type GitChangedFile = { path: string; status: "M" | "A" | "D" | "U"; additions: number; deletions: number };
@@ -28,6 +29,13 @@ export const gitDiffStats = (cwd: string) => invoke<GitDiffStats>("git_diff_stat
 export const gitChangedFiles = (cwd: string) => invoke<GitChangedFile[]>("git_changed_files", { cwd });
 
 export const gitBranches = (cwd: string) => invoke<GitBranches>("git_branches", { cwd });
+export const gitCurrentBranchKey = (cwd: string | undefined) => ["git", "current-branch", cwd] as const;
+
+async function gitCurrentBranch(cwd: string, mobile: boolean) {
+  // A paired desktop running an older Orbit only offers the branch catalog.
+  if (mobile && !remoteCanInvoke("git_current_branch")) return (await gitBranches(cwd)).current;
+  return invoke<string | null>("git_current_branch", { cwd });
+}
 export const gitCheckout = (cwd: string, name: string, remote?: string | null) =>
   invoke<string>("git_checkout", { cwd, name, remote: remote ?? null });
 export const gitCreateBranch = (cwd: string, name: string) => invoke<string>("git_create_branch", { cwd, name });
@@ -100,11 +108,30 @@ export function useGitChangedFiles(cwd: string | undefined, enabled = true) {
   });
 }
 
+export function useGitCurrentBranch(cwd: string | undefined, live = true) {
+  const visible = usePageVisible();
+  const target = useWorkspace((state) => state.runtimeTarget);
+  const mobile = target === "mobile";
+  return useQuery({
+    queryKey: gitCurrentBranchKey(cwd),
+    queryFn: () => gitCurrentBranch(cwd!, mobile),
+    enabled: Boolean(cwd) && (target === "desktop" || mobile),
+    // HEAD lookup is cheap and independent of the full branch list. A hidden
+    // window doesn't poll, and rechecks immediately when it becomes visible.
+    refetchInterval: (query) => {
+      if (!live || !visible) return false;
+      return mobile || query.state.data === null ? 5_000 : 1_000;
+    },
+    refetchOnWindowFocus: "always",
+    staleTime: 1_000,
+  });
+}
+
 export function useGitBranches(cwd: string | undefined, enabled = true) {
   return useQuery({
     queryKey: ["git", "branches", cwd],
     queryFn: () => gitBranches(cwd!),
     enabled: Boolean(cwd) && enabled && hasWorkspaceBackend(),
-    staleTime: 3000,
+    staleTime: 0,
   });
 }

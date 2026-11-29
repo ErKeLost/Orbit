@@ -82,6 +82,7 @@ pub const REMOTE_COMMANDS: &[&str] = &[
     // --- git ---------------------------------------------------------------
     "git_diff_stats",
     "git_changed_files",
+    "git_current_branch",
     "git_branches",
     "git_checkout",
     "git_create_branch",
@@ -262,6 +263,7 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
         // --- git -----------------------------------------------------------
         "git_diff_stats" => json(git::git_diff_stats(text(&args, "cwd")?).await?),
         "git_changed_files" => json(git::git_changed_files(text(&args, "cwd")?).await?),
+        "git_current_branch" => json(git::git_current_branch(text(&args, "cwd")?).await?),
         "git_branches" => json(git::git_branches(text(&args, "cwd")?).await?),
         "git_checkout" => json(
             git::git_checkout(

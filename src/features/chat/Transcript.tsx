@@ -9,6 +9,7 @@ import { CodeChange } from "../../components/LazyCodeChange";
 import { InlineArtifact } from "../artifacts/ui/InlineArtifact";
 import { GridReveal } from "../../shared/ui/GridReveal";
 import { ImageActionsMenu } from "../../components/chat/ImageActions";
+import { ImageLightbox } from "../../shared/ui/ImageLightbox";
 import { Shimmer } from "../../shared/ui/Shimmer";
 import {
   Bot,
@@ -106,17 +107,38 @@ function PreviewImage({ image, path, label }: { image: ToolImage; path?: string;
 /** A read's path is only worth handing to the file manager when it is absolute. */
 const isAbsolutePath = (path: string | undefined): path is string => Boolean(path && /^([/\\]|[A-Za-z]:)/.test(path));
 
+function MessagePhoto({ src, alt, className }: { src: string; alt: string; className: string }) {
+  const [preview, setPreview] = useState(false);
+  return (
+    <>
+      <button
+        type="button"
+        aria-label={`预览${alt}`}
+        title="点击放大"
+        className="block min-w-0 max-w-full cursor-zoom-in rounded-xl focus-visible:outline-2 focus-visible:outline-accent"
+        onClick={(event) => {
+          event.stopPropagation();
+          setPreview(true);
+        }}
+      >
+        <img src={src} alt={alt} decoding="async" draggable={false} className={className} />
+      </button>
+      {preview ? <ImageLightbox src={src} alt={alt} onClose={() => setPreview(false)} /> : null}
+    </>
+  );
+}
+
 /** One attachment on a user message; the bytes may live in the session file. */
 function UserPhoto({ part }: { part: MessagePart }) {
   const src = useImageSrc(part);
   if (!src) return <div aria-hidden className="h-24 w-24 animate-pulse rounded-xl bg-fill" />;
-  return <img src={src} alt="附件" decoding="async" className="max-h-48 max-w-[14rem] rounded-xl object-cover" />;
+  return <MessagePhoto src={src} alt="附件图片" className="max-h-48 max-w-[min(100%,14rem)] rounded-xl object-cover" />;
 }
 
 /** An image that arrived inside the answer's prose (not a tool result). */
 function InlineImage({ part }: { part: MessagePart }) {
   const src = useImageSrc(part);
-  return src ? <img className="message-image my-1" src={src} alt="会话附件" decoding="async" /> : null;
+  return src ? <MessagePhoto src={src} alt="会话图片" className="message-image my-1" /> : null;
 }
 
 function messageTime(message?: PiMessage) {
