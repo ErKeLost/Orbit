@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.75
+
+- 供应商页会列出 Pi 自带、且已经填了 API Key 的 provider。智谱 GLM Coding Plan（`zai-coding-cn`）这类订阅通道填完 key 就直接出现，不用再手写 `models.json`。
+- 智谱 / GLM Coding Plan 的 provider 图标改用智谱 logo，不再显示首字母方块。
+
 ## v1.0.74
 
 - 多 root 项目只需选一次目录：点输入框上方的 root 名字，右侧文件树、搜索范围、变更 / 提交面板、提交历史和新开的终端一起切到那颗目录；被选中的那颗用强调色标出。

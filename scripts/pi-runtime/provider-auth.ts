@@ -69,15 +69,22 @@ try {
   // rotate a token or run a configured API-key command.
   const authPath = join(agentDir, "auth.json");
   if (operation === "list") {
-    const auth = runtime.getProviders().filter(provider => provider.auth?.oauth).map(provider => {
+    // Subscription providers are listed even before anyone signs in (the page
+    // offers the login button). Built-in API-key providers are listed only once
+    // a key exists: otherwise every provider Pi ships would show up as an empty
+    // row. This is what makes e.g. GLM Coding Plan (`zai-coding-cn`) visible
+    // without hand-writing a models.json entry for it.
+    const auth = runtime.getProviders().flatMap(provider => {
       const credential = readStoredCredential(provider.id, authPath);
-      return {
-        id: provider.id, name: provider.auth.oauth!.name,
+      const oauth = provider.auth?.oauth;
+      if (!oauth && credential?.type !== "api_key") return [];
+      return [{
+        id: provider.id, name: oauth?.name ?? provider.name,
         type: credential?.type, configured: !!credential,
         oauth: credential?.type === "oauth",
         expiresAt: credential?.type === "oauth" ? credential.expires : undefined,
-        isSubscription: provider.auth.oauth!.isSubscription === true,
-      };
+        isSubscription: oauth?.isSubscription === true,
+      }];
     });
     const profiles = auth.filter(item => item.configured).map(item => {
       const models = runtime.getModels(item.id).map(catalogModel);
