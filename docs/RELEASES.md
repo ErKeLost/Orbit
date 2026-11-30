@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.73
+
+- 多 root 项目的输入框上方改为逐颗列出目录和它自己的分支：每颗 root 各自切换、新建分支，互不影响；非 git 目录只显示名字。
+- 终端标签条可以选择新终端开在哪颗 root 下，`+`、新建 Pi、恢复 Pi 都跟着这个选择；其它 root 上已经打开的 shell 不再被误关。
+- 填入密钥的提示改成一行输入条：钥匙图标、显示 / 隐藏、行内保存，说明下沉到输入框下方。
+
 ## v1.0.72
 
 - 输入框上方的分支标签跟随当前会话的工作目录。在 Orbit 内切换分支后立即更新，在终端切换后也会自动刷新。不同 worktree 分别显示自己的分支。
