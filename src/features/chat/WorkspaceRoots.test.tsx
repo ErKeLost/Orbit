@@ -63,26 +63,43 @@ async function render(props: { hidePrimaryName?: boolean } = {}) {
   await act(async () => vi.advanceTimersByTimeAsync(10));
 }
 
-function rowFor(name: string) {
-  return [...host.querySelectorAll<HTMLElement>("[data-workspace-root]")]
-    .find(row => row.querySelector("span")?.textContent === name);
+function trigger() {
+  return host.querySelector<HTMLButtonElement>('button[aria-haspopup="listbox"][aria-label^="App Root"]');
 }
 
-test("every root shows its own folder name and branch", async () => {
+function options() {
+  return [...document.querySelectorAll<HTMLButtonElement>('[role="listbox"] [role="option"]')];
+}
+
+async function selectRoot(path: string) {
+  await act(async () => trigger()!.click());
+  const option = options().find((entry) => entry.querySelector('[title]')?.getAttribute('title') === path)!;
+  await act(async () => option.click());
+  await act(async () => vi.advanceTimersByTimeAsync(10));
+}
+
+test("only the current root and its branch are shown until the dropdown opens", async () => {
   useWorkspace.setState({ statuses: { [WORKSPACE_STATUS]: JSON.stringify({ roots: ["/work/app", "/work/app-server", "/work/docs"] }) } });
   await render();
-  const rows = host.querySelectorAll("[data-workspace-root]");
-  expect(rows).toHaveLength(3);
-  expect(rowFor("app")?.textContent).toBe("appmain");
-  expect(rowFor("app-server")?.textContent).toBe("app-serverserver-wip");
-  // 不是 git 仓库的 root 只画名字，不画一个空的分支入口。
-  expect(rowFor("docs")?.textContent).toBe("docs");
+  expect(host.textContent).toBe("appmain");
+  expect(native).toHaveBeenCalledWith("git_current_branch", { cwd: "/work/app" });
+  expect(native).not.toHaveBeenCalledWith("git_current_branch", { cwd: "/work/app-server" });
+  expect(options()).toHaveLength(0);
+
+  await act(async () => trigger()!.click());
+  expect(options().map((option) => option.querySelector('[title]')?.getAttribute('title')))
+    .toEqual(["/work/app", "/work/app-server", "/work/docs"]);
+  expect(options().map((option) => option.getAttribute("aria-selected"))).toEqual(["true", "false", "false"]);
+  await act(async () => options()[2]!.click());
+  await act(async () => vi.advanceTimersByTimeAsync(10));
+  expect(host.textContent).toBe("docs");
+  expect(options()).toHaveLength(0);
 });
 
-test("switching one root's branch leaves the other roots alone", async () => {
+test("switching the active root's branch leaves the other roots alone", async () => {
   await render();
-  const server = rowFor("app-server")!.querySelector<HTMLButtonElement>("[aria-label*='分支']")!;
-  expect(server.getAttribute("aria-label")).toBe("app-server 分支 server-wip");
+  await selectRoot("/work/app-server");
+  const server = host.querySelector<HTMLButtonElement>("[aria-label='app-server 分支 server-wip']")!;
   await act(async () => server.click());
   await act(async () => vi.advanceTimersByTimeAsync(10));
   const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-label="分支 · app-server"]')!;
@@ -93,14 +110,14 @@ test("switching one root's branch leaves the other roots alone", async () => {
   expect(native).toHaveBeenCalledWith("git_checkout", { cwd: "/work/app-server", name: "feature", remote: null });
   expect(branches["/work/app"]).toBe("main");
   expect(branches["/work/app-server"]).toBe("feature");
-  expect(rowFor("app")?.textContent).toBe("appmain");
-  expect(rowFor("app-server")?.textContent).toBe("app-serverfeature");
+  expect(host.textContent).toBe("app-serverfeature");
 });
 
-test("hides the primary folder name when the project picker already shows it", async () => {
+test("the single-root empty session lets the project picker show the project name", async () => {
+  useProjects.setState({ projects: [{ path: "/work/app", name: "app" }] });
   await render({ hidePrimaryName: true });
-  expect(rowFor("app")).toBeUndefined();
-  expect(host.textContent).toBe("mainapp-serverserver-wip");
+  expect(trigger()).toBeNull();
+  expect(host.textContent).toBe("main");
   expect(host.querySelector("[aria-label='app 分支 main']")).not.toBeNull();
 });
 
@@ -116,31 +133,30 @@ test("home mode keeps a single branch entry for the home folder", async () => {
   expect(host.textContent).toBe("scratch");
 });
 
-test("clicking a root name makes it the workspace root", async () => {
-  useProjects.setState({ projects: [{ path: "/work/app", name: "app", roots: ["/work/app", "/work/app-server"] }] });
+test("keyboard selection changes the shared workspace root and restores trigger focus", async () => {
   await render();
-  const chips = [...host.querySelectorAll<HTMLButtonElement>("[data-workspace-root] button[aria-pressed]")];
-  expect(chips.map(chip => chip.getAttribute("aria-pressed"))).toEqual(["true", "false"]);
-
-  const server = chips.find(chip => chip.textContent === "app-server")!;
-  await act(async () => server.click());
+  await act(async () => trigger()!.click());
+  const list = document.querySelector<HTMLElement>('[role="listbox"]')!;
+  expect(document.activeElement).toBe(list);
+  await act(async () => {
+    list.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+  });
+  await act(async () => {
+    list.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
   expect(activeRootIn("/work/app", ["/work/app", "/work/app-server"])).toBe("/work/app-server");
-  expect([...host.querySelectorAll("[data-workspace-root] button[aria-pressed]")].map(chip => chip.getAttribute("aria-pressed")))
-    .toEqual(["false", "true"]);
+  expect(document.activeElement).toBe(trigger());
+  expect(trigger()?.getAttribute("aria-expanded")).toBe("false");
 });
 
-test("empty session: picking another root leaves a way back to the main one", async () => {
-  useProjects.setState({ projects: [{ path: "/work/app", name: "app", roots: ["/work/app", "/work/app-server"] }] });
+test("the multi-root empty session can switch to an extra root and back", async () => {
   await render({ hidePrimaryName: true });
-  // 主目录就是当前 root：名字由 ProjectPicker 负责，这里不重复画。
-  expect(rowFor("app")).toBeUndefined();
+  expect(trigger()?.textContent).toBe("主目录");
 
-  const server = rowFor("app-server")!.querySelector<HTMLButtonElement>("button[aria-pressed]")!;
-  await act(async () => server.click());
-  expect(activeRootIn("/work/app", ["/work/app", "/work/app-server"])).toBe("/work/app-server");
+  await selectRoot("/work/app-server");
+  expect(host.textContent).toBe("app-serverserver-wip");
 
-  // 看的是附加 root 时，「主目录」筹码出现，点回去就回到主目录。
-  const back = rowFor("主目录")!.querySelector<HTMLButtonElement>("button[aria-pressed]")!;
-  await act(async () => back.click());
+  await selectRoot("/work/app");
   expect(activeRootIn("/work/app", ["/work/app", "/work/app-server"])).toBe("/work/app");
+  expect(host.textContent).toBe("主目录main");
 });

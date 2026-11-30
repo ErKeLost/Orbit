@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.78
+
+- 输入框上方的 App Root 收进下拉菜单。切换目录后，分支入口、文件树、搜索、变更面板和新建终端都跟随所选目录。
+- 修复收件箱顶部 GitHub、GitLab 和「添加连接」互相重叠的问题。切到单栏时，列表会填满可用宽度。
+
 ## v1.0.77
 
 - GitHub / GitLab 收件箱新增分页、筛选、已读状态和手机入口。修复打开 GitLab 讨论时因缺少提交列表而黑屏的问题。

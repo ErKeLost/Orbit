@@ -418,12 +418,12 @@ export function InboxView() {
           ref={narrow ? undefined : resize.setPaneRef}
           className={
             narrow
-              ? `relative flex h-full min-h-0 w-full min-w-0 flex-col ${selected || openTarget ? "hidden" : ""}`
+              ? `relative flex h-full min-h-0 min-w-0 flex-1 flex-col ${selected || openTarget ? "hidden" : ""}`
               : "relative flex h-full min-h-0 shrink-0 flex-col border-r border-stroke"
           }
         >
-          <div className="flex h-9 shrink-0 items-center gap-px border-b border-stroke px-2">
-            <div role="tablist" aria-label="Inbox 来源" className="flex min-w-0 basis-0 items-center gap-px">
+          <div className="flex h-9 shrink-0 items-center gap-2 border-b border-stroke px-2">
+            <div role="tablist" aria-label="Inbox 来源" className="flex min-w-0 flex-1 items-center gap-1">
               {(["github", "gitlab"] as const).map((tab) => (
                 <button
                   key={tab}
@@ -436,20 +436,19 @@ export function InboxView() {
                     setActiveKey(null);
                     setSessionPane(null);
                   }}
-                  className={`flex h-7 min-w-0 basis-0 items-center justify-center gap-1.5 rounded-md px-2 text-xs leading-none ${
-                    source === tab ? "bg-selection text-ink-1" : "text-ink-3 hover:bg-fill hover:text-ink-1"
+                  className={`flex h-7 min-w-0 flex-1 items-center justify-center gap-1.5 rounded-md px-1.5 text-xs ${
+                    source === tab ? "bg-selection text-ink-1" : "text-ink-2 hover:bg-fill hover:text-ink-1"
                   }`}
-                  style={{ flexGrow: 1 }}
                 >
                   <SourceMark source={tab} />
-                  {tab === "github" ? "GitHub" : "GitLab"}
+                  <span className="truncate leading-label">{tab === "github" ? "GitHub" : "GitLab"}</span>
                 </button>
               ))}
             </div>
             <button
               type="button"
               onClick={() => useWorkspace.getState().set({ panel: "settings", settingsPage: "inbox" })}
-              className="flex h-6 shrink-0 items-center gap-1 rounded-md px-2 text-xs leading-none text-ink-3 hover:bg-fill hover:text-ink-1"
+              className="flex h-7 shrink-0 items-center whitespace-nowrap rounded-md px-2 text-xs text-ink-2 hover:bg-fill hover:text-ink-1"
             >
               添加连接
             </button>

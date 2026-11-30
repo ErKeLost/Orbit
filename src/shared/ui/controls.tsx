@@ -283,7 +283,7 @@ export function Slider({
   );
 }
 
-export type SelectOption = { value: string; label: ReactNode; icon?: ReactNode; disabled?: boolean };
+export type SelectOption = { value: string; label: ReactNode; icon?: ReactNode; description?: string; disabled?: boolean };
 
 /** Orbit Settings `Select`: a trigger plus a Popover listbox. */
 export function Select({
@@ -294,6 +294,8 @@ export function Select({
   disabled = false,
   width = 280,
   className = "max-w-52",
+  variant = "field",
+  title,
 }: {
   label: string;
   value: string;
@@ -302,7 +304,10 @@ export function Select({
   disabled?: boolean;
   width?: number;
   className?: string;
+  variant?: "field" | "compact";
+  title?: string;
 }) {
+  const compact = variant === "compact";
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(0);
   const root = useRef<HTMLDivElement>(null);
@@ -338,11 +343,17 @@ export function Select({
         type="button"
         ref={trigger}
         disabled={disabled}
+        title={title}
         aria-label={label}
         aria-expanded={open}
         aria-haspopup="listbox"
+        aria-controls={open ? listId : undefined}
         onClick={() => setOpen((prev) => !prev)}
-        className="flex w-full items-center justify-between gap-2 rounded-md border border-line bg-fill px-2 py-1 text-left text-xs text-ink-1 outline-none hover:border-line-strong disabled:cursor-not-allowed disabled:opacity-40"
+        className={`flex w-full items-center justify-between gap-2 rounded-md text-left text-xs text-ink-1 disabled:cursor-not-allowed disabled:opacity-40 ${
+          compact
+            ? "h-6 bg-fill px-1.5 hover:bg-fill-strong focus-visible:outline focus-visible:outline-accent aria-expanded:bg-fill-strong"
+            : "border border-line bg-fill px-2 py-1 outline-none hover:border-line-strong"
+        }`}
       >
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
           {selected?.icon ? <span className="grid size-4 shrink-0 place-items-center">{selected.icon}</span> : null}
@@ -353,8 +364,8 @@ export function Select({
       {open ? (
         <Popover
           anchor={root}
-          side="bottom"
-          align="end"
+          side={compact ? "top" : "bottom"}
+          align={compact ? "start" : "end"}
           width={width}
           maxHeight={320}
           autoFocus
@@ -362,8 +373,10 @@ export function Select({
             setOpen(false);
             if (reason === "escape") trigger.current?.focus();
           }}
+          id={listId}
           role="listbox"
           aria-label={label}
+          aria-activedescendant={options[active] ? `${listId}-opt-${active}` : undefined}
           tabIndex={-1}
           onKeyDown={onMenuKey}
           className="overflow-y-auto overscroll-contain p-1"
@@ -389,7 +402,12 @@ export function Select({
                 }`}
               >
                 {option.icon ? <span className="grid size-4 shrink-0 place-items-center">{option.icon}</span> : null}
-                <span className="min-w-0 flex-1 truncate">{option.label}</span>
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">{option.label}</span>
+                  {option.description ? (
+                    <span title={option.description} className="block truncate text-2xs text-ink-3">{option.description}</span>
+                  ) : null}
+                </span>
                 {isSelected ? <Check className="size-3.5 shrink-0" strokeWidth={2.25} /> : null}
               </button>
             );

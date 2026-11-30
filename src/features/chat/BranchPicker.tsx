@@ -16,8 +16,7 @@ import { Check, GitBranch, Loader, Plus, Search } from "../../shared/ui/icons";
  *
  * 运行中仍可查看和搜索分支，只有空闲时才能 checkout 或新建分支。
  *
- * 多 root 时同一个组件会渲染多份（每颗 root 一份），`scope` 只是它自己的
- * 目录显示名，用来让读屏和悬停说清「这是哪个目录的分支」。
+ * `scope` 是当前目录的显示名，用来让读屏和悬停说明这是哪个目录的分支。
  */
 export function BranchPicker({ cwd, scope }: { cwd: string; scope?: string }) {
   const workspace = useWorkspaceStore();
