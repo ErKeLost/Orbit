@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.74
+
+- 多 root 项目只需选一次目录：点输入框上方的 root 名字，右侧文件树、搜索范围、变更 / 提交面板、提交历史和新开的终端一起切到那颗目录；被选中的那颗用强调色标出。
+- 审阅标签页按文件自己所在的 root 跑 git，打开附加 root 里的文件 diff 不会再拿主目录去比对。
+- root 从工作区里删掉时自动回到主目录，不会停在一个已经不存在的路径上。
+
 ## v1.0.73
 
 - 多 root 项目的输入框上方改为逐颗列出目录和它自己的分支：每颗 root 各自切换、新建分支，互不影响；非 git 目录只显示名字。
