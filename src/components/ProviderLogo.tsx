@@ -110,6 +110,11 @@ const providerIconAliases: Record<string, string> = {
   deepseekapi: "deepseek",
   bigmodel: "zhipu",
   zhipuai: "zhipu",
+  // Pi 内建的 GLM Coding Plan 通道（zai / zai-coding-cn）也是智谱的模型。
+  zai: "zhipu",
+  zaicoding: "zhipu",
+  zaicodingcn: "zhipu",
+  zaicodingglobal: "zhipu",
   智谱: "zhipu",
   glm: "zhipu",
   alibabadashscope: "bailian",
