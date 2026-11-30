@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { invoke } from "../../lib/native";
+import { activeRootIn, useActiveRoot } from "../../lib/active-root";
 import { useProjects } from "../../lib/projects";
 import { useWorkspace } from "../../lib/store";
 import { WORKSPACE_STATUS } from "../../lib/workspace-roots";
@@ -22,6 +23,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   useWorkspace.setState({ runtimeTarget: "desktop" });
   useProjects.setState({ projects: [{ path: "/work/app", name: "app", roots: ["/work/app", "/work/app-server"] }] });
+  useActiveRoot.setState({ picks: {} });
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
   client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -112,4 +114,33 @@ test("home mode keeps a single branch entry for the home folder", async () => {
   await act(async () => vi.advanceTimersByTimeAsync(10));
   expect(host.querySelector("[data-workspace-roots]")).toBeNull();
   expect(host.textContent).toBe("scratch");
+});
+
+test("clicking a root name makes it the workspace root", async () => {
+  useProjects.setState({ projects: [{ path: "/work/app", name: "app", roots: ["/work/app", "/work/app-server"] }] });
+  await render();
+  const chips = [...host.querySelectorAll<HTMLButtonElement>("[data-workspace-root] button[aria-pressed]")];
+  expect(chips.map(chip => chip.getAttribute("aria-pressed"))).toEqual(["true", "false"]);
+
+  const server = chips.find(chip => chip.textContent === "app-server")!;
+  await act(async () => server.click());
+  expect(activeRootIn("/work/app", ["/work/app", "/work/app-server"])).toBe("/work/app-server");
+  expect([...host.querySelectorAll("[data-workspace-root] button[aria-pressed]")].map(chip => chip.getAttribute("aria-pressed")))
+    .toEqual(["false", "true"]);
+});
+
+test("empty session: picking another root leaves a way back to the main one", async () => {
+  useProjects.setState({ projects: [{ path: "/work/app", name: "app", roots: ["/work/app", "/work/app-server"] }] });
+  await render({ hidePrimaryName: true });
+  // 主目录就是当前 root：名字由 ProjectPicker 负责，这里不重复画。
+  expect(rowFor("app")).toBeUndefined();
+
+  const server = rowFor("app-server")!.querySelector<HTMLButtonElement>("button[aria-pressed]")!;
+  await act(async () => server.click());
+  expect(activeRootIn("/work/app", ["/work/app", "/work/app-server"])).toBe("/work/app-server");
+
+  // 看的是附加 root 时，「主目录」筹码出现，点回去就回到主目录。
+  const back = rowFor("主目录")!.querySelector<HTMLButtonElement>("button[aria-pressed]")!;
+  await act(async () => back.click());
+  expect(activeRootIn("/work/app", ["/work/app", "/work/app-server"])).toBe("/work/app");
 });

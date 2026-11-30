@@ -19,7 +19,8 @@ import {
   X,
 } from "../../shared/ui/icons";
 import { useShell, type DockPosition } from "../shell/shellStore";
-import { useWorkspaceRoots, workspaceRootName } from "../../lib/workspace-roots";
+import { useRootScope } from "../../lib/active-root";
+import { workspaceRootName } from "../../lib/workspace-roots";
 
 /** Orbit's dock sizes (`projects/model/projectTerminal.ts`). */
 const DOCK_SIZE_DEFAULT: Record<DockPosition, number> = { top: 220, bottom: 220, left: 360, right: 360 };
@@ -130,13 +131,12 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
   const SideIcon = sideIcon(side);
   const HideIcon = hideIcon(side);
 
-  /** 新终端开在哪颗 root 下：多 root 时由标签条上的目录下拉框决定，默认主目录。 */
-  const roots = useWorkspaceRoots(cwd);
+  /**
+   * 新终端开在哪颗 root 下：跟着工作区当前选中的那颗走（composer 里点一下 root
+   * 名就换）。标签条上的目录下拉框是同一个开关，选它等于把整页都切到那颗目录。
+   */
+  const { roots, active: targetRoot, select: selectRoot } = useRootScope(cwd);
   const multiRoot = roots.length > 1;
-  const [spawnRoot, setSpawnRoot] = useState<string | null>(null);
-  // root 列表变了（删掉一颗 root、换项目）就退回主目录，不留一个指向已消失目录的选择。
-  // 这是纯推导，不进 state，免得 effect 里 setState 再渲染一轮。
-  const targetRoot = spawnRoot && roots.includes(spawnRoot) ? spawnRoot : cwd;
   const [rootMenu, setRootMenu] = useState<{ x: number; y: number } | null>(null);
   const rootButton = useRef<HTMLDivElement>(null);
   // Pi 的断点跟着「新终端目录」走：在哪颗 root 开 Pi，就恢复那颗目录的会话。
@@ -394,7 +394,7 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
               icon={<Folder strokeWidth={1.75} />}
               onClick={() => {
                 setRootMenu(null);
-                setSpawnRoot(root);
+                selectRoot(root);
                 spawn(root);
               }}
             >

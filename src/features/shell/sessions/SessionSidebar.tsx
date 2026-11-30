@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import type { Session } from "../../../lib/protocol";
 import { useWorkspace } from "../../../lib/store";
+import { useRootScope } from "../../../lib/active-root";
 import { useProjects } from "../../../lib/projects";
 import { prefetchSession, renameSession, report } from "../../../lib/rpc";
 import { mergeProjectSessions, useProjectSessions } from "../../../hooks/use-project-sessions";
@@ -254,6 +255,8 @@ export function SessionSidebar({ visible, railVisible, onSearch }: { visible: bo
   const searchRef = useRef<HTMLInputElement>(null);
   const lockOverscroll = useLockOverscroll<HTMLDivElement>();
   const project = workspaceMode === "project" && cwd && cwd !== homeDir ? cwd : "";
+  // 侧栏的文件 / 变更也跟着工作区选中的那颗 root 走，和右栏检视栏保持一致。
+  const { active: root } = useRootScope(project);
   const resize = useDragResize({ min: SIDEBAR_MIN, max: () => SIDEBAR_MAX, defaultWidth: 272, initial: width, onCommit: setWidth });
   const tabs = useWorkspaceTabs();
 
@@ -289,13 +292,13 @@ export function SessionSidebar({ visible, railVisible, onSearch }: { visible: bo
       <WorkspaceTabs tab={tab} onPick={setTab} />
 
       <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${tab === "files" ? "" : "hidden"}`}>
-        {project ? <FileTree key={project} cwd={project} visible={visible && tab === "files"} /> : <p className="px-3 py-2 text-xs text-ink-3">没有项目文件夹</p>}
+        {root ? <FileTree key={root} cwd={root} visible={visible && tab === "files"} /> : <p className="px-3 py-2 text-xs text-ink-3">没有项目文件夹</p>}
       </div>
 
       <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${tab === "changes" ? "" : "hidden"}`}>
         {project ? (
           <GitChangesPanel
-            cwd={project}
+            cwd={root}
             enabled={visible && tab === "changes" && online}
             selectedPath={selected?.path}
             selectedKind={selected?.kind}
@@ -304,7 +307,7 @@ export function SessionSidebar({ visible, railVisible, onSearch }: { visible: bo
               // the editable file instead.
               if (pin) openFile(path, { pin: true });
               else {
-                setSelected({ path: relativeTo(project, path), kind });
+                setSelected({ path: relativeTo(root, path), kind });
                 openFile(path, { pin: true, diff: kind });
               }
             }}

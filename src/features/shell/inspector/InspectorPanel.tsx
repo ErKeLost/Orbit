@@ -5,6 +5,7 @@ import { ResizeHandle } from "../chrome";
 import { FileTree } from "../files/FileTree";
 import { GitChangesPanel } from "../../source-control/ui/GitChangesPanel";
 import { ArtifactReader } from "../../artifacts/ui/ArtifactReader";
+import { useRootScope } from "../../../lib/active-root";
 import { useGitHead } from "../../source-control/hooks/useGitHead";
 import { GitHistoryGraph } from "../../source-control/ui/GitHistoryGraph";
 
@@ -89,8 +90,11 @@ export function InspectorPanel({ visible, online }: { visible: boolean; online: 
   const openCommit = activeFile?.startsWith("commit:") ? activeFile.slice("commit:".length) : undefined;
 
   const project = cwd && cwd !== homeDir ? cwd : "";
+  // 文件树 / 变更 / 历史都跟着工作区选中的那颗 root 走：在 composer 里点一下
+  // 另一颗目录，右栏整栏换过去，而不是永远盯着主目录。
+  const { active: root } = useRootScope(project);
   // 徽章和顶栏的 chip 共用一份轮询：同一个 checkout 只有一个 git 进程。
-  const index = useGitHead(project, open && Boolean(project) && online);
+  const index = useGitHead(root, open && Boolean(root) && online);
   const changed = index?.files.length ?? 0;
 
   const resize = useDragResize({
@@ -160,8 +164,8 @@ export function InspectorPanel({ visible, online }: { visible: boolean; online: 
       </div>
 
       <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${tab === "explorer" ? "" : "hidden"}`}>
-        {project ? (
-          <FileTree key={project} cwd={project} activeFile={activeFile} visible={visible && tab === "explorer"} />
+        {root ? (
+          <FileTree key={root} cwd={root} activeFile={activeFile} visible={visible && tab === "explorer"} />
         ) : (
           <p className="px-3 py-2 text-xs text-ink-3">没有项目文件夹</p>
         )}
@@ -174,7 +178,7 @@ export function InspectorPanel({ visible, online }: { visible: boolean; online: 
                 是同一件事的两端——写一次提交，它立刻出现在下面那条时间线上。 */}
             <div className="flex max-h-[58%] min-h-0 shrink-0 flex-col overflow-hidden border-b border-stroke">
               <GitChangesPanel
-                cwd={project}
+                cwd={root}
                 enabled={visible && tab === "history" && online}
                 onOpenFile={(path, kind, pin) => openFile(path, { pin: pin ?? true, diff: kind })}
                 onOpenAllChanges={(kind) =>
@@ -189,8 +193,8 @@ export function InspectorPanel({ visible, online }: { visible: boolean; online: 
             </div>
             <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
               <GitHistoryGraph
-                key={project}
-                cwd={project}
+                key={root}
+                cwd={root}
                 enabled={visible && tab === "history" && online}
                 expanded
                 headerless

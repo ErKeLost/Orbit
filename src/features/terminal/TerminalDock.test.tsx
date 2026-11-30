@@ -2,6 +2,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { invoke } from "../../lib/native";
+import { useActiveRoot } from "../../lib/active-root";
 import { useProjects } from "../../lib/projects";
 import { WORKSPACE_STATUS } from "../../lib/workspace-roots";
 import { TerminalDock } from "./TerminalDock";
@@ -19,6 +20,8 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   localStorage.clear();
   useProjects.setState({ projects: [{ path: "/work/app", name: "app", roots: ["/work/app", "/work/app-server"] }] });
+  // 选中的 root 是全局状态：每个用例都从主目录开始，别把上一个用例的选择带进来。
+  useActiveRoot.setState({ picks: {} });
   host = document.body.appendChild(document.createElement("div"));
   root = createRoot(host);
 });

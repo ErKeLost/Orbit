@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useWorkspace } from "../../lib/store";
+import { useRootScope } from "../../lib/active-root";
 import { report } from "../../lib/rpc";
 import { useWorkspaceTabs } from "../shell/use-workspace-tabs";
 import { useProjects } from "../../lib/projects";
@@ -78,7 +79,8 @@ function QuickOpenOverlay({ onClose }: { onClose: () => void }) {
 
   const commandMode = raw.startsWith(">");
   const project = workspaceMode === "project" && cwd && cwd !== homeDir ? cwd : "";
-  const files = useFileSearch(project, commandMode ? "" : query, Boolean(project));
+  const { active: root } = useRootScope(project);
+  const files = useFileSearch(root, commandMode ? "" : query, Boolean(root));
   const fileHits = useMemo(() => (files.data ?? []).slice(0, 12), [files.data]);
 
   const matchedCommands = useMemo(() => {

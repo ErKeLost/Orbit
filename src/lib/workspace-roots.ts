@@ -62,7 +62,7 @@ export function workspaceRootName(path: string): string {
  */
 export function useWorkspaceRoots(projectFolder: string | null | undefined, homeDir?: string | null): string[] {
   // 只订阅参与计算的那一条状态：整个 `statuses` 每几秒换引用，订对象等于白重渲。
-  const workspaceStatus = useWorkspace((state) => state.statuses[WORKSPACE_STATUS] ?? "")
+  const workspaceStatus = useWorkspace((state) => state.statuses?.[WORKSPACE_STATUS] ?? "")
   const storeHome = useWorkspace((state) => state.homeDir)
   const projects = useProjects((state) => state.projects)
   const home = homeDir ?? storeHome

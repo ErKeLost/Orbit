@@ -6,6 +6,7 @@ import { onFilesInvalidated, watchFilePath } from "../../files/model/fileWatch";
 import { setDraftFor, useDrafts } from "../../../lib/drafts";
 import { saveFileDraft } from "../../../lib/file-save";
 import { useWorkspace } from "../../../lib/store";
+import { rootForPath, useRootScope } from "../../../lib/active-root";
 import { toast } from "../../../shared/ui/toast";
 import { formatBytes, mediaKind, type MediaKind } from "../../../lib/media";
 import { previewKind } from "../../files/preview/kind";
@@ -206,6 +207,10 @@ export function FileView({
 }) {
   const pane = useActiveWorkspace((workspace) => workspace.panes[paneId]);
   const file = pane?.files.find((item) => item.path === pane.activeFile) ?? pane?.files[0] ?? null;
+  // 审阅标签页要拿「文件所在的那颗 root」跑 git：同一个 pane 里可以同时开着
+  // 主目录和附加 root 的文件，用会话 cwd 去 diff 另一个仓库的文件只会报错。
+  const { roots, active } = useRootScope(cwd);
+  const repoCwd = file ? rootForPath(file.path, roots, active || cwd) : cwd;
   const lockOverscroll = useLockOverscroll<HTMLDivElement>();
   // 审阅标签页（单文件 diff、整版变更、历史提交）都是合成路径，后面没有
   // 真实文件，磁盘相关的 stat / 读取 / 监听全部跳过。
@@ -264,7 +269,7 @@ export function FileView({
     };
   }, [watchPath, queryClient]);
   if (!file) return null;
-  const relative = cwd && file.path.startsWith(cwd) ? file.path.slice(cwd.length).replace(/^\//, "") : file.path;
+  const relative = repoCwd && file.path.startsWith(repoCwd) ? file.path.slice(repoCwd.length).replace(/^\//, "") : file.path;
   // Saving is silent: the tab dot disappearing and the text being on disk are
   // the answer. Only a failure is announced.
   async function save() {
@@ -284,11 +289,11 @@ export function FileView({
           so the file name sits above the content it belongs to. */}
       <SurfaceTabs paneId={paneId} showGrip={showGrip} onPaneDragStart={onPaneDragStart} />
       {file?.commit ? (
-        <CommitDiffView cwd={cwd} sha={file.commit.sha} />
+        <CommitDiffView cwd={repoCwd} sha={file.commit.sha} />
       ) : file?.changes && file.diff ? (
-        <WorkingTreeDiffView cwd={cwd} focusKind={file.diff} />
+        <WorkingTreeDiffView cwd={repoCwd} focusKind={file.diff} />
       ) : diff ? (
-        <GitFileDiffView cwd={cwd} path={file.path} kind={diff} />
+        <GitFileDiffView cwd={repoCwd} path={file.path} kind={diff} />
       ) : isDirectory ? (
         <DirectoryView
           path={file.path}

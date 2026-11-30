@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useWorkspace } from "../../lib/store";
+import { useRootScope } from "../../lib/active-root";
 import { persistedSessionFile, report } from "../../lib/rpc";
 import { useWorkspaceTabs } from "../shell/use-workspace-tabs";
 import { useProjects } from "../../lib/projects";
@@ -111,7 +112,9 @@ export function SearchView() {
   }, [raw]);
 
   const project = workspaceMode === "project" && cwd && cwd !== homeDir ? cwd : "";
-  const files = useFileSearch(project, query, tab === "all" || tab === "files");
+  // 搜索范围跟着 composer 里选中的那颗 root 走，而不是永远搜主目录。
+  const { active: root } = useRootScope(project);
+  const files = useFileSearch(root, query, tab === "all" || tab === "files");
   const sessions = useSessionSearch(query, tab === "all" || tab === "sessions");
 
   const matchedProjects = useMemo(() => {
