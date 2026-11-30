@@ -11,6 +11,7 @@ import { useLockOverscroll } from "../../../shared/hooks/useLockOverscroll";
 import { CircleAlert, GitBranch, ListFilter, MessageSquare, Plus, Search } from "../../../shared/ui/icons";
 import { Icon } from "../../../components/Icon";
 import { sessionGlyph, sessionRelativeTime, sessionTitle } from "../../../lib/session-visual";
+import { linkedSessionUpdateIds, useLinkedSessionActivity } from "../../inbox/model/linkedSessionActivity";
 import { DevModeSlot, IS_MAC, MOD, ResizeHandle, TabVisitNav, TitleIconButton } from "../chrome";
 import { useShell, type SidebarTab } from "../shellStore";
 import { FileTree } from "../files/FileTree";
@@ -35,6 +36,7 @@ function SessionCard({
   working,
   needsInput,
   branch,
+  linkedUpdate = false,
   onSelect,
   onContextMenu,
   renaming,
@@ -47,6 +49,8 @@ function SessionCard({
   working: boolean;
   needsInput: boolean;
   branch: string | null;
+  /** The linked Inbox item moved since this conversation's last turn. */
+  linkedUpdate?: boolean;
   onSelect: () => void;
   onContextMenu: (event: ReactMouseEvent) => void;
   /** 这一行是否正在行内编辑标题（双击标题或右键菜单进入）。 */
@@ -104,6 +108,9 @@ function SessionCard({
               </span>
             )}
             <span className={`flex shrink-0 items-center gap-1 whitespace-nowrap text-2xs tabular-nums ${statusClass}`}>
+              {linkedUpdate ? (
+                <span title="关联的条目在这条会话之后有更新" aria-label="Linked work item updated" className="size-1.5 shrink-0 rounded-full bg-accent" />
+              ) : null}
               {needsInput ? (
                 <>
                   <CircleAlert className="size-3" strokeWidth={1.75} />
@@ -137,6 +144,8 @@ function SessionCard({
 
 function SessionsList({ cwd, query }: { cwd: string; query: string }) {
   const liveSessions = useWorkspace((state) => state.liveSessions);
+  // Rows whose linked Inbox item moved get the same accent dot monocode's sidebar shows.
+  const linkedUpdates = linkedSessionUpdateIds(useLinkedSessionActivity().updates);
   const currentFile = useWorkspace((state) => state.state?.sessionFile);
   const dialogs = useWorkspace((state) => state.dialogs.length);
   const projects = useProjects((state) => state.projects);
@@ -193,6 +202,7 @@ function SessionsList({ cwd, query }: { cwd: string; query: string }) {
               working={Boolean(live?.running)}
               needsInput={active && dialogs > 0}
               branch={branchLabel}
+              linkedUpdate={linkedUpdates.has(session.path)}
               onSelect={() => void openSession(session)}
               onContextMenu={(event) => openMenu(session, event)}
               renaming={renamingPath === session.path}

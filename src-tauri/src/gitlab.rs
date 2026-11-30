@@ -93,10 +93,22 @@ pub struct GitlabWorkItemComment {
 #[serde(rename_all = "camelCase")]
 pub struct GitlabWorkItemThread {
     pub comments: Vec<GitlabWorkItemComment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commits: Option<Vec<GitlabMrCommit>>,
     pub truncated: bool,
     pub review_decision: String,
     pub base_ref_name: String,
     pub head_ref_name: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitlabMrCommit {
+    pub oid: String,
+    pub message_headline: String,
+    pub author: String,
+    pub committed_date: String,
+    pub url: String,
 }
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -177,6 +189,7 @@ pub async fn gitlab_list_work_items(
     assigned_to_me: bool,
     state: String,
     limit: Option<u32>,
+    page: Option<u32>,
 ) -> Result<Vec<GitlabWorkItem>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let config = require_config(&app)?;
@@ -188,6 +201,7 @@ pub async fn gitlab_list_work_items(
             assigned_to_me,
             &state,
             limit.unwrap_or(DEFAULT_LIMIT),
+            page.unwrap_or(1),
         )
     })
     .await
@@ -199,10 +213,32 @@ pub async fn gitlab_list_todos(
     app: AppHandle,
     kind: String,
     limit: Option<u32>,
+    page: Option<u32>,
 ) -> Result<Vec<GitlabWorkItem>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let config = require_config(&app)?;
-        gitlab_list_todos_for(&config, &kind, limit.unwrap_or(DEFAULT_LIMIT))
+        gitlab_list_todos_for(
+            &config,
+            &kind,
+            limit.unwrap_or(DEFAULT_LIMIT),
+            page.unwrap_or(1),
+        )
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn gitlab_work_item(
+    app: AppHandle,
+    repo: String,
+    kind: String,
+    number: i64,
+) -> Result<GitlabWorkItem, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let config = require_config(&app)?;
+        let repo = validate_repo(&repo)?;
+        gitlab_work_item_for(&config, &repo, &kind, number)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -230,11 +266,26 @@ pub async fn gitlab_work_item_thread(
     repo: String,
     kind: String,
     number: i64,
+    include_commits: Option<bool>,
 ) -> Result<GitlabWorkItemThread, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let config = require_config(&app)?;
         let repo = validate_repo(&repo)?;
-        gitlab_work_item_thread_for(&config, &repo, &kind, number)
+        let mut thread = gitlab_work_item_thread_for(&config, &repo, &kind, number)?;
+        if kind == "pr" && include_commits.unwrap_or(false) {
+            let path = format!("{}/commits?per_page=100", item_path(&repo, &kind, number));
+            let commits = gitlab_get(&config, &path).ok().and_then(|response| {
+                let rows = parse_mr_commits(&response.value)?;
+                Some((rows, response.has_next_page))
+            });
+            if let Some((rows, truncated)) = commits {
+                thread.commits = Some(rows);
+                thread.truncated |= truncated;
+            } else {
+                thread.truncated = true;
+            }
+        }
+        Ok(thread)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -279,6 +330,7 @@ fn gitlab_list_work_items_for(
     assigned_to_me: bool,
     state: &str,
     limit: u32,
+    page: u32,
 ) -> Result<Vec<GitlabWorkItem>, String> {
     validate_kind(kind)?;
     let resource = resource_for_kind(kind);
@@ -288,13 +340,14 @@ fn gitlab_list_work_items_for(
         "opened"
     };
     let limit = limit.clamp(1, 100);
+    let page = page.max(1);
     let assigned = if assigned_to_me {
         "&scope=assigned_to_me"
     } else {
         "&scope=all"
     };
     let path = format!(
-        "/projects/{}/{resource}?state={state}&order_by=updated_at&sort=desc&per_page={limit}&with_labels_details=true{assigned}",
+        "/projects/{}/{resource}?state={state}&order_by=updated_at&sort=desc&per_page={limit}&page={page}&with_labels_details=true{assigned}",
         encode_path_component(repo)
     );
     let response = gitlab_get(config, &path)?;
@@ -305,6 +358,7 @@ fn gitlab_list_todos_for(
     config: &GitlabConfig,
     kind: &str,
     limit: u32,
+    page: u32,
 ) -> Result<Vec<GitlabWorkItem>, String> {
     validate_kind(kind)?;
     let target_type = if kind == "pr" {
@@ -313,9 +367,23 @@ fn gitlab_list_todos_for(
         "Issue"
     };
     let limit = limit.clamp(1, 100);
-    let path = format!("/todos?state=pending&type={target_type}&per_page={limit}");
+    let page = page.max(1);
+    let path = format!("/todos?state=pending&type={target_type}&per_page={limit}&page={page}");
     let response = gitlab_get(config, &path)?;
     parse_todos(&response.value, kind)
+}
+
+/** One work item by path, for surfaces that watch a linked item without listing a project. */
+fn gitlab_work_item_for(
+    config: &GitlabConfig,
+    repo: &str,
+    kind: &str,
+    number: i64,
+) -> Result<GitlabWorkItem, String> {
+    validate_item(kind, number)?;
+    let path = item_path(repo, kind, number);
+    let response = gitlab_get(config, &path)?;
+    parse_work_item(&response.value, kind, repo).ok_or_else(|| "GitLab did not return that item".to_string())
 }
 
 fn gitlab_work_item_details_for(
@@ -589,11 +657,24 @@ fn parse_work_item_thread(
     comments.reverse();
     Ok(GitlabWorkItemThread {
         comments,
+        commits: None,
         truncated: has_next_page,
         review_decision: String::new(),
         base_ref_name: String::new(),
         head_ref_name: String::new(),
     })
+}
+
+fn parse_mr_commits(value: &Value) -> Option<Vec<GitlabMrCommit>> {
+    Some(value.as_array()?.iter().filter_map(|row| {
+        Some(GitlabMrCommit {
+            oid: string_field(row, "id")?,
+            message_headline: string_field(row, "title").unwrap_or_default(),
+            author: string_field(row, "author_name").unwrap_or_default(),
+            committed_date: string_field(row, "committed_date")?,
+            url: string_field(row, "web_url").unwrap_or_default(),
+        })
+    }).collect())
 }
 
 fn parse_mr_diff(value: &Value, has_next_page: bool) -> Result<GitlabMrDiff, String> {

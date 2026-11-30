@@ -47,6 +47,8 @@ mod history;
 mod git;
 mod github_inbox;
 mod gitlab;
+mod review_tools;
+mod review_context;
 mod image_config;
 mod preview;
 mod secrets;
@@ -489,6 +491,8 @@ pub fn run() {
             git::rename_path,
             git::delete_path,
             github_inbox::git_github_status,
+            review_tools::coderabbit_status,
+            review_context::inbox_review_context,
             github_inbox::git_github_repo,
             github_inbox::git_github_repositories,
             github_inbox::git_github_work_items,
@@ -505,6 +509,7 @@ pub fn run() {
             gitlab::gitlab_repo,
             gitlab::gitlab_list_work_items,
             gitlab::gitlab_list_todos,
+            gitlab::gitlab_work_item,
             gitlab::gitlab_work_item_details,
             gitlab::gitlab_work_item_thread,
             gitlab::gitlab_work_item_comment,

@@ -65,7 +65,7 @@ function asConnection(value:RemoteJson|undefined):RemoteConnection|undefined{
 async function closeConnection(id:string,message='连接已关闭'){
  const cwd=connections.get(id)?.cwd,s=current(id)
  if(s.transcript.running){try{await request({type:'clear_queue'},30000,id);await request({type:'abort'},60000,id)}catch{/* process may already be gone */}}
- clearEvents(id);syncedModes.delete(id);connections.delete(id);failPending(id,message);snapshots.delete(id)
+ clearEvents(id);syncedModes.delete(id);connections.delete(id);failPending(id,message);patch(id,{connection:'offline'});snapshots.delete(id)
  if(cwd&&projectActive.get(cwd)===id)projectActive.delete(cwd)
  for(const [file,owner] of [...sessionOwners]) if(owner===id) sessionOwners.delete(file)
  if(mobileRuntime()){if(useWorkspace.getState().connectionId===id){useWorkspace.getState().set({connection:'offline',connectionId:''})};syncLiveSessions();return}
@@ -316,8 +316,12 @@ export function connectionOwningSession(sessionPath: string): string {
  return owner && connections.has(owner) ? owner : ""
 }
 export function workspaceConnectionIds() { return [...connections.keys()] }
-/** Start a workspace's pi process without stealing the project's route. */
-export async function openWorkspaceConnection(cwd: string, id: string, options?: { sessionPath?: string; restoreLast?: boolean; keepTranscript?: boolean }): Promise<string> {
+/** Start a workspace's pi process without stealing the project's route.
+ *  `background` keeps the new connection off the project route entirely: the
+ *  Inbox Ask pane runs a session the workspace never asked for, and landing the
+ *  workspace on it after closing the Inbox would swap the conversation the user
+ *  was reading. */
+export async function openWorkspaceConnection(cwd: string, id: string, options?: { sessionPath?: string; restoreLast?: boolean; keepTranscript?: boolean; background?: boolean }): Promise<string> {
  if (!mobileRuntime()) { await startConnection(cwd, id, options); return id }
  // 手机上的面板拿到的 id 通常是本地编的（`<cwd>#<uuid>`）：电脑端不认识它，
  // attach 只会得到「桌面连接不存在或已经关闭」。先问出电脑端那条真实连接，把

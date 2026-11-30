@@ -5,12 +5,16 @@ import { changeSession, report } from "../../../lib/rpc";
 import { LAYER } from "../../../shared/lib/layers";
 import { DIALOG_POPOVER_OFFSET, PopoverLayerOffset } from "../../../shared/ui/PopoverLayer";
 import { Plus, Settings, SlidersHorizontal, X, MessageMultiple, PanelLeft, AppWindow, ChevronLeft, Voice } from "../../../shared/ui/icons";
+import { Inbox as InboxIcon } from "../../../shared/ui/icons";
 import { ChatPane } from "../../chat/ChatPane";
+import { ScopedLinkedWorkItemNotice } from "../../inbox/ui/LinkedWorkItemUpdateNotice";
 import { SettingsView } from "../../settings/SettingsView";
 import { SettingsNav } from "../../settings/SettingsNav";
 import { Panel } from "../../../components/Panels";
 import { FileView } from "../files/FileView";
 import { MobileProjectList } from "./MobileProjectList";
+import { InboxView } from "../../inbox/InboxView";
+import { useInboxUnseenCount } from "../../inbox/model/inboxSeen";
 import { SessionSidebar } from "../sessions/SessionSidebar";
 import { TitleIconButton } from "../chrome";
 import { useActiveWorkspace, useShell } from "../shellStore";
@@ -51,7 +55,9 @@ export function MobileShell({ onSearch }: { onSearch: () => void }) {
   const sessions = useProjectSessions(cwd);
   const merged = mergeProjectSessions(cwd, sessions.data ?? [], liveSessions);
   const session = merged.sessions.find((item) => item.path === sessionFile);
-  const title = panel === "settings" ? "设置" : compactTitle(session?.name || session?.firstMessage, "新会话", 28);
+  const title =
+    panel === "settings" ? "设置" : panel === "inbox" ? "收件箱" : compactTitle(session?.name || session?.firstMessage, "新会话", 28);
+  const inboxUnseen = useInboxUnseenCount();
 
   // A file opened anywhere — the tree, search, a diff — becomes what the phone
   // is looking at. `fileOpenSeq` rather than the open files themselves: asking
@@ -134,6 +140,19 @@ export function MobileShell({ onSearch }: { onSearch: () => void }) {
           </TitleIconButton>
         ) : null}
         <TitleIconButton
+          label="收件箱"
+          active={panel === "inbox"}
+          onClick={() => {
+            setChatSurface(true);
+            useWorkspace.getState().set({ panel: panel === "inbox" ? "chat" : "inbox" });
+          }}
+        >
+          <span className="relative grid place-items-center">
+            <InboxIcon className="size-4" strokeWidth={1.75} />
+            {inboxUnseen > 0 ? <span aria-hidden className="absolute -right-1 -top-0.5 size-1.5 rounded-full bg-accent" /> : null}
+          </span>
+        </TitleIconButton>
+        <TitleIconButton
           label={panel === "voice" ? "关闭语音" : "语音"}
           active={panel === "voice"}
           onClick={() => {
@@ -166,13 +185,16 @@ export function MobileShell({ onSearch }: { onSearch: () => void }) {
         )}
         {panel === "settings" ? (
           <SettingsView />
+        ) : panel === "inbox" ? (
+          <InboxView />
         ) : showFile ? (
           // The same editor pane the desktop shows: the phone only gives it the
           // whole surface instead of a cell in the pane grid.
           <FileView paneId={paneId} cwd={cwd} showGrip={false} />
         ) : panel === "voice" ? null : panel === "chat" ? (
-          <div className="mobile-composer-dock flex min-h-0 flex-1 flex-col">
+          <div className="mobile-composer-dock relative flex min-h-0 flex-1 flex-col">
             <ChatPane withTerminal />
+            <ScopedLinkedWorkItemNotice visible={panel === "chat"} />
           </div>
         ) : (
           <div className="min-h-0 flex-1 overflow-y-auto">

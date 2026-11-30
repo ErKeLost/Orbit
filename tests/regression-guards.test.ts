@@ -67,6 +67,9 @@ describe("durable state", () => {
       "orbit.shell.collapsedRail": "cosmetic rail style, defaults to compact",
       "orbit.shell.railSessions": "cosmetic: whether the rail's session list is expanded, defaults to open",
       "orbit.quickScope": "跨窗口的一行提示：quick composer 显示主窗口在哪个目录，丢了就显示「没有项目」",
+      "orbit.inboxLinks": "device-local links to pi session files; the sessions themselves are stored separately",
+      "orbit.inboxSeen": "device-local unread markers, seeded from the Inbox on first use",
+      "orbit.linkedSessionSeen": "device-local acknowledgement of the last provider update shown in a session",
     }
 
     const written = new Set<string>()

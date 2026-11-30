@@ -113,7 +113,11 @@ test.each(["submitted", "running", "compacting"] as const)("keeps the model menu
   rpc.getModelEffort.mockResolvedValue({ eligible: false });
   await openPicker();
   await waitForPicker(() => expect(document.querySelectorAll(".composer-model-row")).toHaveLength(2));
-  expect(rpc.getModelEffort).not.toHaveBeenCalled();
+  // The Effort cache is a local file: read it while running too. Only the probe and
+  // the sync, which reach the provider and the session, wait for an idle session.
+  expect(rpc.getModelEffort).toHaveBeenCalledExactlyOnceWith(model);
+  expect(rpc.probeModelEffort).not.toHaveBeenCalled();
+  expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "prompt" }), expect.any(Number), expect.any(String));
   expect(document.querySelector('[role="status"]')?.textContent).toContain("暂不可切换模型");
 
   const search = document.querySelector<HTMLInputElement>('input[placeholder="搜索模型"]')!;
@@ -143,6 +147,62 @@ test("locks the effort slider when a turn starts with the menu open", async () =
   expect(slider()?.disabled).toBe(true);
   await act(async () => slider()!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
   expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "set_thinking_level" }), 30000, "connection-1");
+});
+
+test("shows the effort slider read-only when the menu first opens while the session runs", async () => {
+  // Nothing is cached in the picker yet: the levels must still come from the Effort
+  // cache and Pi, neither of which needs an idle session.
+  const idle = useWorkspace.getState().transcript;
+  useWorkspace.setState({ transcript: { ...idle, running: true } });
+  levels = ["low", "high", "max"];
+  session = { ...session, thinkingLevel: "low" };
+  rpc.getModelEffort.mockResolvedValue({ eligible: true, levels: ["low", "high", "max"] });
+  await openPicker();
+  await waitForPicker(() => {
+    expect(slider()?.disabled).toBe(true);
+    expect(slider()?.getAttribute("aria-valuetext")).toBe("Low");
+  });
+  expect(rpc.probeModelEffort).not.toHaveBeenCalled();
+  expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "prompt" }), expect.any(Number), expect.any(String));
+  await act(async () => slider()!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
+  expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "set_thinking_level" }), 30000, "connection-1");
+
+  await act(async () => useWorkspace.setState({ transcript: idle }));
+  expect(slider()?.disabled).toBe(false);
+});
+
+test("shows cached levels read-only while running and syncs them into the session once idle", async () => {
+  const idle = useWorkspace.getState().transcript;
+  useWorkspace.setState({ transcript: { ...idle, running: true } });
+  rpc.getModelEffort.mockResolvedValue({ eligible: true, levels: ["low", "high", "max"] });
+  await openPicker();
+  // Pi still reports its own levels ("off"), but the slider already shows the cached ones.
+  await waitForPicker(() => {
+    expect(slider()?.disabled).toBe(true);
+    expect(slider()?.max).toBe("2");
+  });
+  expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "prompt" }), expect.any(Number), expect.any(String));
+
+  await act(async () => useWorkspace.setState({ transcript: idle }));
+  await waitForSlider("Low");
+  expect(rpc.request).toHaveBeenCalledWith(expect.objectContaining({ type: "prompt" }), 30000, "connection-1");
+});
+
+test("defers a cache-miss probe until the session is idle", async () => {
+  const idle = useWorkspace.getState().transcript;
+  useWorkspace.setState({ transcript: { ...idle, running: true } });
+  const discovery = { eligible: true, levels: ["low", "high", "max"] };
+  rpc.getModelEffort.mockResolvedValueOnce({ eligible: true }).mockResolvedValue(discovery);
+  rpc.probeModelEffort.mockResolvedValue(discovery);
+  await openPicker();
+  await waitForPicker(() => expect(document.querySelectorAll(".composer-model-row")).toHaveLength(2));
+  expect(rpc.getModelEffort).toHaveBeenCalledTimes(1);
+  expect(rpc.probeModelEffort).not.toHaveBeenCalled();
+  expect(slider()).toBeNull();
+
+  await act(async () => useWorkspace.setState({ transcript: idle }));
+  await waitForSlider("Low");
+  expect(rpc.probeModelEffort).toHaveBeenCalledExactlyOnceWith(model);
 });
 
 test("reads cached levels on open and applies the slider's selected level to the session", async () => {

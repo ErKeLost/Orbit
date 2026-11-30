@@ -13,6 +13,7 @@ import { CHAT_PANE_ID, useActiveWorkspace } from "../shell/shellStore";
 import { base64ToBlob } from "../../lib/image-bytes";
 import { encodeBlobToBase64, encodeClipboardImage } from "../../lib/image-encode";
 import { shouldFocusComposer, shouldSubmitComposer } from "../../lib/composer";
+import { withInboxAsk } from "../../lib/inbox-ask";
 import { useMetrics } from "../../hooks/use-metrics";
 import { Popover } from "../../shared/ui/Popover";
 import { Modal } from "../../shared/ui/Modal";
@@ -623,7 +624,10 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
       try {
         const payload = Promise.all(images.map(async (item) => ({ type: "image" as const, data: await encodeBlobToBase64(item.blob), mimeType: item.mimeType })));
         if (!running) await ensureSessionModes(target);
-        await sendPrompt({ type: "prompt", message, images: await payload, ...(running ? { streamingBehavior } : {}) }, target, running);
+        // An Ask pane's connection carries its inbox item: the model gets the item
+        // as reference data and the read-only rules, while the bubble the user sees
+        // stays exactly what they typed (monocode's `inboxAskPrompt`).
+        await sendPrompt({ type: "prompt", message: withInboxAsk(target, message), images: await payload, ...(running ? { streamingBehavior } : {}) }, target, running);
         onSubmitted();
         window.setTimeout(() => previewUrls.forEach((url) => URL.revokeObjectURL(url)), 15000);
       } catch (error) {

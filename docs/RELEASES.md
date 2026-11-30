@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.77
+
+- GitHub / GitLab 收件箱新增分页、筛选、已读状态和手机入口。修复打开 GitLab 讨论时因缺少提交列表而黑屏的问题。
+- Ask、Review 和「交给 agent」使用独立会话。关联会话可以打开原条目，查看新增评论、评审和提交，并把摘要追加到草稿。
+- GitHub PR 的检查页新增失败证据和修复进度。修复回合结束后会等待新提交的 CI 结果，并显示对应检查的验证状态。
+- 会话运行时，模型菜单仍可显示只读的 Effort 档位。需要请求供应商或写入会话的同步操作会等到会话空闲。
+
 ## v1.0.76
 
 - 聊天里带附件图片的消息，缩略图的右缘重新和气泡、输入框对齐。此前点击预览的包裹层让多图一行时右缘比气泡凸出一截；加载中的占位也改成和缩略图同尺寸，图片出来后不再跳动。

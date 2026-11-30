@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { Markdown } from "../../../components/Markdown";
 import { report } from "../../../lib/rpc";
 import { toast } from "../../../shared/ui/toast";
 import {
@@ -9,372 +8,85 @@ import {
   githubPrAction,
   githubPrChecks,
   githubPrDiff,
-  githubWorkItemComment,
   githubWorkItemDetails,
   githubWorkItemThread,
   gitlabMrDiff,
-  gitlabWorkItemComment,
   gitlabWorkItemDetails,
   gitlabWorkItemThread,
   type GithubPrAction,
   type InboxProvider,
-  type PrChecks,
-  type PrDiff,
   type WorkItem,
-  type WorkItemComment,
-  type WorkItemThread,
 } from "../../../lib/inbox";
 import { UnifiedDiffView } from "../../source-control/ui/UnifiedDiffView";
-import { TextArea } from "../../../shared/ui/controls";
 import {
-  Check,
   ChevronDown,
-  CornerDownRight,
+  ChevronRight,
   ExternalLink,
   GitMerge,
   Loader,
+  MessageMultiple,
   MessageSquare,
-  X,
+  MessageSquarePlus,
+  Sparkles,
 } from "../../../shared/ui/icons";
 import {
   PR_ACTIONS,
   buildInboxDiffFiles,
-  canPostComment,
-  checkDotClass,
-  checkDurationSeconds,
-  commentBody,
+  inboxItemRef,
   isPrActionVisible,
   reviewDecisionLabel,
-  visibleDetailTabs,
   type InboxRowItem,
 } from "../model/inboxView";
-import { Avatar, KindIcon, SourceMark, StatePill } from "./InboxList";
+import { Avatar, InboxLabelChip, inboxStatusMark, kindLabel, SourceMark } from "./InboxList";
+import { gitlabAttentionLabel } from "../model/inboxAttention";
+import { InboxDescriptionSummary, InboxPrChangesGlance } from "./InboxPrOverview";
+import { useInboxLinks } from "../model/inboxLinks";
+import { recordInboxSelfActivity } from "../model/inboxSelfActivity";
+import { InboxComments } from "./InboxComments";
+import { InboxPrChecks, PrChecksTab } from "./InboxChecks";
+import type { CheckRepair } from "./CheckRepairForm";
+import { checksPollInterval, summarizePrChecks, type PrChecksView } from "../model/inboxChecks";
 
-/* ------------------------------------------------------------------- diff */
+/**
+ * Item detail: header, then 概览 / 变更 / 检查, laid out like monocode's
+ * `InboxDetail`. The overview carries the description excerpt, the changed-file
+ * glance and the discussion timeline; the code tab owns the full patch.
+ */
 
-function InboxPrDiff({ diff, fullFile = false }: { diff: PrDiff; fullFile?: boolean }) {
-  const files = useMemo(() => buildInboxDiffFiles(diff, fullFile), [diff, fullFile]);
-  return (
-    <UnifiedDiffView
-      files={files}
-      truncated={diff.truncated}
-      totals={{ additions: diff.additions, deletions: diff.deletions }}
-      fill={false}
-      fileLayout="cards"
-      initialExpansion="first"
-    />
-  );
-}
+type DetailTab = "summary" | "code" | "checks";
 
-/* ------------------------------------------------------------------- detail */
-
-function CommentBody({
-  comment,
-  onReply,
-}: {
-  comment: WorkItemComment;
-  onReply?: (comment: WorkItemComment) => void;
-}) {
-  return (
-    <div className="flex flex-col gap-1">
-      {comment.path ? (
-        <p className="flex items-center gap-1.5 text-2xs text-ink-3">
-          <span className="truncate rounded bg-fill-strong px-1.5 py-px font-mono">{comment.path}</span>
-          {comment.line ? <span className="shrink-0">:{comment.line}</span> : null}
-          {comment.resolved ? (
-            <span className="inline-flex shrink-0 items-center gap-1 rounded bg-positive/10 px-1.5 py-px text-positive">
-              <Check className="size-3" strokeWidth={2} />
-              已解决
-            </span>
-          ) : null}
-        </p>
-      ) : null}
-      <div className="text-ui leading-relaxed text-ink-1 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
-        <Markdown content={comment.body || "（无内容）"} />
-      </div>
-      {onReply && comment.kind === "review_comment" && comment.threadId ? (
-        <button
-          type="button"
-          onClick={() => onReply(comment)}
-          className="inline-flex items-center gap-1 self-start text-2xs text-ink-3 hover:text-ink-1"
-        >
-          <CornerDownRight className="size-3" strokeWidth={1.75} />
-          回复此评审串
-        </button>
-      ) : null}
-      {comment.replies.length > 0 ? (
-        <div className="mt-1 flex flex-col gap-2.5 border-l border-stroke pl-3">
-          {comment.replies.map((reply) => (
-            <CommentBody key={reply.id} comment={reply} />
-          ))}
-        </div>
-      ) : null}
-    </div>
-  );
-}
-
-function DiscussionTab({
-  provider,
-  cwd,
-  item,
-  thread,
-  threadError,
-  onRefresh,
-}: {
-  provider: InboxProvider;
-  cwd: string;
-  item: WorkItem;
-  thread?: WorkItemThread;
-  threadError?: string | null;
-  onRefresh: () => void;
-}) {
-  const [draft, setDraft] = useState("");
-  const [replyTo, setReplyTo] = useState<WorkItemComment | null>(null);
-  const [posting, setPosting] = useState(false);
-
-  const post = async () => {
-    const body = commentBody(draft);
-    if (!canPostComment(draft, posting)) return;
-    setPosting(true);
-    try {
-      if (provider === "github") {
-        await githubWorkItemComment(cwd, item.repo, item.kind, item.number, body, replyTo?.threadId ?? "");
-      } else {
-        await gitlabWorkItemComment(item.repo, item.kind, item.number, body);
-      }
-      setDraft("");
-      setReplyTo(null);
-      onRefresh();
-      toast.success("评论已发送");
-    } catch (error) {
-      report(error);
-      toast.warning("评论发送失败", { description: String(error) });
-    } finally {
-      setPosting(false);
-    }
-  };
-
-  if (threadError) {
-    return <p className="px-6 py-6 text-xs text-negative">{threadError}</p>;
-  }
-  if (!thread) {
-    return (
-      <div className="flex items-center gap-2 px-6 py-6 text-xs text-ink-3">
-        <Loader className="size-3.5 animate-spin" />
-        读取讨论…
-      </div>
-    );
-  }
-  return (
-    <div className="flex flex-col gap-4 px-6 py-5">
-      {thread.commits.length > 0 ? (
-        <section className="flex flex-col gap-1 rounded-lg border border-stroke px-3.5 py-3">
-          <p className="text-2xs font-medium text-ink-3">提交 · {thread.commits.length}</p>
-          {thread.commits.map((commit) => (
-            <button
-              key={commit.oid}
-              type="button"
-              onClick={() => void openUrl(commit.url).catch(report)}
-              className="flex min-w-0 items-center gap-2 text-left text-xs text-ink-2 hover:text-ink-1"
-            >
-              <span className="shrink-0 rounded bg-fill-strong px-1.5 py-px font-mono text-2xs">
-                {commit.oid.slice(0, 7)}
-              </span>
-              <span className="min-w-0 flex-1 truncate">{commit.messageHeadline}</span>
-              <span className="shrink-0 text-2xs text-ink-3">{commit.author}</span>
-            </button>
-          ))}
-        </section>
-      ) : null}
-      {thread.comments.length === 0 ? (
-        <p className="text-ui text-ink-3">还没有讨论。</p>
-      ) : (
-        <div className="flex flex-col gap-4">
-          {thread.comments.map((comment) => (
-            <article key={comment.id} className="flex flex-col gap-1.5">
-              <header className="flex items-center gap-2">
-                <Avatar login={comment.author} url={comment.authorAvatarUrl} />
-                <span className="text-xs font-medium text-ink-1">{comment.author || "未知用户"}</span>
-                {comment.kind === "review" && comment.state ? (
-                  <span className="rounded bg-fill-strong px-1.5 py-px text-2xs font-medium text-ink-2">
-                    {reviewDecisionLabel(comment.state)}
-                  </span>
-                ) : null}
-                {comment.kind === "review_comment" ? (
-                  <span className="inline-flex items-center gap-1 rounded bg-fill-strong px-1.5 py-px text-2xs text-ink-2">
-                    <MessageSquare className="size-3" strokeWidth={1.75} />
-                    评审意见
-                  </span>
-                ) : null}
-                <span className="text-2xs text-ink-3">{formatRelativeTime(comment.createdAt)}</span>
-              </header>
-              <CommentBody comment={comment} onReply={setReplyTo} />
-            </article>
-          ))}
-        </div>
-      )}
-      {thread.truncated ? (
-        <p className="text-2xs text-ink-3">讨论较多，仅显示最近部分；完整内容请在浏览器查看。</p>
-      ) : null}
-      <section className="sticky bottom-0 flex flex-col gap-2 border-t border-stroke bg-background-base/80 py-3 backdrop-blur">
-        {replyTo ? (
-          <div className="flex items-center gap-2 text-2xs text-ink-3">
-            <CornerDownRight className="size-3" strokeWidth={1.75} />
-            回复 {replyTo.author} 的评审串
-            <button type="button" onClick={() => setReplyTo(null)} className="hover:text-ink-1">
-              <X className="size-3" strokeWidth={2} />
-            </button>
-          </div>
-        ) : null}
-        <TextArea
-          rows={3}
-          value={draft}
-          placeholder="写下评论，支持 Markdown…"
-          aria-label="评论输入"
-          onChange={(event) => setDraft(event.target.value)}
-        />
-        <div className="flex justify-end">
-          <button
-            type="button"
-            disabled={!canPostComment(draft, posting)}
-            onClick={() => void post()}
-            className="inline-flex h-7 items-center gap-1.5 rounded-md bg-ink-1 px-3 text-xs font-medium text-background-base hover:bg-ink-1/70 disabled:opacity-40"
-          >
-            {posting ? <Loader className="size-3.5 animate-spin" /> : null}
-            发送评论
-          </button>
-        </div>
-      </section>
-    </div>
-  );
-}
-
-function ChangesTab({
-  provider,
-  diff,
-  diffError,
-  fullContext,
-  onFullContextChange,
-}: {
-  provider: InboxProvider;
-  diff?: PrDiff;
-  diffError?: string | null;
-  fullContext: boolean;
-  onFullContextChange: (on: boolean) => void;
-}) {
-  if (diffError) {
-    return <p className="px-6 py-6 text-xs text-negative">{diffError}</p>;
-  }
-  if (!diff) {
-    return (
-      <div className="flex items-center gap-2 px-6 py-6 text-xs text-ink-3">
-        <Loader className="size-3.5 animate-spin" />
-        读取变更…
-      </div>
-    );
-  }
-  return (
-    <div className="flex flex-col gap-3 px-6 py-5">
-      <div className="flex flex-wrap items-center gap-2 text-xs text-ink-2">
-        <span className="font-medium text-positive">+{diff.additions}</span>
-        <span className="font-medium text-negative">−{diff.deletions}</span>
-        <span>· {diff.files.length} 个文件</span>
-        {diff.truncated ? <span className="text-warning">变更过大，仅显示部分补丁</span> : null}
-        <span className="min-w-0 flex-1" />
-        {provider === "github" ? (
-          <button
-            type="button"
-            onClick={() => onFullContextChange(!fullContext)}
-            className={`rounded-md px-2 py-0.5 text-2xs ${
-              fullContext ? "bg-selection text-ink-1" : "text-ink-3 hover:bg-fill hover:text-ink-1"
-            }`}
-          >
-            完整上下文
-          </button>
-        ) : null}
-      </div>
-      {diff.files.length > 0 ? (
-        <ul className="flex flex-col gap-0.5 rounded-lg border border-stroke px-3 py-2">
-          {diff.files.map((file) => (
-            <li key={file.path} className="flex min-w-0 items-center gap-2 text-xs">
-              <span className="min-w-0 flex-1 truncate font-mono text-ink-2">{file.path}</span>
-              <span className="shrink-0 text-positive">+{file.additions}</span>
-              <span className="shrink-0 text-negative">−{file.deletions}</span>
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      {diff.patch ? (
-        <InboxPrDiff diff={diff} />
-      ) : (
-        <p className="text-xs text-ink-3">此变更没有可展示的补丁。</p>
-      )}
-    </div>
-  );
-}
-
-function ChecksTab({
-  checks,
-  checksError,
-}: {
-  checks?: PrChecks;
-  checksError?: string | null;
-}) {
-  if (checksError) {
-    return <p className="px-6 py-6 text-xs text-negative">{checksError}</p>;
-  }
-  if (!checks) {
-    return (
-      <div className="flex items-center gap-2 px-6 py-6 text-xs text-ink-3">
-        <Loader className="size-3.5 animate-spin" />
-        读取检查…
-      </div>
-    );
-  }
-  if (checks.checks.length === 0) {
-    return <p className="px-6 py-6 text-ui text-ink-3">这个 Pull Request 没有 CI 检查。</p>;
-  }
-  return (
-    <ul className="flex flex-col gap-0.5 px-6 py-5">
-      {checks.checks.map((check) => {
-        const duration = checkDurationSeconds(check);
-        return (
-          <li key={`${check.workflow}/${check.name}`} className="flex min-w-0 items-center gap-2 rounded-md px-2 py-1.5 hover:bg-fill">
-            <span className={`size-2 shrink-0 rounded-full ${checkDotClass(check.state)}`} />
-            <span className="min-w-0 flex-1 truncate text-xs text-ink-1">{check.name}</span>
-            {check.workflow ? <span className="shrink-0 text-2xs text-ink-3">{check.workflow}</span> : null}
-            {duration ? <span className="shrink-0 text-2xs text-ink-3">{duration}s</span> : null}
-            {check.url ? (
-              <button
-                type="button"
-                onClick={() => void openUrl(check.url!).catch(report)}
-                className="shrink-0 text-ink-3 hover:text-ink-1"
-                aria-label="打开检查详情"
-              >
-                <ExternalLink className="size-3" strokeWidth={1.75} />
-              </button>
-            ) : null}
-          </li>
-        );
-      })}
-    </ul>
-  );
-}
+const OUTLINE = "inline-flex h-7 items-center gap-1.5 rounded-md border border-stroke px-3 text-xs";
+const GHOST = "inline-flex h-7 items-center gap-1.5 rounded-md px-3 text-xs";
 
 export function DetailPane({
   provider,
   cwd,
   item,
+  onAsk,
+  onReview,
+  onStart,
+  onOpenSession,
+  repair,
   onBack,
 }: {
   provider: InboxProvider;
   cwd: string;
   item: InboxRowItem;
+  onAsk?: () => void;
+  /** Open the review conversation, which runs the review protocol itself. */
+  onReview?: () => void;
+  /** Hand the item to an agent in a new session (monocase's "Send to agent"). */
+  onStart?: (description: string) => void;
+  onOpenSession?: (sessionFile: string) => void;
+  /** CI repair entry points for a GitHub PR (monocode's `CheckRepair`). */
+  repair?: CheckRepair;
   onBack: () => void;
 }) {
   const queryClient = useQueryClient();
-  const [tab, setTab] = useState<"overview" | "discussion" | "changes" | "checks">("overview");
-  const [fullContext, setFullContext] = useState(false);
+  const [tab, setTab] = useState<DetailTab>("summary");
+  const [diffMode, setDiffMode] = useState<"hunks" | "full">("hunks");
+  const fullFile = diffMode === "full";
+  const [focusPath, setFocusPath] = useState<string | undefined>();
   const [acting, setActing] = useState<string | null>(null);
 
   const detailsQ = useQuery({
@@ -391,21 +103,35 @@ export function DetailPane({
         ? githubWorkItemThread(cwd, item.repo, item.kind, item.number)
         : gitlabWorkItemThread(item.repo, item.kind, item.number),
   });
+  const isPr = item.kind === "pr";
   const diffQ = useQuery({
-    queryKey: ["inbox", "diff", provider, item.repo, item.number, fullContext],
+    queryKey: ["inbox", "diff", provider, item.repo, item.number, fullFile],
     queryFn: () =>
       provider === "github"
-        ? githubPrDiff(cwd, item.repo, item.number, fullContext)
+        ? githubPrDiff(cwd, item.repo, item.number, fullFile)
         : gitlabMrDiff(item.repo, item.number),
-    enabled: item.kind === "pr",
+    enabled: isPr,
   });
   const checksQ = useQuery({
-    queryKey: ["inbox", "checks", item.repo, item.number],
+    queryKey: ["inbox", "checks", provider, item.repo, item.number],
     queryFn: () => githubPrChecks(cwd, item.repo, item.number),
-    enabled: provider === "github" && item.kind === "pr" && tab === "checks",
+    enabled: provider === "github" && isPr,
+    // A fix can be pushed while the previous commit has only terminal checks.
+    refetchInterval: (query) => tab === "checks" ? 30_000 : checksPollInterval(query.state.data?.checks),
   });
+  const checksView = useMemo<PrChecksView>(
+    () => ({
+      checks: checksQ.data ?? null,
+      loading: checksQ.isPending && !checksQ.data,
+      refreshing: checksQ.isFetching && Boolean(checksQ.data),
+      stale: checksQ.isError && Boolean(checksQ.data),
+      error: checksQ.error ? String(checksQ.error) : null,
+      refresh: () => void queryClient.invalidateQueries({ queryKey: ["inbox", "checks", provider, item.repo, item.number] }),
+    }),
+    [checksQ.data, checksQ.isPending, checksQ.isFetching, checksQ.isError, checksQ.error, queryClient, provider, item.repo, item.number],
+  );
 
-  const refreshItem = () => {
+  const refreshThread = () => {
     void queryClient.invalidateQueries({ queryKey: ["inbox", "thread", provider, item.repo, item.kind, item.number] });
     void queryClient.invalidateQueries({ queryKey: ["inbox", "list"] });
   };
@@ -415,6 +141,8 @@ export function DetailPane({
     setActing(action);
     try {
       await githubPrAction(cwd, item.repo, item.number, action);
+      // Our own merge/close must not come back as "new activity" on linked conversations.
+      recordInboxSelfActivity({ provider, repo: item.repo, kind: item.kind, number: item.number });
       await queryClient.invalidateQueries({ queryKey: ["inbox"] });
       toast.success("操作完成", { description: `${item.repo}#${item.number} ${action}` });
     } catch (error) {
@@ -426,36 +154,70 @@ export function DetailPane({
   };
 
   const details = detailsQ.data;
-  const visibleTabs = visibleDetailTabs(provider, item.kind);
+  const thread = threadQ.data;
+  const diff = diffQ.data;
+  const baseRef = details?.baseRefName || thread?.baseRefName || "";
+  const headRef = details?.headRefName || thread?.headRefName || "";
+  const decision = thread?.reviewDecision || details?.reviewDecision || "";
+  const tabs = useMemo(
+    () =>
+      [
+        { id: "summary" as const, label: "概览", show: true },
+        { id: "code" as const, label: "变更", show: isPr },
+        { id: "checks" as const, label: "检查", show: provider === "github" && isPr },
+      ].filter((entry) => entry.show),
+    [isPr, provider],
+  );
+  const statusMark = inboxStatusMark(item);
+  const relatedLinks = useInboxLinks(item.key);
+  const attention = provider === "gitlab" ? gitlabAttentionLabel(item.attentionReason ?? "") : "";
+  const openInProvider =
+    provider === "gitlab"
+      ? isPr
+        ? "在 GitLab 查看"
+        : "在 GitLab 打开"
+      : isPr
+        ? "在 GitHub 查看"
+        : "在 GitHub 打开";
+
+  const diffFiles = useMemo(() => (diff ? buildInboxDiffFiles(diff, fullFile) : []), [diff, fullFile]);
+  // The checks tab carries its own verdict, so a red pipeline is visible without
+  // opening it (monocode's `PrChecksTab`).
+  const checksOverall = summarizePrChecks({
+    loading: checksView.loading && checksView.checks === null,
+    error: checksView.error,
+    checks: checksView.checks?.checks ?? null,
+  });
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <div className="shrink-0 border-b border-stroke px-6 pb-3 pt-5">
+      <div className="shrink-0 border-b border-stroke">
+        <div className="mx-auto flex w-full max-w-5xl flex-col gap-2.5 px-8 pb-3 pt-5">
         <div className="flex items-start gap-2">
           <button
             type="button"
             onClick={onBack}
-            className="mt-0.5 shrink-0 rounded-md px-1 py-0.5 text-ink-3 hover:bg-fill-strong hover:text-ink-1 md:hidden"
+            className="mt-1 hidden shrink-0 rounded-md px-1 py-0.5 text-ink-3 hover:bg-fill-strong hover:text-ink-1 max-[900px]:inline-flex"
             aria-label="返回列表"
           >
             <ChevronDown className="size-4 rotate-90" strokeWidth={1.75} />
           </button>
           <div className="min-w-0 flex-1">
-            <div className="flex min-w-0 items-start gap-2">
-              <KindIcon
-                kind={item.kind}
-                state={item.state}
-                draft={item.draft}
-                className={`mt-0.5 size-4 shrink-0 ${item.state === "open" ? "text-positive" : "text-ink-3"}`}
-              />
-              <h2 className="min-w-0 flex-1 text-lg font-medium leading-snug">{item.title}</h2>
-              <StatePill item={item} />
+            <div className="flex min-w-0 items-center gap-2 text-xs text-ink-3">
+              <SourceMark source={provider} />
+              <span className="shrink-0">{kindLabel(provider, item.kind)}</span>
+              <span className="shrink-0 tabular-nums">{inboxItemRef(item)}</span>
+              <span className={`flex shrink-0 items-center gap-1 ${statusMark.className}`}>
+                <statusMark.Icon className="size-3.5" strokeWidth={1.75} />
+                {statusMark.label}
+              </span>
+              {attention ? <span className="shrink-0 text-accent">{attention}</span> : null}
             </div>
+            <h2 title={item.title} className="mt-1 line-clamp-2 text-lg font-medium leading-snug">{item.title}</h2>
             <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-ink-3">
               <span className="inline-flex items-center gap-1.5">
-                <SourceMark source={provider} />
-                <span className="font-mono">{item.repo}</span>
-                <span>#{item.number}</span>
+                <span className="text-ink-2">{kindLabel(provider, item.kind)}</span>
+                <span className="font-mono">{item.repo}#{item.number}</span>
               </span>
               {details?.author ? (
                 <span className="inline-flex items-center gap-1.5">
@@ -463,137 +225,207 @@ export function DetailPane({
                   {details.author}
                 </span>
               ) : null}
-              <span>· 更新于 {formatRelativeTime(item.updatedAt)}</span>
-              {item.url ? (
-                <button
-                  type="button"
-                  onClick={() => void openUrl(item.url).catch(report)}
-                  className="inline-flex items-center gap-1 text-ink-3 hover:text-ink-1"
-                >
-                  <ExternalLink className="size-3" strokeWidth={1.75} />
-                  浏览器打开
-                </button>
-              ) : null}
+              <span>更新于 {formatRelativeTime(item.updatedAt)}</span>
+              {item.labels.map((label) => (
+                <InboxLabelChip key={label.name} label={label} />
+              ))}
             </div>
-            {item.kind === "pr" && (details?.baseRefName || threadQ.data?.baseRefName) ? (
-              <p className="mt-1.5 flex items-center gap-1.5 text-xs text-ink-2">
-                <GitMerge className="size-3.5 shrink-0" strokeWidth={1.75} />
-                <span className="rounded bg-fill-strong px-1.5 py-px font-mono text-2xs">
-                  {threadQ.data?.baseRefName || details?.baseRefName}
+            {relatedLinks.length > 0 ? (
+              <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5">
+                <span className="inline-flex shrink-0 items-center gap-1 text-2xs text-ink-3">
+                  <MessageMultiple className="size-3.5" strokeWidth={1.75} />
+                  相关会话 {relatedLinks.length}
                 </span>
-                <span className="text-ink-3">←</span>
-                <span className="rounded bg-fill-strong px-1.5 py-px font-mono text-2xs">
-                  {threadQ.data?.headRefName || details?.headRefName}
-                </span>
-                {(() => {
-                  const decision = threadQ.data?.reviewDecision || details?.reviewDecision || "";
-                  return decision ? (
-                    <span className="rounded bg-fill-strong px-1.5 py-px text-2xs font-medium">
-                      {reviewDecisionLabel(decision)}
-                    </span>
-                  ) : null;
-                })()}
-              </p>
-            ) : null}
-          </div>
-        </div>
-        {provider === "github" && item.kind === "pr" ? (
-          <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            {PR_ACTIONS.map((action) => {
-              if (!isPrActionVisible(action.id, item)) return null;
-              return (
-                <button
-                  key={action.id}
-                  type="button"
-                  disabled={acting !== null}
-                  onClick={() => void runAction(action.id)}
-                  className={`h-6.5 rounded-md border border-stroke px-2.5 text-2xs font-medium disabled:opacity-40 ${
-                    action.danger ? "text-negative hover:bg-negative/10" : "text-ink-2 hover:bg-fill hover:text-ink-1"
-                  }`}
-                >
-                  {acting === action.id ? <Loader className="mr-1 inline size-3 animate-spin" /> : null}
-                  {action.label}
-                </button>
-              );
-            })}
-          </div>
-        ) : null}
-        <div role="tablist" aria-label="详情分区" className="mt-3 flex items-center gap-1">
-          {visibleTabs.map((entry) => (
-            <button
-              key={entry.id}
-              type="button"
-              role="tab"
-              aria-selected={tab === entry.id}
-              onClick={() => setTab(entry.id)}
-              className={`h-7 rounded-md px-3 text-xs ${
-                tab === entry.id ? "bg-selection text-ink-1" : "text-ink-3 hover:text-ink-1"
-              }`}
-            >
-              {entry.label}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-none">
-        {tab === "overview" ? (
-          <div className="flex flex-col gap-4 px-6 py-5">
-            {item.labels.length > 0 ? (
-              <div className="flex flex-wrap items-center gap-1.5">
-                {item.labels.map((label) => (
-                  <span
-                    key={label.name}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-stroke px-2 py-0.5 text-2xs text-ink-2"
+                {relatedLinks.map((link) => (
+                  <button
+                    key={`${link.purpose}:${link.sessionFile}`}
+                    type="button"
+                    title={`打开会话：${link.sessionFile}`}
+                    disabled={!onOpenSession}
+                    onClick={() => onOpenSession?.(link.sessionFile)}
+                    className="inline-flex min-w-0 max-w-64 items-center gap-1 rounded-md bg-fill-strong px-2 py-1 text-2xs text-ink-2 hover:bg-fill hover:text-ink-1 disabled:cursor-default"
                   >
-                    {label.color ? (
-                      <span className="size-2 rounded-full" style={{ backgroundColor: `#${label.color}` }} />
-                    ) : null}
-                    {label.name}
-                  </span>
+                    <span className="min-w-0 truncate">{purposeLabel(link.purpose)} · {link.title || link.sessionFile.split(/[\\/]/).at(-1)}</span>
+                    <ChevronRight className="size-3 shrink-0 opacity-60" strokeWidth={2} />
+                  </button>
                 ))}
               </div>
             ) : null}
-            {detailsQ.data ? (
-              detailsQ.data.body.trim() ? (
-                <div className="text-ui leading-relaxed text-ink-1 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
-                  <Markdown content={detailsQ.data.body} />
-                </div>
-              ) : (
-                <p className="text-ui text-ink-3">没有描述。</p>
-              )
-            ) : detailsQ.error ? (
+            {isPr && (baseRef || headRef) ? (
+              <p className="mt-1.5 flex flex-wrap items-center gap-1.5 text-xs text-ink-2">
+                <GitMerge className="size-3.5 shrink-0" strokeWidth={1.75} />
+                <span className="rounded bg-fill-strong px-1.5 py-px font-mono text-2xs">{baseRef}</span>
+                <span className="text-ink-3">←</span>
+                <span className="rounded bg-fill-strong px-1.5 py-px font-mono text-2xs">{headRef}</span>
+                {decision ? (
+                  <span className="rounded bg-fill-strong px-1.5 py-px text-2xs font-medium">{reviewDecisionLabel(decision)}</span>
+                ) : null}
+              </p>
+            ) : null}
+            <div className="mt-3 flex flex-wrap items-center gap-1.5">
+              {onStart ? (
+                <button type="button" onClick={() => onStart(details?.body ?? "")} data-inbox-start className="inline-flex h-7 items-center gap-1.5 rounded-md bg-ink-1 px-3 text-xs font-medium text-background-base hover:bg-ink-1/80">
+                  <MessageSquarePlus className="size-3" strokeWidth={1.75} />
+                  交给 agent
+                </button>
+              ) : null}
+              {onAsk ? (
+                <button type="button" onClick={onAsk} data-inbox-ask className={OUTLINE}>
+                  <MessageSquare className="size-3" strokeWidth={1.75} />
+                  Ask
+                </button>
+              ) : null}
+              {onReview ? (
+                <button type="button" onClick={onReview} data-inbox-review className={OUTLINE}>
+                  <Sparkles className="size-3" strokeWidth={1.75} />
+                  Review
+                </button>
+              ) : null}
+              {item.url ? (
+                <button type="button" onClick={() => void openUrl(item.url).catch(report)} className={OUTLINE}>
+                  <ExternalLink className="size-3" strokeWidth={1.75} />
+                  {openInProvider}
+                </button>
+              ) : null}
+              {provider === "github" && isPr
+                ? PR_ACTIONS.map((action) => {
+                    if (!isPrActionVisible(action.id, item)) return null;
+                    return (
+                      <button
+                        key={action.id}
+                        type="button"
+                        disabled={acting !== null}
+                        onClick={() => void runAction(action.id)}
+                        className={`${GHOST} border border-transparent hover:border-stroke disabled:opacity-40 ${action.danger ? "text-negative hover:bg-negative/10" : "text-ink-2 hover:bg-fill hover:text-ink-1"}`}
+                      >
+                        {acting === action.id ? <Loader className="size-3 animate-spin" /> : null}
+                        {action.label}
+                      </button>
+                    );
+                  })
+                : null}
+            </div>
+          </div>
+        </div>
+        <div role="tablist" aria-label="详情分区" className="mt-3 flex items-center gap-1">
+          {tabs.map((entry) =>
+            entry.id === "checks" ? (
+              <PrChecksTab key={entry.id} overall={checksOverall} selected={tab === entry.id} onSelect={() => setTab(entry.id)} />
+            ) : (
+              <button
+                key={entry.id}
+                type="button"
+                role="tab"
+                aria-selected={tab === entry.id}
+                onClick={() => setTab(entry.id)}
+                className={`h-7 rounded-md px-3 text-xs ${tab === entry.id ? "bg-selection text-ink-1" : "text-ink-3 hover:text-ink-1"}`}
+              >
+                {entry.label}
+              </button>
+            ),
+          )}
+          {tab === "code" && diff ? (
+            <span className="ml-1 flex items-center gap-1.5 text-2xs tabular-nums text-ink-3">
+              <span className="text-positive">+{diff.additions}</span>
+              <span className="text-negative">−{diff.deletions}</span>
+            </span>
+          ) : null}
+          {tab === "code" ? (
+            <div role="group" aria-label="差异范围" className="ml-auto flex items-center rounded-md border border-stroke bg-fill/60 p-0.5">
+              {([["hunks", "仅变更段"], ["full", "整个文件"]] as const).map(([value, label]) => (
+                <button
+                  key={value}
+                  type="button"
+                  aria-pressed={diffMode === value}
+                  onClick={() => setDiffMode(value)}
+                  className={`rounded px-2.5 py-1 text-2xs leading-none ${
+                    diffMode === value ? "bg-selection text-ink-1" : "text-ink-3 hover:text-ink-1"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          ) : null}
+        </div>
+        </div>
+      </div>
+      <div data-inbox-detail-scroll className="min-h-0 flex-1 overflow-y-auto overscroll-none">
+        {tab === "summary" ? (
+          <div className="mx-auto flex w-full max-w-5xl flex-col gap-5 px-8 py-5">
+            {detailsQ.error ? (
               <p className="text-xs text-negative">{String(detailsQ.error)}</p>
+            ) : details ? (
+              <InboxDescriptionSummary body={details.body} />
             ) : (
               <div className="flex items-center gap-2 text-xs text-ink-3">
                 <Loader className="size-3.5 animate-spin" />
                 读取描述…
               </div>
             )}
+            {isPr ? (
+              <InboxPrChangesGlance
+                diff={diff}
+                loading={diffQ.isFetching}
+                error={diffQ.error ? String(diffQ.error) : null}
+                onOpenFile={(path) => {
+                  setFocusPath(path);
+                  setTab("code");
+                }}
+              />
+            ) : null}
+            <InboxComments
+              provider={provider}
+              cwd={cwd}
+              item={item as WorkItem}
+              thread={thread}
+              threadError={threadQ.error ? String(threadQ.error) : null}
+              onRefresh={refreshThread}
+            />
           </div>
         ) : null}
-        {tab === "discussion" ? (
-          <DiscussionTab
-            provider={provider}
-            cwd={cwd}
-            item={item}
-            thread={threadQ.data}
-            threadError={threadQ.error ? String(threadQ.error) : null}
-            onRefresh={refreshItem}
-          />
+        {tab === "code" && isPr ? (
+          <div className="mx-auto flex w-full max-w-5xl flex-col gap-3 px-8 py-5">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-ink-2">
+              <span className="font-medium text-positive">+{diff?.additions ?? 0}</span>
+              <span className="font-medium text-negative">−{diff?.deletions ?? 0}</span>
+              <span className="text-ink-3">· {diff?.files.length ?? 0} 个文件</span>
+              {diff?.truncated ? <span className="text-warning">变更过大，部分补丁不可用</span> : null}
+              <span className="min-w-0 flex-1" />
+            </div>
+            {diffQ.error ? (
+              <p className="text-xs text-negative">{String(diffQ.error)}</p>
+            ) : !diff ? (
+              <div className="flex items-center gap-2 text-xs text-ink-3">
+                <Loader className="size-3.5 animate-spin" />
+                读取变更…
+              </div>
+            ) : diffFiles.length === 0 ? (
+              <p className="text-xs text-ink-3">没有可展示的文件变更。</p>
+            ) : (
+              <UnifiedDiffView
+                files={diffFiles}
+                truncated={diff.truncated}
+                focusPath={focusPath}
+                totals={{ additions: diff.additions, deletions: diff.deletions }}
+                fill={false}
+                fileLayout="cards"
+                initialExpansion="first"
+              />
+            )}
+          </div>
         ) : null}
-        {tab === "changes" && item.kind === "pr" ? (
-          <ChangesTab
-            provider={provider}
-            diff={diffQ.data}
-            diffError={diffQ.error ? String(diffQ.error) : null}
-            fullContext={fullContext}
-            onFullContextChange={setFullContext}
-          />
-        ) : null}
-        {tab === "checks" && provider === "github" && item.kind === "pr" ? (
-          <ChecksTab checks={checksQ.data} checksError={checksQ.error ? String(checksQ.error) : null} />
+        {tab === "checks" && provider === "github" && isPr ? (
+          <InboxPrChecks view={checksView} onRefresh={checksView.refresh} cwd={cwd} repo={item.repo} url={item.url} repair={repair} />
         ) : null}
       </div>
     </div>
   );
+}
+
+function purposeLabel(purpose: string): string {
+  if (purpose === "ask") return "Ask";
+  if (purpose === "review") return "Review";
+  if (purpose === "agent") return "Agent";
+  return "CI 修复";
 }

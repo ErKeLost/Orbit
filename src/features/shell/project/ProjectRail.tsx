@@ -29,6 +29,8 @@ import { installDesktopUpdate, useDesktopUpdate } from "../../../lib/desktop-upd
 import { useDragResize } from "../../../shared/hooks/useDragResize";
 import { useLockOverscroll } from "../../../shared/hooks/useLockOverscroll";
 import { toast } from "../../../shared/ui/toast";
+import { useInboxUnseenCount } from "../../inbox/model/inboxSeen";
+import { useLinkedSessionActivity } from "../../inbox/model/linkedSessionActivity";
 import {
   Archive,
   ChartBreakoutSquare,
@@ -65,10 +67,12 @@ type RailActionProps = {
   active?: boolean;
   shortcut?: string;
   ariaLabel?: string;
+  /** A dot for "there is something new in here" (the inbox). */
+  badge?: boolean;
 };
 
 /** Orbit `RailAction`. */
-export function RailAction({ label, icon: Icon, onClick, active = false, shortcut, ariaLabel }: RailActionProps) {
+export function RailAction({ label, icon: Icon, onClick, active = false, shortcut, ariaLabel, badge = false }: RailActionProps) {
   return (
     <button
       type="button"
@@ -81,6 +85,7 @@ export function RailAction({ label, icon: Icon, onClick, active = false, shortcu
     >
       <Icon className="size-4 shrink-0 opacity-70" strokeWidth={1.75} />
       <span className="min-w-0 flex-1 truncate text-sm font-medium leading-tight">{label}</span>
+      {badge ? <span aria-hidden title="有新内容" className="size-1.5 shrink-0 rounded-full bg-accent" /> : null}
       {shortcut ? <span aria-hidden className="shrink-0 text-2xs text-ink-3">{shortcut}</span> : null}
     </button>
   );
@@ -210,6 +215,7 @@ const RailSessionCard = memo(function RailSessionCard({
   projectLabel,
   active,
   running,
+  linkedUpdate,
   renaming,
   onSelect,
   onContextMenu,
@@ -221,6 +227,7 @@ const RailSessionCard = memo(function RailSessionCard({
   projectLabel: string;
   active: boolean;
   running: boolean;
+  linkedUpdate: boolean;
   /** 这一行是否正在行内编辑标题（右键菜单或双击标题进入）。 */
   renaming?: boolean;
   onSelect: (session: Session, project: string) => void;
@@ -270,7 +277,8 @@ const RailSessionCard = memo(function RailSessionCard({
           </span>
         )}
       </span>
-      <span className="flex min-w-6 shrink-0 items-center justify-end whitespace-nowrap text-2xs leading-none tabular-nums text-ink-3">
+      <span className="flex min-w-6 shrink-0 items-center justify-end gap-1 whitespace-nowrap text-2xs leading-none tabular-nums text-ink-3">
+        {linkedUpdate ? <span aria-label="关联条目有新动态" title="关联条目有新动态" className="size-1.5 shrink-0 rounded-full bg-accent" /> : null}
         {running ? (
           <TerminalSpinner className="text-accent" />
         ) : (
@@ -328,6 +336,8 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
     return () => window.removeEventListener("orbit-voice-session", openList);
   }, []);
   const runtimeTarget = useWorkspace((state) => state.runtimeTarget);
+  const inboxUnseen = useInboxUnseenCount();
+  const { updates: linkedUpdates } = useLinkedSessionActivity();
   const [menu, setMenu] = useState<{ project: Project; x: number; y: number } | null>(null);
   const [editing, setEditing] = useState<Project | null>(null);
   const [removing, setRemoving] = useState<Project | null>(null);
@@ -428,6 +438,7 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
       projectLabel={projectLabel(project)}
       active={session.path === currentSessionFile}
       running={runningSessions.has(session.path)}
+      linkedUpdate={linkedUpdates.has(session.path)}
       renaming={renamingPath === session.path}
       onSelect={openSession}
       onContextMenu={openSessionMenu}
@@ -552,6 +563,7 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
                   key={item.id}
                   label={item.label}
                   icon={item.icon}
+                  badge={item.id === "inbox" && inboxUnseen > 0}
                   active={panel === item.id}
                   onClick={() => useWorkspace.getState().set({ panel: panel === item.id ? "chat" : item.id })}
                 />

@@ -2001,7 +2001,7 @@ fn which_in_path(path: &str, name: &str) -> Option<PathBuf> {
     })
 }
 
-fn resolve_gui_binary(name: &str) -> Option<PathBuf> {
+pub(crate) fn resolve_gui_binary(name: &str) -> Option<PathBuf> {
     which_in_path(&gui_search_path(), name)
 }
 

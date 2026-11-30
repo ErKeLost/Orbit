@@ -31,6 +31,9 @@ import { BrowserDock } from "./features/browser/BrowserDock";
 import { BrowserPip } from "./features/browser/BrowserPip";
 import { SettingsView } from "./features/settings/SettingsView";
 import { InboxView } from "./features/inbox/InboxView";
+import { ScopedLinkedWorkItemNotice } from "./features/inbox/ui/LinkedWorkItemUpdateNotice";
+import { useLinkedSessionActivityPoller } from "./features/inbox/hooks/useLinkedSessionActivity";
+import { ErrorBoundary } from "./shared/ui/ErrorBoundary";
 import { SearchView } from "./features/search/SearchView";
 import { AutomationsView } from "./features/automations/AutomationsView";
 import { useAutomationScheduler } from "./features/automations/useAutomationScheduler";
@@ -269,6 +272,7 @@ function WorkArea() {
                   <SessionScope connectionId={workspaceConnectionId ?? ""}>
                     <div className="chat-pane-background relative isolate flex h-full min-h-0 min-w-0 flex-1 flex-col">
                       <ChatPane onSubmitted={homeWorkspace ? tabs.promoteHome : undefined} paneId={CHAT_PANE_ID} />
+                      <ScopedLinkedWorkItemNotice />
                     </div>
                   </SessionScope>
                 </div>
@@ -314,6 +318,8 @@ function WorkArea() {
                                 onSubmitted={homeWorkspace ? tabs.promoteHome : undefined}
                                 paneId={entry.id}
                               />
+                              {/* "The item this conversation is about moved" — only on the pane being read. */}
+                              <ScopedLinkedWorkItemNotice visible={!split || focusedPane === entry.id} />
                             </div>
                           </SessionScope>
                         ) : panes[entry.id] ? (
@@ -378,7 +384,13 @@ function WorkArea() {
         </div>
       </section>
       {panel === "settings" ? <SettingsView /> : null}
-      {panel === "inbox" ? <InboxView /> : null}
+      {/* Overlay surfaces are boundaries of their own: a provider returning an
+          unexpected shape must not take the workspace panes down with it. */}
+      {panel === "inbox" ? (
+        <ErrorBoundary label="收件箱">
+          <InboxView />
+        </ErrorBoundary>
+      ) : null}
       {panel === "search" ? <SearchView /> : null}
       {panel === "automations" ? <AutomationsView /> : null}
     </>
@@ -416,6 +428,8 @@ export default function App() {
   useArtifactIntake();
   // Quick composer 发出去的文字在这里落地（当前会话 / 后台标签页）。
   useQuickSend();
+  // 关联了收件箱条目的会话：后台轮询条目有没有新动态，提醒画在会话面上。
+  useLinkedSessionActivityPoller();
   // 唤起小窗的全局快捷键：主窗口活着就一直在（小窗自己起不了快捷键）。
   useEffect(() => {
     let release: (() => void) | undefined;

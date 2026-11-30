@@ -601,14 +601,14 @@ function lastActiveAt(id: string): number {
  * 连接预算：活进程超过上限时，把最久没有产出的后台连接休眠（关进程，标签页
  * 保留 sessionPath，激活时用同一条会话文件复活）。正在跑/等审批的绝不休眠。
  */
-function enforceConnectionBudget() {
+function enforceConnectionBudget(protectedConnection?: string) {
   const shell = useShell.getState();
   // 正在关的连接不占预算，也不能被休眠逻辑再算一遍。
   const live = workspaceConnectionIds().filter((id) => !transitions.isClosing(id));
   if (live.length <= MAX_LIVE_CONNECTIONS) return;
   const active = useWorkspace.getState().connectionId;
   const scored = live
-    .map((id) => ({ id, pinned: lastActiveAt(id) === Number.MAX_SAFE_INTEGER || id === active }))
+    .map((id) => ({ id, pinned: lastActiveAt(id) === Number.MAX_SAFE_INTEGER || id === active || id === protectedConnection }))
     .filter((item) => !item.pinned)
     .map((item) => ({ ...item, messages: connectionSnapshot(item.id)?.transcript.messages.length ?? 0 }));
   const excess = live.length - MAX_LIVE_CONNECTIONS;
@@ -637,7 +637,7 @@ async function openBackground(cwd: string, options?: { prompt?: string }): Promi
   primeConnectionSnapshot(target);
   let connectionId = target;
   try {
-    const actual = await openWorkspaceConnection(cwd, target, { keepTranscript: true });
+    const actual = await openWorkspaceConnection(cwd, target, { keepTranscript: true, background: true });
     if (actual && actual !== target) {
       connectionId = actual;
       primeConnectionSnapshot(actual);
@@ -649,7 +649,7 @@ async function openBackground(cwd: string, options?: { prompt?: string }): Promi
   }
   const started = useWorkspace.getState().connectionId;
   if (started && started !== connectionId) restoreProjectRoute(cwd, started);
-  enforceConnectionBudget();
+  enforceConnectionBudget(connectionId);
   if (options?.prompt) await sendPrompt({ type: "prompt", message: options.prompt }, connectionId, false);
   return connectionId;
 }

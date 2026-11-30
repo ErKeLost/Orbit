@@ -59,9 +59,15 @@ export type WorkItemComment = {
   replies: WorkItemComment[];
 };
 
+export type WorkItemCommit = { oid: string; messageHeadline: string; author: string; committedDate: string; url: string };
+
 export type WorkItemThread = {
   comments: WorkItemComment[];
-  commits: { oid: string; messageHeadline: string; author: string; committedDate: string; url: string }[];
+  /**
+   * The GitLab notes-only request omits commits. MR activity can request them
+   * separately, and a failed commit request still leaves the notes available.
+   */
+  commits?: WorkItemCommit[];
   truncated: boolean;
   reviewDecision: string;
   baseRefName: string;
@@ -87,6 +93,11 @@ export type PrCheck = {
 
 export type PrChecks = { headOid: string; checks: PrCheck[] };
 
+/** GitHub Actions job detail behind one check row: steps plus error annotations. */
+export type GithubCheckStep = { name: string; state: string; startedAt: string | null; completedAt: string | null };
+export type GithubCheckAnnotation = { path: string; line: number; message: string; level: string };
+export type GithubCheckDetails = { steps: GithubCheckStep[]; annotations: GithubCheckAnnotation[]; notice: string | null };
+
 /**
  * Whether a workspace backend exists: the desktop, or a phone whose paired
  * desktop answers (`native.ts` routes the call). The browser preview has none.
@@ -111,6 +122,7 @@ export function clearInboxCaches() {
   repositoriesByPath.clear();
   workItemByKey.clear();
   workItemInflight.clear();
+  gitlabItemInflight.clear();
   detailsByKey.clear();
   detailsInflight.clear();
   threadByKey.clear();
@@ -149,6 +161,7 @@ const repoByPath = new Map<string, string>();
 const repositoriesByPath = new Map<string, string[]>();
 const workItemByKey = new Map<string, WorkItem>();
 const workItemInflight = new Map<string, Promise<WorkItem>>();
+const gitlabItemInflight = new Map<string, Promise<WorkItem>>();
 const detailsByKey = new Map<string, WorkItemDetails>();
 const detailsInflight = new Map<string, Promise<WorkItemDetails>>();
 const threadByKey = new Map<string, WorkItemThread>();
@@ -351,6 +364,11 @@ export function githubPrChecks(cwd: string, repo: string, number: number): Promi
   return invoke<PrChecks>("git_github_pr_checks", { cwd, repo, number });
 }
 
+/** Steps and annotations of one GitHub Actions job (`git_github_check_details`). */
+export function githubCheckDetails(cwd: string, repo: string, jobId: string): Promise<GithubCheckDetails> {
+  return invoke<GithubCheckDetails>("git_github_check_details", { cwd, repo, jobId });
+}
+
 /* ------------------------------------------------------------------ gitlab */
 
 export const GITLAB_CHANGE_EVENT = "orbit:gitlab-change";
@@ -358,6 +376,33 @@ export const GITLAB_CHANGE_EVENT = "orbit:gitlab-change";
 export function notifyGitlabChange() {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new Event(GITLAB_CHANGE_EVENT));
+}
+
+export type CodeRabbitStatus = { installed: boolean; authenticated: boolean };
+
+/* ------------------------------------------------------- review context */
+
+export type ReviewPackFile = { path: string; reason: string; content: string; truncated: boolean };
+export type ReviewContextPack = {
+  files: ReviewPackFile[];
+  commits: string[];
+  missing: string[];
+  bytes: number;
+  budget: number;
+};
+
+/**
+ * The local half of a review: full changed files, their tests, the project's
+ * review instructions and the commits that touched them. Budgeted in Rust so a
+ * review never turns into "upload the repository".
+ */
+export function reviewContextPack(root: string, paths: string[], budget?: number): Promise<ReviewContextPack> {
+  return invoke<ReviewContextPack>("inbox_review_context", { root, paths, budget });
+}
+
+/** Optional local review CLI; the Review pane works without it. */
+export function coderabbitStatus(): Promise<CodeRabbitStatus> {
+  return invoke<CodeRabbitStatus>("coderabbit_status");
 }
 
 export function gitlabStatus(): Promise<GitlabStatus> {
@@ -392,9 +437,33 @@ export async function gitlabRepo(cwd: string): Promise<string> {
 
 type GitlabWorkItemRow = Omit<WorkItem, "provider">;
 
+export function gitlabWorkItem(
+  repo: string,
+  kind: WorkItemKind,
+  number: number,
+  options?: { force?: boolean },
+): Promise<WorkItem> {
+  const key = itemKey(repo, kind, number);
+  const cached = workItemByKey.get(`${key}:gitlab`);
+  if (cached && !options?.force) return Promise.resolve(cached);
+  const pending = gitlabItemInflight.get(key);
+  if (pending && !options?.force) return pending;
+  const promise = invoke<GitlabWorkItemRow>("gitlab_work_item", { repo, kind, number })
+    .then((row) => {
+      const item = toWorkItem(row, "gitlab");
+      workItemByKey.set(`${key}:gitlab`, item);
+      return item;
+    })
+    .finally(() => {
+      if (gitlabItemInflight.get(key) === promise) gitlabItemInflight.delete(key);
+    });
+  gitlabItemInflight.set(key, promise);
+  return promise;
+}
+
 export function listGitlabWorkItems(
   cwd: string,
-  query: { kind: WorkItemKind; assignedToMe: boolean; state: WorkItemState; limit?: number },
+  query: { kind: WorkItemKind; assignedToMe: boolean; state: WorkItemState; limit?: number; page?: number },
 ): Promise<WorkItem[]> {
   return invoke<GitlabWorkItemRow[]>("gitlab_list_work_items", {
     cwd,
@@ -402,13 +471,15 @@ export function listGitlabWorkItems(
     assignedToMe: query.assignedToMe,
     state: query.state,
     limit: query.limit,
+    page: query.page,
   }).then((rows) => rows.map((row) => toWorkItem(row, "gitlab")));
 }
 
-export function listGitlabTodos(query: { kind: WorkItemKind; limit?: number }): Promise<WorkItem[]> {
+export function listGitlabTodos(query: { kind: WorkItemKind; limit?: number; page?: number }): Promise<WorkItem[]> {
   return invoke<GitlabWorkItemRow[]>("gitlab_list_todos", {
     kind: query.kind,
     limit: query.limit,
+    page: query.page,
   }).then((rows) => rows.map((row) => toWorkItem(row, "gitlab")));
 }
 
@@ -436,16 +507,14 @@ export function gitlabWorkItemThread(
   repo: string,
   kind: WorkItemKind,
   number: number,
-  options?: { force?: boolean },
+  options?: { force?: boolean; includeCommits?: boolean },
 ): Promise<WorkItemThread> {
-  const key = itemKey(repo, kind, number);
-  if (options?.force) {
-    threadByKey.delete(key);
-    threadInflight.delete(key);
-  }
+  const includeCommits = options?.includeCommits === true && kind === "pr";
+  const key = `gitlab:${itemKey(repo, kind, number)}:${includeCommits}`;
+  if (options?.force) threadByKey.delete(key);
   const cached = threadInflight.get(key);
   if (cached) return cached;
-  const pending = invoke<WorkItemThread>("gitlab_work_item_thread", { repo, kind, number })
+  const pending = invoke<WorkItemThread>("gitlab_work_item_thread", { repo, kind, number, includeCommits })
     .then((thread) => {
       threadByKey.set(key, thread);
       return thread;
@@ -490,6 +559,15 @@ export function gitlabMrDiff(repo: string, number: number): Promise<PrDiff> {
 }
 
 /* ------------------------------------------------------------------- hooks */
+
+export function useCoderabbitStatus(enabled = true) {
+  return useQuery({
+    queryKey: ["inbox", "coderabbit-status"],
+    queryFn: coderabbitStatus,
+    enabled: enabled && hasBackend(),
+    staleTime: 60_000,
+  });
+}
 
 export function useGithubStatus(enabled = true) {
   return useQuery({

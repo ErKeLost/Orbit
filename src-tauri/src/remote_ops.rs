@@ -126,10 +126,13 @@ pub const REMOTE_COMMANDS: &[&str] = &[
     "gitlab_repo",
     "gitlab_list_work_items",
     "gitlab_list_todos",
+    "gitlab_work_item",
     "gitlab_work_item_details",
     "gitlab_work_item_thread",
     "gitlab_work_item_comment",
     "gitlab_mr_diff",
+    "coderabbit_status",
+    "inbox_review_context",
     // --- pi sessions -------------------------------------------------------
     "discover",
     "pi_send",
@@ -440,6 +443,15 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
             gitlab::gitlab_set_config(app.clone(), text(&args, "url")?, text(&args, "token")?)
                 .await?,
         ),
+        "coderabbit_status" => json(crate::review_tools::coderabbit_status().await?),
+        "inbox_review_context" => json(
+            crate::review_context::inbox_review_context(
+                text(&args, "root")?,
+                string_list(&args, "paths")?,
+                opt::<usize>(&args, "budget")?,
+            )
+            .await?,
+        ),
         "gitlab_repo" => json(gitlab::gitlab_repo(app.clone(), text(&args, "cwd")?).await?),
         "gitlab_list_work_items" => json(
             gitlab::gitlab_list_work_items(
@@ -449,12 +461,27 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
                 flag(&args, "assignedToMe")?,
                 text(&args, "state")?,
                 opt::<u32>(&args, "limit")?,
+                opt::<u32>(&args, "page")?,
             )
             .await?,
         ),
         "gitlab_list_todos" => json(
-            gitlab::gitlab_list_todos(app.clone(), text(&args, "kind")?, opt::<u32>(&args, "limit")?)
-                .await?,
+            gitlab::gitlab_list_todos(
+                app.clone(),
+                text(&args, "kind")?,
+                opt::<u32>(&args, "limit")?,
+                opt::<u32>(&args, "page")?,
+            )
+            .await?,
+        ),
+        "gitlab_work_item" => json(
+            gitlab::gitlab_work_item(
+                app.clone(),
+                text(&args, "repo")?,
+                text(&args, "kind")?,
+                integer(&args, "number")?,
+            )
+            .await?,
         ),
         "gitlab_work_item_details" => json(
             gitlab::gitlab_work_item_details(
@@ -471,6 +498,7 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
                 text(&args, "repo")?,
                 text(&args, "kind")?,
                 integer(&args, "number")?,
+                opt::<bool>(&args, "includeCommits")?,
             )
             .await?,
         ),
@@ -838,6 +866,21 @@ fn text(args: &Value, name: &str) -> Result<String, String> {
 }
 
 /// A required boolean argument.
+/// A `string[]` argument, used by the review context (changed paths).
+fn string_list(args: &Value, name: &str) -> Result<Vec<String>, String> {
+    match at(args, name) {
+        Some(Value::Array(values)) => values
+            .iter()
+            .map(|value| match value {
+                Value::String(item) => Ok(item.clone()),
+                _ => Err(format!("参数 {name} 必须只包含字符串")),
+            })
+            .collect(),
+        Some(_) => Err(format!("参数 {name} 必须是字符串数组")),
+        None => Ok(Vec::new()),
+    }
+}
+
 fn flag(args: &Value, name: &str) -> Result<bool, String> {
     match at(args, name) {
         Some(Value::Bool(value)) => Ok(*value),

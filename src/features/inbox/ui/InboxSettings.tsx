@@ -5,12 +5,15 @@ import { toast } from "../../../shared/ui/toast";
 import {
   disconnectGitlab,
   saveGitlabConfig,
+  useCoderabbitStatus,
   useGithubStatus,
   useGitlabStatus,
 } from "../../../lib/inbox";
 import { Group, Notice, PrimaryButton, Row, SecondaryButton, TextField } from "../../../shared/ui/controls";
-import { Loader, RefreshCw } from "../../../shared/ui/icons";
+import { Loader, RefreshCw, Sparkles } from "../../../shared/ui/icons";
 import { describeGithubConnection, type GithubConnectionTone } from "../model/inboxView";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import { report } from "../../../lib/rpc";
 import { SourceMark } from "./InboxList";
 
 /** 设置页小状态胶囊：绿点已连接、琥珀待登录、灰点未配置。 */
@@ -39,6 +42,7 @@ function InlineCode({ children }: { children: ReactNode }) {
 export function InboxSettings() {
   const github = useGithubStatus();
   const gitlab = useGitlabStatus();
+  const coderabbit = useCoderabbitStatus();
   const queryClient = useQueryClient();
   const [url, setUrl] = useState("");
   const [token, setToken] = useState("");
@@ -103,6 +107,73 @@ export function InboxSettings() {
 
   return (
     <div className="flex flex-col">
+      {/* Review is built into the app (the multi-pass protocol in the Review
+          pane); CodeRabbit is an optional second opinion the reviewing agent can
+          call when the CLI is installed and authenticated. */}
+      <Group
+        title={
+          <span className="inline-flex items-center gap-2">
+            <Sparkles className="size-3.5 text-ink-2" strokeWidth={1.75} />
+            代码评审
+          </span>
+        }
+        description="Review 面板用你自己的模型跑多视角评审（需求符合度、项目规范、正确性、安全与性能），逐条核实后按严重程度排序 —— 不需要任何第三方订阅。"
+      >
+        <Row
+          label="CodeRabbit CLI（可选）"
+          description={
+            coderabbit.data?.authenticated ? (
+              <>
+                已安装并登录。Review 会自动运行 <InlineCode>coderabbit review --agent</InlineCode> 并把结果合并进评审结论。
+              </>
+            ) : coderabbit.data?.installed ? (
+              <>
+                已安装但未登录。终端执行 <InlineCode>coderabbit auth login</InlineCode> 后重新检查；未登录时 Review 只用内置协议。
+              </>
+            ) : (
+              <>
+                未安装，Review 只用你自己的模型。需要第二意见时安装 <InlineCode>brew install coderabbit</InlineCode> 并登录{" "}
+                <InlineCode>coderabbit auth login</InlineCode>（CLI 免费，但审查额度走 CodeRabbit 账号：付费计划或开源项目免费）。
+              </>
+            )
+          }
+        >
+          <StatusPill
+            tone={coderabbit.data?.authenticated ? "ok" : coderabbit.data?.installed ? "warn" : "off"}
+          >
+            {coderabbit.isPending
+              ? "检查中"
+              : coderabbit.data?.authenticated
+                ? "已登录"
+                : coderabbit.data?.installed
+                  ? "未登录"
+                  : "未安装"}
+          </StatusPill>
+          <SecondaryButton disabled={coderabbit.isFetching} onClick={() => void coderabbit.refetch()}>
+            {coderabbit.isFetching ? (
+              <Loader className="size-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="size-3.5" strokeWidth={1.75} />
+            )}
+            重新检查
+          </SecondaryButton>
+          <SecondaryButton onClick={() => void openUrl("https://docs.coderabbit.ai/cli").catch(report)}>
+            文档
+          </SecondaryButton>
+        </Row>
+        <Row
+          label="PR 逐行评论"
+          description="CodeRabbit 的 GitHub / GitLab App 会在 PR 里逐行留言，需要在代码托管侧安装它的 App，与本机 CLI 无关。"
+        >
+          <SecondaryButton onClick={() => void openUrl("https://www.coderabbit.ai/").catch(report)}>
+            打开 CodeRabbit
+          </SecondaryButton>
+        </Row>
+        <Notice>
+          评审只读：Review 会话不会修改文件、不会提交或推送。需要动手改时用「交给 agent」或修复流程。
+        </Notice>
+      </Group>
+
       <Group
         title={
           <span className="inline-flex items-center gap-2">

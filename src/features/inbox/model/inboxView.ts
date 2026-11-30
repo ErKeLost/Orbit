@@ -29,6 +29,11 @@ export type InboxDiffFileModel = {
   blocks: UnifiedBlock[];
 };
 
+/** `repo#123`, the way both providers name an item in a sentence. */
+export function inboxItemRef(item: Pick<WorkItem, "repo" | "number">): string {
+  return `${item.repo}#${item.number}`;
+}
+
 export function inboxRowKey(item: WorkItem): string {
   return `${item.provider}:${item.repo}:${item.kind}:${item.number}`;
 }

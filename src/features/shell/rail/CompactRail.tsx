@@ -23,6 +23,7 @@ import {
 } from "../../../shared/ui/icons";
 import { MOD, IS_MAC } from "../chrome";
 import { useShell, type SidebarTab } from "../shellStore";
+import { useInboxUnseenCount } from "../../inbox/model/inboxSeen";
 import { toast } from "../../../shared/ui/toast";
 
 /**
@@ -99,6 +100,7 @@ export function CompactRail() {
   const sortedProjects = useMemo(() => sortPinnedFirst(activeProjects(projects)), [projects]);
   const stats = useGitDiffStats(withSessions ? cwd : undefined, !sidebarOpen).data;
   const hasChanges = (stats?.files ?? 0) > 0;
+  const inboxUnseen = useInboxUnseenCount();
   const chromeless = panel === "settings" || panel === "inbox" || panel === "search" || panel === "automations" || panel === "mobile-access" || panel === "notes";
 
   const openWorkspaceTab = (next: SidebarTab) => {
@@ -161,6 +163,7 @@ export function CompactRail() {
             label={item.label}
             icon={item.icon}
             active={panel === item.id}
+            dot={item.id === "inbox" && inboxUnseen > 0}
             onClick={() => togglePanel(item.id)}
           />
         ))}

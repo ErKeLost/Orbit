@@ -1,8 +1,21 @@
 import { useState } from "react";
 import { useWorkspace } from "../../../lib/store";
 import { formatRelativeTime, githubAvatarUrl, type InboxProvider, type WorkItem, type WorkItemKind } from "../../../lib/inbox";
-import { CircleAlert, GitPullRequest, GitPullRequestClosed, GitPullRequestDraft } from "../../../shared/ui/icons";
-import { stateLabel, statePillClass, type InboxRowItem } from "../model/inboxView";
+import {
+    CheckCircle,
+  CircleAlert,
+  CircleDot,
+  CircleX,
+  GitMerge,
+  GitPullRequest,
+  GitPullRequestClosed,
+  GitPullRequestDraft,
+  MessageMultiple,
+} from "../../../shared/ui/icons";
+import { inboxItemRef, stateLabel, statePillClass, type InboxRowItem } from "../model/inboxView";
+import { gitlabAttentionLabel } from "../model/inboxAttention";
+import { useInboxSeenTick } from "../model/inboxSeen";
+import { useInboxLinkCounts } from "../model/inboxLinks";
 
 export function SourceMark({ source }: { source: InboxProvider }) {
   if (source === "github") {
@@ -61,55 +74,104 @@ export function StatePill({ item }: { item: WorkItem }) {
   );
 }
 
-export function LabelChips({ item }: { item: WorkItem }) {
-  if (item.labels.length === 0) return null;
+/** One label, compact enough for a card row (monocode's `InboxLabel`). */
+export function InboxLabelChip({ label }: { label: { name: string; color: string } }) {
+  const hex = label.color.trim().replace(/^#/, "");
+  const color = /^[0-9a-fA-F]{6}$/.test(hex) ? `#${hex}` : "";
   return (
-    <span className="flex shrink-0 items-center gap-1">
-      {item.labels.slice(0, 3).map((label) => (
-        <span
-          key={label.name}
-          className="inline-flex items-center gap-1 rounded bg-fill-strong px-1.5 py-px text-2xs text-ink-2"
-        >
-          {label.color ? (
-            <span className="size-1.5 rounded-full" style={{ backgroundColor: `#${label.color}` }} />
-          ) : null}
-          {label.name}
-        </span>
-      ))}
-      {item.labels.length > 3 ? (
-        <span className="text-2xs text-ink-3">+{item.labels.length - 3}</span>
-      ) : null}
+    <span className="inline-flex min-w-0 max-w-24 items-center gap-1 rounded bg-fill-strong px-1.5 py-px text-2xs text-ink-2">
+      {color ? <span aria-hidden className="size-1.5 shrink-0 rounded-full" style={{ backgroundColor: color }} /> : null}
+      <span className="min-w-0 truncate">{label.name}</span>
     </span>
   );
 }
 
-export function InboxRow({ item, active, onSelect }: { item: InboxRowItem; active: boolean; onSelect: () => void }) {
+export function LabelChips({ item }: { item: WorkItem }) {
+  if (item.labels.length === 0) return null;
+  return (
+    <span className="flex shrink-0 items-center gap-1">
+      {item.labels.slice(0, 2).map((label) => (
+        <InboxLabelChip key={label.name} label={label} />
+      ))}
+    </span>
+  );
+}
+
+/** Kind names as the providers say them, so a GitLab reader sees "Merge request". */
+export function kindLabel(provider: InboxProvider, kind: WorkItemKind): string {
+  if (kind === "issue") return "Issue";
+  return provider === "gitlab" ? "Merge request" : "Pull request";
+}
+
+export type InboxStatusMark = { Icon: typeof CircleAlert; className: string; label: string };
+
+/** Status reads from the glyph first and the colour second (colour blindness). */
+export function inboxStatusMark(item: WorkItem): InboxStatusMark {
+  const pr = item.kind === "pr";
+  if (item.draft && pr) return { Icon: GitPullRequestDraft, className: "text-ink-3", label: "草稿" };
+  if (item.state === "merged") return { Icon: GitMerge, className: "text-violet-400", label: "已合并" };
+  if (item.state === "closed") return { Icon: pr ? GitPullRequestClosed : CircleX, className: "text-negative", label: "已关闭" };
+  if (item.state === "completed") return { Icon: CheckCircle, className: "text-violet-400", label: "已完成" };
+  return { Icon: pr ? GitPullRequest : CircleDot, className: "text-positive", label: stateLabel(item.state) };
+}
+
+/**
+ * One inbox row, laid out like monocode's `InboxCard`:
+ * provider + status + `kind · ref · why it needs you`, then the title, then the
+ * source and up to two labels. Time and the unseen dot sit on the first line.
+ */
+export function InboxCard({
+  item,
+  active,
+  unseen,
+  onSelect,
+}: {
+  item: InboxRowItem;
+  active: boolean;
+  unseen: boolean;
+  onSelect: () => void;
+}) {
+  useInboxSeenTick();
+  const related = useInboxLinkCounts()[item.key] ?? 0;
+  const status = inboxStatusMark(item);
+  const attention = item.provider === "gitlab" ? gitlabAttentionLabel(item.attentionReason ?? "") : "";
+  const time = formatRelativeTime(item.updatedAt);
   return (
     <button
       type="button"
+      title={item.title}
+      aria-current={active ? "true" : undefined}
+      aria-label={`${status.label} ${kindLabel(item.provider, item.kind)} ${inboxItemRef(item)}: ${item.title}${attention ? `, ${attention}` : ""}${unseen ? ", 新" : ""}`}
       onClick={onSelect}
-      className={`flex w-full flex-col gap-1 border-b border-line px-3.5 py-2.5 text-left last:border-b-0 ${
-        active ? "bg-selection text-ink-1" : "hover:bg-fill"
+      className={`flex w-full flex-col rounded-md border border-transparent px-2.5 py-2 text-left ${
+        active ? "bg-selection text-ink-1" : "text-ink-1 hover:bg-fill"
       }`}
     >
       <span className="flex min-w-0 items-center gap-2">
-        <KindIcon
-          kind={item.kind}
-          state={item.state}
-          draft={item.draft}
-          className={`size-3.5 shrink-0 ${item.state === "open" ? "text-positive" : "text-ink-3"}`}
-        />
-        <span className="min-w-0 flex-1 truncate text-ui font-medium">{item.title}</span>
-        <span className="shrink-0 text-2xs text-ink-3">{formatRelativeTime(item.updatedAt)}</span>
-      </span>
-      <span className="flex min-w-0 items-center gap-1.5 pl-5.5 text-2xs text-ink-3">
-        <span className="min-w-0 truncate">{item.repo}</span>
-        <span className="shrink-0">#{item.number}</span>
-        {item.attentionReason ? (
-          <span className="shrink-0 rounded bg-fill-strong px-1.5 py-px text-2xs">{item.attentionReason}</span>
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+          <SourceMark source={item.provider} />
+          <status.Icon className={`size-3 shrink-0 ${status.className}`} strokeWidth={1.75} />
+          <span className="min-w-0 truncate text-2xs text-ink-3">
+            {kindLabel(item.provider, item.kind)} · {inboxItemRef(item)}
+            {attention ? ` · ${attention}` : ""}
+          </span>
+        </span>
+        {related > 0 || time || unseen ? (
+          <span className="flex shrink-0 items-center gap-1.5">
+            {related > 0 ? (
+              <span title={`${related} 条相关会话`} className="inline-flex items-center gap-0.5 text-2xs tabular-nums text-accent">
+                <MessageMultiple className="size-3" strokeWidth={1.75} />
+                {related}
+              </span>
+            ) : null}
+            {time ? <span className="text-2xs tabular-nums text-ink-3">{time}</span> : null}
+            {unseen ? <span aria-hidden className="size-1.5 rounded-full bg-accent" /> : null}
+          </span>
         ) : null}
-        <StatePill item={item} />
-        <span className="min-w-0 flex-1" />
+      </span>
+      <span className="mt-1 line-clamp-1 text-ui font-semibold leading-snug">{item.title}</span>
+      <span className="mt-1 flex min-w-0 items-center gap-2">
+        <span className="min-w-0 flex-1 truncate text-2xs text-ink-3">{item.repo}</span>
         <LabelChips item={item} />
       </span>
     </button>
