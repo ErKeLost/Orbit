@@ -15,8 +15,11 @@ import { Check, GitBranch, Loader, Plus, Search } from "../../shared/ui/icons";
  * changed-files 三条查询，文件栏与变更数随之更新。
  *
  * 运行中仍可查看和搜索分支，只有空闲时才能 checkout 或新建分支。
+ *
+ * 多 root 时同一个组件会渲染多份（每颗 root 一份），`scope` 只是它自己的
+ * 目录显示名，用来让读屏和悬停说清「这是哪个目录的分支」。
  */
-export function BranchPicker({ cwd }: { cwd: string }) {
+export function BranchPicker({ cwd, scope }: { cwd: string; scope?: string }) {
   const workspace = useWorkspaceStore();
   const queryClient = useQueryClient();
   const locked = useWorkspace(isSessionBusy);
@@ -87,8 +90,8 @@ export function BranchPicker({ cwd }: { cwd: string }) {
     <div ref={root} className="relative flex min-w-0 shrink">
       <button
         type="button"
-        title={current}
-        aria-label={`分支 ${current}`}
+        title={scope ? `${scope} · ${current}` : current}
+        aria-label={scope ? `${scope} 分支 ${current}` : `分支 ${current}`}
         aria-expanded={open}
         aria-haspopup="dialog"
         onMouseDown={(event) => event.preventDefault()}
@@ -99,7 +102,7 @@ export function BranchPicker({ cwd }: { cwd: string }) {
         <span className="relative min-w-0 flex-1 truncate">{current}</span>
       </button>
       {open ? (
-        <Popover anchor={root} side="top" width={300} minHeight={180} maxHeight={360} onDismiss={() => setOpen(false)} role="dialog" aria-label="分支" className="flex flex-col overflow-hidden">
+        <Popover anchor={root} side="top" width={300} minHeight={180} maxHeight={360} onDismiss={() => setOpen(false)} role="dialog" aria-label={scope ? `分支 · ${scope}` : "分支"} className="flex flex-col overflow-hidden">
           <label className="flex shrink-0 items-center gap-2 border-b border-stroke px-3 py-2.5 text-ink-3">
             <Search className="size-3.5 shrink-0" strokeWidth={1.75} />
             <input

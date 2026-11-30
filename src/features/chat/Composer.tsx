@@ -22,7 +22,6 @@ import { ArrowUp, CodeSimple, CursorMagicSelection, Globe, ImagePlus, Square, Sp
 import { FileTypeIcon } from "../shell/FileTypeIcon";
 import { ADD_NOTE_TO_CHAT_EVENT, appendNoteReference, type NoteComposerCard } from "../notes/notes";
 import { ModelPicker } from "./ModelPicker";
-import { BranchPicker } from "./BranchPicker";
 import { MessageQueueView } from "./MessageQueueView";
 import { ComposerTasks } from "./TaskList";
 import { parsePlanKey, sessionPlanKey } from "./todos";
@@ -741,8 +740,8 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
             {/* 新会话（首页）：头部带项目选择器，发送前就能切项目 / 不在文件夹里工作。
                 会话开始后（centered=false）撤下选择器——中途切范围等于打断会话。 */}
             {centered ? <ProjectPicker disabled={running} /> : null}
-            {project && project !== homeDir ? <WorkspaceRoots projectFolder={project} disabled={running} /> : null}
-            <BranchPicker key={project} cwd={project} />
+            {/* 多 root：每颗 root 一颗名字 + 它自己的分支入口，靠 flex-wrap 换行。 */}
+            <WorkspaceRoots key={project} projectFolder={project} homeDir={homeDir} hidePrimaryName={centered} />
             <div className="ml-auto flex shrink-0 items-center">
               <ContextMeter usage={context} compacting={compacting} />
             </div>

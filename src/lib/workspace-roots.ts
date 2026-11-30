@@ -1,4 +1,6 @@
-import { normalizeProjectPath, projectExtraRoots, type Project } from "./projects"
+import { useMemo } from "react"
+import { normalizeProjectPath, projectExtraRoots, useProjects, type Project } from "./projects"
+import { useWorkspace } from "./store"
 
 export const WORKSPACE_STATUS = "gui-workspace"
 
@@ -45,4 +47,30 @@ export function workspaceExtraRootList(
 export function shortenPath(path: string, homeDir: string): string {
   if (path === homeDir) return "~"
   return homeDir && path.startsWith(`${homeDir}/`) ? `~${path.slice(homeDir.length)}` : path
+}
+
+/** 路径最后一段，用作目录显示名（末端斜杠会被忽略）。 */
+export function workspaceRootName(path: string): string {
+  return normalizeProjectPath(path).split(/[\\/]/).filter(Boolean).at(-1) ?? path
+}
+
+/**
+ * 当前会话真正能读写的目录列表：主目录永远第一位，后面是附加 root。
+ *
+ * composer 的范围行和终端船坞的「在哪个目录开终端」共用这一份，"哪些 root"
+ * 只有一个答案。主目录模式（`projectFolder === homeDir`）只有主目录自己。
+ */
+export function useWorkspaceRoots(projectFolder: string | null | undefined, homeDir?: string | null): string[] {
+  // 只订阅参与计算的那一条状态：整个 `statuses` 每几秒换引用，订对象等于白重渲。
+  const workspaceStatus = useWorkspace((state) => state.statuses[WORKSPACE_STATUS] ?? "")
+  const storeHome = useWorkspace((state) => state.homeDir)
+  const projects = useProjects((state) => state.projects)
+  const home = homeDir ?? storeHome
+  return useMemo(() => {
+    if (!projectFolder) return []
+    const path = normalizeProjectPath(projectFolder)
+    if (path === normalizeProjectPath(home)) return [projectFolder]
+    const statuses: Record<string, string> = workspaceStatus ? { [WORKSPACE_STATUS]: workspaceStatus } : {}
+    return [projectFolder, ...workspaceExtraRootList(projectFolder, statuses, projects)]
+  }, [projectFolder, home, workspaceStatus, projects])
 }
