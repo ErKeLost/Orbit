@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.76
+
+- 聊天里带附件图片的消息，缩略图的右缘重新和气泡、输入框对齐。此前点击预览的包裹层让多图一行时右缘比气泡凸出一截；加载中的占位也改成和缩略图同尺寸，图片出来后不再跳动。
+- 窗口壁纸模式下，弹出卡片不再是压在壁纸上的一块实心板：底色让出一半、靠模糊兜住底下的正文；浅色主题多留一点底，避免黑字浮在照片上发灰。
+
 ## v1.0.75
 
 - 供应商页会列出 Pi 自带、且已经填了 API Key 的 provider。智谱 GLM Coding Plan（`zai-coding-cn`）这类订阅通道填完 key 就直接出现，不用再手写 `models.json`。

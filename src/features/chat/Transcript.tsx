@@ -107,7 +107,7 @@ function PreviewImage({ image, path, label }: { image: ToolImage; path?: string;
 /** A read's path is only worth handing to the file manager when it is absolute. */
 const isAbsolutePath = (path: string | undefined): path is string => Boolean(path && /^([/\\]|[A-Za-z]:)/.test(path));
 
-function MessagePhoto({ src, alt, className }: { src: string; alt: string; className: string }) {
+function MessagePhoto({ src, alt, className, wrapperClassName }: { src: string; alt: string; className: string; wrapperClassName?: string }) {
   const [preview, setPreview] = useState(false);
   return (
     <>
@@ -115,7 +115,7 @@ function MessagePhoto({ src, alt, className }: { src: string; alt: string; class
         type="button"
         aria-label={`预览${alt}`}
         title="点击放大"
-        className="block min-w-0 max-w-full cursor-zoom-in rounded-xl focus-visible:outline-2 focus-visible:outline-accent"
+        className={`block min-w-0 cursor-zoom-in rounded-xl focus-visible:outline-2 focus-visible:outline-accent ${wrapperClassName ?? ""}`}
         onClick={(event) => {
           event.stopPropagation();
           setPreview(true);
@@ -131,8 +131,11 @@ function MessagePhoto({ src, alt, className }: { src: string; alt: string; class
 /** One attachment on a user message; the bytes may live in the session file. */
 function UserPhoto({ part }: { part: MessagePart }) {
   const src = useImageSrc(part);
-  if (!src) return <div aria-hidden className="h-24 w-24 animate-pulse rounded-xl bg-fill" />;
-  return <MessagePhoto src={src} alt="附件图片" className="max-h-48 max-w-[min(100%,14rem)] rounded-xl object-cover" />;
+  if (!src) return <div aria-hidden className="h-48 w-48 animate-pulse rounded-xl bg-fill" />;
+  // 缩略图是固定 14rem 的方块，宽度直接定在 button 上：
+  // 原先 img 自己写 max-w-[min(100%,14rem)]，而包裹它的 button 又靠 img 撑开，
+  // 百分比没有稳定参照，多图一行时右缘会顶出气泡的对齐线。
+  return <MessagePhoto src={src} alt="附件图片" className="h-full w-full rounded-xl object-cover" wrapperClassName="h-48 w-48 max-w-full shrink-0" />;
 }
 
 /** An image that arrived inside the answer's prose (not a tool result). */
