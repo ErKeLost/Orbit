@@ -1,0 +1,103 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { invoke } from "../../lib/native";
+import { useProjects } from "../../lib/projects";
+import { WORKSPACE_STATUS } from "../../lib/workspace-roots";
+import { TerminalDock } from "./TerminalDock";
+
+vi.mock("../../lib/native", () => ({ invoke: vi.fn(async () => undefined) }));
+vi.mock("./TerminalView", () => ({
+  TerminalView: ({ cwd }: { cwd: string }) => <div data-test-terminal data-cwd={cwd} />,
+}));
+const native = vi.mocked(invoke);
+const projectsState = useProjects.getState();
+let host: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  localStorage.clear();
+  useProjects.setState({ projects: [{ path: "/work/app", name: "app", roots: ["/work/app", "/work/app-server"] }] });
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  useProjects.setState({ projects: projectsState.projects });
+  vi.resetAllMocks();
+  vi.unstubAllGlobals();
+});
+
+async function render(cwd = "/work/app") {
+  await act(async () => root.render(<TerminalDock cwd={cwd} open />));
+}
+
+function terminalCwds() {
+  return [...host.querySelectorAll<HTMLElement>("[data-test-terminal]")].map(node => node.dataset.cwd);
+}
+
+function rootChip() {
+  return host.querySelector<HTMLButtonElement>('button[aria-haspopup="menu"][aria-label^="新终端目录"]');
+}
+
+async function pickRoot(name: string) {
+  await act(async () => rootChip()!.click());
+  const item = [...document.querySelectorAll<HTMLButtonElement>('[role="menu"] [role="menuitem"]')]
+    .find(node => node.textContent?.includes(name))!;
+  await act(async () => item.click());
+}
+
+test("multi-root: the + opens a shell in the root chosen from the dropdown", async () => {
+  await render();
+  expect(terminalCwds()).toEqual(["/work/app"]);
+  expect(rootChip()?.textContent).toBe("app");
+
+  await pickRoot("app-server");
+  expect(terminalCwds()).toEqual(["/work/app", "/work/app-server"]);
+  // 选过的目录被记住：+ 之后的新 shell 直接开在那里。
+  expect(rootChip()?.textContent).toBe("app-server");
+
+  const plus = host.querySelector<HTMLButtonElement>('button[aria-label="新建终端"]')!;
+  await act(async () => plus.click());
+  expect(terminalCwds()).toEqual(["/work/app", "/work/app-server", "/work/app-server"]);
+});
+
+test("multi-root: shells in another root stay alive, tabs say which root they are in", async () => {
+  await render();
+  await pickRoot("app-server");
+  expect(native).not.toHaveBeenCalledWith("pty_kill", expect.anything());
+  const labels = [...host.querySelectorAll("[data-terminal-root]")].map(node => node.textContent);
+  expect(labels).toEqual(["app", "app-server"]);
+});
+
+test("a root that leaves the workspace retires only its own shells", async () => {
+  await render();
+  await pickRoot("app-server");
+  expect(terminalCwds()).toEqual(["/work/app", "/work/app-server"]);
+
+  await act(async () => useProjects.setState({ projects: [{ path: "/work/app", name: "app" }] }));
+  const killed = native.mock.calls.filter(([command]) => command === "pty_kill").map(([, args]) => (args as { id: string }).id);
+  expect(killed).toHaveLength(1);
+  expect(terminalCwds()).toEqual(["/work/app"]);
+});
+
+test("single root keeps the strip minimal: no root dropdown, no root suffix", async () => {
+  useProjects.setState({ projects: [{ path: "/work/app", name: "app" }] });
+  await act(async () => root.render(<TerminalDock cwd="/work/app" open />));
+  expect(rootChip()).toBeNull();
+  expect(host.querySelector("[data-terminal-root]")).toBeNull();
+  expect(terminalCwds()).toEqual(["/work/app"]);
+});
+
+test("an extra root announced by the session status also gets a shell", async () => {
+  useProjects.setState({ projects: [] });
+  const { useWorkspace } = await import("../../lib/store");
+  await act(async () => useWorkspace.setState({ statuses: { [WORKSPACE_STATUS]: JSON.stringify({ roots: ["/work/app", "/work/docs"] }) } }));
+  await render();
+  expect(rootChip()).not.toBeNull();
+  await pickRoot("docs");
+  expect(terminalCwds()).toEqual(["/work/app", "/work/docs"]);
+});

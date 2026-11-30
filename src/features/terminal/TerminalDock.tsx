@@ -3,10 +3,12 @@ import { invoke } from "../../lib/native";
 import { useLockOverscroll } from "../../shared/hooks/useLockOverscroll";
 import { MenuItem, PointMenu } from "../../shared/ui/controls";
 import {
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Folder,
   GripVertical,
   PanelBottom,
   PanelLeft,
@@ -17,6 +19,7 @@ import {
   X,
 } from "../../shared/ui/icons";
 import { useShell, type DockPosition } from "../shell/shellStore";
+import { useWorkspaceRoots, workspaceRootName } from "../../lib/workspace-roots";
 
 /** Orbit's dock sizes (`projects/model/projectTerminal.ts`). */
 const DOCK_SIZE_DEFAULT: Record<DockPosition, number> = { top: 220, bottom: 220, left: 360, right: 360 };
@@ -106,9 +109,6 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [statusById, setStatusById] = useState<Record<string, PiProgramStatus>>({});
   const [checkpoints, setCheckpoints] = useState<Record<string, string[] | undefined>>({});
-  const checkpoint = !tabs.some(tab => tab.pi && tab.cwd === cwd)
-    ? Object.hasOwn(checkpoints, cwd) ? checkpoints[cwd] : loadPiResume(cwd)?.args
-    : undefined;
   const refreshCheckpoint = useCallback((project: string) => {
     setCheckpoints(current => ({ ...current, [project]: loadPiResume(project)?.args }));
   }, []);
@@ -130,8 +130,22 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
   const SideIcon = sideIcon(side);
   const HideIcon = hideIcon(side);
 
-  const spawn = useCallback((pi?: Tab["pi"]) => {
-    const tab: Tab = { id: `term-${crypto.randomUUID()}`, label: pi ? "Pi" : "Shell", cwd, pi };
+  /** 新终端开在哪颗 root 下：多 root 时由标签条上的目录下拉框决定，默认主目录。 */
+  const roots = useWorkspaceRoots(cwd);
+  const multiRoot = roots.length > 1;
+  const [spawnRoot, setSpawnRoot] = useState<string | null>(null);
+  // root 列表变了（删掉一颗 root、换项目）就退回主目录，不留一个指向已消失目录的选择。
+  // 这是纯推导，不进 state，免得 effect 里 setState 再渲染一轮。
+  const targetRoot = spawnRoot && roots.includes(spawnRoot) ? spawnRoot : cwd;
+  const [rootMenu, setRootMenu] = useState<{ x: number; y: number } | null>(null);
+  const rootButton = useRef<HTMLDivElement>(null);
+  // Pi 的断点跟着「新终端目录」走：在哪颗 root 开 Pi，就恢复那颗目录的会话。
+  const checkpoint = !tabs.some(tab => tab.pi && tab.cwd === targetRoot)
+    ? Object.hasOwn(checkpoints, targetRoot) ? checkpoints[targetRoot] : loadPiResume(targetRoot)?.args
+    : undefined;
+
+  const spawn = useCallback((root: string = cwd, pi?: Tab["pi"]) => {
+    const tab: Tab = { id: `term-${crypto.randomUUID()}`, label: pi ? "Pi" : "Shell", cwd: root, pi };
     setTabs((current) => [...current, tab]);
     setActiveId(tab.id);
     setOpen(true);
@@ -148,16 +162,18 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
     });
   };
 
-  // Switching projects retires shells pointed at the old checkout.
+  // 换项目、或者某颗 root 从工作区里被删掉时，指向那个目录的 shell 才退休。
+  // 同一项目的其它 root 上的终端要活着——多 root 的意思就是它们在同时被用。
   useEffect(() => {
-    const stale = tabs.filter((tab) => tab.cwd !== cwd);
+    const alive = new Set(roots);
+    const stale = tabs.filter((tab) => !alive.has(tab.cwd));
     if (stale.length === 0) return;
     for (const tab of stale) {
       updateStatus(tab.id);
       void invoke("pty_kill", { id: tab.id }).catch(() => undefined);
     }
-    setTabs((current) => current.filter((tab) => tab.cwd === cwd));
-  }, [cwd, tabs, updateStatus]);
+    setTabs((current) => current.filter((tab) => alive.has(tab.cwd)));
+  }, [roots, tabs, updateStatus]);
 
   // Opening comes from the footer button, ⌘J, or the "open" flag. This has to be
   // idempotent: React's StrictMode runs mount effects twice in development, and
@@ -171,8 +187,8 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
     }
     if (tabs.length > 0 || spawning.current) return;
     spawning.current = true;
-    spawn();
-  }, [open, spawn, tabs.length]);
+    spawn(targetRoot);
+  }, [open, spawn, tabs.length, targetRoot]);
 
   // Drag state lives here, not in the shell store: a pointermove should re-render
   // this dock, not every subscriber of the store, and the size is only worth
@@ -272,7 +288,7 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
                   type="button"
                   role="tab"
                   aria-selected={active}
-                  title={status?.message ? `${label} · ${status.message}` : label}
+                  title={[label, multiRoot ? tab.cwd : null, status?.message ?? null].filter(Boolean).join(" · ")}
                   onClick={() => setActiveId(tab.id)}
                   className={`relative flex h-7.5 min-w-0 flex-1 cursor-default items-center gap-1.5 self-center rounded-md px-2 pr-7 text-left text-ui ${
                     active ? "bg-selection text-ink-1" : "text-ink-3 hover:bg-fill hover:text-ink-1"
@@ -280,6 +296,11 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
                 >
                   <Terminal className="size-3.5 shrink-0" strokeWidth={1.75} />
                   <span className="min-w-0 flex-1 truncate">{label}</span>
+                  {multiRoot ? (
+                    <span className="max-w-20 shrink-0 truncate text-2xs text-ink-3" data-terminal-root>
+                      {workspaceRootName(tab.cwd)}
+                    </span>
+                  ) : null}
                 </button>
                 <button
                   type="button"
@@ -299,13 +320,34 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
           <div className="min-w-4 flex-1" />
         </div>
         <div className="flex shrink-0 items-center gap-0.5 pr-1.5">
-          {checkpoint && <button type="button" onClick={() => spawn({ resumeArgs: checkpoint })} className="h-6.5 rounded-md px-2 text-ui text-ink-3 hover:bg-fill-strong hover:text-ink-1">恢复 Pi</button>}
-          <button type="button" onClick={() => spawn({})} className="h-6.5 rounded-md px-2 text-ui text-ink-3 hover:bg-fill-strong hover:text-ink-1">新建 Pi</button>
+          {/* 多 root 时这里先选「新终端开在哪颗目录」，+ / Pi 都开在选中的那颗。 */}
+          {multiRoot ? (
+            <div ref={rootButton}>
+              <button
+                type="button"
+                title={`新终端目录：${targetRoot}`}
+                aria-label={`新终端目录 ${workspaceRootName(targetRoot)}`}
+                aria-haspopup="menu"
+                aria-expanded={rootMenu !== null}
+                onClick={() => {
+                  const rect = rootButton.current?.getBoundingClientRect();
+                  if (rect) setRootMenu({ x: rect.left, y: rect.bottom + 4 });
+                }}
+                className="flex h-6.5 max-w-36 items-center gap-1 rounded-md px-1.5 text-ui text-ink-3 hover:bg-fill-strong hover:text-ink-1 aria-expanded:bg-fill-strong aria-expanded:text-ink-1"
+              >
+                <Folder className="size-3.5 shrink-0" strokeWidth={1.75} />
+                <span className="min-w-0 truncate" data-terminal-target-root>{workspaceRootName(targetRoot)}</span>
+                <ChevronDown className="size-3 shrink-0" strokeWidth={1.75} />
+              </button>
+            </div>
+          ) : null}
+          {checkpoint && <button type="button" onClick={() => spawn(targetRoot, { resumeArgs: checkpoint })} className="h-6.5 rounded-md px-2 text-ui text-ink-3 hover:bg-fill-strong hover:text-ink-1">恢复 Pi</button>}
+          <button type="button" onClick={() => spawn(targetRoot, {})} className="h-6.5 rounded-md px-2 text-ui text-ink-3 hover:bg-fill-strong hover:text-ink-1">新建 Pi</button>
           <button
             type="button"
-            title="新建终端 (⌘`)"
+            title={multiRoot ? `在 ${workspaceRootName(targetRoot)} 新建终端` : "新建终端"}
             aria-label="新建终端"
-            onClick={() => spawn()}
+            onClick={() => spawn(targetRoot)}
             className="grid size-6.5 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1"
           >
             <Plus className="size-3.5" strokeWidth={1.75} />
@@ -343,6 +385,27 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
           </div>
         ))}
       </div>
+      {rootMenu ? (
+        <PointMenu x={rootMenu.x} y={rootMenu.y} label="新终端目录" width={260} onClose={() => setRootMenu(null)}>
+          <p className="px-2.5 pb-1 pt-0.5 text-2xs font-medium uppercase tracking-wide text-ink-3">在哪个目录开终端</p>
+          {roots.map((root) => (
+            <MenuItem
+              key={root}
+              icon={<Folder strokeWidth={1.75} />}
+              onClick={() => {
+                setRootMenu(null);
+                setSpawnRoot(root);
+                spawn(root);
+              }}
+            >
+              <span className="flex min-w-0 flex-1 items-center justify-between gap-2" title={root}>
+                <span className="min-w-0 truncate">{workspaceRootName(root)}</span>
+                {root === targetRoot ? <Check className="size-3.5 shrink-0 text-accent" /> : null}
+              </span>
+            </MenuItem>
+          ))}
+        </PointMenu>
+      ) : null}
       {menu ? (
         <PointMenu x={menu.x} y={menu.y} label="移动终端" width={180} onClose={() => setMenu(null)}>
           {DOCK_SIDE_ITEMS.map((item) => (
