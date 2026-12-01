@@ -6,6 +6,7 @@ import { mediaKind, readMediaFile } from "../../lib/media";
 import { useWorkspace } from "../../lib/store";
 import { TriangleAlertIcon } from "lucide-react";
 import { Pause, Play } from "../../shared/ui/icons";
+import { ParallaxImage } from "../../shared/ui/ParallaxImage";
 
 /**
  * Markdown 里 `![alt](src)` 的落地形态。
@@ -224,7 +225,8 @@ function MediaElement({
 
   if (failedSrc) return <MarkdownMediaUnavailable alt={alt} />;
   return (
-    <img
+    <ParallaxImage
+      intrinsic={!size?.height}
       className="md-media"
       src={src ?? undefined}
       alt={alt}

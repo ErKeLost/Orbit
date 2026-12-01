@@ -2,9 +2,10 @@ import { useRef, type ReactNode } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { ImagePlus } from "../../shared/ui/icons";
+import { ParallaxImage } from "../../shared/ui/ParallaxImage";
 import { SecondaryButton, Segmented, Select, Slider, Toggle } from "../../shared/ui/controls";
 import { UI_SCALE_PERCENTS, useAppearance, type DiffPalette, type ThemePreference } from "../../lib/appearance";
-import { WORKSPACE_THEMES, type WorkspacePalette } from "./model/workspaceThemes";
+import { WorkspaceThemePicker } from "./ui/WorkspaceThemePicker";
 import { useShell } from "../shell/shellStore";
 
 function hueName(hue: number) {
@@ -106,7 +107,7 @@ export function AppearancePage() {
   const selected: ThemeCard = appearance.diffPalette === "high-contrast" ? "high-contrast" : appearance.preference;
 
   async function chooseBackground() {
-    const picked = await open({ multiple: false, title: "选择聊天背景图", filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg", "webp", "gif"] }] });
+    const picked = await open({ multiple: false, title: "选择窗口背景图", filters: [{ name: "图片", extensions: ["png", "jpg", "jpeg", "webp", "gif"] }] });
     if (typeof picked === "string") appearance.setChatBackground(picked);
   }
 
@@ -143,27 +144,9 @@ export function AppearancePage() {
         </Surface>
       </Section>
 
-      <Section title="配色" description="每套都有自己的深色和浅色。默认继续用下面的色相和饱和度。">
+      <Section title="配色" description="切换整套界面颜色，自动适配浅色和深色模式。">
         <Surface className="p-3">
-          <div data-setting-id="workspace-theme" role="radiogroup" aria-label="配色" className="grid grid-cols-2 gap-2 sm:grid-cols-3">
-            {WORKSPACE_THEMES.map((theme) => {
-              const active = appearance.workspaceTheme === theme.id;
-              const palette = appearance.scheme === "light" ? theme.light : theme.dark;
-              return (
-                <button
-                  key={theme.id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  onClick={() => appearance.setWorkspaceTheme(theme.id)}
-                  className={`flex items-center gap-2 rounded-xl border px-2.5 py-2 text-left ${active ? "border-ink-1 bg-fill" : "border-line"}`}
-                >
-                  <WorkspaceThemeSwatch palette={palette} />
-                  <span className={`text-sm ${active ? "text-ink-1" : "text-ink-3"}`}>{theme.id === "default" ? "默认" : theme.label}</span>
-                </button>
-              );
-            })}
-          </div>
+          <WorkspaceThemePicker value={appearance.workspaceTheme} scheme={appearance.scheme} onChange={appearance.setWorkspaceTheme} />
         </Surface>
       </Section>
 
@@ -289,13 +272,25 @@ export function AppearancePage() {
         </Surface>
       </Section>
 
+      <Section title="图片效果">
+        <Surface className="px-4">
+          <div data-setting-id="image-parallax" className="flex items-center justify-between gap-4 py-3.5">
+            <div className="min-w-0">
+              <h3 className="text-sm font-medium text-ink-1">图片视差</h3>
+              <p className="mt-1 text-sm text-ink-3">鼠标悬停时，用 GPU 为聊天图片和文件预览生成景深视差。</p>
+            </div>
+            <Toggle label="图片视差" on={appearance.imageParallax} onChange={appearance.setImageParallax} />
+          </div>
+        </Surface>
+      </Section>
+
       <Section title="窗口背景" description="铺满整个窗口，包括侧栏、标题栏和首页。只保存在本机。">
         <Surface>
           <div data-setting-id="chat-background" className="p-3">
             <div className="relative flex min-h-[148px] items-center justify-center overflow-hidden rounded-xl bg-fill">
               {appearance.chatBackground ? (
                 <>
-                  <img src={convertFileSrc(appearance.chatBackground)} alt="聊天背景" className="max-h-[220px] w-full object-cover" />
+                  <ParallaxImage src={convertFileSrc(appearance.chatBackground)} alt="窗口背景" className="max-h-[220px] w-full object-cover" />
                   <div className="absolute right-2 top-2 flex gap-1.5">
                     <SecondaryButton onClick={() => void chooseBackground()}>更换</SecondaryButton>
                     <SecondaryButton danger onClick={() => appearance.setChatBackground(null)}>移除</SecondaryButton>
@@ -315,13 +310,20 @@ export function AppearancePage() {
               <p className="mt-1 text-sm text-ink-3">0 为完全不可见。</p>
             </div>
             <Slider
-              label="聊天背景不透明度"
+              label="背景不透明度"
               value={Math.round(appearance.chatBackgroundOpacity * 100)}
               display={`${Math.round(appearance.chatBackgroundOpacity * 100)}%`}
               min={0}
               max={100}
               onChange={(value) => appearance.setChatBackgroundOpacity(value / 100)}
             />
+          </div>
+          <div data-setting-id="wallpaper-parallax" className="flex items-center justify-between gap-4 border-t border-line px-4 py-3.5">
+            <div className="min-w-0">
+              <h3 className="text-sm font-medium text-ink-1">窗口背景视差</h3>
+              <p className="mt-1 text-sm text-ink-3">鼠标在窗口内移动时，壁纸随指针轻微移动。</p>
+            </div>
+            <Toggle label="窗口背景视差" on={appearance.wallpaperParallax} onChange={appearance.setWallpaperParallax} />
           </div>
         </Surface>
       </Section>
@@ -365,19 +367,5 @@ export function AppearancePage() {
         </Surface>
       </Section>
     </>
-  );
-}
-
-/** The shell, the card inside it and the accent, at the size of a menu icon. */
-function WorkspaceThemeSwatch({ palette }: { palette: WorkspacePalette }) {
-  return (
-    <span
-      aria-hidden
-      className="relative block size-4 shrink-0 overflow-hidden rounded-[4px] border border-content/15"
-      style={{ background: palette.surface }}
-    >
-      <span className="absolute inset-y-[3px] right-0 left-[5px] rounded-l-[2px]" style={{ background: palette.panelSolid }} />
-      <span className="absolute top-[6px] left-[8px] size-[5px] rounded-full" style={{ background: palette.accent }} />
-    </span>
   );
 }

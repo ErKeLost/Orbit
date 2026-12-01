@@ -247,7 +247,7 @@ html.has-user-accent.theme-light {
   font-weight: 600;
 }
 
-.agent-markdown img {
+.agent-markdown :is(img, img-auto-parallax) {
   max-width: 100%;
   border-radius: 10px;
 }
@@ -362,7 +362,7 @@ html:not(.theme-light) .syntax-token {
   border: 1px solid color-mix(in srgb, var(--color-content) 10%, transparent);
 }
 
-.composer-attachment-photo img {
+.composer-attachment-photo :is(img, img-auto-parallax) {
   width: 100%;
   height: 100%;
   object-fit: cover;
@@ -393,7 +393,7 @@ html.theme-light {
 .context-swatch-tools { background-color: var(--color-context-tools); }
 .context-swatch-attachment { background-color: var(--color-context-attachment); }
 
-/* ---- Generated images (Orbit's grid reveal keeps its own canvas) --------- */
+/* ---- Generated image cards --------- */
 
 .tool-image-generation {
   display: flex;

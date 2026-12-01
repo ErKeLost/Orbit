@@ -119,7 +119,7 @@
 
 /* markdown 里的图片默认按行内排：README 会把几个按钮图并成一行，块级会把它们
    摞起来。尺寸跟 t3code 一致：最长 30rem、最高 30rem，其余按原比例。 */
-.chat-markdown img {
+.chat-markdown :is(img, img-auto-parallax) {
   display: inline-block;
   max-width: min(100%, 30rem);
   max-height: 30rem;
@@ -129,7 +129,7 @@
 }
 
 /* 单独占一行的截图属于内容主体，不跟着上一行文字挤在一起。 */
-.chat-markdown img[data-standalone],
+.chat-markdown :is(img, img-auto-parallax)[data-standalone],
 .chat-markdown video[data-standalone] {
   display: block;
   margin: 0.65rem 0;
@@ -310,8 +310,8 @@
   text-decoration: none;
 }
 
-.chat-markdown a:not(:has(img)):hover,
-.chat-markdown a:not(:has(img)):focus-visible {
+.chat-markdown a:not(:has(img, img-auto-parallax)):hover,
+.chat-markdown a:not(:has(img, img-auto-parallax)):focus-visible {
   background-image: radial-gradient(circle, currentcolor 0.75px, transparent 1px);
   background-position: left bottom;
   background-repeat: repeat-x;

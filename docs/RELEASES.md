@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.79
+
+- 聊天图片、生成图和文件预览支持 WebGPU 景深视差。全窗口壁纸会跟随指针，两个效果都可以在「设置 → 外观」中单独开关。
+- 「设置 → 外观 → 配色」新增 9 套柔和配色。每套提供 50–900 色阶预览，切换后立即应用于整个界面，并适配浅色和深色模式。
+
 ## v1.0.78
 
 - 输入框上方的 App Root 收进下拉菜单。切换目录后，分支入口、文件树、搜索、变更面板和新建终端都跟随所选目录。

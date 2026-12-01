@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react
 import { Check, Copy, ImagePlus, Minus, Plus } from "../../../shared/ui/icons";
 import { formatBytes, type MediaKind } from "../../../lib/media";
 import { useMediaSrc } from "./media-source";
+import { ParallaxImage } from "../../../shared/ui/ParallaxImage";
 
 const MIN_ZOOM = 0.1;
 const MAX_ZOOM = 16;
@@ -41,7 +42,7 @@ export function ImageAssetView({
   const [hovered, setHovered] = useState(false);
   const copiedTimer = useRef<number | null>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
-  const imageRef = useRef<HTMLImageElement>(null);
+  const imageRef = useRef<React.ComponentRef<typeof ParallaxImage>>(null);
   const zoomRef = useRef<Zoom>(zoom);
   const anchorRef = useRef<ZoomAnchor | null>(null);
   const pointerRef = useRef<{ x: number; y: number } | null>(null);
@@ -175,7 +176,7 @@ export function ImageAssetView({
     >
       <div
         ref={scrollerRef}
-        className="grid min-h-0 flex-1 place-items-center overflow-auto overscroll-contain p-4"
+        className="grid min-h-0 flex-1 place-items-center overflow-auto overscroll-contain p-4 [container-type:size]"
         style={{
           // 棋盘格：让透明 PNG 读成透明，而不是读成主题背景。
           backgroundImage:
@@ -187,21 +188,20 @@ export function ImageAssetView({
         {src == null ? (
           <span className="text-xs text-ink-3">打开 {name}…</span>
         ) : (
-          <img
+          <ParallaxImage
+            intrinsic={zoom === "fit"}
             ref={imageRef}
             src={src}
             alt=""
             draggable={false}
-            onLoad={(event) =>
-              setNatural({ w: event.currentTarget.naturalWidth, h: event.currentTarget.naturalHeight })
-            }
+            onImageLoad={({ naturalWidth, naturalHeight }) => setNatural({ w: naturalWidth, h: naturalHeight })}
             onClick={(event) => {
               if (zoomRef.current === "fit") zoomAt(1, event.clientX, event.clientY);
               else setZoom("fit");
             }}
             className={
               zoom === "fit"
-                ? "max-h-full max-w-full cursor-zoom-in object-contain"
+                ? "max-h-[100cqh] max-w-[100cqw] cursor-zoom-in object-contain"
                 : "max-w-none cursor-zoom-out object-contain"
             }
             style={

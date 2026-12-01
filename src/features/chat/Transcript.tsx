@@ -10,6 +10,7 @@ import { InlineArtifact } from "../artifacts/ui/InlineArtifact";
 import { GridReveal } from "../../shared/ui/GridReveal";
 import { ImageActionsMenu } from "../../components/chat/ImageActions";
 import { ImageLightbox } from "../../shared/ui/ImageLightbox";
+import { ParallaxImage } from "../../shared/ui/ParallaxImage";
 import { Shimmer } from "../../shared/ui/Shimmer";
 import {
   Bot,
@@ -93,7 +94,8 @@ function PreviewImage({ image, path, label }: { image: ToolImage; path?: string;
   }
   return (
     <ImageActionsMenu dataUrl={src} file={image.file} path={path}>
-      <img
+      <ParallaxImage
+        intrinsic
         src={src}
         alt={label}
         loading="lazy"
@@ -121,7 +123,7 @@ function MessagePhoto({ src, alt, className, wrapperClassName }: { src: string; 
           setPreview(true);
         }}
       >
-        <img src={src} alt={alt} decoding="async" draggable={false} className={className} />
+        <ParallaxImage intrinsic={!wrapperClassName} src={src} alt={alt} decoding="async" draggable={false} className={className} />
       </button>
       {preview ? <ImageLightbox src={src} alt={alt} onClose={() => setPreview(false)} /> : null}
     </>
@@ -404,7 +406,7 @@ function ToolRow({ part, tools }: { part: Part; tools: Record<string, Tool> }) {
             ) : file ? (
               <span className={`-my-0.5 flex min-w-0 max-w-full items-center gap-1 rounded bg-fill px-1 py-0.5 group-hover:bg-fill-strong ${targetTone}`} title={target}>
                 {firstPreview ? (
-                  <img src={firstPreview} alt="" className="size-4 shrink-0 rounded-xs object-cover" draggable={false} />
+                  <ParallaxImage deferUntilHover src={firstPreview} alt="" className="size-4 shrink-0 rounded-xs object-cover" draggable={false} />
                 ) : (
                   <FileTypeIcon name={fileName} isDir={false} />
                 )}
@@ -468,7 +470,8 @@ function GeneratedImageStep({ part, tools }: { part: Part; tools: Record<string,
   const tool = tools[part.id ?? ""];
   const prompt = typeof part.arguments?.prompt === "string" ? part.arguments.prompt : undefined;
   const aspectArg = typeof part.arguments?.aspect === "string" ? /^(\d+):(\d+)$/.exec(part.arguments.aspect) : null;
-  const knownAspect = aspectArg ? Number(aspectArg[1]) / Number(aspectArg[2]) : undefined;
+  const parsedAspect = aspectArg ? Number(aspectArg[1]) / Number(aspectArg[2]) : NaN;
+  const knownAspect = Number.isFinite(parsedAspect) && parsedAspect > 0 ? parsedAspect : undefined;
   const images = tool?.images ?? EMPTY_IMAGES;
   if (tool?.isError) return <ToolRow part={part} tools={tools} />;
   return (
@@ -511,32 +514,24 @@ function GeneratedImageItem({
 }
 
 function GeneratedImage({ src, knownAspect, prompt }: { src: string | null; knownAspect?: number; prompt?: string }) {
-  const [measured, setMeasured] = useState<number | undefined>(undefined);
-  useEffect(() => {
-    if (!src) return;
-    let active = true;
-    const element = new Image();
-    element.onload = () => {
-      if (active && element.naturalWidth > 0 && element.naturalHeight > 0) setMeasured(element.naturalWidth / element.naturalHeight);
-    };
-    element.src = src;
-    return () => {
-      active = false;
-      element.onload = null;
-    };
-  }, [src]);
-  const aspect = measured ?? knownAspect;
-  if (aspect === undefined) return null;
-  // 限宽展示：横向图不超 416px，竖向图按比例收窄（高度不超 416px），
-  // 极端长图设下限避免缩没了。保持原始宽高比，不拉伸。
+  const [measured, setMeasured] = useState<{ src: string; aspect: number }>();
+  const aspect = (measured?.src === src ? measured.aspect : undefined) ?? knownAspect ?? 1;
+  // 限宽展示：横向图不超 416px，竖向图按比例收窄（高度不超 416px）。
   const factor = Math.min(Math.max(aspect, 0.4), 1);
+  const width = `min(100%, ${Math.round(416 * factor)}px)`;
+  if (!src) return <GridReveal aspect={aspect} caption={prompt} style={{ width }} />;
+
   return (
-    <GridReveal
+    <ParallaxImage
       src={src}
-      aspect={aspect}
       alt={prompt ?? "生成的图片"}
-      caption={prompt}
-      style={{ width: `min(100%, ${Math.round(416 * factor)}px)` }}
+      decoding="async"
+      draggable={false}
+      className="block rounded-2xl bg-muted object-contain [corner-shape:squircle]"
+      style={{ width, aspectRatio: aspect }}
+      onImageLoad={({ naturalWidth, naturalHeight }) => {
+        if (naturalWidth && naturalHeight) setMeasured({ src, aspect: naturalWidth / naturalHeight });
+      }}
     />
   );
 }

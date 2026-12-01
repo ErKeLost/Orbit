@@ -18,6 +18,7 @@ import { useMetrics } from "../../hooks/use-metrics";
 import { Popover } from "../../shared/ui/Popover";
 import { Modal } from "../../shared/ui/Modal";
 import { ImageLightbox } from "../../shared/ui/ImageLightbox";
+import { ParallaxImage } from "../../shared/ui/ParallaxImage";
 import { toast } from "../../shared/ui/toast";
 import { ArrowUp, CodeSimple, CursorMagicSelection, Globe, ImagePlus, Square, Sparkles, Ungroup, X, Plus } from "../../shared/ui/icons";
 import { FileTypeIcon } from "../shell/FileTypeIcon";
@@ -218,7 +219,7 @@ function AttachmentChip({ attachment, composerKey, onRemove }: { attachment: Att
       >
         {image ? (
           <button type="button" aria-label={`全屏查看 ${attachment.name}`} onClick={() => setPreview(true)} className="shrink-0 cursor-zoom-in rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent">
-            <img src={url} alt="" draggable={false} className="size-9 rounded-lg object-cover" />
+            <ParallaxImage src={url} alt="" draggable={false} className="size-9 rounded-lg object-cover" />
           </button>
         ) : (
           <>

@@ -35,6 +35,7 @@ export default defineConfig({
     dedupe: ['react', 'react-dom'],
   },
   clearScreen: false,
+  optimizeDeps: { exclude: ['img-auto-parallax', 'onnxruntime-web', 'onnxruntime-web/webgpu'] },
   // 高亮 Worker 要懒加载 shiki 的语法/主题：IIFE 的 Worker 无法分包，会把
   // 全部语言内联成一个 10MB 的产物。ESM Worker 让每个语言仍是独立 chunk，
   // 用到才取（所有 `new Worker` 调用点本来就带 `{ type: "module" }`）。

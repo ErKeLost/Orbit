@@ -5,6 +5,7 @@ import { activeProjects, derivedProjectColor, projectColor, sortPinnedFirst, use
 import { connect, report } from "../../../lib/rpc";
 import { useWorkspaceTabs } from "../use-workspace-tabs";
 import { useGitDiffStats } from "../../../lib/git";
+import { ParallaxImage } from "../../../shared/ui/ParallaxImage";
 import {
   FileDiff,
   Folder,
@@ -195,7 +196,7 @@ export function CompactRail() {
             >
               {/* Logo 图片优先，否则文件夹图标（选中 = 打开态）。 */}
               {project.logoPath ? (
-                <img src={convertFileSrc(project.logoPath)} alt="" className="size-5 rounded object-cover" />
+                <ParallaxImage deferUntilHover src={convertFileSrc(project.logoPath)} alt="" className="size-5 rounded object-cover" />
               ) : (
                 <span className="grid place-items-center" style={{ color: projectColor(project) ?? derivedProjectColor(project.path) }}>
                   {selected ? (

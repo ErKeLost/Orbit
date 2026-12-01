@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { LAYER } from "../lib/layers";
 import { X } from "./icons";
+import { ParallaxImage } from "./ParallaxImage";
 
 type Props = {
   src: string;
@@ -127,7 +128,7 @@ export function ImageLightbox({ src, alt, onClose }: Props) {
       aria-modal="true"
       aria-label={`Image preview: ${alt}`}
       data-lightbox-stage
-      className="fixed inset-0 flex items-center justify-center overflow-hidden bg-black/85 p-6 backdrop-blur-sm"
+      className="fixed inset-0 flex items-center justify-center overflow-hidden bg-black/85 p-6 backdrop-blur-sm [container-type:size]"
       style={{ zIndex: LAYER.dialog, cursor: scale > 1 ? (grabbing ? "grabbing" : "grab") : undefined }}
       onMouseDown={(event) => {
         event.stopPropagation();
@@ -160,12 +161,13 @@ export function ImageLightbox({ src, alt, onClose }: Props) {
         else zoomAt(event.clientX, event.clientY, 2);
       }}
     >
-      <img
+      <ParallaxImage
+        intrinsic
         src={src}
         alt={alt}
         draggable={false}
         data-lightbox-image="true"
-        className="max-h-full max-w-full select-none object-contain shadow-2xl"
+        className="max-h-[100cqh] max-w-full select-none object-contain shadow-2xl"
         style={{
           transform: `translate(${offset.x}px, ${offset.y}px) scale(${scale})`,
           transformOrigin: "center center",

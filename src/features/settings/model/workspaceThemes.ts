@@ -7,7 +7,10 @@
  * picks one by `.theme-light`.
  */
 
+import { PALETTE_STOPS, PASTEL_RAMPS, type PaletteRamp, type PastelThemeId } from "./pastelPalettes";
+
 export type WorkspaceThemeId =
+  | PastelThemeId
   | "default"
   | "harbor"
   | "moss"
@@ -55,6 +58,7 @@ export type WorkspaceTheme = {
   label: string;
   dark: WorkspacePalette;
   light: WorkspacePalette;
+  ramp?: PaletteRamp;
 };
 
 export const WORKSPACE_THEME_DEFAULT: WorkspaceThemeId = "default";
@@ -62,7 +66,7 @@ export const WORKSPACE_THEME_DEFAULT: WorkspaceThemeId = "default";
 // The default palette mirrors the stylesheet's own values (its code colours are
 // VS Code's Dark+ and Light+); it is only read for previews and the native
 // tint, never written as variables.
-export const WORKSPACE_THEMES: readonly WorkspaceTheme[] = [
+const CLASSIC_THEMES: readonly WorkspaceTheme[] = [
   {
     id: "default",
     label: "Default",
@@ -571,6 +575,58 @@ export const WORKSPACE_THEMES: readonly WorkspaceTheme[] = [
   },
 ];
 
+function mixHex(from: string, to: string, amount: number) {
+  return "#" + [1, 3, 5].map((offset) => {
+    const start = Number.parseInt(from.slice(offset, offset + 2), 16);
+    const end = Number.parseInt(to.slice(offset, offset + 2), 16);
+    return Math.round(start + (end - start) * amount).toString(16).padStart(2, "0");
+  }).join("");
+}
+
+export const PASTEL_THEMES = PASTEL_RAMPS.map(({ id, label, colors }) => {
+  const [tone50, tone100, tone200, tone300, , , , , tone800, tone900] = colors;
+  const darkSurface = mixHex(tone900, "#090a10", 0.78);
+  const darkPanel = mixHex(tone900, "#090a10", 0.64);
+  const lightContent = mixHex(tone900, "#000000", 0.58);
+  const lightAccent = mixHex(tone800, "#000000", 0.32);
+  return {
+    id,
+    label,
+    ramp: colors,
+    dark: {
+      surface: darkSurface,
+      panel: darkSurface,
+      panelSolid: darkPanel,
+      content: tone50,
+      accent: tone300,
+      link: tone200,
+      heading: tone100,
+      syntax: {
+        ...CLASSIC_THEMES[0].dark.syntax,
+        keyword: tone300,
+        tag: tone200,
+        comment: mixHex(tone50, darkPanel, 0.38),
+      },
+    },
+    light: {
+      surface: tone100,
+      panel: tone50,
+      panelSolid: tone50,
+      content: lightContent,
+      accent: lightAccent,
+      link: mixHex(tone800, "#000000", 0.44),
+      heading: mixHex(tone900, "#000000", 0.35),
+      syntax: {
+        ...CLASSIC_THEMES[0].light.syntax,
+        keyword: lightAccent,
+        tag: lightAccent,
+        comment: mixHex(lightContent, tone50, 0.28),
+      },
+    },
+  } satisfies WorkspaceTheme;
+});
+
+export const WORKSPACE_THEMES = [...CLASSIC_THEMES, ...PASTEL_THEMES];
 const BY_ID = new Map(WORKSPACE_THEMES.map((theme) => [theme.id, theme]));
 
 export function isWorkspaceThemeId(value: unknown): value is WorkspaceThemeId {
@@ -604,7 +660,16 @@ export function workspaceThemeVariables(
   if (id === WORKSPACE_THEME_DEFAULT) return {};
   const theme = workspaceTheme(id);
   const variables: Record<string, string> = {};
+  const { ramp } = theme;
+  if (ramp) {
+    PALETTE_STOPS.forEach((stop, index) => { variables[`--palette-${stop}`] = ramp[index]; });
+  }
   for (const scheme of ["dark", "light"] as const) {
+    if (ramp) {
+      const { content, surface } = theme[scheme];
+      variables[variableName(scheme, "secondary")] = mixHex(content, surface, 0.15);
+      variables[variableName(scheme, "muted")] = mixHex(content, surface, 0.27);
+    }
     for (const key of PALETTE_KEYS) {
       variables[variableName(scheme, key)] = theme[scheme][key];
     }
@@ -617,12 +682,15 @@ export function workspaceThemeVariables(
 }
 
 /** Every variable any theme can set, so switching themes clears the last one. */
-export const WORKSPACE_THEME_VARIABLE_NAMES: readonly string[] = (
-  ["dark", "light"] as const
-).flatMap((scheme) => [
-  ...PALETTE_KEYS.map((key) => variableName(scheme, key)),
-  ...SYNTAX_KEYS.map((key) => variableName(scheme, `syntax-${key}`)),
-]);
+export const WORKSPACE_THEME_VARIABLE_NAMES: readonly string[] = [
+  ...PALETTE_STOPS.map((stop) => `--palette-${stop}`),
+  ...(["dark", "light"] as const).flatMap((scheme) => [
+    ...PALETTE_KEYS.map((key) => variableName(scheme, key)),
+    ...SYNTAX_KEYS.map((key) => variableName(scheme, `syntax-${key}`)),
+    variableName(scheme, "secondary"),
+    variableName(scheme, "muted"),
+  ]),
+];
 
 /** Sets both schemes' palettes at once; the stylesheet picks one by class, so
  * a scheme flip needs no reapply. */

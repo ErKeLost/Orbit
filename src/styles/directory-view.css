@@ -231,7 +231,7 @@
   transition: border-color 120ms var(--motion-ease-out);
 }
 
-.dir-tile-frame img {
+.dir-tile-frame :is(img, img-auto-parallax) {
   display: block;
   width: 100%;
   height: 100%;

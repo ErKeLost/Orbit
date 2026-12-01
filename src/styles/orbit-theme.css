@@ -409,8 +409,8 @@ html.has-workspace-theme {
   --surface-raised: color-mix(in srgb, var(--wt-dark-content) 8%, var(--wt-dark-surface));
   --surface-overlay: color-mix(in srgb, var(--wt-dark-content) 12%, var(--wt-dark-surface));
   --ink-1: var(--wt-dark-content);
-  --ink-2: color-mix(in srgb, var(--wt-dark-content) 62%, var(--wt-dark-surface));
-  --ink-3: color-mix(in srgb, var(--wt-dark-content) 42%, var(--wt-dark-surface));
+  --ink-2: var(--wt-dark-secondary, color-mix(in srgb, var(--wt-dark-content) 62%, var(--wt-dark-surface)));
+  --ink-3: var(--wt-dark-muted, color-mix(in srgb, var(--wt-dark-content) 42%, var(--wt-dark-surface)));
   --line: var(--color-stroke);
   --accent: var(--wt-dark-accent);
   --accent-ink: var(--wt-dark-link);
@@ -450,8 +450,8 @@ html.has-workspace-theme.theme-light {
   --surface-raised: var(--wt-light-panel-solid);
   --surface-overlay: var(--wt-light-panel-solid);
   --ink-1: var(--wt-light-content);
-  --ink-2: color-mix(in srgb, var(--wt-light-content) 62%, var(--wt-light-surface));
-  --ink-3: color-mix(in srgb, var(--wt-light-content) 42%, var(--wt-light-surface));
+  --ink-2: var(--wt-light-secondary, color-mix(in srgb, var(--wt-light-content) 62%, var(--wt-light-surface)));
+  --ink-3: var(--wt-light-muted, color-mix(in srgb, var(--wt-light-content) 42%, var(--wt-light-surface)));
   --line: var(--color-stroke);
   --accent: var(--wt-light-accent);
   --accent-ink: var(--wt-light-link);
@@ -2260,7 +2260,7 @@ header[data-tauri-drag-region] button {
   vertical-align: middle;
 }
 
-.agent-markdown .inbox-media img,
+.agent-markdown .inbox-media :is(img, img-auto-parallax),
 .agent-markdown .inbox-media video {
   vertical-align: middle;
 }

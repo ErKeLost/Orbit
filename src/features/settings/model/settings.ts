@@ -1,5 +1,6 @@
 import { ALL_SECTIONS } from "../SettingsNav";
 import { useWorkspace, type SettingsPage } from "../../../lib/store";
+import { WORKSPACE_THEMES } from "./workspaceThemes";
 
 /**
  * 设置搜索索引（monocode 的 searchSettings）：每条是一行真实存在的设置，
@@ -16,7 +17,7 @@ export type SettingIndexEntry = {
 export const SETTINGS_INDEX: SettingIndexEntry[] = [
   // 外观
   { id: "theme", section: "appearance", label: "主题", keywords: "深色 浅色 跟随系统 dark light theme" },
-  { id: "workspace-theme", section: "appearance", label: "配色", keywords: "harbor moss ember orchid workspace theme 主题色 配色" },
+  { id: "workspace-theme", section: "appearance", label: "配色", keywords: `设计令牌 柔和色系 design token workspace theme 主题色 ${WORKSPACE_THEMES.map((theme) => theme.label).join(" ")}` },
   { id: "accent", section: "appearance", label: "强调色", keywords: "主题色 accent 发送按钮 气泡 颜色" },
   { id: "diff-colors", section: "appearance", label: "Diff 颜色", keywords: "色盲 高对比 增删行 红 绿 diff palette" },
   { id: "hue", section: "appearance", label: "色相", keywords: "色调 hue 颜色" },
@@ -24,6 +25,8 @@ export const SETTINGS_INDEX: SettingIndexEntry[] = [
   { id: "dark-lightness", section: "appearance", label: "深色亮度", keywords: "暗色 亮度 lightness" },
   { id: "chat-background", section: "appearance", label: "窗口背景", keywords: "背景图 图片 wallpaper 全屏 首页" },
   { id: "chat-background-opacity", section: "appearance", label: "背景不透明度", keywords: "背景图 图片 透明度 opacity wallpaper" },
+  { id: "image-parallax", section: "appearance", label: "图片视差", keywords: "图片 GPU 渲染 景深 悬停 parallax image" },
+  { id: "wallpaper-parallax", section: "appearance", label: "窗口背景视差", keywords: "壁纸 背景图 GPU 渲染 悬停 parallax wallpaper" },
   { id: "collapsed-rail", section: "appearance", label: "收起时的项目栏", keywords: "图标栏 隐藏 紧凑 collapsed rail" },
   { id: "ui-scale", section: "appearance", label: "界面缩放", keywords: "缩放 大小 zoom scale" },
   { id: "show-excluded-files", section: "appearance", label: "显示被忽略的文件", keywords: "git ignore 忽略 构建产物" },

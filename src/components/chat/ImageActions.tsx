@@ -12,6 +12,7 @@ import { desktopRuntime, ensureSessionModes, report, sendPrompt } from "../../li
 import { useWorkspace } from "../../lib/store";
 import { Modal } from "../../shared/ui/Modal";
 import { ImageLightbox } from "../../shared/ui/ImageLightbox";
+import { ParallaxImage } from "../../shared/ui/ParallaxImage";
 import { MenuItem, MenuSeparator, PointMenu, TextArea } from "../../shared/ui/controls";
 import { Copy, FolderOpen, ArrowDownCircle, Sparkles, Loader } from "../../shared/ui/icons";
 
@@ -174,7 +175,7 @@ export function ImageActionsMenu({ dataUrl, file, path, prompt, children }: Imag
       <Modal title="AI 编辑这张图" description="把这张图作为参考图重新生成" size="md" onClose={() => setEditing(false)}>
         <form className="flex flex-col gap-3.5 p-4 text-ui" onSubmit={event => { event.preventDefault(); void submitEdit(); }}>
           <div className="flex gap-3">
-            {dataUrl ? <img className="size-20 shrink-0 rounded-lg border border-line object-cover" src={dataUrl} alt="参考图" /> : null}
+            {dataUrl ? <ParallaxImage className="size-20 shrink-0 rounded-lg border border-line object-cover" src={dataUrl} alt="参考图" /> : null}
             <p className="text-xs leading-relaxed text-ink-2">可以只改一处（比如「换成夜景」「去掉杯子」），也可以重写整段描述。</p>
           </div>
           <TextArea autoFocus rows={6} value={draft} onChange={event => setDraft(event.target.value)} placeholder="描述你想怎么改…" />

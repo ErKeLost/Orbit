@@ -8,6 +8,7 @@ import {
 } from "../../../lib/projects";
 import { useAnimatedReorder } from "../../../shared/hooks/useAnimatedReorder";
 import { Popover } from "../../../shared/ui/Popover";
+import { ParallaxImage } from "../../../shared/ui/ParallaxImage";
 import { MenuItem } from "../../../shared/ui/controls";
 import { Folder, FolderOpen, FolderPlus, MessageSquare, MoreHorizontal, Plus } from "../../../shared/ui/icons";
 import { TerminalSpinner } from "../TerminalSpinner";
@@ -160,7 +161,7 @@ function ProjectRow({
       >
         {/* Logo 优先，否则文件夹（选中 = 打开态），颜色按项目派生。 */}
         {project.logoPath ? (
-          <img src={convertFileSrc(project.logoPath)} alt="" className="size-4 shrink-0 rounded object-cover" />
+          <ParallaxImage deferUntilHover src={convertFileSrc(project.logoPath)} alt="" className="size-4 shrink-0 rounded object-cover" />
         ) : (
           <span className="shrink-0" style={{ color }}>
             {selected ? (

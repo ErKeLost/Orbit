@@ -16,6 +16,7 @@ import { inboxItemRef, stateLabel, statePillClass, type InboxRowItem } from "../
 import { gitlabAttentionLabel } from "../model/inboxAttention";
 import { useInboxSeenTick } from "../model/inboxSeen";
 import { useInboxLinkCounts } from "../model/inboxLinks";
+import { ParallaxImage } from "../../../shared/ui/ParallaxImage";
 
 export function SourceMark({ source }: { source: InboxProvider }) {
   if (source === "github") {
@@ -53,7 +54,8 @@ export function Avatar({ login, url, size = 16 }: { login: string; url?: string;
     );
   }
   return (
-    <img
+    <ParallaxImage
+      deferUntilHover
       src={source}
       alt=""
       width={size}

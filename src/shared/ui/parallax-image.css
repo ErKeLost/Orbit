@@ -1,0 +1,15 @@
+/* Use the internal image's natural dimensions for previews without a fixed box. */
+:where(img-auto-parallax[data-intrinsic]) {
+  width: fit-content;
+}
+
+img-auto-parallax[data-intrinsic]::part(img) {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: inherit;
+}
+
+img-auto-parallax[draggable="false"]::part(img) {
+  -webkit-user-drag: none;
+}

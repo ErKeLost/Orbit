@@ -3,6 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { ChevronRight, Folder, ImagePlus, Loader, RefreshCw } from "../../../shared/ui/icons";
 import { FileTypeIcon } from "../../files/ui/FileTypeIcon";
+import { ParallaxImage } from "../../../shared/ui/ParallaxImage";
 import {
   DIR_ENTRY_LIMIT,
   directorySummary,
@@ -25,12 +26,8 @@ import "../../../styles/directory-view.css";
  * here knows how the entries were fetched, which is what lets the same markup
  * be rendered against fixtures.
  *
- * Thumbnails are `<img>` pointing at Tauri's asset protocol, not a canvas:
- * the WebView streams the file off disk, decodes it off the main thread and
- * lets the compositor hold it, so `loading="lazy"` is all a 900-photo folder
- * needs. The phone is the exception — the file is not on that machine and the
- * asset protocol has no meaning there, so it gets icons and keeps its bytes
- * (`lib/media-preview.ts`).
+ * Local thumbnails stream from Tauri's asset protocol and load lazily. The phone
+ * shows file icons because the image is on the paired machine.
  */
 export function DirectoryListing({
   path,
@@ -134,7 +131,7 @@ export function DirectoryListing({
                   {groups.images.map((entry) => (
                     <button key={entry.path} type="button" className="dir-tile" onClick={() => onOpen(entry.path, false)} title={entry.name}>
                       <span className={`dir-tile-frame${remote ? " dir-tile-remote" : ""}`}>
-                        {remote ? <ImagePlus strokeWidth={1.5} /> : <img src={toSrc(entry.path)} alt={entry.name} loading="lazy" decoding="async" draggable={false} />}
+                        {remote ? <ImagePlus strokeWidth={1.5} /> : <ParallaxImage deferUntilHover src={toSrc(entry.path)} alt={entry.name} loading="lazy" decoding="async" draggable={false} />}
                       </span>
                       <span className="dir-tile-name">{entry.name}</span>
                     </button>
