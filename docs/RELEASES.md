@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.81
+
+- 修复手机端语音通话接通后不到一秒就挂断、提示「音频上传跟不上」的问题。手机麦克风音频改为只发不等，不再依赖电脑逐帧应答；只有上行真的积压约二十秒音频才会报错。电脑端把所有慢命令都移到后台，任何请求超过 200ms 不再堵住整条连接。
+- 电脑端新增日志文件（macOS 在 `~/Library/Logs/ai.pi.gui/`，按天一个文件，保留一周）。语音通话的路由、音频上传统计和挂断原因都会记录，手机端的记录会随配对连接写进电脑端同一个文件。
+- 「设置 → 外观 → 配色」新增 20 套五段渐变配色，整套调色板由渐变色标推出。
+- 收件箱里的长评论改为按真实高度折叠，不再按字数猜测。
+
 ## v1.0.80
 
 - 修复 HTML 产物预览有时只显示顶部一截的问题。预览会填满阅读区，并随窗口高度调整，长报告可直接滚动到底部。
