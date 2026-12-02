@@ -62,6 +62,7 @@ mod speech;
 mod rime;
 #[cfg(desktop)]
 mod voice_gate;
+mod filelog;
 mod media;
 mod pty_term;
 mod search;
@@ -317,6 +318,11 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let setup_started = std::time::Instant::now();
+            // First, so everything below leaves a trace: the host's own complaints
+            // about a stalled socket, and both sides of a phone call.
+            if let Ok(dir) = app.path().app_log_dir() {
+                filelog::install(&dir);
+            }
             // The screen channel pushes status changes to the UI instead of
             // being polled, and the pipeline thread — not the webview — is what
             // knows them.
@@ -526,6 +532,7 @@ pub fn run() {
             speech::transcribe_audio,
             #[cfg(desktop)]
             voice_gate::voice_classify,
+            filelog::log_write,
             #[cfg(desktop)]
             rime::rime_config,
             #[cfg(desktop)]

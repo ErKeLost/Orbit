@@ -233,8 +233,9 @@ async fn open_prism(on_event: Option<tauri::ipc::Channel<Value>>) -> Result<Valu
         }
         *live = Some(Live { id, tx });
     }
+    let from = if on_event.is_some() { "desktop" } else { "phone" };
     tauri::async_runtime::spawn(run_prism(key, rx, on_event, ready_tx, id));
-    match tokio::time::timeout(std::time::Duration::from_secs(15), ready_rx).await {
+    let outcome = match tokio::time::timeout(std::time::Duration::from_secs(15), ready_rx).await {
         Ok(Ok(Ok(()))) => Ok(json!({ "voice": VOICE, "language": "en" })),
         Ok(Ok(Err(error))) => {
             clear_prism(id).await;
@@ -244,7 +245,12 @@ async fn open_prism(on_event: Option<tauri::ipc::Channel<Value>>) -> Result<Valu
             clear_prism(id).await;
             Err("Prism 没有接通".into())
         }
+    };
+    match &outcome {
+        Ok(_) => log::info!("rime: Prism call {id} open from the {from}"),
+        Err(error) => log::warn!("rime: Prism call {id} did not open: {error}"),
     }
+    outcome
 }
 
 async fn clear_prism(id: u64) {
@@ -254,14 +260,36 @@ async fn clear_prism(id: u64) {
     }
 }
 
+/** The desktop could not take a frame of microphone audio. Said as an event, because nobody awaits the upload. */
+fn reject_audio(message: &str) {
+    log::warn!("rime: refused a microphone frame: {message}");
+    emit(&None, json!({ "kind": "audio_rejected", "message": message }));
+}
+
 #[tauri::command]
 pub async fn rime_prism_audio(audio_base64: String) -> Result<(), String> {
-    let tx = LIVE.lock().await.as_ref().map(|live| live.tx.clone()).ok_or("语音还没接通")?;
+    let tx = match LIVE.lock().await.as_ref().map(|live| live.tx.clone()) {
+        Some(tx) => tx,
+        None => {
+            reject_audio("语音还没接通");
+            return Err("语音还没接通".into());
+        }
+    };
     // Don't park the phone's read/write loop behind a stalled upstream socket.
-    tx.try_send(Cmd::Audio(audio_base64)).map_err(|error| match error {
-        tokio::sync::mpsc::error::TrySendError::Full(_) => "Prism 暂时无法接收音频".to_string(),
-        tokio::sync::mpsc::error::TrySendError::Closed(_) => "语音连接已断开".to_string(),
-    })
+    // The phone sends audio without waiting for this answer, so a refusal is
+    // also published as an event — otherwise the only symptom would be a call
+    // that quietly stopped listening.
+    match tx.try_send(Cmd::Audio(audio_base64)) {
+        Ok(()) => Ok(()),
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            reject_audio("Prism 暂时无法接收音频");
+            Err("Prism 暂时无法接收音频".to_string())
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            reject_audio("语音连接已断开");
+            Err("语音连接已断开".to_string())
+        }
+    }
 }
 
 #[tauri::command]
@@ -545,7 +573,10 @@ async fn run_prism(
     };
 
     if let Err(error) = result.await {
+        log::warn!("rime: Prism call {id} ended: {error}");
         emit(&channel, json!({ "kind": "error", "message": error }));
+    } else {
+        log::info!("rime: Prism call {id} closed");
     }
     emit(&channel, json!({ "kind": "closed" }));
     clear_prism(id).await;

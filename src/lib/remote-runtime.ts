@@ -394,6 +394,16 @@ class StableRemoteRuntime {
     return this.active?.connectionState ?? "offline"
   }
 
+  get bufferedAmount(): number {
+    return this.active?.bufferedAmount ?? Number.POSITIVE_INFINITY
+  }
+
+  /** 局域网 192.168.1.5:12200 — the route carrying traffic, for the log. */
+  get routeLabel(): string {
+    const endpoint = this.activeEndpoint
+    return endpoint ? remoteRouteLabel(endpoint) : "未连接"
+  }
+
   close(): void {
     this.closed = true
     this.stopPreflight()
@@ -489,6 +499,35 @@ export function runRemoteInvoke<T = RemoteJson>(command: string, args?: Record<s
 
 export function remoteHostSnapshot() {
   return connectedClient().getSnapshot()
+}
+
+/** How far behind the phone's uplink is, in bytes. Infinite when not connected. */
+export function remoteBacklogBytes(): number {
+  return connectedClient().bufferedAmount
+}
+
+/**
+ * Microphone audio for a call the desktop is running: one frame per 80 ms,
+ * answered by nobody.
+ *
+ * The same deal as `sendRemoteScreenInput`, and for the same reason. As a
+ * request/reply, every chunk waited for the desktop to come back through its
+ * one sequential request loop — behind a git command, a search, a session
+ * list — and the call fell over once twelve of them were waiting. The host
+ * pushes a `voice.event` instead when it cannot take the audio.
+ */
+export function sendRemoteAudio(audioBase64: string): void {
+  connectedClient().notify({ type: "host.invoke", command: "rime_prism_audio", args: { audioBase64 } })
+}
+
+/** One line for the desktop's log file from a phone that has no file to offer. Fire and forget too. */
+export function sendRemoteLog(message: string, level: "info" | "warn" = "info"): void {
+  connectedClient().notify({ type: "host.invoke", command: "log_write", args: { message, level } })
+}
+
+/** The route the pairing socket is on, for the log. "未连接" when there is none. */
+export function remoteRouteDescription(): string {
+  return client?.routeLabel ?? "未连接"
 }
 
 function connectionValue(value: RemoteJson | undefined): RemoteConnection | undefined {

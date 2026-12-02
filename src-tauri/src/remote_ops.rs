@@ -210,6 +210,7 @@ pub const REMOTE_COMMANDS: &[&str] = &[
     "rime_prism_tool_result",
     "rime_prism_quiet",
     "rime_prism_close",
+    "log_write",
     // The image-generation endpoint, as data. Pi's own provider config cannot
     // hold an image model — its model schema has no `type` discriminant — so this
     // file is where the provider, its models and its size presets live, and the
@@ -550,6 +551,15 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
         "pi_disconnect" => {
             let state = app.state::<bridge::Bridge>();
             pi_session::pi_disconnect(app.clone(), text(&args, "project")?, state);
+            Ok(Value::Null)
+        }
+        // A line for the desktop's log, from the shell that has no file to put it in.
+        "log_write" => {
+            crate::filelog::write_from(
+                "phone",
+                &text(&args, "message")?,
+                args.get("level").and_then(Value::as_str),
+            );
             Ok(Value::Null)
         }
         "list_sessions" => json(sessions_cmd::list_sessions(app.clone(), text(&args, "cwd")?).await?),

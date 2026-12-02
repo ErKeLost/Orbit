@@ -138,6 +138,17 @@ export class OrbitRemoteClient {
     return this.state
   }
 
+  /**
+   * Bytes the browser has accepted for this socket but not yet put on the
+   * wire. The only honest measure of an uplink falling behind: everything
+   * before it (encoding, the send queue) drains in microseconds, and a round
+   * trip measures the *other* side's busyness rather than the network.
+   */
+  get bufferedAmount(): number {
+    const connection = this.active
+    return connection?.authenticated ? connection.socket.bufferedAmount : Number.POSITIVE_INFINITY
+  }
+
   connect(endpoint: RemoteEndpoint): Promise<void> {
     this.manuallyClosed = true
     this.clearReconnect()

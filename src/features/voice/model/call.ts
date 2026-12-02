@@ -4,7 +4,9 @@
  * Pause or hangup stops playback and stops anything this call still wanted to send.
  */
 import { Channel } from "@tauri-apps/api/core"
+import { appLog } from "@/lib/app-log"
 import { invoke } from "@/lib/native"
+import { remoteBacklogBytes, remoteRouteDescription, sendRemoteAudio } from "@/lib/remote-runtime"
 import { mobileRuntime } from "@/lib/runtime"
 import { remoteCanInvoke } from "@/lib/remote-workspace"
 import { subscribeVoiceRemote } from "@/lib/voice-remote"
@@ -33,6 +35,23 @@ export type CallSnapshot = {
 
 const empty: CallSnapshot = { state: "off", error: null, muted: false, turns: [], level: 0, outputLevel: 0, engineId: "" }
 
+/**
+ * The uplink is genuinely behind when the socket itself is holding this much:
+ * about twenty seconds of microphone at twelve and a half frames a second.
+ * Anything less is a burst — a busy main thread letting go of queued frames —
+ * and a burst used to end the call.
+ */
+const UPLINK_BACKLOG_LIMIT = 1_000_000
+/** How long the desktop may leave one chunk unanswered before the call is stuck. */
+const ANSWER_PATIENCE_MS = 3_000
+/** How often the upload's numbers go into the log while a call is up. */
+const TRACE_EVERY_MS = 5_000
+
+/** What the log should know about the upload so far. One per call. */
+type AudioTrace = { frames: number; since: number; reportedAt: number; maxBacklog: number; maxReplyMs: number }
+
+const newTrace = (): AudioTrace => ({ frames: 0, since: 0, reportedAt: 0, maxBacklog: 0, maxReplyMs: 0 })
+
 type PrismEvent = {
   kind?: string
   text?: string
@@ -54,6 +73,10 @@ export class VoiceCall {
   private closing: Promise<unknown> = Promise.resolve()
   private replyTimer: ReturnType<typeof setTimeout> | undefined
   private audioPending = 0
+  private audioOldest = 0
+  private audio: AudioTrace | null = null
+  /** Set by `fail` so `stop` can say in the log why the call went down. */
+  private ending = ""
   private connectionReady = false
   private seenAudio = false
   private receivedReply = false
@@ -89,8 +112,17 @@ export class VoiceCall {
     for (const listener of this.listeners) listener()
   }
   private fail(message: string) {
+    this.ending = message
     if (this.value.state !== "off") void this.stop()
     this.update({ error: message })
+    appLog(`voice: call ended on its own — ${message} (${this.traceSummary()})`, "warn")
+  }
+  /** The upload's numbers in the few words a log line has room for. */
+  private traceSummary() {
+    const trace = this.audio
+    if (!trace || trace.frames === 0) return "no microphone frame yet"
+    const seconds = trace.since ? ((Date.now() - trace.since) / 1_000).toFixed(1) : "0"
+    return `${trace.frames} frames in ${seconds} s, socket backlog max ${trace.maxBacklog} B, reply max ${trace.maxReplyMs} ms`
   }
   private waitForReply(message: string, milliseconds: number) {
     clearTimeout(this.replyTimer)
@@ -119,6 +151,8 @@ export class VoiceCall {
     this.droppedItem = ""
     this.mouth = true
     this.audioPending = 0
+    this.audio = null
+    this.ending = ""
     this.connectionReady = false
     this.seenAudio = false
     this.receivedReply = false
@@ -163,6 +197,7 @@ export class VoiceCall {
       if (epoch !== this.epoch) return
       this.connectionReady = true
       this.update({ state: "listening" })
+      appLog(`voice: call open — ${mobileRuntime() ? `phone via ${remoteRouteDescription()}, Prism on the desktop` : "desktop, Prism local"} — in ${useWorkspace.getState().cwd}`)
       void beginFreshVoiceSession().catch(() => undefined)
       this.waitForReply("麦克风没有传来音频，请检查权限后重新接通。", 4_000)
     } catch (error) {
@@ -176,16 +211,65 @@ export class VoiceCall {
       clearTimeout(this.replyTimer)
       if (this.value.error) this.update({ error: null })
     }
-    if (this.audioPending >= 12) {
+    const trace = this.audio ??= newTrace()
+    if (trace.frames === 0) {
+      trace.since = Date.now()
+      trace.reportedAt = trace.since
+      appLog(`voice: first microphone frame (${this.value.state})`)
+    }
+    trace.frames++
+    if (mobileRuntime() && remoteCanInvoke("rime_prism_audio")) {
+      // One frame per 80 ms, answered by nobody. As a request/reply each chunk
+      // waited for the desktop's single sequential loop, and twelve waiting
+      // chunks — one second — hung up on a connection that was fine. The host
+      // pushes `audio_rejected` when it cannot take the audio.
+      const backlog = remoteBacklogBytes()
+      if (backlog > trace.maxBacklog) trace.maxBacklog = backlog
+      if (backlog > UPLINK_BACKLOG_LIMIT) {
+        this.fail("音频上传跟不上，请检查手机与电脑的连接后重新接通。")
+        return
+      }
+      try {
+        sendRemoteAudio(audio)
+      } catch (error) {
+        this.fail(`音频发送失败：${error instanceof Error ? error.message : String(error)}`)
+        return
+      }
+      this.tracePeriodically()
+      return
+    }
+    // Local IPC answers in milliseconds, so judge by the age of the oldest
+    // unanswered chunk, never by how many are waiting: a busy main thread
+    // releases queued frames in a burst, and counting the burst hung up a
+    // healthy call.
+    const now = Date.now()
+    if (this.audioPending > 0 && now - this.audioOldest > ANSWER_PATIENCE_MS) {
       this.fail("音频上传跟不上，请检查手机与电脑的连接后重新接通。")
       return
     }
+    if (this.audioPending === 0) this.audioOldest = now
     this.audioPending++
+    const sentAt = now
     void invoke("rime_prism_audio", { audioBase64: audio }).catch(error => {
       if (epoch === this.epoch) this.fail(`音频发送失败：${error instanceof Error ? error.message : String(error)}`)
     }).finally(() => {
-      if (epoch === this.epoch) this.audioPending--
+      if (epoch === this.epoch) {
+        const replyMs = Date.now() - sentAt
+        if (replyMs > this.audio!.maxReplyMs) this.audio!.maxReplyMs = replyMs
+        if (--this.audioPending === 0) this.audioOldest = 0
+      }
     })
+    this.tracePeriodically()
+  }
+
+  /** The upload's numbers every few seconds, so the log shows the shape of a stall and not just its end. */
+  private tracePeriodically() {
+    const trace = this.audio
+    if (!trace) return
+    const now = Date.now()
+    if (now - trace.reportedAt < TRACE_EVERY_MS) return
+    trace.reportedAt = now
+    appLog(`voice: audio up — ${this.traceSummary()}`)
   }
 
   private onPrism(event: PrismEvent) {
@@ -219,6 +303,13 @@ export class VoiceCall {
       clearTimeout(this.replyTimer)
       this.receivedReply = true
       this.update({ state: this.player.playing ? "speaking" : "listening", error: event.message || "Rime 没能完成回复。请再说一次。" })
+      return
+    }
+    if (event.kind === "audio_rejected") {
+      // The desktop could not hand this frame to Prism: its upstream is stalled
+      // or gone. Sound is already being dropped, so the call cannot continue.
+      appLog(`voice: the desktop refused a microphone frame: ${event.message ?? ""}`, "warn")
+      this.fail(event.message || "电脑没能把声音交给语音服务，请重新接通。")
       return
     }
     if (event.kind === "tool_pending") {
@@ -356,6 +447,8 @@ export class VoiceCall {
 
   async stop() {
     if (this.value.state === "off") return
+    appLog(`voice: call ${this.ending ? `stopped after an error` : "stopped by the caller"} — ${this.traceSummary()}`)
+    this.ending = ""
     this.epoch++
     this.mouth = false
     this.connectionReady = false

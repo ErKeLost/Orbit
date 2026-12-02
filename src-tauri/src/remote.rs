@@ -174,6 +174,7 @@ mod desktop {
     /// What a single connection is allowed to do. Passed by reference into
     /// request handling so the screen messages can reach their own handler
     /// without every other message having to know about them.
+    #[derive(Clone)]
     struct Session {
         attached: Arc<Mutex<HashSet<String>>>,
         screen: Arc<ScreenSubscription>,
@@ -1029,16 +1030,161 @@ mod desktop {
     /// `host.operation` 里最重的 `session.list` 要把项目的全部会话 JSONL 过一
     /// 遍，跑了几天的项目上这是几十 MB 的磁盘读取；内联等待会把屏幕帧、心跳
     /// 和其他客户端一起卡住，所以这类请求交给后台任务处理。
+    ///
+    /// `host.invoke` 里凡是会起进程、走网络、扫磁盘或者问模型的，同样处理。
+    /// 这张表不必穷举：`serve` 的耐心到期会把漏网的那一个也转出去。
     fn is_slow_request(raw: &str) -> bool {
         serde_json::from_str::<Value>(raw)
             .ok()
             .is_some_and(|value| {
                 let kind = value.get("type").and_then(Value::as_str);
-                kind == Some("host.operation")
-                    || (kind == Some("host.invoke")
-                        && matches!(value.get("command").and_then(Value::as_str),
-                            Some("rime_prism_open" | "rime_prism_tool_result" | "voice_classify")))
+                if kind == Some("host.operation") {
+                    return true;
+                }
+                if kind != Some("host.invoke") {
+                    return false;
+                }
+                let Some(command) = value.get("command").and_then(Value::as_str) else {
+                    return false;
+                };
+                const BY_NAME: &[&str] = &[
+                    "rime_prism_open",
+                    "rime_prism_tool_result",
+                    "voice_classify",
+                    "pi_oneshot",
+                    "text_generate",
+                    "discover",
+                    "preview_document",
+                    "inbox_review_context",
+                    "coderabbit_status",
+                    "open_pi_terminal",
+                    "ax_observe",
+                    "test_computer_use_decision",
+                ];
+                const BY_PREFIX: &[&str] = &[
+                    "git_",
+                    "gitlab_",
+                    "search_",
+                    "list_sessions",
+                    "list_project_files",
+                    "list_dir",
+                    "list_provider_models",
+                    "probe_provider_models",
+                    "sync_provider_models",
+                    "session_turn_durations",
+                    "delete_session",
+                    "rename_session",
+                    "clear_sessions",
+                    "notes_",
+                    "automation",
+                    "media_",
+                    "read_media_file",
+                ];
+                BY_NAME.contains(&command)
+                    || BY_PREFIX.iter().any(|prefix| command.starts_with(prefix))
             })
+    }
+
+    /// How long a connection loop will wait on one request before handing the
+    /// rest of it to the background.
+    const INLINE_PATIENCE: Duration = Duration::from_millis(200);
+    /// An inline answer slower than this is what the phone's other requests
+    /// waited behind, so it goes in the log at `info`; faster ones are `debug`.
+    const INLINE_REPORT_MS: u128 = 50;
+
+    /// `host.invoke git_status`, `pi.command prompt`, `connection.attach`:
+    /// enough of a request to name it in the log without its payload.
+    fn request_label(raw: &str) -> String {
+        serde_json::from_str::<Value>(raw)
+            .ok()
+            .map(|value| {
+                let kind = value.get("type").and_then(Value::as_str).unwrap_or("?").to_owned();
+                let subject = value
+                    .get("command")
+                    .or_else(|| value.get("operation").and_then(|op| op.get("name")))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if subject.is_empty() { kind } else { format!("{kind} {subject}") }
+            })
+            .unwrap_or_else(|| "?".to_owned())
+    }
+
+    /// Answer one request now, or hand it to the background.
+    ///
+    /// Returns the plaintext response when it finished inline, and `None` when
+    /// there is nothing for the loop to send: the request expects no reply, or
+    /// it is still running in a task that will queue the response on `outbound`
+    /// — and wake `work`, where the relay's drain needs it.
+    ///
+    /// Known-slow requests never start here. The deadline is the net for the
+    /// ones nobody thought to list: a git command on a large repository, a
+    /// search, a model probe. Each one held every reply on this socket until it
+    /// finished — the acknowledgement of every 80 ms of microphone audio
+    /// included — and the phone read that as its uplink falling behind.
+    async fn serve(
+        app: &AppHandle,
+        raw: &str,
+        session: &Session,
+        outbound: tokio::sync::mpsc::Sender<String>,
+        work: Option<Arc<tokio::sync::Notify>>,
+    ) -> Option<String> {
+        let label = request_label(raw);
+        let slow = is_slow_request(raw);
+        let started = std::time::Instant::now();
+        let app = app.clone();
+        let raw = raw.to_owned();
+        let session = session.clone();
+        let mut pending: std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>> =
+            Box::pin(async move { handle_request(&app, &raw, &session).await });
+        if slow {
+            log::debug!("remote: {label} is known slow; finishing in the background");
+            finish_in_background(pending, outbound, work, label, started);
+            return None;
+        }
+        tokio::select! {
+            response = &mut pending => {
+                let elapsed = started.elapsed().as_millis();
+                if elapsed > INLINE_REPORT_MS {
+                    log::info!("remote: {label} answered inline in {elapsed} ms");
+                } else {
+                    log::debug!("remote: {label} answered inline in {elapsed} ms");
+                }
+                response
+            }
+            _ = tokio::time::sleep(INLINE_PATIENCE) => {
+                log::warn!(
+                    "remote: {label} outlasted the {} ms this socket waits on one request; finishing in the background",
+                    INLINE_PATIENCE.as_millis()
+                );
+                finish_in_background(pending, outbound, work, label, started);
+                None
+            }
+        }
+    }
+
+    /// Let a request the loop stopped waiting for finish on its own, and queue
+    /// its reply where the loop would have sent it from.
+    fn finish_in_background(
+        pending: std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send>>,
+        outbound: tokio::sync::mpsc::Sender<String>,
+        work: Option<Arc<tokio::sync::Notify>>,
+        label: String,
+        started: std::time::Instant,
+    ) {
+        tauri::async_runtime::spawn(async move {
+            let Some(response) = pending.await else { return };
+            let elapsed = started.elapsed().as_millis();
+            if elapsed > 10_000 {
+                log::info!("remote: {label} finished in the background after {elapsed} ms");
+            } else {
+                log::debug!("remote: {label} finished in the background after {elapsed} ms");
+            }
+            if outbound.send(response).await.is_ok() {
+                if let Some(work) = work {
+                    work.notify_one();
+                }
+            }
+        });
     }
 
     /// Handle one client message.
@@ -1061,6 +1207,11 @@ mod desktop {
             .get("requestId")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        // A `host.invoke` without a request id is fire-and-forget: the phone's
+        // microphone rides this way, twelve frames a second, and an answer
+        // nobody awaits would only compete with the next frame for the socket.
+        let unanswered = request_id.is_none()
+            && request.get("type").and_then(Value::as_str) == Some("host.invoke");
         // The screen channel owns its own message namespace and a capture
         // pipeline, so it answers before the general request match.
         if let Some(result) =
@@ -1071,7 +1222,11 @@ mod desktop {
             }
             return Some(response(request_id.as_deref(), result));
         }
-        Some(handle_host_request(app, request, session, request_id.as_deref()).await)
+        let reply = handle_host_request(app, request, session, request_id.as_deref()).await;
+        if unanswered {
+            return None;
+        }
+        Some(reply)
     }
 
     async fn handle_host_request(
@@ -1201,6 +1356,7 @@ mod desktop {
         host_id: String,
         encryption_key: Arc<[u8; 32]>,
     ) {
+        let peer = stream.peer_addr().map(|address| address.to_string()).unwrap_or_default();
         // Peek at the request without consuming it: a plain HTTP request gets
         // the status page, and a real upgrade is handed to the library's
         // handshake with its bytes still buffered. `BufStream` is what makes
@@ -1280,6 +1436,7 @@ mod desktop {
         }
 
         let client_id = Uuid::new_v4();
+        log::info!("remote: LAN client {client_id} connected from {peer}");
         let (outbound, mut incoming) = tokio::sync::mpsc::channel::<String>(CLIENT_QUEUE_CAPACITY);
         let response_sender = outbound.clone();
         let session = Session {
@@ -1326,21 +1483,8 @@ mod desktop {
                             };
                             // 慢操作后台化：同 relay 路径的理由。该连接的屏幕帧
                             // 依赖这个循环发送，内联等待会让画面一起停摆。
-                            if is_slow_request(&text) {
-                                let app = app.clone();
-                                let sender = response_sender.clone();
-                                let detached = Session {
-                                    attached: session.attached.clone(),
-                                    screen: session.screen.clone(),
-                                };
-                                tauri::async_runtime::spawn(async move {
-                                    if let Some(response) = handle_request(&app, &text, &detached).await {
-                                        let _ = sender.send(response).await;
-                                    }
-                                });
-                                continue;
-                            }
-                            let Some(response) = handle_request(&app, &text, &session).await else {
+                            let Some(response) = serve(&app, &text, &session, response_sender.clone(), None).await
+                            else {
                                 continue;
                             };
                             let response = match cipher.encrypt(&response) {
@@ -1372,6 +1516,7 @@ mod desktop {
         if let Ok(mut connected) = clients.map.lock() {
             connected.remove(&client_id);
         }
+        log::info!("remote: LAN client {client_id} disconnected ({peer})");
     }
 
     /// Await the screen wake signal, or never resolve when there is none.
@@ -1905,25 +2050,13 @@ mod desktop {
                                         // relay 任务卡住——屏幕帧、心跳、其他客户端全部
                                         // 停摆。慢操作放后台跑，完成后把明文响应塞回该
                                         // 客户端的出站队列，由统一的 drain 加密发送。
-                                        if is_slow_request(&plain) {
-                                            let sender = clients.map.lock().ok().and_then(|connected| {
-                                                connected.get(&client.local_id).map(|entry| entry.sender.clone())
-                                            });
-                                            if let Some(sender) = sender {
-                                                let app = app.clone();
-                                                let work = clients.work.clone();
-                                                tauri::async_runtime::spawn(async move {
-                                                    let Some(response) = handle_request(&app, &plain, &session).await else {
-                                                        return;
-                                                    };
-                                                    if sender.send(response).await.is_ok() {
-                                                        work.notify_one();
-                                                    }
-                                                });
-                                                continue;
-                                            }
-                                        }
-                                        let Some(response) = handle_request(&app, &plain, &session).await else {
+                                        let sender = clients.map.lock().ok().and_then(|connected| {
+                                            connected.get(&client.local_id).map(|entry| entry.sender.clone())
+                                        });
+                                        let Some(sender) = sender else { continue };
+                                        let Some(response) =
+                                            serve(&app, &plain, &session, sender, Some(clients.work.clone())).await
+                                        else {
                                             continue;
                                         };
                                         let encrypted = match client.cipher.encrypt(&response) {
