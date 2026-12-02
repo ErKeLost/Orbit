@@ -7,9 +7,11 @@
  * picks one by `.theme-light`.
  */
 
+import { GRADIENT_POSITIONS, GRADIENT_PRESETS, gradientCss, type GradientColors, type GradientThemeId } from "./gradientPalettes";
 import { PALETTE_STOPS, PASTEL_RAMPS, type PaletteRamp, type PastelThemeId } from "./pastelPalettes";
 
 export type WorkspaceThemeId =
+  | GradientThemeId
   | PastelThemeId
   | "default"
   | "harbor"
@@ -59,6 +61,7 @@ export type WorkspaceTheme = {
   dark: WorkspacePalette;
   light: WorkspacePalette;
   ramp?: PaletteRamp;
+  gradient?: GradientColors;
 };
 
 export const WORKSPACE_THEME_DEFAULT: WorkspaceThemeId = "default";
@@ -583,50 +586,87 @@ function mixHex(from: string, to: string, amount: number) {
   }).join("");
 }
 
+function buildTokenPalette(scheme: "dark" | "light", colors: Omit<WorkspacePalette, "syntax" | "panel">): WorkspacePalette {
+  const { surface, panelSolid, accent, link, content } = colors;
+  return {
+    ...colors,
+    panel: scheme === "dark" ? surface : panelSolid,
+    syntax: {
+      ...CLASSIC_THEMES[0][scheme].syntax,
+      keyword: accent,
+      tag: scheme === "dark" ? link : accent,
+      comment: mixHex(content, panelSolid, scheme === "dark" ? 0.38 : 0.28),
+    },
+  };
+}
+
 export const PASTEL_THEMES = PASTEL_RAMPS.map(({ id, label, colors }) => {
   const [tone50, tone100, tone200, tone300, , , , , tone800, tone900] = colors;
-  const darkSurface = mixHex(tone900, "#090a10", 0.78);
-  const darkPanel = mixHex(tone900, "#090a10", 0.64);
-  const lightContent = mixHex(tone900, "#000000", 0.58);
-  const lightAccent = mixHex(tone800, "#000000", 0.32);
   return {
     id,
     label,
     ramp: colors,
-    dark: {
-      surface: darkSurface,
-      panel: darkSurface,
-      panelSolid: darkPanel,
+    dark: buildTokenPalette("dark", {
+      surface: mixHex(tone900, "#090a10", 0.78),
+      panelSolid: mixHex(tone900, "#090a10", 0.64),
       content: tone50,
       accent: tone300,
       link: tone200,
       heading: tone100,
-      syntax: {
-        ...CLASSIC_THEMES[0].dark.syntax,
-        keyword: tone300,
-        tag: tone200,
-        comment: mixHex(tone50, darkPanel, 0.38),
-      },
-    },
-    light: {
+    }),
+    light: buildTokenPalette("light", {
       surface: tone100,
-      panel: tone50,
       panelSolid: tone50,
-      content: lightContent,
-      accent: lightAccent,
+      content: mixHex(tone900, "#000000", 0.58),
+      accent: mixHex(tone800, "#000000", 0.32),
       link: mixHex(tone800, "#000000", 0.44),
       heading: mixHex(tone900, "#000000", 0.35),
-      syntax: {
-        ...CLASSIC_THEMES[0].light.syntax,
-        keyword: lightAccent,
-        tag: lightAccent,
-        comment: mixHex(lightContent, tone50, 0.28),
-      },
-    },
+    }),
   } satisfies WorkspaceTheme;
 });
 
-export const WORKSPACE_THEMES = [...CLASSIC_THEMES, ...PASTEL_THEMES];
+function relativeLuminance(hex: string) {
+  const channels = [1, 3, 5].map((offset) => {
+    const channel = Number.parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722;
+}
+
+export const GRADIENT_THEMES = GRADIENT_PRESETS.map(({ id, label, colors, accent }) => {
+  // A gradient can start or end at either extreme. Keep its original stop order
+  // for previews and pick the surface tints independently by luminance.
+  const [shadow, , , , highlight] = [...colors].sort((a, b) => relativeLuminance(a) - relativeLuminance(b));
+  const seed = colors[accent];
+  const darkSurface = mixHex(shadow, "#090a10", 0.76);
+  const darkContent = mixHex(highlight, "#ffffff", 0.78);
+  const darkAccent = mixHex(seed, "#ffffff", 0.45);
+  const lightContent = mixHex(shadow, "#121018", 0.6);
+  const lightAccent = mixHex(seed, "#000000", 0.53);
+  return {
+    id,
+    label,
+    gradient: colors,
+    dark: buildTokenPalette("dark", {
+      surface: darkSurface,
+      panelSolid: mixHex(darkSurface, darkContent, 0.075),
+      content: darkContent,
+      accent: darkAccent,
+      link: mixHex(darkAccent, darkContent, 0.22),
+      heading: mixHex(darkAccent, darkContent, 0.42),
+    }),
+    light: buildTokenPalette("light", {
+      surface: mixHex(highlight, "#ffffff", 0.80),
+      panelSolid: mixHex(highlight, "#ffffff", 0.93),
+      content: lightContent,
+      accent: lightAccent,
+      link: mixHex(lightAccent, lightContent, 0.18),
+      heading: mixHex(lightAccent, lightContent, 0.35),
+    }),
+  } satisfies WorkspaceTheme;
+});
+
+export const WORKSPACE_THEMES: readonly WorkspaceTheme[] = [...CLASSIC_THEMES, ...PASTEL_THEMES, ...GRADIENT_THEMES];
 const BY_ID = new Map(WORKSPACE_THEMES.map((theme) => [theme.id, theme]));
 
 export function isWorkspaceThemeId(value: unknown): value is WorkspaceThemeId {
@@ -660,12 +700,16 @@ export function workspaceThemeVariables(
   if (id === WORKSPACE_THEME_DEFAULT) return {};
   const theme = workspaceTheme(id);
   const variables: Record<string, string> = {};
-  const { ramp } = theme;
+  const { ramp, gradient } = theme;
   if (ramp) {
     PALETTE_STOPS.forEach((stop, index) => { variables[`--palette-${stop}`] = ramp[index]; });
   }
+  if (gradient) {
+    variables["--palette-gradient"] = gradientCss(gradient);
+    GRADIENT_POSITIONS.forEach((stop, index) => { variables[`--palette-gradient-${stop}`] = gradient[index]; });
+  }
   for (const scheme of ["dark", "light"] as const) {
-    if (ramp) {
+    if (ramp || gradient) {
       const { content, surface } = theme[scheme];
       variables[variableName(scheme, "secondary")] = mixHex(content, surface, 0.15);
       variables[variableName(scheme, "muted")] = mixHex(content, surface, 0.27);
@@ -684,6 +728,8 @@ export function workspaceThemeVariables(
 /** Every variable any theme can set, so switching themes clears the last one. */
 export const WORKSPACE_THEME_VARIABLE_NAMES: readonly string[] = [
   ...PALETTE_STOPS.map((stop) => `--palette-${stop}`),
+  "--palette-gradient",
+  ...GRADIENT_POSITIONS.map((stop) => `--palette-gradient-${stop}`),
   ...(["dark", "light"] as const).flatMap((scheme) => [
     ...PALETTE_KEYS.map((key) => variableName(scheme, key)),
     ...SYNTAX_KEYS.map((key) => variableName(scheme, `syntax-${key}`)),

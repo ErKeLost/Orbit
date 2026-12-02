@@ -17,7 +17,7 @@ export type SettingIndexEntry = {
 export const SETTINGS_INDEX: SettingIndexEntry[] = [
   // 外观
   { id: "theme", section: "appearance", label: "主题", keywords: "深色 浅色 跟随系统 dark light theme" },
-  { id: "workspace-theme", section: "appearance", label: "配色", keywords: `设计令牌 柔和色系 design token workspace theme 主题色 ${WORKSPACE_THEMES.map((theme) => theme.label).join(" ")}` },
+  { id: "workspace-theme", section: "appearance", label: "配色", keywords: `设计令牌 柔和色系 渐变 渐层 design token gradient workspace theme 主题色 ${WORKSPACE_THEMES.map((theme) => theme.label).join(" ")}` },
   { id: "accent", section: "appearance", label: "强调色", keywords: "主题色 accent 发送按钮 气泡 颜色" },
   { id: "diff-colors", section: "appearance", label: "Diff 颜色", keywords: "色盲 高对比 增删行 红 绿 diff palette" },
   { id: "hue", section: "appearance", label: "色相", keywords: "色调 hue 颜色" },
