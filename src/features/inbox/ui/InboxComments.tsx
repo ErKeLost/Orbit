@@ -1,9 +1,9 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Markdown } from "../../../components/Markdown";
 import { report } from "../../../lib/rpc";
 import { toast } from "../../../shared/ui/toast";
-import { TextArea } from "../../../shared/ui/controls";
+import { Button } from "../../../shared/ui/controls";
 import {
   formatRelativeTime,
   githubWorkItemComment,
@@ -24,8 +24,7 @@ import { Avatar } from "./InboxList";
  * verdicts as chips, and one composer at the bottom.
  */
 
-const FOLD_CHARS = 640;
-const FOLD_LINES = 10;
+const COMMENT_PREVIEW_HEIGHT = 160;
 
 type Entry = { at: number; kind: "comment"; comment: WorkItemComment } | { at: number; kind: "commit"; oid: string; message: string; author: string; url: string };
 
@@ -43,26 +42,47 @@ export function activityTimeline(thread: WorkItemThread): Entry[] {
 }
 
 function CollapsibleBody({ body }: { body: string }) {
-  const [open, setOpen] = useState(false);
-  const folded = body.length > FOLD_CHARS || body.split("\n").length > FOLD_LINES;
-  if (!folded || open) {
-    return (
-      <div className="text-ui leading-relaxed text-ink-1 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
-        <Markdown content={body || "（无内容）"} />
-      </div>
-    );
-  }
-  const lines = body.split("\n").slice(0, FOLD_LINES).join("\n");
+  const bodyId = useId();
+  const contentRef = useRef<HTMLDivElement>(null);
+  const [overflows, setOverflows] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+  const collapsed = overflows && !expanded;
+
+  useLayoutEffect(() => {
+    const content = contentRef.current;
+    if (!content) return;
+    const measure = () => setOverflows(content.getBoundingClientRect().height > COMMENT_PREVIEW_HEIGHT);
+    measure();
+    // Observe the unclipped content so wrapping, fonts and media can change the preview.
+    const observer = new ResizeObserver(measure);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, []);
+
   return (
-    <div className="flex flex-col gap-1">
-      <div className="relative max-h-40 overflow-hidden text-ui leading-relaxed text-ink-1 [&>*:first-child]:mt-0">
-        <Markdown content={lines} />
-        <span className="pointer-events-none absolute inset-x-0 bottom-0 h-8 bg-gradient-to-t from-background-base to-transparent" />
+    <>
+      <div
+        id={bodyId}
+        style={collapsed ? { maxHeight: COMMENT_PREVIEW_HEIGHT } : undefined}
+        className={collapsed ? "overflow-clip [mask-image:linear-gradient(black_calc(100%_-_24px),transparent)]" : undefined}
+      >
+        <div ref={contentRef} inert={collapsed} className="flow-root text-ink-1">
+          <Markdown content={body || "（无内容）"} />
+        </div>
       </div>
-      <button type="button" onClick={() => setOpen(true)} className="self-start text-2xs text-ink-3 hover:text-ink-1">
-        展开全文
-      </button>
-    </div>
+      {overflows ? (
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-controls={bodyId}
+          onClick={() => setExpanded((current) => !current)}
+          className="inline-flex min-h-7 items-center gap-1 self-start rounded-md px-2 text-xs text-ink-2 transition-colors hover:bg-fill hover:text-ink-1 focus-visible:outline-2 focus-visible:outline-accent"
+        >
+          <ChevronDown aria-hidden className={`size-3.5 ${expanded ? "rotate-180" : ""}`} strokeWidth={1.75} />
+          {expanded ? "收起全文" : "展开全文"}
+        </button>
+      ) : null}
+    </>
   );
 }
 
@@ -132,10 +152,17 @@ export function InboxComments({
   threadError?: string | null;
   onRefresh: () => void;
 }) {
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const composerHintId = useId();
   const [draft, setDraft] = useState("");
   const [replyTo, setReplyTo] = useState<WorkItemComment | null>(null);
   const [posting, setPosting] = useState(false);
   const entries = useMemo(() => (thread ? activityTimeline(thread) : []), [thread]);
+
+  const replyToComment = (comment: WorkItemComment) => {
+    setReplyTo(comment);
+    composerRef.current?.focus();
+  };
 
   const post = async () => {
     const body = commentBody(draft);
@@ -176,40 +203,49 @@ export function InboxComments({
       ) : (
         <div className="flex flex-col gap-4">
           {entries.map((entry) => (
-            <TimelineEntry key={entry.kind === "commit" ? `c:${entry.oid}` : `m:${entry.comment.id}`} entry={entry} onReply={setReplyTo} />
+            <TimelineEntry key={entry.kind === "commit" ? `c:${entry.oid}` : `m:${entry.comment.id}`} entry={entry} onReply={replyToComment} />
           ))}
         </div>
       )}
       {thread?.truncated ? <p className="text-2xs text-ink-3">讨论较多，仅显示最近部分；完整内容请在浏览器查看。</p> : null}
-      <div className="sticky bottom-0 flex flex-col gap-2 bg-background-base/85 py-2 backdrop-blur">
+      <form
+        className="flex min-w-0 flex-col gap-2 border-t border-stroke pt-4"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void post();
+        }}
+      >
         {replyTo ? (
-          <div className="flex items-center gap-2 text-2xs text-ink-3">
-            <CornerDownRight className="size-3" strokeWidth={1.75} />
-            回复 {replyTo.author} 的评审串
-            <button type="button" onClick={() => setReplyTo(null)} className="hover:text-ink-1">
-              <X className="size-3" strokeWidth={2} />
-            </button>
+          <div className="flex items-center gap-2 text-xs text-ink-2">
+            <CornerDownRight className="size-3.5 shrink-0" strokeWidth={1.75} />
+            <span className="min-w-0 truncate">回复 {replyTo.author} 的评审串</span>
+            <Button size="icon" title="取消回复" onClick={() => setReplyTo(null)}>
+              <X strokeWidth={1.75} />
+            </Button>
           </div>
         ) : null}
-        <TextArea
-          rows={3}
-          value={draft}
-          placeholder="写下评论，支持 Markdown…"
-          aria-label="评论输入"
-          onChange={(event) => setDraft(event.target.value)}
-        />
-        <div className="flex justify-end">
-          <button
-            type="button"
-            disabled={!canPostComment(draft, posting)}
-            onClick={() => void post()}
-            className="inline-flex h-7 items-center gap-1.5 rounded-md bg-ink-1 px-3 text-xs font-medium text-background-base hover:bg-ink-1/70 disabled:opacity-40"
-          >
-            {posting ? <Loader className="size-3.5 animate-spin" /> : null}
-            发送评论
-          </button>
+        <div className="flex min-w-0 flex-col rounded-lg border border-line-strong bg-surface-card/90 focus-within:border-accent/70">
+          <textarea
+            ref={composerRef}
+            rows={3}
+            value={draft}
+            disabled={posting}
+            spellCheck={false}
+            placeholder={replyTo ? "写下回复…" : "写下评论…"}
+            aria-label={replyTo ? "回复输入" : "评论输入"}
+            aria-describedby={composerHintId}
+            onChange={(event) => setDraft(event.target.value)}
+            className="field-sizing-content min-h-20 max-h-40 w-full resize-none overflow-y-auto bg-transparent px-3 py-2 text-ui text-ink-1 outline-none placeholder:text-ink-2"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2 px-2 pb-2 pl-3">
+            <span id={composerHintId} className="text-xs text-ink-2">支持 Markdown</span>
+            <Button type="submit" variant="default" disabled={!canPostComment(draft, posting)}>
+              {posting ? <Loader className="animate-spin" /> : null}
+              {replyTo ? "发送回复" : "发送评论"}
+            </Button>
+          </div>
         </div>
-      </div>
+      </form>
     </section>
   );
 }
