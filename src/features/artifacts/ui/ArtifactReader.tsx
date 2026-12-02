@@ -93,7 +93,7 @@ export function ArtifactReader({ id, onClose }: { id: string; onClose: () => voi
           </>
         ) : null}
       </header>
-      <div className="min-h-0 flex-1 overflow-y-auto overscroll-none px-4 py-3">
+      <div className={`min-h-0 flex-1 px-4 py-3 ${artifact?.kind === "html" ? "flex flex-col overflow-hidden" : "overflow-y-auto overscroll-none"}`}>
         {!loaded ? (
           <p role="status" className="text-ui text-ink-3">读取中…</p>
         ) : error && !artifact ? (
@@ -101,10 +101,13 @@ export function ArtifactReader({ id, onClose }: { id: string; onClose: () => voi
         ) : !artifact ? (
           <p role="status" className="text-ui text-ink-3">这个产物已经不在了（会话里那条卡片来自一次没有落盘的保存）。</p>
         ) : (
-          <article data-artifact-reader={artifact.id}>
+          <article
+            data-artifact-reader={artifact.id}
+            className={artifact.kind === "html" ? "flex min-h-0 flex-1 flex-col" : undefined}
+          >
             <ArtifactContent artifact={artifact} />
             {error ? (
-              <p role="alert" className="mt-3 text-xs text-ink-2">{error}</p>
+              <p role="alert" className="mt-3 shrink-0 text-xs text-ink-2">{error}</p>
             ) : null}
           </article>
         )}

@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.80
+
+- 修复 HTML 产物预览有时只显示顶部一截的问题。预览会填满阅读区，并随窗口高度调整，长报告可直接滚动到底部。
+
 ## v1.0.79
 
 - 聊天图片、生成图和文件预览支持 WebGPU 景深视差。全窗口壁纸会跟随指针，两个效果都可以在「设置 → 外观」中单独开关。

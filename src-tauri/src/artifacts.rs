@@ -194,8 +194,42 @@ const HTML_CSP: &str = "sandbox allow-scripts; default-src 'none'; \
     img-src data: blob: https:; font-src data: https:; media-src data: blob: https:; \
     worker-src blob:; connect-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'";
 
-/// 每个页面最先跑的一段：接应用发来的主题、把自身高度报回去、把外链交给应用。
-const HTML_BOOTSTRAP: &str = r#"<script>(function(){var s=document.createElement("style"),c=document.currentScript,h;c.parentNode.insertBefore(s,c.nextSibling);var base="html{background:var(--background);color:var(--foreground);font-family:var(--font-sans)}body{margin:0}";s.textContent=base;function post(m){if(parent!==window)parent.postMessage(m,"*");}window.addEventListener("message",function(e){var d=e.data;if(e.source!==parent||!d||d.type!=="orbit:theme"||!d.vars)return;var css=":root{color-scheme:"+(d.scheme==="light"?"light":"dark")+";";for(var k in d.vars)if(/^--[a-z0-9-]+$/.test(k))css+=k+":"+String(d.vars[k]).replace(/[;{}<>]/g,"")+";";s.textContent=css+"}"+base;});document.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("a[href]"):null,u;if(!a)return;try{u=new URL(a.getAttribute("href"),document.baseURI);}catch(x){return;}if(!/^https?:$/.test(u.protocol))return;e.preventDefault();if(e.isTrusted)post({type:"orbit:open-link",url:u.href});},true);function size(){var r=document.documentElement,v=Math.ceil(r.scrollHeight>r.clientHeight?r.scrollHeight:r.getBoundingClientRect().height);if(v===h)return;h=v;post({type:"orbit:height",height:v});}if(window.ResizeObserver){var o=new ResizeObserver(size);o.observe(document.documentElement);document.addEventListener("DOMContentLoaded",function(){if(document.body)o.observe(document.body);});}window.addEventListener("load",size);document.addEventListener("DOMContentLoaded",size);post({type:"orbit:ready"});})();</script>"#;
+/// 每个页面最先跑的一段：接应用发来的主题，把外链交给应用。
+const HTML_BOOTSTRAP: &str = r#"<script>
+(function () {
+    var script = document.currentScript;
+    var style = document.createElement("style");
+    script.parentNode.insertBefore(style, script.nextSibling);
+    var base = "html{background:var(--background);color:var(--foreground);font-family:var(--font-sans)}body{margin:0}";
+    style.textContent = base;
+
+    function post(message) {
+        if (parent !== window) parent.postMessage(message, "*");
+    }
+
+    window.addEventListener("message", function (event) {
+        var data = event.data;
+        if (event.source !== parent || !data || data.type !== "orbit:theme" || !data.vars) return;
+        var css = ":root{color-scheme:" + (data.scheme === "light" ? "light" : "dark") + ";";
+        for (var name in data.vars) {
+            if (/^--[a-z0-9-]+$/.test(name)) css += name + ":" + String(data.vars[name]).replace(/[;{}<>]/g, "") + ";";
+        }
+        style.textContent = css + "}" + base;
+    });
+
+    document.addEventListener("click", function (event) {
+        var link = event.target && event.target.closest ? event.target.closest("a[href]") : null;
+        if (!link) return;
+        var url;
+        try { url = new URL(link.getAttribute("href"), document.baseURI); } catch (error) { return; }
+        if (!/^https?:$/.test(url.protocol)) return;
+        event.preventDefault();
+        if (event.isTrusted) post({type: "orbit:open-link", url: url.href});
+    }, true);
+
+    post({type: "orbit:ready"});
+})();
+</script>"#;
 
 /// 服务 `<scheme>://localhost/<id>`。只给 `Html` 类型，所以文档永远当不成页面。
 pub fn serve_html<R: tauri::Runtime>(

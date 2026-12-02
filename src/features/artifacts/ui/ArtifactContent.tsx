@@ -52,6 +52,13 @@ export function ArtifactContent({ artifact }: { artifact: Artifact }) {
         </div>
       );
     case "html":
-      return <HtmlArtifactFrame id={artifact.id} title={artifact.title} version={artifact.updatedAt} />;
+      return (
+        <HtmlArtifactFrame
+          key={`${artifact.id}:${artifact.updatedAt}`}
+          id={artifact.id}
+          title={artifact.title}
+          version={artifact.updatedAt}
+        />
+      );
   }
 }

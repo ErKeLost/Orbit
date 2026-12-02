@@ -56,15 +56,11 @@ function useFrameTheme(): FrameTheme {
   return theme;
 }
 
-const MIN_HEIGHT = 80;
-const PLACEHOLDER_HEIGHT = 240;
-
 /**
  * 一个 `html` 产物的沙箱框。
  *
- * 它永远拿不到 `allow-same-origin`，所以页面跑在 opaque origin 里，够不到应用；
- * 服务端回来的 CSP 也让它发不出请求。框的高度跟着页面自己报的高度走，
- * 于是滚动交给外面那一层——而不是在框里再套一个滚动条。
+ * 它永远拿不到 `allow-same-origin`，所以页面跑在 opaque origin 里，够不到应用。
+ * iframe 占满读者页剩余空间，让 HTML 页面自己处理滚动和视口单位（如 100vh）。
  */
 export function HtmlArtifactFrame({ id, title, version }: { id: string; title: string; version: number }) {
   const frameRef = useRef<HTMLIFrameElement>(null);
@@ -72,16 +68,11 @@ export function HtmlArtifactFrame({ id, title, version }: { id: string; title: s
   const themeRef = useRef(theme);
   themeRef.current = theme;
   const [ready, setReady] = useState(false);
-  const [contentHeight, setContentHeight] = useState<number | null>(null);
 
   const postTheme = () =>
     frameRef.current?.contentWindow?.postMessage({ type: "orbit:theme", ...themeRef.current }, "*");
 
   useEffect(postTheme, [theme]);
-  useEffect(() => {
-    setReady(false);
-    setContentHeight(null);
-  }, [version]);
 
   // 从插入那一帧就开始听：页面很快的话，第一批发来的消息会漏掉。
   useLayoutEffect(() => {
@@ -93,9 +84,6 @@ export function HtmlArtifactFrame({ id, title, version }: { id: string; title: s
       if (data.type === "orbit:ready") {
         postTheme();
         setReady(true);
-      } else if (data.type === "orbit:height") {
-        const height = (data as { height?: unknown }).height;
-        if (typeof height === "number" && Number.isFinite(height)) setContentHeight(Math.max(MIN_HEIGHT, Math.ceil(height)));
       } else if (data.type === "orbit:open-link") {
         const url = (data as { url?: unknown }).url;
         // 只认读者刚点的那条链接：那时焦点在框里。
@@ -107,7 +95,6 @@ export function HtmlArtifactFrame({ id, title, version }: { id: string; title: s
     return () => window.removeEventListener("message", receive);
   }, []);
 
-  const height = contentHeight ?? PLACEHOLDER_HEIGHT;
   return (
     <iframe
       ref={frameRef}
@@ -122,8 +109,8 @@ export function HtmlArtifactFrame({ id, title, version }: { id: string; title: s
         setReady(true);
       }}
       // 拿到主题之前不显示：深色应用不该先闪一下框自带的空白白页。
-      className="block w-full border-0 transition-opacity duration-150"
-      style={{ height, opacity: ready ? 1 : 0, colorScheme: ready ? theme.scheme : "light" }}
+      className="block min-h-0 w-full flex-1 border-0 transition-opacity duration-150"
+      style={{ opacity: ready ? 1 : 0, colorScheme: ready ? theme.scheme : "light" }}
     />
   );
 }
