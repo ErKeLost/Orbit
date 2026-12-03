@@ -2,7 +2,7 @@ import { useMemo } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useWorkspace } from "../../../lib/store";
 import { activeProjects, derivedProjectColor, projectColor, sortPinnedFirst, useProjects } from "../../../lib/projects";
-import { connect, report } from "../../../lib/rpc";
+import { report } from "../../../lib/rpc";
 import { useWorkspaceTabs } from "../use-workspace-tabs";
 import { useGitDiffStats } from "../../../lib/git";
 import { ParallaxImage } from "../../../shared/ui/ParallaxImage";
@@ -188,7 +188,10 @@ export function CompactRail() {
                   setProjectRailOpen(true);
                   return;
                 }
-                void connect(project.path, "project").catch(report);
+                // 和展开侧栏的 `chooseProject` 走同一条路：经标签页系统带出这个项目上次的会话，
+                // 而不是 `connect()` 直接改全局投影 —— 后者会绕过标签页，正在显示的标签页就
+                // 被改到另一个项目的范围里，下一次 show 会拿它的连接 id 去另一个目录重起进程。
+                void tabs.selectProject(project.path, "project").catch(report);
               }}
               className={`relative grid size-8 shrink-0 place-items-center rounded-md active:scale-[0.97] ${
                 selected ? "bg-selection-strong text-ink-1" : "text-ink-2 opacity-65 hover:bg-fill-strong hover:opacity-100"

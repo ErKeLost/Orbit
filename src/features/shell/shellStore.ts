@@ -127,6 +127,11 @@ type ShellState = {
    * 在项目栏切项目时用它把那个项目上次的会话原样带回来，而不是每次开一个新的。
    */
   activeByProject: Record<string, string>;
+  /**
+   * 最近激活过的标签页（新的在前，含首页）。壳层按它决定切走后哪些标签页的面板还保持
+   * 挂载（`WorkArea` 保留最近几个），切回去时不用重挂会话面。
+   */
+  recentWorkspaces: string[];
   /** Panes that just appeared from a split, keyed by pane id (transient). */
   entering: Record<string, PaneEdge>;
   /**
@@ -289,9 +294,16 @@ const initial = {
   workspaces: [newHomeWorkspace(initialCwd())] as WorkspaceTab[],
   activeWorkspaceId: HOME_WORKSPACE_ID,
   activeByProject: {} as Record<string, string>,
+  recentWorkspaces: [HOME_WORKSPACE_ID],
 };
 
 /** 记录/更新一个工作区作为它项目的「当前会话」；首页本身不是某个项目的会话。 */
+/** 最近使用表：新的放最前，同一个 id 只出现一次，只留前几个（挂着的面板是有内存上限的）。 */
+export function rememberRecent(recent: readonly string[], id: string, limit = 12): string[] {
+  if (recent[0] === id) return recent as string[];
+  return [id, ...recent.filter((item) => item !== id)].slice(0, limit);
+}
+
 function rememberActive(map: Record<string, string>, workspace: WorkspaceTab): Record<string, string> {
   if (isHomeWorkspace(workspace) || !workspace.cwd) return map;
   if (map[workspace.cwd] === workspace.id) return map;
@@ -423,7 +435,7 @@ export const useShell = create<ShellState>((set, get) => {
       const state = get();
       const workspace = state.workspaces.find((item) => item.id === activeWorkspaceId);
       if (!workspace) return;
-      set({ activeWorkspaceId, activeByProject: rememberActive(state.activeByProject, workspace) });
+      set({ activeWorkspaceId, activeByProject: rememberActive(state.activeByProject, workspace), recentWorkspaces: rememberRecent(state.recentWorkspaces, activeWorkspaceId) });
     },
 
     newWorkspace: (cwd, connectionId, options) => {
@@ -438,6 +450,7 @@ export const useShell = create<ShellState>((set, get) => {
         ...(options?.background ? {} : {
           activeWorkspaceId: workspace.id,
           activeByProject: rememberActive(state.activeByProject, workspace),
+          recentWorkspaces: rememberRecent(state.recentWorkspaces, workspace.id),
         }),
       });
       return workspace;
@@ -464,7 +477,7 @@ export const useShell = create<ShellState>((set, get) => {
       const activeByProject = Object.fromEntries(
         Object.entries(state.activeByProject).filter(([, workspaceId]) => workspaceId !== id),
       );
-      set({ workspaces, activeWorkspaceId: nextId, activeByProject });
+      set({ workspaces, activeWorkspaceId: nextId, activeByProject, recentWorkspaces: state.recentWorkspaces.filter((item) => item !== id) });
     },
 
     promoteHomeWorkspace: () => {
@@ -477,7 +490,7 @@ export const useShell = create<ShellState>((set, get) => {
       const tab: WorkspaceTab = { ...home, id: newWorkspaceId() };
       const rest = state.workspaces.filter((workspace) => workspace.id !== HOME_WORKSPACE_ID);
       const workspaces = [...rest, tab, newHomeWorkspace(home.cwd)];
-      set({ workspaces, activeWorkspaceId: tab.id, activeByProject: rememberActive(state.activeByProject, tab) });
+      set({ workspaces, activeWorkspaceId: tab.id, activeByProject: rememberActive(state.activeByProject, tab), recentWorkspaces: rememberRecent(state.recentWorkspaces, tab.id) });
       return tab.id;
     },
 
@@ -517,7 +530,7 @@ export const useShell = create<ShellState>((set, get) => {
         if (target >= 0) insertAt = position === "after" ? target + 1 : target;
       }
       workspaces.splice(insertAt, 0, workspace);
-      set({ workspaces, activeWorkspaceId: workspace.id });
+      set({ workspaces, activeWorkspaceId: workspace.id, recentWorkspaces: rememberRecent(state.recentWorkspaces, workspace.id) });
       return workspace;
     },
 

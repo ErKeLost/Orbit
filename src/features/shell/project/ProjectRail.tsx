@@ -14,7 +14,7 @@ import {
   useProjects,
   type Project,
 } from "../../../lib/projects";
-import { connect, desktopRuntime, forgetProject, prefetchSession, renameSession, report, setSessionRoots } from "../../../lib/rpc";
+import { desktopRuntime, forgetProject, prefetchSession, renameSession, report, setSessionRoots } from "../../../lib/rpc";
 import { useWorkspaceTabs } from "../use-workspace-tabs";
 import { useSessionContextMenu } from "../sessions/SessionMenu";
 import { SessionTitleField } from "../sessions/SessionTitleField";
@@ -514,8 +514,10 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
       remove(target.path);
       setRemoving(null);
       if (target.path === cwd) {
-        if (fallback) await connect(fallback.path, "project");
-        else if (homeDir) await connect(homeDir, "home");
+        // 落回另一个项目也走标签页系统：`connect()` 会直接改全局投影，正在显示的（已移除项目的）
+        // 标签页就被改到别的范围里，下次 show 会拿它的连接 id 去那个目录重起进程。
+        if (fallback) await tabs.selectProject(fallback.path, "project");
+        else if (homeDir) await tabs.openScope(homeDir, "home");
       }
       toast.success("已移除项目", { description: "磁盘文件不会被删除" });
     } catch (error) {

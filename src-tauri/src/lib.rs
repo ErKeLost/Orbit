@@ -438,6 +438,7 @@ pub fn run() {
             pi_session::pi_connect,
             pi_session::pi_send,
             pi_session::pi_disconnect,
+            pi_session::pi_process_stats,
             sessions_cmd::list_sessions,
             sessions_cmd::list_project_files,
             sessions_cmd::delete_session,

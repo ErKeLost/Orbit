@@ -19,7 +19,7 @@ export type Workspace = {
   screenPip:boolean; screenExpanded:boolean;
   set: (patch: Partial<Omit<Workspace,'set'|'event'|'updateAgentSnapshot'>>) => void; event:(event:Event)=>void; updateAgentSnapshot:(input:unknown)=>void;
 }
-export function isSessionBusy({ transcript }: Workspace): boolean {
+export function isSessionBusy({ transcript }: Pick<Workspace, 'transcript'>): boolean {
   return transcript.running || transcript.submitted || transcript.compacting;
 }
 

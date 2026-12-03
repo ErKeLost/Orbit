@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "../shared/ui/toast";
+import { piProcessStats } from "../lib/rpc-connection";
+import { MAX_LIVE_CONNECTIONS } from "../features/shell/use-workspace-tabs";
 import {
   getPerfSnapshot,
   onPerfDegrade,
@@ -42,6 +44,25 @@ export function PerfHud() {
   const [enabled, setEnabled] = useState(() => perfHudEnabled());
   const [snapshot, setSnapshot] = useState<PerfSnapshot>(() => getPerfSnapshot());
   const [copied, setCopied] = useState(false);
+  // 每个会话一个 pi 进程（100–200 MB），壳层有同时存活的上限、超了会把空闲后台会话休眠。
+  // 显示 N/上限和总内存，「那个会话怎么睡了」就有解释。1 Hz，只在 HUD 开着时问。
+  const [processes, setProcesses] = useState<{ count: number; rssMb: number | null } | null>(null);
+  useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
+    const read = async () => {
+      const stats = await piProcessStats();
+      if (cancelled) return;
+      const total = stats.reduce((sum, item) => sum + (item.rssKb ?? 0), 0);
+      setProcesses({ count: stats.length, rssMb: stats.some((item) => item.rssKb !== undefined) ? Math.round(total / 1024) : null });
+    };
+    void read();
+    const timer = window.setInterval(() => void read(), 1000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [enabled]);
 
   useEffect(() => {
     const onToggle = () => setEnabled(perfHudEnabled());
@@ -167,6 +188,14 @@ export function PerfHud() {
       {worstSpan ? (
         <div className="mt-1.5 truncate text-2xs text-ink-3" title={`${worstSpan.name} ${worstSpan.ms}ms`}>
           最近操作 · {worstSpan.name} {worstSpan.ms}ms{worstSpan.dropped ? `（掉 ${worstSpan.dropped} 帧）` : ""}
+        </div>
+      ) : null}
+
+      {processes && processes.count ? (
+        <div className="mt-1.5 truncate text-2xs text-ink-3">
+          pi 进程 {processes.count}/{MAX_LIVE_CONNECTIONS}
+          {processes.rssMb !== null ? ` · ${processes.rssMb} MB` : ""}
+          {processes.count >= MAX_LIVE_CONNECTIONS ? " · 空闲后台会话会被休眠" : ""}
         </div>
       ) : null}
 

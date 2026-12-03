@@ -60,6 +60,7 @@ function dispatchedCommands(): string[] {
  * about *the device the phone is holding*, or about the pairing host itself.
  */
 const EXCLUDED: Record<string, string> = {
+  pi_process_stats: "perf HUD instrument: pids and resident memory of this desktop's own Pi processes; the phone has none of them",
   list_provider_auth: "local Provider settings and account management; remote setup is not exposed",
   logout_provider: "local Provider settings and account management; remote setup is not exposed",
   start_provider_login: "local Provider settings and account management; remote setup is not exposed",

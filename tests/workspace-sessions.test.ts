@@ -25,9 +25,13 @@ type Model = {
   /** 把 `openWorkspaceConnection` 停在进程拉起之前，用来复现「首页还在初始化时点开会话」。 */
   deferOpen: boolean
   openGates: Array<() => void>
+  /** 模拟进程起不来：真实实现里 `startConnection` 先登记连接、失败再摘掉并标 offline。 */
+  failOpen: boolean
+  /** 正在关闭的连接（closeConnection 从发起到收尾）。 */
+  closing: Map<string, Promise<void>>
 }
 
-const model: Model = { connections: new Map(), snapshots: new Map(), projectActive: new Map(), sessionOwners: new Map(), closed: [], opened: [], deferClose: false, releaseClose: null, deferOpen: false, openGates: [] }
+const model: Model = { connections: new Map(), snapshots: new Map(), projectActive: new Map(), sessionOwners: new Map(), closed: [], opened: [], deferClose: false, releaseClose: null, deferOpen: false, openGates: [], failOpen: false, closing: new Map() }
 const fresh = (): Snap => ({ connection: "offline", transcript: { messages: [], running: false, compacting: false }, dialogs: [], state: null })
 const snap = (id: string) => model.snapshots.get(id) ?? fresh()
 const patch = (id: string, value: Partial<Snap>) => model.snapshots.set(id, { ...snap(id), ...value })
@@ -67,10 +71,14 @@ mock.module("../src/lib/rpc", () => ({
   async closeWorkspaceConnection(id: string) {
     if (!id) return
     model.closed.push(id)
-    // 真实实现里会话还在跑时会先 abort（最长 60s）才从 `connections` 里摘掉。
-    // `deferClose` 把这段窗口显式拉长，好检查窗口里的对账。
-    if (model.deferClose) await new Promise<void>((resolve) => { model.releaseClose = resolve })
-    model.connections.delete(id)
+    const task = (async () => {
+      // 真实实现里会话还在跑时会先 abort（最长 60s）才从 `connections` 里摘掉。
+      // `deferClose` 把这段窗口显式拉长，好检查窗口里的对账。
+      if (model.deferClose) await new Promise<void>((resolve) => { model.releaseClose = resolve })
+      model.connections.delete(id)
+    })().finally(() => { model.closing.delete(id) })
+    model.closing.set(id, task)
+    await task
   },
   connectionCwd: (id: string) => model.connections.get(id)?.cwd ?? null,
   connectionOwningSession: (path: string) => { const owner = model.sessionOwners.get(path); return owner && model.connections.has(owner) ? owner : "" },
@@ -85,6 +93,11 @@ mock.module("../src/lib/rpc", () => ({
     model.connections.set(id, { cwd })
     model.opened.push(id)
     if (model.deferOpen) await new Promise<void>((resolve) => { model.openGates.push(resolve) })
+    if (model.failOpen) {
+      model.connections.delete(id)
+      patch(id, { connection: "offline" } as Partial<Snap>)
+      throw new Error("连接失败")
+    }
     const s = snap(id)
     s.connection = "online"
     if (options?.sessionPath) { s.state = { sessionFile: options.sessionPath }; model.sessionOwners.set(options.sessionPath, id) }
@@ -93,6 +106,10 @@ mock.module("../src/lib/rpc", () => ({
   patchConnectionSnapshot: (id: string, value: Partial<Snap>) => patch(id, value),
   primeConnectionSnapshot: (id: string) => { if (!model.snapshots.has(id)) model.snapshots.set(id, fresh()) },
   restoreProjectRoute(cwd: string, id: string) { if (model.connections.has(id)) model.projectActive.set(cwd, id) },
+  isConnectionHandoff: () => false,
+  // 真实实现里 closeConnection 从发起就登记在 closingConnections 里，收尾才摘。
+  isClosingConnection: (id: string) => model.closing.has(id),
+  whenConnectionClosed: (id: string) => model.closing.get(id),
   retireSession: mock(async (_path: string) => {}),
   setDesktopScope(cwd: string, mode: string) {
     currentCwd = cwd
@@ -119,8 +136,8 @@ const { useWorkspaceTabs } = await import("../src/features/shell/use-workspace-t
 const { useShell, HOME_WORKSPACE_ID } = await import("../src/features/shell/shellStore")
 
 function reset(cwd = "/p") {
-  model.connections.clear(); model.snapshots.clear(); model.projectActive.clear(); model.sessionOwners.clear(); model.closed.length = 0; model.opened.length = 0
-  model.deferClose = false; model.releaseClose = null; model.deferOpen = false; model.openGates = []
+  model.connections.clear(); model.snapshots.clear(); model.projectActive.clear(); model.sessionOwners.clear(); model.closing.clear(); model.closed.length = 0; model.opened.length = 0
+  model.deferClose = false; model.releaseClose = null; model.deferOpen = false; model.openGates = []; model.failOpen = false
   currentCwd = cwd
   useShell.setState({
     workspaces: [{ id: HOME_WORKSPACE_ID, cwd, connectionId: "", layout: { kind: "leaf", id: "chat" }, panes: {}, sessions: { chat: { connectionId: "" } }, activePane: "chat" } as never],
@@ -394,5 +411,152 @@ describe("多 session 后台运行", () => {
     expect(home.cwd).toBe("/p")
     expect(useShell.getState().activeWorkspaceId).toBe(HOME_WORKSPACE_ID)
     expect(useWorkspace.getState().cwd).toBe("/p")
+  })
+
+  test("标签页被改到别的项目范围后，复活不会拿旧连接 id 去重起进程", async () => {
+    const tabs = useWorkspaceTabs()
+    await tabs.show(HOME_WORKSPACE_ID)
+    await tabs.openSession({ path: "/p/a.jsonl", cwd: "/p" })
+    const aConn = useWorkspace.getState().connectionId
+    const aTab = useShell.getState().workspaces.find(w => w.connectionId === aConn)!
+    snap(aConn).transcript.running = true
+
+    // 复现「全局投影被 connect() 切到别的项目、标签页 cwd 跟着改掉」留下的不一致：
+    // 标签页现在说自己在 /q，却还绑着 /p 里正在跑的 aConn。
+    useShell.getState().setWorkspaceCwd(aTab.id, "/q")
+    useShell.getState().updateWorkspace(aTab.id, { sessionPath: "/p/a.jsonl" })
+    const openedBefore = model.opened.length
+
+    await tabs.show(aTab.id)
+
+    // Rust 的 pi_connect 对同一个 id 会先 stop_project：拿 aConn 去 pi_connect 就是把正在跑的会话杀掉。
+    const newConn = useShell.getState().workspaces.find(w => w.id === aTab.id)!.connectionId
+    expect(newConn).toBeTruthy()
+    expect(newConn).not.toBe(aConn)
+    expect(model.opened.length).toBe(openedBefore + 1)
+    expect(model.opened.at(-1)).toBe(newConn)
+    expect(model.connections.get(newConn)?.cwd).toBe("/q")
+    // 旧会话原封不动：没被关、没被重起，留给对账收养。
+    expect(model.closed).not.toContain(aConn)
+    expect(alive()).toContain(aConn)
+    expect(snap(aConn).transcript.running).toBe(true)
+    // /p 的会话文件不能被拿到 /q 的进程里去打开。
+    expect(snap(newConn).state).toBeNull()
+    expect(useWorkspace.getState().connectionId).toBe(newConn)
+  })
+
+  test("标签页绑着同项目的活连接时，cwd 仍跟着投影走（写法差别不算换项目）", async () => {
+    const tabs = useWorkspaceTabs()
+    await tabs.show(HOME_WORKSPACE_ID)
+    await tabs.openSession({ path: "/p/a.jsonl", cwd: "/p" })
+    const aConn = useWorkspace.getState().connectionId
+    const aTab = useShell.getState().workspaces.find(w => w.connectionId === aConn)!
+
+    await tabs.show(aTab.id)
+
+    expect(useShell.getState().workspaces.find(w => w.id === aTab.id)!.connectionId).toBe(aConn)
+    expect(useWorkspace.getState().connectionId).toBe(aConn)
+    expect(model.opened.filter(id => id === aConn).length).toBe(1)
+  })
+
+  test("tabMayFollowScope：只有绑着别的项目的活连接时不跟", async () => {
+    const { tabMayFollowScope } = await import("../src/features/shell/use-workspace-tabs")
+    // 没绑连接 / 绑的连接已经不在：跟（休眠标签页、刚被关掉的面）
+    expect(tabMayFollowScope({ connectionId: "" }, "/q")).toBe(true)
+    expect(tabMayFollowScope({ connectionId: "/p#gone" }, "/q")).toBe(true)
+    // 绑着本范围的活连接：跟（只是路径写法不同）
+    await useWorkspaceTabs().openSession({ path: "/p/a.jsonl", cwd: "/p" })
+    const aConn = useWorkspace.getState().connectionId
+    expect(tabMayFollowScope({ connectionId: aConn }, "/p")).toBe(true)
+    expect(tabMayFollowScope({ connectionId: aConn }, "/p/")).toBe(true)
+    // 绑着 /p 的活连接，全局投影却切到了 /q：不跟 —— 跟了就是拿 aConn 去 /q 重起进程。
+    expect(tabMayFollowScope({ connectionId: aConn }, "/q")).toBe(false)
+  })
+
+  test("openSession 的进程起不来时关掉为它开的标签页，不停在空的离线会话上", async () => {
+    const tabs = useWorkspaceTabs()
+    await tabs.show(HOME_WORKSPACE_ID)
+    await tabs.openSession({ path: "/p/a.jsonl", cwd: "/p" })
+    const aConn = useWorkspace.getState().connectionId
+    const aTabId = useShell.getState().activeWorkspaceId
+
+    model.failOpen = true
+    await expect(tabs.openSession({ path: "/p/b.jsonl", cwd: "/p" })).rejects.toThrow("连接失败")
+
+    // 为 b 开的标签页不在了，画面回到 a。
+    expect(useShell.getState().workspaces.some(w => w.sessionPath === "/p/b.jsonl")).toBe(false)
+    expect(useShell.getState().activeWorkspaceId).toBe(aTabId)
+    expect(useWorkspace.getState().connectionId).toBe(aConn)
+    expect(alive()).toEqual([aConn])
+  })
+
+  test("openBackground 不把别的项目的连接写成这个项目的路由", async () => {
+    const tabs = useWorkspaceTabs()
+    await tabs.show(HOME_WORKSPACE_ID)
+    await tabs.openSession({ path: "/p/a.jsonl", cwd: "/p" })
+    const aConn = useWorkspace.getState().connectionId
+    expect(model.projectActive.get("/p")).toBe(aConn)
+
+    const conn = await tabs.openBackground("/q", { prompt: "跑个任务" })
+    void conn
+    expect(model.projectActive.get("/q")).not.toBe(aConn)
+    expect(model.projectActive.get("/q")).toBeUndefined()
+    expect(model.projectActive.get("/p")).toBe(aConn)
+  })
+
+  test("刚关掉的标签页还在 abort 时又点开它：等它关完再起进程，同一个会话不会有两个写者", async () => {
+    const tabs = useWorkspaceTabs()
+    await tabs.show(HOME_WORKSPACE_ID)
+    await tabs.openSession({ path: "/p/a.jsonl", cwd: "/p" })
+    const aConn = useWorkspace.getState().connectionId
+    const aTabId = useShell.getState().activeWorkspaceId
+    snap(aConn).transcript.running = true
+
+    // 关标签页：真实实现里会话在跑，closeConnection 要先 abort（这里拉长这段窗口）。
+    model.deferClose = true
+    const closing = tabs.close(aTabId)
+    for (let i = 0; i < 100 && !model.closing.has(aConn); i += 1) await new Promise((resolve) => setTimeout(resolve, 5))
+    expect(model.closing.has(aConn)).toBe(true)
+    expect(alive()).toContain(aConn)
+
+    // 窗口里再点开同一个会话：不能现在就起第二个进程写 a.jsonl。
+    const reopening = tabs.openSession({ path: "/p/a.jsonl", cwd: "/p" })
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    // 窗口里没有任何新进程打开 a.jsonl（首页自己起一条空连接是另一回事）。
+    const writers = [...model.connections.keys()].filter((id) => model.snapshots.get(id)?.state?.sessionFile === "/p/a.jsonl")
+    expect(writers).toEqual([aConn])
+    expect(model.sessionOwners.get("/p/a.jsonl")).toBe(aConn)
+
+    model.releaseClose!()
+    await closing
+    await reopening
+    // 关完之后才复活：新进程接的是 a.jsonl，旧的已经不在了。
+    expect(alive()).not.toContain(aConn)
+    const reopened = useWorkspace.getState().connectionId
+    expect(reopened).toBeTruthy()
+    expect(reopened).not.toBe(aConn)
+    expect(model.sessionOwners.get("/p/a.jsonl")).toBe(reopened)
+  })
+
+  test("休眠标签页记的会话已经活在别的连接上时，直接接上那条连接，不起第二个进程", async () => {
+    const tabs = useWorkspaceTabs()
+    await tabs.show(HOME_WORKSPACE_ID)
+    await tabs.openSession({ path: "/p/a.jsonl", cwd: "/p" })
+    const aConn = useWorkspace.getState().connectionId
+    snap(aConn).transcript.running = true
+    const openedBefore = model.opened.length
+
+    // 另一个标签页指向同一个会话，但它的连接已经没了（swap 的进程没起来 / 预算休眠）。
+    const staleTab = useShell.getState().newWorkspace("/p", "/p#dead")
+    useShell.getState().updateWorkspace(staleTab.id, { connectionId: "/p#dead", sessionPath: "/p/a.jsonl" })
+
+    await tabs.show(staleTab.id)
+
+    // 没有新进程，没有第二个写者：标签页接回 aConn。
+    expect(model.opened.length).toBe(openedBefore)
+    expect(useShell.getState().workspaces.find(w => w.id === staleTab.id)!.connectionId).toBe(aConn)
+    expect(useWorkspace.getState().connectionId).toBe(aConn)
+    expect(model.closed).toEqual([])
+    expect(snap(aConn).transcript.running).toBe(true)
   })
 })

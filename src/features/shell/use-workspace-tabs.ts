@@ -12,6 +12,8 @@ import {
   connectionSnapshot,
   focusWorkspaceConnection,
   hasWorkspaceConnection,
+  isConnectionHandoff,
+  isClosingConnection,
   mobileRuntime,
   openWorkspaceConnection,
   patchConnectionSnapshot,
@@ -19,6 +21,7 @@ import {
   report,
   restoreProjectRoute,
   setDesktopScope,
+  whenConnectionClosed,
   sendPrompt,
   retireSession,
   syncConfiguredProjectRoots,
@@ -58,6 +61,25 @@ function connectionHeldElsewhere(id: string, workspaceId: string): boolean {
     workspace.id !== workspaceId
     && (workspace.connectionId === id
       || Object.values(workspace.sessions).some((session) => session.connectionId === id)));
+}
+
+/** 两个路径是不是同一个项目（尾部斜杠、符号链接的写法差别不算）。 */
+const sameProject = (left: string | null | undefined, right: string | null | undefined): boolean =>
+  Boolean(left && right) && normalizeProjectPath(left!) === normalizeProjectPath(right!);
+
+/**
+ * 标签页的 cwd 能不能跟着全局投影走。
+ *
+ * 能跟的只有两种：它没绑连接、或绑的那条已经不在了（休眠标签页、刚被关掉）；或者绑着的
+ * 连接本来就在这个范围里（只是写法不同）。绑着一条**别的项目**的活连接时不能跟：全局投影
+ * 会被 `connect()`（收起侧栏点项目、手机端加项目、provider 切换）直接切到另一个项目，
+ * 那不是这个标签页换范围 —— 把它的 cwd 改掉，下一次 `show` 就会拿它的连接 id 去 `pi_connect`
+ * 另一个目录（Rust 先 stop_project，正在跑的会话就此被杀），再去打开另一个项目的会话文件。
+ */
+export function tabMayFollowScope(workspace: Pick<WorkspaceTab, "connectionId">, cwd: string): boolean {
+  const bound = workspace.connectionId;
+  if (!bound || !hasWorkspaceConnection(bound)) return true;
+  return sameProject(connectionCwd(bound), cwd);
 }
 
 /**
@@ -134,6 +156,13 @@ async function runShow(id: string, cwd: string) {
   const workspace = shell.workspaces.find((item) => item.id === id);
   // 等连接起来时这个面可能已经被切到别的范围了；旧的那次直接作废，别回写。
   if (!workspace || !workspace.cwd || normalizeProjectPath(workspace.cwd) !== normalizeProjectPath(cwd)) return;
+  // 这条连接正在被关（用户刚关了它的标签页、或范围切换把它换掉了）：关完可能用户又要它 ——
+  // 等它落地再按休眠标签页复活，而不是现在就起一个进程去写它还没写完的会话文件。
+  const closing = workspace.connectionId ? whenConnectionClosed(workspace.connectionId) : undefined;
+  if (closing) {
+    await closing.catch(() => undefined);
+    if (!surfaceStillCurrent(id, workspace.cwd)) return;
+  }
   if (transitions.isClosing(workspace.connectionId)) return;
   const home = isHomeWorkspace(workspace);
   const previousId = shell.activeWorkspaceId;
@@ -163,17 +192,32 @@ async function runShow(id: string, cwd: string) {
   const bound = workspace.connectionId;
   const live = Boolean(bound) && hasWorkspaceConnection(bound);
   const liveCwd = live ? connectionCwd(bound) : null;
-  if (liveCwd && normalizeProjectPath(liveCwd) === normalizeProjectPath(workspace.cwd)) {
+  if (sameProject(liveCwd, workspace.cwd)) {
     focusWorkspaceConnection(bound, workspace.cwd);
     return;
   }
   // 休眠标签页复活：连接已经被预算回收，但有 sessionPath，按它接回原会话。
-  const revivePath = workspace.sessionPath;
+  //
+  // 绑着的连接活着、却在别的项目里（标签页被改过范围）：绝不能拿它的 id 再 `pi_connect`。
+  // Rust 侧对同一个 id 会先 `stop_project` —— 它正在跑的会话被杀 —— 再在这个目录里去打开
+  // 那个项目的会话文件（pi 只检查目录存在）。给这个标签页一条全新的连接，旧的留给对账收养。
+  const foreignLive = live;
+  // 它记的 sessionPath 若就是那条外来连接的会话，也不是这个范围的，不能拿来复活。
+  const revivePath = foreignLive && connectionSnapshot(bound)?.state?.sessionFile === workspace.sessionPath ? undefined : workspace.sessionPath;
+  // 它记的会话此刻已经活在别的连接上（swap 的进程没起来、标签页还指着死掉的 id；或别的入口
+  // 刚把它打开）：直接用那条连接，别再起一个进程去写同一个会话文件。
+  const reviveOwner = revivePath ? connectionOwningSession(revivePath) : "";
+  if (reviveOwner && reviveOwner !== bound) {
+    shell.bindWorkspaceConnection(id, reviveOwner);
+    primeConnectionSnapshot(reviveOwner);
+    focusWorkspaceConnection(reviveOwner, connectionCwd(reviveOwner) ?? workspace.cwd);
+    return;
+  }
   const stale = live ? bound : "";
   const cached = revivePath ? cachedTranscript(revivePath) : undefined;
   // 首页和标签页用同一套规则：能复用就复用，否则开一条新的。用随机 id 而不是
   // 固定 `<cwd>#home`，避免首页被升格成标签页后，新首页和它抢同一个连接。
-  const target = bound || `${workspace.cwd}#${crypto.randomUUID()}`;
+  const target = foreignLive ? `${workspace.cwd}#${crypto.randomUUID()}` : bound || `${workspace.cwd}#${crypto.randomUUID()}`;
 
   // 同一个 target 已经在被别人拉起：只聚焦，等它连上，不再起第二条进程。
   const pending = transitions.pendingStart(target);
@@ -185,7 +229,7 @@ async function runShow(id: string, cwd: string) {
   }
   shell.bindWorkspaceConnection(id, target);
   primeConnectionSnapshot(target);
-  if (cached) patchConnectionSnapshot(target, { transcript: cached });
+  if (cached) patchConnectionSnapshot(target, { transcript: cached }, revivePath);
   // 新建/首页的空快照不需要骨架屏；复活的旧标签页才走骨架屏，避免先闪旧内容。
   const empty = (connectionSnapshot(target)?.transcript.messages.length ?? 0) === 0;
   // 手机端回来的是电脑端真实那条连接的 id（本地编的 `<cwd>#<uuid>` 电脑端不认），
@@ -222,8 +266,9 @@ async function runShow(id: string, cwd: string) {
   if (stale && stale !== target && !connectionHasWork(stale) && !connectionInUseElsewhere(stale, id)) {
     void retireConnection(stale, "已切换范围");
   }
-  // 启动进程不能抢走原来那个工作区的路由。
-  if (previous && previous !== connectionId) restoreProjectRoute(workspace.cwd, previous);
+  // 启动进程不能抢走原来那个工作区的路由 —— 但只有那条连接本来就在这个范围里才叫「原来的」；
+  // 用户刚从别的项目切过来时它是那个项目的连接，写进这个项目的路由就是错路由。
+  if (previous && previous !== connectionId && sameProject(connectionCwd(previous), workspace.cwd)) restoreProjectRoute(workspace.cwd, previous);
   focusWorkspaceConnection(connectionId, workspace.cwd);
   enforceConnectionBudget();
 }
@@ -434,6 +479,10 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string }
   const span = perfSpan("open-session", session.path.split(/[\\/]/).at(-1));
   try {
   const shell = useShell.getState();
+  // 这个会话的连接正在被关（刚关掉它的标签页又点开它）：等它关完再开，否则同一个会话文件
+  // 在 abort 落盘的那几秒里会有两个 pi 进程在写。
+  const closingOwner = connectionOwningSession(session.path);
+  if (closingOwner && isClosingConnection(closingOwner)) await whenConnectionClosed(closingOwner)?.catch(() => undefined);
   const owner = connectionOwningSession(session.path);
   const existing = shell.workspaces.find((item) =>
     !isHomeWorkspace(item)
@@ -494,7 +543,7 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string }
   primeConnectionSnapshot(target);
   // 之前开过这个会话：先把缓存正文画上去，连 pi 进程的时间也不用看骨架屏。
   const cached = cachedTranscript(session.path);
-  if (cached) patchConnectionSnapshot(target, { transcript: cached });
+  if (cached) patchConnectionSnapshot(target, { transcript: cached }, session.path);
   if (hasWorkspaceConnection(target)) {
     focusWorkspaceConnection(target, cwd);
     return;
@@ -512,7 +561,16 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string }
   const tracked = transitions.start(target, task);
   if (useShell.getState().activeWorkspaceId === workspace.id) focusWorkspaceConnection(target, cwd);
   // settle（不论成败）后 `transitions` 自动注销这条 target。
-  await tracked;
+  try {
+    await tracked;
+  } catch (error) {
+    // 这个标签页是为这条会话开的，进程没起来（`startConnection` 已把连接收掉、快照离线）：
+    // 标签页不能留在一条空的、离线的会话上。关掉它，落回相邻的标签页 / 这个范围的新会话面。
+    const wasActive = useShell.getState().activeWorkspaceId === workspace.id;
+    useShell.getState().closeWorkspace(workspace.id);
+    if (wasActive) await show(useShell.getState().activeWorkspaceId).catch(() => undefined);
+    throw error;
+  }
   if (mode === "project") void syncConfiguredProjectRoots(cwd, connectionId).catch(() => undefined);
   if (useShell.getState().activeWorkspaceId === workspace.id) focusWorkspaceConnection(connectionId, cwd);
   const openedSession = connectionSnapshot(connectionId)?.state?.sessionFile;
@@ -548,8 +606,8 @@ async function splitSession(paneId: string, dir: "right" | "down") {
  * 后台会话既不会丢，也不会把进程数拖到无上限。
  * ------------------------------------------------------------------ */
 
-/** 同时活着的 pi 进程上限。超出的空闲后台连接休眠（标签页保留，可复活）。 */
-const MAX_LIVE_CONNECTIONS = 8;
+/** 同时活着的 pi 进程上限。超出的空闲后台连接休眠（标签页保留，可复活）。性能 HUD 据此显示 N/上限。 */
+export const MAX_LIVE_CONNECTIONS = 8;
 
 /** 收养一条无人持有的连接：给它一个后台标签页，会话继续跑且可见。 */
 function adoptConnection(id: string, cwd: string) {
@@ -578,8 +636,9 @@ function reconcileOrphans() {
   const active = useWorkspace.getState().connectionId;
   if (active) held.add(active);
   for (const id of workspaceConnectionIds()) {
-    // 正在关的连接不是孤儿：它有主，只是主人刚走。
-    if (held.has(id) || transitions.isClosing(id)) continue;
+    // 正在关的连接不是孤儿：它有主，只是主人刚走。正在把屏幕交给新连接的也不是：它的标签页
+    // 会跟着投影改绑过去，起进程期间只是暂时没人持有。
+    if (held.has(id) || transitions.isClosing(id) || isConnectionHandoff(id) || isClosingConnection(id)) continue;
     const cwd = connectionCwd(id);
     if (!cwd) continue;
     adoptConnection(id, cwd);
@@ -648,7 +707,8 @@ async function openBackground(cwd: string, options?: { prompt?: string }): Promi
     throw error;
   }
   const started = useWorkspace.getState().connectionId;
-  if (started && started !== connectionId) restoreProjectRoute(cwd, started);
+  // 路由还给「这个范围里用户正在看的那条」；全局投影若是别的项目的连接，写进来就是错路由。
+  if (started && started !== connectionId && sameProject(connectionCwd(started), cwd)) restoreProjectRoute(cwd, started);
   enforceConnectionBudget(connectionId);
   if (options?.prompt) await sendPrompt({ type: "prompt", message: options.prompt }, connectionId, false);
   return connectionId;
@@ -681,6 +741,13 @@ export function useWorkspaceTabsEffects() {
   useEffect(() => {
     reconcileOrphans();
   }, [liveConnections, connectionId]);
+  // swap 结束（成功或新进程没起来）时它名下的连接不再处于「交接中」，马上对账一次：
+  // 成功时旧会话被收养成后台标签页，失败时投影已经还给它，不会被收走。
+  useEffect(() => {
+    const reconcile = () => reconcileOrphans();
+    window.addEventListener("orbit-connection-handoff", reconcile);
+    return () => window.removeEventListener("orbit-connection-handoff", reconcile);
+  }, []);
 
   // 活动标签页的 scope 跟随全局投影（切范围、切会话时会变）；首页自己管连接。
   // 别的面已经持有的连接不能被收养过来：首页初始化收尾会把全局投影写回那条空连接，
@@ -692,7 +759,8 @@ export function useWorkspaceTabsEffects() {
     if (connectionId && workspace.connectionId !== connectionId && !connectionHeldElsewhere(connectionId, workspace.id)) {
       shell.bindWorkspaceConnection(workspace.id, connectionId);
     }
-    if (cwd && normalizeProjectPath(workspace.cwd) !== normalizeProjectPath(cwd)) shell.setWorkspaceCwd(workspace.id, cwd);
+    // 只有标签页本来就没绑活连接、或绑的连接就在这个范围里时，cwd 才跟着走（见 `tabMayFollowScope`）。
+    if (cwd && normalizeProjectPath(workspace.cwd) !== normalizeProjectPath(cwd) && tabMayFollowScope(workspace, cwd)) shell.setWorkspaceCwd(workspace.id, cwd);
   }, [connectionId, cwd, activeWorkspaceId]);
 
   // 首页是默认面，也是当前范围的新会话面：范围变了就换一条干净的连接。

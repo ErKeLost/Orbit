@@ -61,8 +61,11 @@ function groupBaseTimes(group: { items: TranscriptGroup["items"] }, durations: R
 /**
  * Commits the streaming transcript to React once per animation frame while a
  * turn runs (Orbit's foreground cadence), and synchronously when idle.
+ *
+ * `visible=false` 是切走了但还挂着的会话面（`WorkspaceSurface` 保留最近几个标签页）：
+ * 它不跟帧，否则后台跑着的几个会话各自按 60fps 重渲染；切回来的那一下提交一次到最新。
  */
-function useFrameStream() {
+function useFrameStream(visible: boolean) {
   // Per-frame streaming: read the store this pane is scoped to, so a background
   // session pane keeps streaming its own transcript.
   const store = useWorkspaceStore();
@@ -77,6 +80,7 @@ function useFrameStream() {
     };
     const unsubscribe = store.subscribe((state, previous) => {
       if (state.transcript === previous.transcript) return;
+      if (!visible) return;
       if (!state.transcript.running) {
         if (frame) cancelAnimationFrame(frame);
         frame = 0;
@@ -90,7 +94,7 @@ function useFrameStream() {
       unsubscribe();
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [store]);
+  }, [store, visible]);
   return view;
 }
 
@@ -157,7 +161,8 @@ export function ChatPane({
   onSubmitted,
   paneId = CHAT_PANE_ID,
   withTerminal = false,
-}: { onSubmitted?: () => void; paneId?: string; withTerminal?: boolean } = {}) {
+  visible = true,
+}: { onSubmitted?: () => void; paneId?: string; withTerminal?: boolean; /** 这个面是否在屏幕上；切走但保留挂载时不跟流式帧。 */ visible?: boolean } = {}) {
   const project = useWorkspace((state) => state.cwd);
   const runtimeTarget = useWorkspace((state) => state.runtimeTarget);
   const agents = useWorkspace((state) => state.agents);
@@ -166,7 +171,7 @@ export function ChatPane({
   // 会话面（transcript + composer）白重渲一遍。
   const extensionStatuses = useWorkspace((state) => extensionStatusLine(state.statuses));
   const connection = useWorkspace((state) => state.connection);
-  const transcript = useFrameStream();
+  const transcript = useFrameStream(visible);
   const busy = transcript.running || transcript.submitted;
   // Orbit 的 `lastUserBlockId`：换了一条新提示就重新跟随、贴底。用户消息条数
   // 作键——乐观预览被真正投递的消息替换时 id 会变，但那还是同一条提示。

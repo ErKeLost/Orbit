@@ -1,7 +1,7 @@
 import {useEffect} from 'react'
 import {useQuery} from '@tanstack/react-query'
 import type {RpcSessionState} from '@earendil-works/pi-coding-agent'
-import {isSessionReplacing,pendingModel,requestWithRecovery,route} from './rpc'
+import {isSessionReplacing,patchConnectionSnapshot,pendingModel,requestWithRecovery,route} from './rpc'
 import {withPendingModel} from './protocol'
 import {runtimeErrorToShow} from './runtime-error'
 import {useWorkspace} from './store'
@@ -24,7 +24,10 @@ export function MetricsSync(){
  const running=useWorkspace(s=>s.transcript.running)
  const target=connectionId||cwd
  // 回到会话（或重连）时一律重新读一次：provider 刚换过的话，缓存里那份是旧的。
- const state=useQuery({queryKey:['pi','live-state',target],queryFn:()=>requestWithRecovery<RpcSessionState>({type:'get_state'},30000,target),enabled:online&&visible&&Boolean(target),refetchInterval:running?2000:10000,staleTime:0,refetchOnMount:'always'})
+ // 回到会话（或重连）时一律重新读一次：provider 刚换过的话，缓存里那份是旧的。
+ // `activateConnection` 切过去的那一刻已经把快照里的状态写进这个 key，紧接着的 `refresh`
+ // 也会拉一次；1 秒内算新鲜，只是不让这两次同一个 get_state 挤在同一拍里。
+ const state=useQuery({queryKey:['pi','live-state',target],queryFn:()=>requestWithRecovery<RpcSessionState>({type:'get_state'},30000,target),enabled:online&&visible&&Boolean(target),refetchInterval:running?2000:10000,staleTime:1000,refetchOnMount:'always'})
  const capabilities=useQuery({queryKey:['pi','capabilities',target],queryFn:()=>requestWithRecovery<{commands:{name:string}[]}>({type:'get_commands'},30000,target),enabled:online&&Boolean(target)})
  // 会话正在换（new/switch/clone/fork）时让开：`/gui-observe` 会落在马上就要作废的
  // 会话上，pi 会把它当过期扩展 ctx 拒掉。换完下一轮 5 秒定时自己会补上。
@@ -52,7 +55,10 @@ export function MetricsSync(){
   const sameState=current.state!==null&&sameShallowJson(current.state,polled)
   const sameTranscript=current.transcript.running===state.data.isStreaming&&current.transcript.compacting===state.data.isCompacting&&current.transcript.phase===phase
   if(sameState&&sameTranscript)return
-  useWorkspace.getState().set({
+  // 经 `patch` 而不是直接 `set`：这条连接的快照（`snapshots`）、会话归属、transcript 缓存和
+  // liveSessions 都跟着同一份写入走。直接 set 只改全局投影，标签页层读到的「是否在跑」就是旧的，
+  // 预算休眠 / 范围切换会把一条其实在跑的连接当成空闲的收掉。
+  patchConnectionSnapshot(connectionId,{
    ...(sameState?{}:{state:polled}),
    ...(sameTranscript?{}:{transcript:{
     ...current.transcript,

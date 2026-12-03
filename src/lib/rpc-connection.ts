@@ -3,7 +3,7 @@ import { invoke } from "./native";
 import type { RpcCommand } from "@earendil-works/pi-coding-agent";
 import { useWorkspace, type WorkspaceMode } from "./store";
 import { normalizeProjectPath } from "./projects";
-import { reconnectKeepsTranscript, transcriptLoading, type Event, type RpcSessionState } from "./protocol";
+import { reconnectKeepsTranscript, transcriptLoading, withPendingModel, type Event, type RpcSessionState } from "./protocol";
 import { findRemoteConnection, type RemoteConnection, type RemoteJson } from "./remote-protocol";
 import {
   attachRemoteConnection,
@@ -30,6 +30,7 @@ import {
   computerUseModeCommand,
   patch,
   persistSession,
+  pendingModel,
   primeProjection,
   queryClient,
   persistedSessionFile,
@@ -46,8 +47,13 @@ import {
   snapshots,
   syncConfiguredProjectRoots,
   syncLiveSessions,
-  syncSessionModes,
+  ensureSessionModes,
   syncedModes,
+  loadGenerations,
+  ownTranscript,
+  connectionHandoffs,
+  closingConnections,
+  transcriptOwners,
   type Snapshot,
   activeTarget,
 } from "./rpc-core";
@@ -62,10 +68,21 @@ function asConnection(value:RemoteJson|undefined):RemoteConnection|undefined{
  const {id,cwd}=value as {id?:unknown;cwd?:unknown}
  return typeof id==='string'&&id&&typeof cwd==='string'&&cwd?{id,cwd}:undefined
 }
-async function closeConnection(id:string,message='连接已关闭'){
+/**
+ * 关一条连接。同一条连接并发关两次共用同一个 promise（以前两次都会各自 abort 一遍），
+ * 并且从发发起就登记在 `closingConnections` 里：要重新打开这个会话的调用方据此等它关完。
+ */
+function closeConnection(id:string,message='连接已关闭'){
+ const running=closingConnections.get(id)
+ if(running)return running
+ const task=runCloseConnection(id,message).finally(()=>{if(closingConnections.get(id)===task)closingConnections.delete(id)})
+ closingConnections.set(id,task)
+ return task
+}
+async function runCloseConnection(id:string,message='连接已关闭'){
  const cwd=connections.get(id)?.cwd,s=current(id)
  if(s.transcript.running){try{await request({type:'clear_queue'},30000,id);await request({type:'abort'},60000,id)}catch{/* process may already be gone */}}
- clearEvents(id);syncedModes.delete(id);connections.delete(id);failPending(id,message);patch(id,{connection:'offline'});snapshots.delete(id)
+ clearEvents(id);syncedModes.delete(id);connections.delete(id);transcriptOwners.delete(id);connectionHandoffs.delete(id);loadGenerations.delete(id);failPending(id,message);patch(id,{connection:'offline'});snapshots.delete(id)
  if(cwd&&projectActive.get(cwd)===id)projectActive.delete(cwd)
  for(const [file,owner] of [...sessionOwners]) if(owner===id) sessionOwners.delete(file)
  if(mobileRuntime()){if(useWorkspace.getState().connectionId===id){useWorkspace.getState().set({connection:'offline',connectionId:''})};syncLiveSessions();return}
@@ -84,9 +101,42 @@ function activateConnection(id:string,cwd:string){
    && (saved.connection !== "online" || isLoadingConnection(id))
  useWorkspace.getState().set({...saved,cwd,connectionId:id,panel:'chat',transcript:transcriptLoading(saved.transcript,stillLoading)})
  persistSession(cwd,saved.state?.sessionFile);syncLiveSessions()
- if(saved.connection==='online')void Promise.all([refresh(id),syncSessionModes(id)]).catch(error=>patch(id,{error:String(error)}))
+ // 快照里的状态先喂给轮询缓存：MetricsSync 换到这条连接的 key 时，刚写进去的数据算新鲜，
+ // 不会再立刻拉一次 get_state —— 紧接着的 refresh 本来就会拉。
+ if(saved.state)queryClient.setQueryData(['pi','live-state',id],withPendingModel(saved.state,pendingModel(id)))
+ // 切回来只补没同步过的：`ensureSessionModes` 按「会话文件 + 三个开关」比对，没变就是零往返。
+ // 以前每次切标签都直接重发三条 `/gui-*`，每条都让扩展把整份工具表 JSON 发回来。
+ if(saved.connection==='online')void Promise.all([refresh(id),ensureSessionModes(id)]).catch(error=>patch(id,{error:String(error)}))
 }
+/**
+ * 正在启动的连接，按 id 去重。
+ *
+ * 同一个 id 再 `startConnection` 一次就是再 `pi_connect` 一次，而 Rust 侧的 `pi_connect`
+ * 先 `stop_project(id)`：会把正在起的那个进程（以及它身上正在跑的会话）杀掉。标签页
+ * 复活、`connect()` 的重连恢复、恢复路径的 `connect()` 都可能在一条连接还在 `connecting`
+ * 时再叫一次，这里让后来者等前者。
+ */
+const startingConnections=new Map<string,{cwd:string;sessionPath?:string;task:Promise<void>}>()
 async function startConnection(cwd:string,id:string,options?:{restoreLast?:boolean;sessionPath?:string;keepTranscript?:boolean;background?:boolean;signal?:AbortSignal}){
+ if(options?.signal?.aborted)throw new DOMException("Aborted","AbortError")
+ const starting=startingConnections.get(id)
+ if(starting&&starting.cwd===cwd){
+  const wanted=options?.sessionPath
+  if(!wanted||wanted===starting.sessionPath)return starting.task
+  // 要的是另一个会话：等它连上，再在这条连接上切过去，而不是另起一个进程。
+  await starting.task
+  if(!connections.has(id))throw new Error('连接已关闭')
+  if(current(id).state?.sessionFile!==wanted){
+   try{await request({type:'switch_session',sessionPath:wanted},45000,id)}catch{patch(id,{notices:['会话无法读取，已打开新会话']})}
+   await loadMessages(id,wanted)
+  }
+  return
+ }
+ const task=runStartConnection(cwd,id,options).finally(()=>{if(startingConnections.get(id)?.task===task)startingConnections.delete(id)})
+ startingConnections.set(id,{cwd,sessionPath:options?.sessionPath,task})
+ return task
+}
+async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:boolean;sessionPath?:string;keepTranscript?:boolean;background?:boolean;signal?:AbortSignal}){
  if(options?.signal?.aborted)throw new DOMException("Aborted","AbortError")
  const token=Symbol(id);connections.set(id,{token,cwd});if(!options?.background)projectActive.set(cwd,id)
  // `keepTranscript` is a recovery of the session already on screen: it goes
@@ -123,7 +173,7 @@ async function startConnection(cwd:string,id:string,options?:{restoreLast?:boole
   // PI_EVENT_BATCH_*）。逐条 dispatch，顺序与逐条 IPC 完全一致，dispatch 内部
   // 仍按帧（可见连接）/ 100ms（后台连接）合并 store 提交。
   if(event.kind==='rpc-batch'&&event.payloads){for(const payload of event.payloads)dispatch(payload,id)}
-  if(event.kind==='exit'){const cwd=connections.get(id)?.cwd,s=current(id),detail=event.message?`：${event.message}`:'';flushEvents(id);clearEvents(id);syncedModes.delete(id);connections.delete(id);if(cwd&&projectActive.get(cwd)===id)projectActive.delete(cwd);for(const [file,owner] of [...sessionOwners]) if(owner===id) sessionOwners.delete(file);patch(id,{connection:'offline',error:`Pi 进程已退出（${event.code??'signal'}）${detail}`,transcript:{...s.transcript,running:false,submitted:false,compacting:false,phase:'就绪',turnStartedAt:null}});failPending(id,'Pi 进程已退出')}
+  if(event.kind==='exit'){const cwd=connections.get(id)?.cwd,s=current(id),detail=event.message?`：${event.message}`:'';flushEvents(id);clearEvents(id);syncedModes.delete(id);connections.delete(id);transcriptOwners.delete(id);connectionHandoffs.delete(id);loadGenerations.delete(id);if(cwd&&projectActive.get(cwd)===id)projectActive.delete(cwd);for(const [file,owner] of [...sessionOwners]) if(owner===id) sessionOwners.delete(file);patch(id,{connection:'offline',error:`Pi 进程已退出（${event.code??'signal'}）${detail}`,transcript:{...s.transcript,running:false,submitted:false,compacting:false,phase:'就绪',turnStartedAt:null}});failPending(id,'Pi 进程已退出')}
   if(event.kind==='protocol_error')patch(id,{error:event.message})
  }
  try{
@@ -131,7 +181,15 @@ async function startConnection(cwd:string,id:string,options?:{restoreLast?:boole
   // 一遍。缓存会记下文件戳与条数，随后 loadMessages 对账后直接采用。
   const beforeEarly=current(id).transcript
   if(options?.sessionPath&&(beforeEarly.loading||beforeEarly.messages.length===0)){
-   void primeProjection(options.sessionPath).then(primed=>{if(primed)patch(id,{transcript:primed.transcript})}).catch(()=>undefined)
+   const primedPath=options.sessionPath
+   // 迟到的预取不能盖到别的会话上：大会话读盘可能慢于 pi_connect，若 switch_session 失败
+   // 走了新会话（loadMessages 已把新会话放上来），这份旧会话的正文再 patch 上去就是
+   // 「新会话里是旧会话的消息」，还会写进新会话的缓存。
+   void primeProjection(primedPath).then(primed=>{
+    if(!primed||connections.get(id)?.token!==token||transcriptOwners.has(id))return
+    ownTranscript(id,primedPath,{pending:true})
+    patch(id,{transcript:primed.transcript})
+   }).catch(()=>undefined)
   }
   await invoke('pi_connect',{cwd,onEvent,connectionId:id})
   if(options?.signal?.aborted){await invoke('pi_disconnect',{project:id}).catch(()=>{});throw new DOMException("Aborted","AbortError")}
@@ -139,7 +197,7 @@ async function startConnection(cwd:string,id:string,options?:{restoreLast?:boole
   if(connections.get(id)?.token!==token)return
   patch(id,{state})
   // 模式同步不挡连接：发送前 `ensureSessionModes` 会再确认一次键，这里错了也会被纠正。
-  void syncSessionModes(id).catch(()=>{})
+  void ensureSessionModes(id).catch(()=>{})
   // switch_session 成功才有资格把路径当作投影预告：否则先画的会是别人的历史。
   let switchedTo:string|undefined
   if(options?.sessionPath){try{await request({type:'switch_session',sessionPath:options.sessionPath},45000,id);switchedTo=options.sessionPath}catch{patch(id,{notices:['会话无法读取，已打开新会话']})}}
@@ -234,13 +292,32 @@ export async function connect(cwd:string,workspaceMode:WorkspaceMode=useWorkspac
  }
  cwd=normalizeProjectPath(cwd)
  const previous=useWorkspace.getState();if(previous.connectionId)snapshots.set(previous.connectionId,snapshot())
- const id=projectActive.get(cwd)??cwd
+ // 这条连接：项目路由上的那条。路由丢了（那条连接退出时顺带删掉的）就回到这个项目还活
+ // 着的某一条 —— 优先持有「上次会话」的那条 —— 而不是起一个新进程去恢复同一个会话
+ // 文件：两个 pi 写同一个 JSONL，`sessionOwners` 被新进程顶掉，之后点这个会话切到的
+ // 就是没在跑的那一份。
+ let id=projectActive.get(cwd)??cwd
+ if(!connections.has(id)){
+  const live=connectionsFor(cwd),lastFile=restoreLast?persistedSessionFile(cwd):''
+  id=(lastFile?live.find(candidate=>current(candidate).state?.sessionFile===lastFile):undefined)??live[0]??cwd
+ }
  const saved=snapshots.get(id)??fresh();useWorkspace.getState().set({...saved,cwd,workspaceMode,connectionId:id})
+ if(connections.has(id))projectActive.set(cwd,id)
  localStorage.setItem('pi-gui.cwd',cwd)
  localStorage.setItem('pi-gui.workspaceMode',workspaceMode)
  if(connections.has(id)&&saved.connection==='online'){
-  try{await Promise.all([refresh(id),syncSessionModes(id)]);if(workspaceMode==='project')await syncConfiguredProjectRoots(cwd,id);return}
-  catch{await closeConnection(id,'项目连接已失效')}
+  try{await Promise.all([refresh(id),ensureSessionModes(id)]);if(workspaceMode==='project')await syncConfiguredProjectRoots(cwd,id);return}
+  catch(error){
+   // 只有连接真的没了才关它。`closeConnection` 会先 abort 正在跑的一轮：一次慢的 get_state、
+   // 一次 `/gui-*` 超时，都不是把用户会话掐断的理由（`activateConnection` 对同样的失败也只记一条 error）。
+   if(!projectDisconnected(error)){patch(id,{error:String(error)});return}
+   await closeConnection(id,'项目连接已失效')
+  }
+ }else if(startingConnections.has(id)){
+  // 这条连接正在起：再 startConnection 一次就是 pi_connect → stop_project，会把正在起的进程杀掉。等它。
+  await startingConnections.get(id)!.task
+  if(workspaceMode==='project')await syncConfiguredProjectRoots(cwd,id)
+  return
  }
  await startConnection(cwd,id,{restoreLast})
  if(workspaceMode==='project')await syncConfiguredProjectRoots(cwd,id)
@@ -337,6 +414,12 @@ export async function openWorkspaceConnection(cwd: string, id: string, options?:
  await startConnection(connection.cwd, connection.id, options)
  return connection.id
 }
+export type PiProcessStats = { id: string; pid: number; rssKb?: number }
+/** 性能 HUD 用：每个活着的 pi 进程的 pid 和常驻内存（KB；拿不到就没有）。浏览器预览 / 手机返回空表。 */
+export async function piProcessStats(): Promise<PiProcessStats[]> {
+ if (!native || mobileRuntime()) return []
+ try { return await invoke<PiProcessStats[]>('pi_process_stats') } catch { return [] }
+}
 /** Make an existing connection the active projection again. */
 export function focusWorkspaceConnection(id: string, cwd: string) {
  if (!id) return
@@ -362,6 +445,6 @@ export function subscribeSnapshot(id: string, listener: () => void) {
 }
 export function connectionSnapshot(id: string): Snapshot | null { return id ? snapshots.get(id) ?? null : null }
 export function connectionCwd(id: string): string | null { return connections.get(id)?.cwd ?? null }
-/** Writes from a pane that is showing a background connection. */
-export function patchConnectionSnapshot(id: string, value: Partial<Snapshot>) { if (id) patch(id, value) }
+/** Writes from a pane that is showing a background connection. `sessionFile` says which session a transcript in `value` belongs to (the shell paints a cached transcript before the process is up). */
+export function patchConnectionSnapshot(id: string, value: Partial<Snapshot>, sessionFile?: string) { if (id) { if (sessionFile && value.transcript) ownTranscript(id, sessionFile, { pending: true }); patch(id, value) } }
 export function primeConnectionSnapshot(id: string) { if (id && !snapshots.has(id)) snapshots.set(id, fresh()) }

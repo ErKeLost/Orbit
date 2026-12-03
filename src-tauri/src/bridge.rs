@@ -66,9 +66,16 @@ fn worker_key(workers: &HashMap<String, Worker>, project: &str) -> Option<String
         return Some(project.to_owned());
     }
     let canonical = PathBuf::from(project).canonicalize().ok()?;
+    // Several workers can share one directory (one session each). Pick the smallest id
+    // rather than whichever the HashMap happens to yield first: the frontend resolves a
+    // lost route the same deterministic way, and the two sides must agree on which
+    // process "this project" means.
     workers
         .iter()
-        .find_map(|(id, worker)| (worker.cwd == canonical).then(|| id.clone()))
+        .filter(|(_, worker)| worker.cwd == canonical)
+        .map(|(id, _)| id)
+        .min()
+        .cloned()
 }
 
 impl Bridge {

@@ -47,7 +47,7 @@ diff 解析，`components/Icon.tsx` 引用 `features/shell/FileTypeIcon`。这�
 | 模块 | 职责 |
 | --- | --- |
 | `bridge.rs` | 共享的 Pi worker 注册表 `Bridge`、Pi/Node 运行时路径发现、`agent_dir` / `sessions_dir` 与 JSON 文件辅助函数；`bridge/tests.rs` 是这些共享行为的单测 |
-| `pi_session.rs` | `pi_oneshot` / `pi_connect` / `pi_send` / `pi_disconnect` / `open_pi_terminal`，RPC 帧、流式 Channel、burst 判定 |
+| `pi_session.rs` | `pi_oneshot` / `pi_connect` / `pi_send` / `pi_disconnect` / `open_pi_terminal`，RPC 帧、流式 Channel、burst 判定；`pi_process_stats` 给性能 HUD 报每个 pi 进程的 pid / 常驻内存（不对手机镜像） |
 | `providers.rs` | Provider 目录与模型元数据、`models.json` / `auth.json` 写入、默认模型 |
 | `gui_settings.rs` | 项目信任、`settings.json` 白名单、请求预算 |
 | `mcp.rs` / `computer_use.rs` / `attachments.rs` | MCP 配置、Computer Use 决策后端与密钥、剪贴板/附件/媒体文件写出 |
@@ -69,8 +69,8 @@ diff 解析，`components/Icon.tsx` 引用 `features/shell/FileTypeIcon`。这�
 | 所有者 | 内容 | 生命周期 |
 | --- | --- | --- |
 | `lib/store.ts` | 当前投影连接的 `transcript`、`state`、`telemetry`、`connection`、错误、草稿、对话框/通知/状态、`liveSessions`、`agents`、模式开关、`panel` | 应用级；`event()` 用 `reduceEvent` 归约，`set()` 被 rpc 层调用 |
-| `features/shell/shellStore.ts` | 工作区标签、`activeWorkspaceId`、`activeByProject`、每个标签的 pane 树、文件标签、侧栏/终端/浏览器列布局 | 标签不持久化；轨道/侧栏/终端等 UI 偏好写 localStorage，启动时重建首页 |
-| `lib/rpc-core.ts` | `snapshots`（每条连接一份完整投影）、`connections`、`projectActive`、`sessionOwners`、待响应请求、事件队列、`pendingModels`、transcript cache | 进程/连接级；`closeConnection` 时删除对应条目 |
+| `features/shell/shellStore.ts` | 工作区标签、`activeWorkspaceId`、`activeByProject`、`recentWorkspaces`（最近激活的标签页，决定切走后哪些面板保持挂载）、每个标签的 pane 树、文件标签、侧栏/终端/浏览器列布局 | 标签不持久化；轨道/侧栏/终端等 UI 偏好写 localStorage，启动时重建首页 |
+| `lib/rpc-core.ts` | `snapshots`（每条连接一份完整投影）、`connections`、`projectActive`、`sessionOwners`、`transcriptOwners`（每条连接上的 transcript 属于哪个会话文件；`patch` 据此把换了会话还没装上新历史的旧消息换成骨架屏，并拒绝把它写进别的会话的缓存）、`loadingConnections`、待响应请求、事件队列、`pendingModels`、transcript cache、`loadGenerations`（后到的 `loadMessages` 让前一个在检查点退出，自己等它的重活落地后再跑） | 进程/连接级；`closeConnection` 时删除对应条目 |
 | `features/*/model` | 纯函数缓存与派生数据（diff、分组、路径、格式） | 无状态或短命 memo |
 
 `rpc-core` 的 `current(id)` 是读取一条连接状态的唯一入口：如果 `id` 正是当前投影的

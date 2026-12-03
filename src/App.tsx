@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { MetricsSync } from "./lib/metrics";
 import { useWorkspace } from "./lib/store";
@@ -21,17 +21,14 @@ import { ProjectRail } from "./features/shell/project/ProjectRail";
 import { CompactRail } from "./features/shell/rail/CompactRail";
 import { QuickOpen } from "./features/search/QuickOpen";
 import { TitleBar } from "./features/shell/tabs/TitleBar";
-import { FileView } from "./features/shell/files/FileView";
 import { MobileShell } from "./features/shell/rail/MobileShell";
-import { useActiveWorkspace, useShell, isHomeWorkspace, CHAT_PANE_ID } from "./features/shell/shellStore";
-import { ChatPane } from "./features/chat/ChatPane";
+import { useShell } from "./features/shell/shellStore";
 import { WindowWallpaper } from "./features/shell/WindowWallpaper";
 import { TerminalDock } from "./features/terminal/TerminalDock";
 import { BrowserDock } from "./features/browser/BrowserDock";
 import { BrowserPip } from "./features/browser/BrowserPip";
 import { SettingsView } from "./features/settings/SettingsView";
 import { InboxView } from "./features/inbox/InboxView";
-import { ScopedLinkedWorkItemNotice } from "./features/inbox/ui/LinkedWorkItemUpdateNotice";
 import { useLinkedSessionActivityPoller } from "./features/inbox/hooks/useLinkedSessionActivity";
 import { ErrorBoundary } from "./shared/ui/ErrorBoundary";
 import { SearchView } from "./features/search/SearchView";
@@ -39,15 +36,18 @@ import { AutomationsView } from "./features/automations/AutomationsView";
 import { useAutomationScheduler } from "./features/automations/useAutomationScheduler";
 import { useSessionTitles } from "./features/chat/sessionTitle";
 import { useBrowserViews } from "./features/browser/use-browser-views";
-import { PaneDropHint, PaneSash, SessionPaneHeader } from "./features/shell/PaneChrome";
-import { layoutLeaves, layoutSashes, leafIds, removePane, setSplitRatio as setSplitRatioLayout, type LayoutNode } from "./features/shell/paneLayout";
+import { setSplitRatio as setSplitRatioLayout, type LayoutNode } from "./features/shell/paneLayout";
+import { WorkspaceSurface } from "./features/shell/WorkspaceSurface";
 import { paneDropFromPoint, setTitleTabDrop, titleTabDropFromPoint, useTabDrop, type PaneDrop } from "./features/shell/paneDrop";
 import { useWorkspaceTabs, useWorkspaceTabsEffects } from "./features/shell/use-workspace-tabs";
-import { SessionScope } from "./features/shell/session-scope";
 import { setGrabbing, suppressTextSelection } from "./shared/lib/drag";
 
 /** Phone-sized windows and the Android app use the stacked MobileShell. */
 const MOBILE_QUERY = "(max-width: 760px)";
+
+/** 切走后仍保持挂载的标签页面板数（含激活的）。每个会话面是一棵消息树 + 一个 CodeMirror 实例。 */
+const KEEP_ALIVE_SURFACES = 6;
+const EMPTY_ENTERING: Record<string, never> = {};
 
 function useMobileLayout(forced: boolean) {
   const [matches, setMatches] = useState(() => typeof window !== "undefined" && window.matchMedia(MOBILE_QUERY).matches);
@@ -89,49 +89,30 @@ function WorkArea() {
   const cwd = useWorkspace((state) => state.cwd);
   const connectionId = useWorkspace((state) => state.connectionId);
   const projectRailOpen = useShell((state) => state.projectRailOpen);
-  const layout = useActiveWorkspace((workspace) => workspace.layout);
-  const panes = useActiveWorkspace((workspace) => workspace.panes);
-  const focusPane = useShell((state) => state.focusPane);
+  const activeWorkspaceId = useShell((state) => state.activeWorkspaceId);
+  // 激活标签页的布局：分隔条拖拽预览要拿它改写；只在它真的变了时重渲染这一层。
+  const activeLayout = useShell((state) => state.workspaces.find((item) => item.id === state.activeWorkspaceId)?.layout ?? null);
+  // 存在的标签页集合（拼成一个字符串：只有开关标签页时才变，不会因为任何面板更新就重渲染）。
+  const workspaceIdsKey = useShell((state) => state.workspaces.map((item) => item.id).join("\n"));
+  const aliveIds = useMemo(() => (workspaceIdsKey ? workspaceIdsKey.split("\n") : []), [workspaceIdsKey]);
   const movePane = useShell((state) => state.movePane);
   const setSplitRatio = useShell((state) => state.setSplitRatio);
-  const focusedPane = useActiveWorkspace((workspace) => workspace.activePane);
   const terminalOpen = useShell((state) => state.terminalOpen);
   const terminalPosition = useShell((state) => state.terminalPosition);
   const terminalVertical = terminalPosition === "top" || terminalPosition === "bottom";
-  const sessions = useActiveWorkspace((workspace) => workspace.sessions);
-  // 面板永远跑在工作区自己的连接上（分屏会话除外）——不再回退到“全局投影”，
-  // 切项目范围、切标签页时谁该换连接由控制器一处决定。
-  const workspaceConnectionId = useActiveWorkspace((workspace) => workspace.connectionId);
-  const homeWorkspace = useActiveWorkspace(isHomeWorkspace);
   const tabs = useWorkspaceTabs();
   // A sash drag previews through a local tree and only writes on release.
   const [previewLayout, setPreviewLayout] = useState<LayoutNode | null>(null);
   const [paneDrag, setPaneDrag] = useState<PaneDrop | null>(null);
   const [detaching, setDetaching] = useState<string | null>(null);
   const tabDrop = useTabDrop();
-  const paneContainerRef = useRef<HTMLDivElement | null>(null);
-  const tree = previewLayout ?? layout;
-  // 关掉最后一个文件面板后，编辑器叶子会留在布局里但什么都没有（panes 已被删）。
-  // 这种悬挂叶子不能占位置：先剪掉，剩下的面板才能真正合并到整块。
-  const renderTree = useMemo(() => {
-    let next = tree;
-    for (const id of leafIds(tree)) {
-      if (sessions[id] || (panes[id]?.files.length ?? 0) > 0) continue;
-      const pruned = removePane(next, id);
-      if (!pruned) return next;
-      next = pruned;
-    }
-    return next;
-  }, [tree, sessions, panes]);
-  const leaves = useMemo(() => layoutLeaves(renderTree), [renderTree]);
-  const sashes = useMemo(() => layoutSashes(renderTree), [renderTree]);
-  const split = leaves.length > 1;
-  // 没有任何会话面板、也没有带文件的文件面板时（例如最后一个文件标签被关掉后
-  // 剩下一个悬挂的文件叶子，或首页的会话面板被关掉），回落到首页/新会话面，
-  // 而不是留一块黑。
-  const hasSessionPanes = Object.keys(sessions).length > 0;
-  const hasFileContent = Object.values(panes).some((pane) => pane.files.length > 0);
-  const emptyWorkspace = leaves.length === 0 || (!hasSessionPanes && !hasFileContent);
+  // 切走的标签页面板不卸载（见 `WorkspaceSurface`），但也不无限留着：每个会话面都是
+  // 一棵消息树 + 一个 CodeMirror 实例。按最近使用保留几个 —— 来回切的两三个标签页
+  // 永远在，更早的再切回去时像以前一样重新挂载。
+  const recentIds = useShell((state) => state.recentWorkspaces);
+  const mountedIds = [activeWorkspaceId, ...recentIds]
+    .filter((id, index, all) => aliveIds.includes(id) && all.indexOf(id) === index)
+    .slice(0, KEEP_ALIVE_SURFACES);
   // 终端是工作区级的 dock（Orbit 的 `ProjectTerminalDock`）：它和面板网格平级、
   // 一直挂载，所以关掉最后一个会话面板、或者切到设置/收件箱，都不会把正在跑的
   // shell 一起拆掉。其它整页面板不占终端的位置，只在聊天面上露出来。
@@ -163,7 +144,7 @@ function WorkArea() {
   // monocode 的 DRAG_THRESHOLD：移动超过 5px 才算拖拽，避免点击把手就闪提示。
   const DRAG_THRESHOLD = 5;
   const paneDragStart = (fromId: string) => (event: ReactPointerEvent<HTMLElement>) => {
-    if (event.button !== 0 || !split) return;
+    if (event.button !== 0) return;
     event.preventDefault();
     const pointerId = event.pointerId;
     const handle = event.currentTarget;
@@ -266,95 +247,29 @@ function WorkArea() {
             {/* 面板网格同样是「收起不卸载」：切到命令/笔记这类侧面板时它只是 `hidden`，
                 里面的浏览器页、编辑器、会话（以及它们的滚动与草稿）都还在；浏览器页的
                 原生子视图由 `BrowserTab` 在量到 0 尺寸时 hide，回来仍是同一个页面。 */}
-            <div ref={paneContainerRef} className={panel === "chat" ? "relative min-h-0 min-w-0 flex-1" : "hidden"}>
-              {emptyWorkspace ? (
-                <div className="absolute inset-0 flex min-h-0 min-w-0 flex-col">
-                  <SessionScope connectionId={workspaceConnectionId ?? ""}>
-                    <div className="chat-pane-background relative isolate flex h-full min-h-0 min-w-0 flex-1 flex-col">
-                      <ChatPane onSubmitted={homeWorkspace ? tabs.promoteHome : undefined} paneId={CHAT_PANE_ID} />
-                      <ScopedLinkedWorkItemNotice />
-                    </div>
-                  </SessionScope>
-                </div>
-              ) : (
-                <>
-                  {leaves.map((entry) => {
-                    const dragging = paneDrag?.fromId === entry.id;
-                    const hint = paneDrag?.overId === entry.id ? paneDrag.edge : null;
-                    const drop = tabDrop?.toPane === entry.id ? tabDrop : null;
-                    return (
-                      <div
-                        key={entry.id}
-                        data-pane-id={entry.id}
-                        onMouseDown={() => focusPane(entry.id)}
-                        data-pane-enter={entering[entry.id]}
-                        onAnimationEnd={(event) => {
-                          if (event.animationName !== "pane-enter") return;
-                          clearEntering(entry.id);
-                        }}
-                        className={`absolute flex min-h-0 min-w-0 flex-col overflow-clip ${dragging ? "opacity-60" : ""} ${detaching === entry.id ? "ring-2 ring-inset ring-accent/60" : ""}`}
-                        style={{
-                          left: `${entry.rect.x * 100}%`,
-                          top: `${entry.rect.y * 100}%`,
-                          width: `${entry.rect.w * 100}%`,
-                          height: `${entry.rect.h * 100}%`,
-                        }}
-                      >
-                        {sessions[entry.id] ? (
-                          // Every session pane is scoped to its own pi connection, so any
-                          // number of them can stream at once (Orbit's session panes).
-                          <SessionScope connectionId={entry.id === CHAT_PANE_ID ? workspaceConnectionId ?? "" : sessions[entry.id].connectionId || workspaceConnectionId || ""}>
-                            <div className="chat-pane-background relative isolate flex h-full min-h-0 min-w-0 flex-1 flex-col">
-                              {split ? (
-                                <SessionPaneHeader
-                                  showGrip
-                                  focused={focusedPane === entry.id}
-                                  onClosePane={() => void tabs.closeSessionPane(entry.id)}
-                                  onPaneDragStart={paneDragStart(entry.id)}
-                                />
-                              ) : null}
-                              <ChatPane
-                                key={sessions[entry.id].connectionId || workspaceConnectionId || cwd}
-                                onSubmitted={homeWorkspace ? tabs.promoteHome : undefined}
-                                paneId={entry.id}
-                              />
-                              {/* "The item this conversation is about moved" — only on the pane being read. */}
-                              <ScopedLinkedWorkItemNotice visible={!split || focusedPane === entry.id} />
-                            </div>
-                          </SessionScope>
-                        ) : panes[entry.id] ? (
-                          <FileView
-                            paneId={entry.id}
-                            cwd={cwd}
-                            showGrip={split}
-                            onPaneDragStart={paneDragStart(entry.id)}
-                          />
-                        ) : null}
-                        {hint ? <PaneDropHint edge={hint} /> : null}
-                        {drop?.edge ? <PaneDropHint edge={drop.edge} /> : null}
-                        {drop && !drop.edge ? (
-                          <div className="pointer-events-none absolute inset-x-0 top-0 z-20 h-9 ring-2 ring-inset ring-accent/60" />
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                  {sashes.map((sash) => (
-                    <PaneSash
-                      key={`${sash.splitId}:${sash.index}`}
-                      sash={sash}
-                      containerRef={paneContainerRef}
-                      onPreview={(boundary) =>
-                        setPreviewLayout(setSplitRatioLayout(layout, sash.splitId, sash.index, boundary))
-                      }
-                      onCommit={(boundary) => {
-                        setPreviewLayout(null);
-                        setSplitRatio(sash.splitId, sash.index, boundary);
-                      }}
-                      onCancel={() => setPreviewLayout(null)}
-                    />
-                  ))}
-                </>
-              )}
+            <div className={panel === "chat" ? "relative min-h-0 min-w-0 flex-1" : "hidden"}>
+              {/* 每个最近用过的标签页各有一层（`WorkspaceSurface`）：激活的可见，其余
+                  `visibility: hidden` 留着状态 —— 切标签不再重挂会话面，后台会话也不跟帧。 */}
+              {mountedIds.map((id) => (
+                <WorkspaceSurface
+                  key={id}
+                  id={id}
+                  active={id === activeWorkspaceId}
+                  previewLayout={id === activeWorkspaceId ? previewLayout : null}
+                  entering={id === activeWorkspaceId ? entering : EMPTY_ENTERING}
+                  paneDrag={id === activeWorkspaceId ? paneDrag : null}
+                  tabDrop={id === activeWorkspaceId ? tabDrop : null}
+                  detaching={id === activeWorkspaceId ? detaching : null}
+                  onClearEntering={clearEntering}
+                  onPaneDragStart={paneDragStart}
+                  onSashPreview={(sash, boundary) => setPreviewLayout(activeLayout ? setSplitRatioLayout(activeLayout, sash.splitId, sash.index, boundary) : null)}
+                  onSashCommit={(sash, boundary) => {
+                    setPreviewLayout(null);
+                    setSplitRatio(sash.splitId, sash.index, boundary);
+                  }}
+                  onSashCancel={() => setPreviewLayout(null)}
+                />
+              ))}
             </div>
             {panel === "chat" ? null : <Panel />}
             {/*

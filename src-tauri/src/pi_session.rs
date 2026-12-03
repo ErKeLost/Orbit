@@ -441,6 +441,62 @@ pub fn pi_disconnect(app: AppHandle, project: String, state: State<'_, Bridge>) 
     crate::remote::publish_connection_closed(&app, &project);
 }
 
+/// Every live Pi process: connection id, pid and resident memory (KB). For the perf HUD.
+///
+/// Each session is its own `pi --mode rpc` process (100–200 MB each), and the shell caps
+/// how many may live at once; the HUD shows N/cap and the total so a session put to sleep
+/// by that budget is explainable. Memory is one `ps` call for all pids (the HUD polls at
+/// 1 Hz while open); elsewhere only the pid is reported. A development instrument, not a
+/// product surface: it is not mirrored to the phone (see `remote_ops.rs`).
+#[tauri::command(async)]
+pub fn pi_process_stats(state: State<'_, Bridge>) -> Result<Value, String> {
+    let workers = state.0.lock().map_err(|e| e.to_string())?;
+    let pids: Vec<(String, u32)> = workers
+        .iter()
+        .filter_map(|(id, worker)| {
+            worker
+                .child
+                .lock()
+                .ok()
+                .map(|child| child.id())
+                .map(|pid| (id.clone(), pid))
+        })
+        .collect();
+    drop(workers);
+    let rss = resident_kb(&pids.iter().map(|(_, pid)| *pid).collect::<Vec<_>>());
+    Ok(json!(pids
+        .into_iter()
+        .map(|(id, pid)| json!({ "id": id, "pid": pid, "rssKb": rss.get(&pid).copied() }))
+        .collect::<Vec<_>>()))
+}
+
+/// Resident set size per pid in KB, read with a single `ps -o pid=,rss= -p a,b,c`.
+#[cfg(all(unix, desktop))]
+fn resident_kb(pids: &[u32]) -> HashMap<u32, u64> {
+    let mut out = HashMap::new();
+    if pids.is_empty() {
+        return out;
+    }
+    let list = pids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    let Ok(output) = Command::new("ps").args(["-o", "pid=,rss=", "-p", &list]).output() else {
+        return out;
+    };
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut fields = line.split_whitespace();
+        if let (Some(pid), Some(rss)) = (fields.next(), fields.next()) {
+            if let (Ok(pid), Ok(rss)) = (pid.parse::<u32>(), rss.parse::<u64>()) {
+                out.insert(pid, rss);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(all(unix, desktop)))]
+fn resident_kb(_pids: &[u32]) -> std::collections::HashMap<u32, u64> {
+    std::collections::HashMap::new()
+}
+
 #[tauri::command]
 pub async fn open_pi_terminal(
     app: AppHandle,
