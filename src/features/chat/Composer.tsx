@@ -707,7 +707,9 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
 
   const context = contextMeterUsage(stats?.contextUsage);
   const queueVisible = queue.steering.length + queue.followUp.length > 0;
-  const planKey = useWorkspace((state) => sessionPlanKey(state.transcript.messages, state.transcript.tools));
+  // 只订阅这条字符串：它只在 composer 上那行任务的状态真变了时才变（写下 / 回合结束），
+  // 流式回复的每个 tick 都不会让整个 Composer 重渲。
+  const planKey = useWorkspace((state) => sessionPlanKey(state.transcript));
   const plan = useMemo(() => parsePlanKey(planKey), [planKey]);
 
   const asking = dialog?.method === "select" && "title" in dialog && dialog.title === QUESTION_TITLE;

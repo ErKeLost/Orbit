@@ -36,12 +36,15 @@ export function isBrowserPath(path: string): boolean {
 }
 
 /**
- * A browser tab: the window's own page, not a file in a pane.
+ * A browser tab: one session's page, not a file in a pane.
  *
- * It belongs to the window the way the terminal dock does — the browser column
- * keeps its pages while the pane grid is split, closed, or swapped for a
- * full-page surface, and while the user switches workspace tabs. A synthetic
- * path (`browser:<id>`) is the identity the native view is keyed by
+ * The column is the window's, but what it shows is per session tab: a page
+ * opened in one session's conversation is that session's business, and
+ * switching to another session swaps the strip for that session's pages (or
+ * closes the column when it has none). Native views outlive the strip — a page
+ * of a session that is not in front keeps its scroll, forms and login, hidden —
+ * and only a closed tab reaches `browser_view_reconcile`. A synthetic path
+ * (`browser:<id>`) is the identity the native view is keyed by
  * (`browser_view.rs`).
  *
  * `agent` marks a page a browser run has temporarily claimed. The claim is
@@ -61,6 +64,17 @@ export type BrowserTabInfo = {
    * in it and the user drives it. Only one is kept.
    */
   handoff?: true;
+  /**
+   * The session tab (`WorkspaceTab.id`) whose column shows this page. Absent
+   * while a restored page waits for its session to be opened.
+   */
+  session?: string;
+  /**
+   * The Pi session the page was opened under (the host's lease `scope`). This
+   * is what survives a frontend reload: the host keeps it with the view, and the
+   * page is put back in whichever tab opens that session.
+   */
+  scope?: string;
 };
 
 /**
@@ -89,6 +103,30 @@ export type BrowserPipState = {
 /** Every browser tab the window has open, by tab path (`browser:<id>`). */
 export function browserTabPaths(tabs: BrowserTabInfo[]): string[] {
   return tabs.map((tab) => tab.path);
+}
+
+/** The pages one session tab's column shows, in strip order. */
+export function sessionBrowserTabs(tabs: readonly BrowserTabInfo[], session: string): BrowserTabInfo[] {
+  return tabs.filter((tab) => tab.session === session);
+}
+
+/**
+ * The session tab that is on a given Pi session, by the id a run opened its
+ * page under. Every session pane of the tab counts: the column is the tab's,
+ * and a split pane's page belongs to the tab as much as the first pane's.
+ * Nothing when no tab is on that session — a sub-agent's own session id, or a
+ * session that has not been opened yet — and the caller decides what that
+ * means (the active tab, or waiting).
+ */
+export function workspaceForScope(
+  workspaces: readonly WorkspaceTab[],
+  scope: string,
+  sessionIdOf: (connectionId: string) => string | undefined,
+): WorkspaceTab | undefined {
+  return workspaces.find((workspace) =>
+    [workspace.connectionId, ...Object.values(workspace.sessions).map((pane) => pane.connectionId)]
+      .some((connectionId) => Boolean(connectionId) && sessionIdOf(connectionId) === scope),
+  );
 }
 
 /** The session pane's leaf id; editor panes use `editor:<n>`. */

@@ -25,7 +25,7 @@ beforeEach(() => {
     activeWorkspaceId: workspace.id,
     activeByProject: {},
     browserTabs: [],
-    browserActive: null,
+    browserActiveBySession: {},
     browserOpen: false,
   });
   useWorkspace.setState({ cwd: "/repo" });

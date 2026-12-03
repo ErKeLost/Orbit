@@ -44,6 +44,10 @@ struct Tab {
     loading: bool,
     /// A backend-created page can exist before the tab strip subscribes.
     presented: bool,
+    /// The Pi session the page was opened under (the lease `scope`). It is what
+    /// lets the frontend put a page back in its session's column after a reload:
+    /// the tab strip is rebuilt from nothing, but the session id is stable.
+    scope: Option<String>,
 }
 
 impl Tab {
@@ -55,6 +59,7 @@ impl Tab {
             loading: self.loading,
             tab: String::new(),
             profile: self.partition.clone(),
+            scope: self.scope.clone(),
         }
     }
 }
@@ -82,6 +87,9 @@ pub struct BrowserViewStatus {
     #[serde(default)]
     pub tab: String,
     pub profile: Option<String>,
+    /// The Pi session the page belongs to, when the opener named one.
+    #[serde(default)]
+    pub scope: Option<String>,
 }
 
 fn label_for(tab: &str) -> String {
@@ -159,6 +167,11 @@ fn with_tab_status(host: &BrowserViewHost, tab: &str) -> Result<BrowserViewStatu
 /// `add_child`, `set_position`, `set_size` and show/hide are desktop window
 /// APIs, so the phone gets the stub below rather than a module that cannot
 /// build.
+///
+/// `scope` is the Pi session the page belongs to. The frontend names it on
+/// every placement (it learns a page's session late for a page the user opened
+/// before the connection reported its session id), so it is recorded whenever
+/// it is given, not only at creation.
 #[cfg(desktop)]
 #[tauri::command(async)]
 pub fn browser_view_sync(
@@ -169,9 +182,11 @@ pub fn browser_view_sync(
     url: Option<String>,
     visible: Option<bool>,
     background: Option<bool>,
+    scope: Option<String>,
 ) -> Result<BrowserViewStatus, String> {
     let wanted = url.as_deref().map(parse).transpose()?;
     let shown = visible.unwrap_or(true);
+    let scope = scope.filter(|scope| !scope.trim().is_empty());
     if host.importing.load(std::sync::atomic::Ordering::SeqCst) {
         return Err("正在导入浏览器资料，请稍后再试".into());
     }
@@ -239,6 +254,7 @@ pub fn browser_view_sync(
                 visible: false,
                 loading: target.as_str() != BLANK,
                 presented: !background.unwrap_or(false),
+                scope: scope.clone(),
             },
         );
         if tabs.len() == 1 {
@@ -250,6 +266,9 @@ pub fn browser_view_sync(
     let state = tabs.get_mut(&tab).expect("just inserted");
     if !background.unwrap_or(false) {
         state.presented = true;
+    }
+    if scope.is_some() {
+        state.scope = scope;
     }
     state
         .view
@@ -304,6 +323,7 @@ pub fn browser_view_sync(
     _url: Option<String>,
     _visible: Option<bool>,
     _background: Option<bool>,
+    _scope: Option<String>,
 ) -> Result<BrowserViewStatus, String> {
     Err("手机端没有浏览器栏".to_string())
 }
@@ -458,9 +478,11 @@ pub fn browser_view_close(
     }
     let id = resolve_tab_id(&host, &tab)?;
     let mut tabs = host.tabs.lock().map_err(|error| error.to_string())?;
+    let mut scope = None;
     if let Some(state) = tabs.remove(&id) {
         crate::browser_cdp::forget(&app, state.view.label());
         state.view.close().map_err(|error| error.to_string())?;
+        scope = state.scope;
     }
     // A tab that is gone cannot still be the one the user is looking at, and a
     // stale `active` makes every later op that does not name a tab fail with
@@ -477,7 +499,7 @@ pub fn browser_view_close(
     // The frontend owns the tab strip, so a view closed without telling it leaves
     // a tab with no page behind it. The agent's own tab — closed when its run ends
     // — is exactly that case, which is why this is announced rather than silent.
-    let _ = app.emit("browser:close", serde_json::json!({ "tab": id }));
+    let _ = app.emit("browser:close", serde_json::json!({ "tab": id, "scope": scope }));
     Ok(())
 }
 
@@ -673,7 +695,7 @@ pub(crate) fn handle_request(
                 .map_err(|e| e.to_string())?
                 .release_owner(&request.scope, &request.owner);
             for tab in tabs {
-                let _ = app.emit("browser:released", serde_json::json!({"tab": tab}));
+                let _ = app.emit("browser:released", serde_json::json!({"tab": tab, "scope": request.scope}));
             }
             Ok(serde_json::Value::Null)
         }
@@ -686,8 +708,11 @@ pub(crate) fn handle_request(
             {
                 return Err("没有目标页面的操作权".into());
             }
-            app.emit("browser:open", serde_json::json!({"tab": request.tab}))
-                .map_err(|e| e.to_string())?;
+            app.emit(
+                "browser:open",
+                serde_json::json!({"tab": request.tab, "scope": request.scope}),
+            )
+            .map_err(|e| e.to_string())?;
             Ok(serde_json::Value::Null)
         }
         "status" => {
@@ -741,21 +766,25 @@ pub(crate) fn handle_request(
                 Some(url.clone()),
                 Some(false),
                 Some(true),
+                Some(request.scope.clone()),
             ) {
                 forget_agent_tab(&host, &tab);
                 return Err(error);
             }
             app.emit(
                 "browser:open",
-                serde_json::json!({"url": url, "tab": tab, "shared": true}),
+                serde_json::json!({"url": url, "tab": tab, "shared": true, "scope": request.scope}),
             )
             .map_err(|e| e.to_string())?;
             Ok(serde_json::json!({"tab": tab, "shared": true}))
         }
         "release" => {
             release_agent_tab(&host, &request.tab, &request.owner)?;
-            app.emit("browser:released", serde_json::json!({"tab": request.tab}))
-                .map_err(|e| e.to_string())?;
+            app.emit(
+                "browser:released",
+                serde_json::json!({"tab": request.tab, "scope": request.scope}),
+            )
+            .map_err(|e| e.to_string())?;
             Ok(serde_json::Value::Null)
         }
         other => Err(format!("未知操作 {other}")),

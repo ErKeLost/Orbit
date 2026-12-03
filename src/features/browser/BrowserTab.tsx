@@ -26,11 +26,10 @@ import "../../styles/browser-channel.css"
  * encoded or scaled, and scrolling, selection, IME and the mouse are native.
  *
  * The tab entry lives in the shell (`BrowserTabInfo`): a page belongs to the
- * window, so it survives the pane it was opened from, the workspace tab that was
- * in front and a switch to a full-page surface. This component only owns the
- * page.
+ * session's column, so it survives the pane it was opened from and a switch to
+ * a full-page surface. This component only owns the page.
  */
-export function BrowserTab({ path, url, title, active = true, agent = false }: { path: string; url: string; title?: string; active?: boolean; agent?: boolean }) {
+export function BrowserTab({ path, url, title, active = true, agent = false, scope }: { path: string; url: string; title?: string; active?: boolean; agent?: boolean; scope?: string }) {
   const updateBrowser = useShell((state) => state.updateBrowser)
   /**
    * 这一页现在是不是浮在窗口上。
@@ -130,13 +129,13 @@ export function BrowserTab({ path, url, title, active = true, agent = false }: {
           const key = `background:${url}`
           if (last === key) return
           last = key
-          void surface.present(parked, url || undefined, false, true).catch(error => fail(`后台视图不可用：${error instanceof Error ? error.message : String(error)}`))
+          void surface.present(parked, url || undefined, false, true, scope).catch(error => fail(`后台视图不可用：${error instanceof Error ? error.message : String(error)}`))
           return
         }
         const parked = lastBox.current
         if (!parked || last === "hidden") return
         last = "hidden"
-        void surface.present(parked, undefined, false).catch(() => undefined)
+        void surface.present(parked, undefined, false, false, scope).catch(() => undefined)
         return
       }
       const box: ViewRect = { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
@@ -146,7 +145,10 @@ export function BrowserTab({ path, url, title, active = true, agent = false }: {
       last = key
       // A task may request only an open browser. Its blank tab still needs a real
       // view; otherwise the driver waits for a view the frontend refuses to create.
-      void surface.present(box, url || undefined, live || agent)
+      // The session travels with every placement: the host records it so the page
+      // can be put back in this session's column after a reload, even when the
+      // session id only became known after the page was opened.
+      void surface.present(box, url || undefined, live || agent, false, scope)
         .then(status => {
           if (cancelled || !status) return
           setLoading(status.loading)
@@ -192,7 +194,7 @@ export function BrowserTab({ path, url, title, active = true, agent = false }: {
       if (follow) window.cancelAnimationFrame(follow)
       surface.release()
     }
-  }, [path, url, live, agent, fail, floating, dockOpen, profileRevision, importing, importRevision])
+  }, [path, url, live, agent, scope, fail, floating, dockOpen, profileRevision, importing, importRevision])
 
   // The page owns the address while the field is not being edited: the field is
   // written by code, never by a re-render.

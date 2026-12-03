@@ -21,6 +21,8 @@ vi.mock("../../lib/browser-view", async () => {
 const { BrowserPip } = await import("../browser/BrowserPip");
 const { BrowserDock } = await import("../browser/BrowserDock");
 const { newWorkspaceTab, useShell } = await import("./shellStore");
+/** The page in front in the column of the session in front. */
+const browserActive = () => { const state = useShell.getState(); return state.browserActiveBySession[state.activeWorkspaceId] ?? null; };
 
 function reset() {
   const workspace = newWorkspaceTab("/repo", "c1");
@@ -29,7 +31,7 @@ function reset() {
     activeWorkspaceId: workspace.id,
     activeByProject: {},
     browserTabs: [],
-    browserActive: null,
+    browserActiveBySession: {},
     browserOpen: false,
     browserAutoReveal: true,
     browserPip: null,
@@ -65,7 +67,7 @@ describe("画中画", () => {
     expect(useShell.getState().browserTabs).toHaveLength(1);
     expect(useShell.getState().browserPip?.tab).toBe(path);
     // 浮着的页就是 agent 的通道默认要说话的那一页。
-    expect(useShell.getState().browserActive).toBe(path);
+    expect(browserActive()).toBe(path);
   });
 
   test("再点一次就收回列里，页面还在", async () => {
@@ -131,13 +133,13 @@ describe("画中画", () => {
     const second = useShell.getState().openBrowser("https://two.example/dashboard", { path: "browser:two" });
     useShell.getState().adoptBrowser(second, "https://two.example/dashboard");
     expect(useShell.getState().browserTabs.map(tab=>tab.path)).toEqual(["browser:one","browser:two"]);
-    expect(useShell.getState().browserActive).toBe("browser:two");
+    expect(browserActive()).toBe("browser:two");
   });
   test("后台任务释放页面不会抢焦点；用户关闭浮页同时清理画中画", async () => {
     const first=useShell.getState().openBrowser("https://one.example",{path:"browser:first"});
     const second=useShell.getState().openBrowser("https://two.example");
     useShell.getState().releaseBrowser(first);
-    expect(useShell.getState().browserActive).toBe(second);
+    expect(browserActive()).toBe(second);
     expect(useShell.getState().browserTabs[0].agent).toBeUndefined();
     useShell.getState().toggleBrowserPip(first);
     useShell.getState().closeFile(first);

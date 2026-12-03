@@ -4,7 +4,7 @@ import { useTitleTabDrop } from "../paneDrop";
 import { Globe, Loader, PanelLeft, PanelRightToggle, Plus, Settings, Terminal, X } from "../../../shared/ui/icons";
 import { IS_MAC, MOD, TitleIconButton } from "../chrome";
 import { useWorkspaceTabs } from "../use-workspace-tabs";
-import { projectWorkspaceTabs, useShell, type WorkspaceTab } from "../shellStore";
+import { projectWorkspaceTabs, sessionBrowserTabs, useShell, type WorkspaceTab } from "../shellStore";
 import { currentShortcut, shortcutLabel } from "../../../lib/keybindings";
 import { useWorkspaceDiff } from "./useWorkspaceDiff";
 import { compactTitle } from "../../../lib/session-visual";
@@ -146,6 +146,10 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
   // `rightPanelDot`, which reads the same number as the Changes panel).
   const changesDot = (useWorkspaceDiff()?.files.length ?? 0) > 0;
   const browserOpen = useShell((state) => state.browserOpen);
+  // 浏览器列按会话分：按钮说的是**当前会话**的列。别的会话有页面不算，当前会话没有页面
+  // 就没有列可收。收起时当前会话还有页面，就点个点提醒——那不是「没有页面」。
+  const browserPages = useShell((state) => sessionBrowserTabs(state.browserTabs, state.activeWorkspaceId).length);
+  const browserShown = browserOpen && browserPages > 0;
 
   // The hidden home workspace is not a tab: it only appears as the 首页 once
   // every tab has been closed.
@@ -256,28 +260,33 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
           <Terminal className="size-3.5" strokeWidth={1.75} />
         </TitleIconButton>
         <TitleIconButton
-          label={browserOpen ? "收起浏览器" : "打开浏览器"}
-          active={browserOpen}
+          label={browserShown ? "收起浏览器" : "打开浏览器"}
+          active={browserShown}
           onClick={() => {
             // The browser is its own column (third column), not a pane: a page
             // needs width, and it must outlive the panes it was opened from.
             const shell = useShell.getState();
-            // This button toggles the browser column. Collapsing it keeps the
-            // existing pages alive so reopening restores the current tabs.
-            if (shell.browserOpen) {
+            // This button toggles the column for the session in front. Collapsing
+            // it keeps the pages alive so reopening restores them.
+            if (browserShown) {
               shell.setBrowserOpen(false);
               return;
             }
-            // Closed with pages still in it: bring the column back rather than
-            // leaving those pages hidden behind a new, empty tab.
-            if (shell.browserTabs.length > 0) {
+            // Collapsed with this session's pages still in it: bring the column
+            // back rather than opening a new, empty tab in front of them.
+            if (browserPages > 0) {
               shell.setBrowserOpen(true);
               return;
             }
             shell.openBrowser("");
           }}
         >
-          <Globe className="size-3.5" strokeWidth={1.75} />
+          <span className="relative grid">
+            <Globe className="size-3.5" strokeWidth={1.75} />
+            {!browserShown && browserPages > 0 ? (
+              <span aria-hidden className="absolute -top-[2px] -right-[2px] size-1.5 rounded-full bg-accent" />
+            ) : null}
+          </span>
         </TitleIconButton>
         {railsHidden ? (
           <TitleIconButton

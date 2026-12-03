@@ -13,7 +13,8 @@
 import { invoke } from "./native"
 
 export type ViewRect = { x: number; y: number; width: number; height: number }
-export type BrowserViewStatus = { open: boolean; url: string; visible: boolean; loading: boolean; tab: string; profile?: string | null }
+/** `scope` is the Pi session the page was opened under, when the opener named one. */
+export type BrowserViewStatus = { open: boolean; url: string; visible: boolean; loading: boolean; tab: string; profile?: string | null; scope?: string | null }
 
 /**
  * One view per browser tab; `tab` is the tab entry's path (`browser:<id>`).
@@ -22,9 +23,12 @@ export type BrowserViewStatus = { open: boolean; url: string; visible: boolean; 
  * creates the view at the tab's rectangle, loads the address it is given, and
  * shows or hides it — one call, so there is no window between "the tab exists"
  * and "the page is loading" for a race to fall into.
+ *
+ * `scope` names the Pi session the page belongs to. The host records it so a
+ * restored page can be put back in its session's column after a reload.
  */
-export function syncBrowserView(tab: string, rect: ViewRect, url?: string, visible = true, background = false): Promise<BrowserViewStatus> {
-  return invoke<BrowserViewStatus>("browser_view_sync", { tab, rect, url: url ?? null, visible, ...(background ? { background: true } : {}) })
+export function syncBrowserView(tab: string, rect: ViewRect, url?: string, visible = true, background = false, scope?: string): Promise<BrowserViewStatus> {
+  return invoke<BrowserViewStatus>("browser_view_sync", { tab, rect, url: url ?? null, visible, ...(background ? { background: true } : {}), ...(scope ? { scope } : {}) })
 }
 
 /** Which tab the agent's channel talks to: the one in front. */

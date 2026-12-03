@@ -1,4 +1,4 @@
-import type { DisplayMessage, Part, Tool } from "../../lib/protocol";
+import type { DisplayMessage, Part, Tool, Transcript } from "../../lib/protocol";
 import { toolLabel, toolName, type TurnStep } from "./turnModel";
 
 /**
@@ -51,10 +51,6 @@ export function todosFromCall(part: Part | undefined, tool: Tool | undefined): T
   return todosFromValue(args?.todos);
 }
 
-export function todoFinished(todo: Todo) {
-  return todo.status === "completed" || todo.status === "cancelled";
-}
-
 /** The todo in hand: the one in progress, else the next pending, else the last finished. */
 export function currentTodo(todos: readonly Todo[]) {
   return (
@@ -63,11 +59,6 @@ export function currentTodo(todos: readonly Todo[]) {
     [...todos].reverse().find((todo) => todo.status === "completed") ??
     todos[0]
   );
-}
-
-export function todoProgress(todos: readonly Todo[]) {
-  const done = todos.filter((todo) => todo.status === "completed").length;
-  return { done, total: todos.length };
 }
 
 export type TaskChild = {
@@ -79,6 +70,13 @@ export type TaskChild = {
 
 export type TaskPlan = {
   todos: Todo[];
+  /**
+   * The turn the write belongs to: the `startedAt` of the assistant message
+   * carrying it. Every assistant message of one run — steer segments included —
+   * shares that stamp (`message_start`), so it is the same identity the turn
+   * clock uses. Absent on reloaded history.
+   */
+  turn?: number;
   durationMs?: number;
   running: boolean;
   note?: string;
@@ -175,6 +173,7 @@ export function latestPlan(messages: readonly DisplayMessage[], tools: Record<st
   let todos: Todo[] | null = null;
   let writeMessage = -1;
   let writePart = -1;
+  let turn: number | undefined;
   let durationMs: number | undefined;
   let running = false;
 
@@ -193,6 +192,7 @@ export function latestPlan(messages: readonly DisplayMessage[], tools: Record<st
       todos = next;
       writeMessage = messageIndex;
       writePart = partIndex;
+      turn = messages[messageIndex].startedAt;
       durationMs = tool?.durationMs;
       running = Boolean(tool?.running);
     }
@@ -224,18 +224,30 @@ export function latestPlan(messages: readonly DisplayMessage[], tools: Record<st
     }
   }
 
-  return { todos, durationMs, running, children };
+  return { todos, turn, durationMs, running, children };
 }
 
-/** Stable composer selector. Unrelated transcript tokens do not change it. */
-export function sessionPlanKey(messages: readonly DisplayMessage[], tools: Record<string, Tool>) {
-  const plan = latestPlan(messages, tools);
-  if (!plan) return "";
-  return JSON.stringify([
-    plan.running ? 1 : 0,
-    plan.todos.map((todo) => [todo.status, todo.content]),
-    plan.children.map((child) => [child.running ? 1 : 0, child.label]),
-  ]);
+/**
+ * Stable composer selector: the plan on the composer, as a string that only
+ * changes when that plan's visible state does.
+ *
+ * The line on the composer is the running turn's progress bar and nothing
+ * else. It appears with the turn's own write and leaves when the turn settles —
+ * whether or not the model closed the list first. A list it left open when it
+ * stopped answering is not still in progress (the common case: the last write
+ * marks one item in progress and the final prose arrives without a final
+ * update), and a plan from an earlier turn — the previous question's, or a
+ * reloaded session's — is history even when the new turn happens to be running.
+ *
+ * Only what the line renders goes into the key. Tool calls after the write hang
+ * off the plan as children but are not drawn here, and each call start would
+ * otherwise re-render the whole composer for nothing.
+ */
+export function sessionPlanKey(transcript: Pick<Transcript, "messages" | "tools" | "running" | "turnStartedAt">): string {
+  if (!transcript.running) return "";
+  const plan = latestPlan(transcript.messages, transcript.tools);
+  if (!plan || plan.turn === undefined || plan.turn !== transcript.turnStartedAt) return "";
+  return JSON.stringify([plan.running ? 1 : 0, plan.todos.map((todo) => [todo.status, todo.content])]);
 }
 
 export function parsePlanKey(key: string): TaskPlan | null {
@@ -251,14 +263,7 @@ export function parsePlanKey(key: string): TaskPlan | null {
     Array.isArray(parsed[1]) ? parsed[1].map((row) => (Array.isArray(row) ? { status: row[0], content: row[1] } : null)) : null,
   );
   if (!todos) return null;
-  const children: TaskChild[] = [];
-  if (Array.isArray(parsed[2])) {
-    for (const [index, row] of parsed[2].entries()) {
-      if (!Array.isArray(row) || typeof row[1] !== "string" || !row[1]) continue;
-      children.push({ key: String(index), label: row[1], running: row[0] === 1 });
-    }
-  }
-  return { todos, running: parsed[0] === 1, children };
+  return { todos, running: parsed[0] === 1, children: [] };
 }
 
 export function formatTaskDuration(elapsedMs: number | null | undefined) {

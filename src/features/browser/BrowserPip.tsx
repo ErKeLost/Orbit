@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { Globe, PanelRight, X } from "../../shared/ui/icons";
 import { claimBrowserSurface } from "../../lib/browser-surface";
 import { useShell } from "../shell/shellStore";
+import { workspaceTabs } from "../shell/use-workspace-tabs";
 import { useBrowserImportStatus } from "../../lib/browser-import";
 import "../../styles/browser-channel.css";
 
@@ -44,6 +45,17 @@ export function BrowserPip() {
   const path = pip?.tab ?? "";
   const url = tab?.url;
   const { busy: importing, revision: importRevision } = useBrowserImportStatus();
+
+  /**
+   * 收回的是它自己那个会话的列。人正在别的会话里看着它浮着（画中画是窗口级的），
+   * 点「收回」就先切回那个会话——否则页面会收进一条此刻看不见的列里，像是消失了。
+   */
+  const dock = useCallback(() => {
+    const state = useShell.getState();
+    const session = state.browserTabs.find((item) => item.path === state.browserPip?.tab)?.session;
+    if (session && session !== state.activeWorkspaceId) void workspaceTabs.show(session).catch(() => undefined);
+    dockBrowserPip();
+  }, [dockBrowserPip]);
 
   /**
    * 把视图摆到卡片里那块空地。
@@ -159,7 +171,7 @@ export function BrowserPip() {
         onPointerMove={onDragMove}
         onPointerUp={onDragUp}
         onPointerCancel={onDragUp}
-        onDoubleClick={dockBrowserPip}
+        onDoubleClick={dock}
         className="browser-pip-bar"
       >
         <Globe className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} />
@@ -170,7 +182,7 @@ export function BrowserPip() {
           type="button"
           title="收回浏览器列"
           aria-label="收回浏览器列"
-          onClick={dockBrowserPip}
+          onClick={dock}
           onPointerDown={event => event.stopPropagation()}
           className="grid size-6.5 shrink-0 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1"
         >

@@ -75,8 +75,46 @@ describe("todowrite", () => {
     expect(plan?.todos.map((todo) => todo.content)).toEqual(["Wire the room", "Draw the match"]);
     expect(plan?.children.map((child) => child.label)).toEqual(["Reading vite.config.ts"]);
     expect(plan?.children[0]?.running).toBe(true);
-    const key = sessionPlanKey(messages, tools);
-    expect(parsePlanKey(key)?.children.map((child) => child.label)).toEqual(["Reading vite.config.ts"]);
-    expect(sessionPlanKey(messages, tools)).toBe(key);
+  });
+
+  test("the composer carries only the running turn's plan", () => {
+    const write: Part = { type: "toolCall", id: "todo-1", name: "todowrite", arguments: { todos: [
+      { content: "Read the contract", status: "completed" },
+      { content: "Analyse the runtime", status: "in_progress" },
+      { content: "Write the summary", status: "pending" },
+    ] } };
+    const read: Part = { type: "toolCall", id: "read-1", name: "read", arguments: { path: "sandbox-runtime.ts" } };
+    const messages = [
+      { id: "u1", message: { role: "user", content: "go" } },
+      { id: "a1", startedAt: 100, message: { role: "assistant", content: [write, read] } },
+      // A steer splits the run into segments that share the turn's stamp.
+      { id: "u2", message: { role: "user", content: "and the tests" } },
+      { id: "a2", startedAt: 100, message: { role: "assistant", content: [{ type: "text", text: "On it." }] } },
+    ];
+    const tools = { "todo-1": tool("todo-1", "todowrite"), "read-1": tool("read-1", "read") };
+    const live = { messages, tools, running: true, turnStartedAt: 100 };
+    expect(latestPlan(messages, tools)?.turn).toBe(100);
+
+    const key = sessionPlanKey(live);
+    expect(parsePlanKey(key)?.todos.map((todo) => todo.status)).toEqual(["completed", "in_progress", "pending"]);
+    // Tool calls after the write are not what the line draws, so they do not move it.
+    expect(sessionPlanKey({ ...live, tools: { ...tools, "read-1": tool("read-1", "read", { running: true }) } })).toBe(key);
+
+    // The model stopped with the list open: that is not still in progress.
+    expect(sessionPlanKey({ ...live, running: false, turnStartedAt: null })).toBe("");
+    // A new turn — a queued follow-up, or the next question — does not inherit the plan.
+    expect(sessionPlanKey({ ...live, turnStartedAt: 200 })).toBe("");
+    // Neither does a turn opened over reloaded history, which has no stamps at all.
+    expect(sessionPlanKey({ ...live, messages: [{ id: "a0", message: { role: "assistant", content: [write] } }] })).toBe("");
+
+    // A finished list stays up as checked rows until the turn settles, then goes.
+    const done: Part = { ...write, arguments: { todos: [{ content: "Read the contract", status: "completed" }, { content: "Analyse the runtime", status: "completed" }, { content: "Write the summary", status: "cancelled" }] } };
+    const finished = { ...live, messages: [...messages, { id: "a3", startedAt: 100, message: { role: "assistant", content: [done] } }] };
+    expect(sessionPlanKey(finished)).not.toBe("");
+    expect(sessionPlanKey({ ...finished, running: false, turnStartedAt: null })).toBe("");
+
+    // An emptied list is the model ending the plan itself.
+    const cleared: Part = { ...write, arguments: { todos: [] } };
+    expect(sessionPlanKey({ ...live, messages: [{ id: "a0", startedAt: 100, message: { role: "assistant", content: [cleared] } }] })).toBe("");
   });
 });

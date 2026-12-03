@@ -15,6 +15,8 @@ vi.mock("@tauri-apps/api/event", () => ({ listen: async () => () => undefined })
 
 const { BrowserDock } = await import("../browser/BrowserDock");
 const { newWorkspaceTab, useShell } = await import("./shellStore");
+/** The page in front in the column of the session in front. */
+const browserActive = () => { const state = useShell.getState(); return state.browserActiveBySession[state.activeWorkspaceId] ?? null; };
 const mounted: { host: HTMLDivElement; root: ReturnType<typeof createRoot> }[] = [];
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -33,7 +35,7 @@ beforeEach(() => {
     activeWorkspaceId: workspace.id,
     activeByProject: {},
     browserTabs: [],
-    browserActive: null,
+    browserActiveBySession: {},
     browserOpen: false,
     browserAutoReveal: true,
     browserWidth: 520,
@@ -64,7 +66,7 @@ describe("the browser column", () => {
 
   test("right-clicking a background tab uses a native menu and keeps the selected tab", async () => {
     const { paths } = await openMenu(0);
-    expect(useShell.getState().browserActive).toBe(paths[2]);
+    expect(browserActive()).toBe(paths[2]);
     expect(contextMenu.popup).toHaveBeenCalledWith(expect.objectContaining({ x: 100, y: 80 }));
     expect(contextMenu.close).toHaveBeenCalledOnce();
     expect(contextMenu.create.mock.calls[0][0].items.map((item: {id:string}) => item.id)).toEqual(["toggle-mute", "close", "close-others", "close-to-right", "close-all"]);
@@ -79,7 +81,7 @@ describe("the browser column", () => {
     unsubscribe();
     expect(changed).toHaveBeenCalledOnce();
     expect(useShell.getState().browserTabs.map(tab => tab.path)).toEqual([paths[1]]);
-    expect(useShell.getState().browserActive).toBe(paths[1]);
+    expect(browserActive()).toBe(paths[1]);
     expect(useShell.getState().browserPip).toBeNull();
   });
 
@@ -89,7 +91,7 @@ describe("the browser column", () => {
     await act(async () => useShell.getState().setBrowserActive(paths[2]));
     await act(async () => item("close-to-right").action());
     expect(useShell.getState().browserTabs.map(tab => tab.path)).toEqual(paths.slice(0, 2));
-    expect(useShell.getState().browserActive).toBe(paths[1]);
+    expect(browserActive()).toBe(paths[1]);
     expect(useShell.getState().browserPip?.tab).toBe(paths[0]);
   });
 
@@ -97,7 +99,7 @@ describe("the browser column", () => {
     const { item } = await openMenu(1);
     await act(async () => item("close-all").action());
     expect(useShell.getState().browserTabs).toEqual([]);
-    expect(useShell.getState().browserActive).toBeNull();
+    expect(browserActive()).toBeNull();
     expect(useShell.getState().browserOpen).toBe(false);
   });
 
@@ -110,7 +112,7 @@ describe("the browser column", () => {
     const { host, paths } = await openMenu(0);
     await act(async () => host.querySelectorAll('[role="tab"]')[1].dispatchEvent(new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true })));
     expect(useShell.getState().browserTabs.map(tab => tab.path)).toEqual([paths[0], paths[2]]);
-    expect(useShell.getState().browserActive).toBe(paths[2]);
+    expect(browserActive()).toBe(paths[2]);
   });
   test("opening an agent's blank tab creates a native view before a website is chosen", async () => {
     const box = { x:100, y:100, width:520, height:600, top:100, left:100, right:620, bottom:700, toJSON:()=>({}) };
@@ -143,6 +145,38 @@ describe("the browser column", () => {
     expect(useShell.getState().browserTabs).toHaveLength(1);
   });
 
+  test("the column shows only the session in front", async () => {
+    const host = await mount();
+    const dock = host.querySelector("[data-browser-dock]") as HTMLElement & { hidden: boolean };
+    const first = useShell.getState().workspaces[0];
+    let mine = "";
+    await act(async () => { mine = useShell.getState().openBrowser("https://mine.example/docs"); });
+    expect(host.textContent).toContain("mine.example");
+
+    // Another session (another project, say): it has no pages of its own, so there
+    // is no column — and the first session's page is not in it either.
+    const other = newWorkspaceTab("/other", "c2");
+    await act(async () => {
+      useShell.setState({ workspaces: [...useShell.getState().workspaces, other] });
+      useShell.getState().activateWorkspace(other.id);
+    });
+    expect(dock.hidden).toBe(true);
+    expect(host.querySelector("input[data-browser-address]")).toBeNull();
+    // The page is still open, just not in front.
+    expect(useShell.getState().browserTabs.map(tab => tab.path)).toEqual([mine]);
+
+    await act(async () => { useShell.getState().openBrowser("https://theirs.example/app"); });
+    expect(dock.hidden).toBe(false);
+    expect(host.textContent).toContain("theirs.example");
+    expect(host.textContent).not.toContain("mine.example");
+
+    // Back in the first session: its page is there, as it was, and only it.
+    await act(async () => { useShell.getState().activateWorkspace(first.id); });
+    expect(host.textContent).toContain("mine.example");
+    expect(host.textContent).not.toContain("theirs.example");
+    expect(browserActive()).toBe(mine);
+  });
+
   test("closing the last page closes the column, not just its tab", async () => {
     const host = await mount();
     let path = "";
@@ -169,12 +203,12 @@ describe("the browser column", () => {
       useShell.getState().adoptBrowser("browser:two");
     });
     expect(dock.hidden).toBe(true);
-    expect(useShell.getState().browserActive).toBe("browser:one");
+    expect(browserActive()).toBe("browser:one");
     expect(useShell.getState().browserTabs).toHaveLength(2);
     await act(async () => useShell.getState().setBrowserOpen(true));
     expect(dock.hidden).toBe(false);
     await act(async () => useShell.getState().openBrowser("https://two.example/next", { path: "browser:two" }));
-    expect(useShell.getState().browserActive).toBe("browser:two");
+    expect(browserActive()).toBe("browser:two");
   });
 
   test("a new background task page gets a hidden native view without reopening the dock", async () => {
@@ -197,7 +231,7 @@ describe("the browser column", () => {
     const pages = useShell.getState().browserTabs.slice();
     shell.reorderBrowserTabs([second, first]);
     expect(useShell.getState().browserTabs).toEqual([pages[1], pages[0], pages[2]]);
-    expect(useShell.getState().browserActive).toBe(third);
+    expect(browserActive()).toBe(third);
     shell.closeBrowserTabs(first, "current");
     shell.reorderBrowserTabs([first, second, third]);
     expect(useShell.getState().browserTabs.map(tab => tab.path)).toEqual([second, third]);
@@ -237,7 +271,7 @@ describe("the browser column", () => {
     const tab = useShell.getState().browserTabs.find((item) => item.path === path)!;
     expect(tab.agent).toBeUndefined();
     expect(tab.handoff).toBe(true);
-    expect(useShell.getState().browserActive).toBe(path);
+    expect(browserActive()).toBe(path);
     expect(useShell.getState().browserOpen).toBe(true);
     // It is the reader's now: a link lands in it instead of opening a second page.
     expect(useShell.getState().openLink("https://example.com/next")).toBe(path);

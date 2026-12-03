@@ -2,8 +2,6 @@ import { useState } from "react";
 import { ChevronDown } from "../../shared/ui/icons";
 import {
   currentTodo,
-  todoFinished,
-  todoProgress,
   type TaskPlan,
   type Todo,
   type TodoStatus,
@@ -23,13 +21,18 @@ function TodoGlyph({ status }: { status: TodoStatus }) {
   );
 }
 
+/** Finished rows fade together whether they were completed or cancelled. */
+function rowTone(status: TodoStatus) {
+  if (status === "in_progress") return "text-ink-1";
+  if (status === "pending") return "text-ink-2";
+  return "text-ink-3";
+}
+
 function TaskRow({ todo }: { todo: Todo }) {
-  const done = todoFinished(todo);
-  const active = todo.status === "in_progress";
   return (
     <div className="flex h-6 min-w-0 items-center gap-2">
       <TodoGlyph status={todo.status} />
-      <span className={`min-w-0 flex-1 truncate text-ui ${active ? "text-ink-1" : done ? "text-ink-3" : "text-ink-2"}`}>{todo.content}</span>
+      <span className={`min-w-0 flex-1 truncate text-ui ${rowTone(todo.status)}`}>{todo.content}</span>
     </div>
   );
 }
@@ -37,12 +40,15 @@ function TaskRow({ todo }: { todo: Todo }) {
 /**
  * A status line on the composer's top edge, not a second card. One row at rest;
  * the points open under it. No title, no progress rule.
+ *
+ * What reaches here is already the running turn's plan (`sessionPlanKey`), so
+ * there is no settled state to draw: a finished list stays up as checked rows
+ * while the model writes its summary, and the whole line leaves when the turn
+ * settles.
  */
 export function ComposerTasks({ plan }: { plan: TaskPlan }) {
   const [open, setOpen] = useState(false);
-  const { total } = todoProgress(plan.todos);
-  const settled = total > 0 && plan.todos.every(todoFinished) && !plan.running;
-  if (settled || (!total && !plan.running)) return null;
+  const total = plan.todos.length;
   const current = currentTodo(plan.todos);
   const expandable = plan.todos.length > 1;
 
@@ -58,7 +64,7 @@ export function ComposerTasks({ plan }: { plan: TaskPlan }) {
     const row = (
       <>
         {current ? <TodoGlyph status={current.status} /> : null}
-        <span className={`min-w-0 flex-1 truncate text-ui ${current?.status === "in_progress" ? "text-ink-1" : "text-ink-2"}`}>
+        <span className={`min-w-0 flex-1 truncate text-ui ${current ? rowTone(current.status) : "text-ink-2"}`}>
           {current?.content}
         </span>
         {/* One icon, no count: how many of how many is what the list itself shows. */}

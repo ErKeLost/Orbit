@@ -14,10 +14,12 @@ const tabs = () => useShell.getState().browserTabs
 const browserTabs = () => browserTabPaths(tabs())
 const url = (path: string) => tabs().find((tab) => tab.path === path)?.url
 const current = () => useShell.getState().workspaces[0]!
+/** The page in front in the column of the session in front. */
+const browserActive = () => { const state = useShell.getState(); return state.browserActiveBySession[state.activeWorkspaceId] ?? null }
 
 beforeEach(() => {
   const workspace = newWorkspaceTab("/repo", "c1")
-  useShell.setState({ workspaces: [workspace], activeWorkspaceId: workspace.id, activeByProject: {}, browserTabs: [], browserActive: null, browserOpen: false })
+  useShell.setState({ workspaces: [workspace], activeWorkspaceId: workspace.id, activeByProject: {}, browserTabs: [], browserActiveBySession: {}, browserOpen: false })
 })
 
 describe("links open in the browser column", () => {
@@ -28,7 +30,7 @@ describe("links open in the browser column", () => {
     // It is not a pane: the conversation keeps the whole grid.
     expect(Object.keys(current().panes)).toEqual([])
     expect(useShell.getState().browserOpen).toBe(true)
-    expect(useShell.getState().browserActive).toBe(path)
+    expect(browserActive()).toBe(path)
   })
 
   test("the next link navigates the page that is already open", () => {

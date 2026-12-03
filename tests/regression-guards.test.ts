@@ -203,7 +203,7 @@ describe("panel switches keep the work area alive", () => {
     // top of whatever replaced it. Hiding (not closing) keeps the page alive.
     const tab = readFileSync("src/features/browser/BrowserTab.tsx", "utf8")
     expect(tab).toContain('last = "hidden"')
-    expect(tab).toContain("void surface.present(parked, undefined, false)")
+    expect(tab).toContain("void surface.present(parked, undefined, false, false, scope)")
   })
 })
 
@@ -222,9 +222,28 @@ describe("browser column ownership", () => {
     expect(app.indexOf("<BrowserDock />")).toBeGreaterThan(app.indexOf("<WorkArea withSessions"))
 
     const dock = readFileSync("src/features/browser/BrowserDock.tsx", "utf8")
-    // Collapsing keeps the pages: hiding is not unmounting.
-    expect(dock).toContain("hidden={!open}")
+    // Collapsing keeps the pages: hiding is not unmounting. The column hides for
+    // a session with no pages too, which is the same rule from the page's side.
+    expect(dock).toContain("hidden={!visible}")
     expect(dock).toContain("hidden={tab.path !== shown?.path}")
+  })
+
+  test("what the column shows is the session in front's, and only that", () => {
+    // A page opened in another conversation (or another project) used to be in
+    // every session's strip. Each page now carries the session tab it belongs to,
+    // the dock renders that tab's pages, and a run's page is placed by the Pi
+    // session it was opened under rather than by whatever was in front.
+    const model = readFileSync("src/features/shell/shellModel.ts", "utf8")
+    expect(model).toContain("session?: string")
+    expect(model).toContain("scope?: string")
+    expect(model).toContain("export function workspaceForScope")
+    const dock = readFileSync("src/features/browser/BrowserDock.tsx", "utf8")
+    expect(dock).toContain("sessionBrowserTabs(every, session)")
+    const views = readFileSync("src/features/browser/use-browser-views.ts", "utf8")
+    expect(views).toContain("sessionForScope(event.payload?.scope?.trim() || undefined)")
+    const rust = readFileSync("src-tauri/src/browser_view.rs", "utf8")
+    expect(rust).toContain("\"browser:open\",")
+    expect(rust).toContain("\"scope\": request.scope")
   })
 })
 

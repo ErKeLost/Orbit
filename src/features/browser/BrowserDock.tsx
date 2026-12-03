@@ -1,8 +1,8 @@
-import { useCallback } from "react";
+import { useCallback, useMemo } from "react";
 import { useDragResize } from "../../shared/hooks/useDragResize";
 import { useAnimatedReorder } from "../../shared/hooks/useAnimatedReorder";
 import { Globe, Plus, X } from "../../shared/ui/icons";
-import { useShell } from "../shell/shellStore";
+import { sessionBrowserTabs, useShell } from "../shell/shellStore";
 import { BrowserTab } from "./BrowserTab";
 import { reportMenuFailure, showBrowserTabMenu } from "./browser-tab-menu";
 
@@ -11,9 +11,14 @@ import { reportMenuFailure, showBrowserTabMenu } from "./browser-tab-menu";
  *
  * It is a column of the **window**, not a pane and not a workspace's file tab.
  * The reason is the same one that made the terminal a dock: a page is a live
- * thing a person is reading. Splitting a pane, closing the conversation it was
- * opened from, switching workspace tabs or going into settings used to take the
- * page with it, because the tab entry lived inside a workspace's pane list.
+ * thing a person is reading. Splitting a pane or closing the conversation it was
+ * opened from must not take the page with it.
+ *
+ * What it shows is the session tab in front, and only that. A page opened in one
+ * conversation is that conversation's: switching sessions (or projects) swaps
+ * the strip for the next session's pages, or hides the column when it has
+ * none. The pages of the session just left keep their native views alive,
+ * hidden, and come back as they were — scroll, forms, login — on the next visit.
  *
  * The page itself is a native child web view (`browser_view.rs`) placed at the
  * rectangle its `BrowserTab` reports; this component only owns the tab strip,
@@ -40,8 +45,12 @@ function tabName(url: string, title?: string) {
 
 export function BrowserDock() {
   const open = useShell((state) => state.browserOpen);
-  const tabs = useShell((state) => state.browserTabs);
-  const active = useShell((state) => state.browserActive);
+  const session = useShell((state) => state.activeWorkspaceId);
+  // The strip is the session in front's pages; filtering here (not in the
+  // selector) keeps the subscription stable while other sessions add pages.
+  const every = useShell((state) => state.browserTabs);
+  const tabs = useMemo(() => sessionBrowserTabs(every, session), [every, session]);
+  const active = useShell((state) => state.browserActiveBySession[session] ?? null);
   const width = useShell((state) => state.browserWidth);
   const setWidth = useShell((state) => state.setBrowserWidth);
   const setOpen = useShell((state) => state.setBrowserOpen);
@@ -56,15 +65,17 @@ export function BrowserDock() {
   const sortable = useAnimatedReorder(tabs.map(tab => tab.path), reorderBrowserTabs);
 
   const shown = tabs.find((tab) => tab.path === active) ?? tabs[0] ?? null;
+  // A session with no pages has no column, open or not: the flag says the column
+  // is not collapsed, not that there is anything to show.
+  const visible = open && tabs.length > 0;
 
   const close = useCallback(
     (path: string) => {
+      // Closing the session's last page is closing the column: an empty browser is
+      // the logo and an address bar nobody asked for. The store knows which is last.
       closeFile(path);
-      // Closing the last page is closing the column: an empty browser is the
-      // logo and an address bar nobody asked for.
-      if (tabs.length <= 1) setOpen(false);
     },
-    [closeFile, setOpen, tabs.length],
+    [closeFile],
   );
 
   return (
@@ -72,7 +83,7 @@ export function BrowserDock() {
       ref={resize.setPaneRef}
       data-browser-dock=""
       aria-label="浏览器"
-      hidden={!open}
+      hidden={!visible}
       // Reserve a real gutter: z-index cannot put a DOM handle above a native
       // sibling WebView. Its stage must begin beyond the whole grab area.
       style={{ width: resize.width, paddingLeft: 8 }}
@@ -196,7 +207,7 @@ export function BrowserDock() {
           // the view it had not created yet. The column then showed an empty
           // pane (and the app held no view at all).
           <div key={tab.path} hidden={tab.path !== shown?.path} className="absolute inset-0 flex min-h-0 min-w-0">
-            <BrowserTab path={tab.path} url={tab.url} title={tab.title} active={tab.path === shown?.path} agent={tab.agent} />
+            <BrowserTab path={tab.path} url={tab.url} title={tab.title} active={tab.path === shown?.path} agent={tab.agent} scope={tab.scope} />
           </div>
         ))}
       </div>

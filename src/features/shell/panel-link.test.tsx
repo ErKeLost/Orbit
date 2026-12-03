@@ -18,7 +18,7 @@ const browserTabs = () => browserTabPaths(useShell.getState().browserTabs);
 
 beforeEach(() => {
   const workspace = newWorkspaceTab("/repo", "c1");
-  useShell.setState({ workspaces: [workspace], activeWorkspaceId: workspace.id, activeByProject: {}, browserTabs: [], browserActive: null, browserOpen: false });
+  useShell.setState({ workspaces: [workspace], activeWorkspaceId: workspace.id, activeByProject: {}, browserTabs: [], browserActiveBySession: {}, browserOpen: false });
 });
 
 async function render(content: string, links: "panel" | "external") {

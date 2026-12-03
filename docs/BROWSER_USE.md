@@ -14,6 +14,12 @@ Pi 使用与 t3code 桌面预览相同的 CDP relay 模式连接已存在的原�
 
 管理请求和原生 CDP 共用 WebSocket 服务，端点记录在 browser home 的 native-host.json（Unix 权限 0600）；管理协议在 Windows、macOS、Linux 使用相同实现。事件由异步通道唤醒，无轮询。原生 CDP WebSocket 仅绑定随机的 127.0.0.1 端口，使用每次运行生成的 token 和当前操作的 lease 校验；拒绝网页 Origin。CEF 自身的全浏览器调试端口保持关闭。CDP 请求 id 经 runtime allocator 分配，避免和 Tauri 内部请求冲突。
 
+## 页面归属
+
+右侧列是窗口的，列里显示什么按会话标签页分。每个页面记着它所属的会话标签页（`BrowserTabInfo.session`）和打开它的 Pi session（`scope`，与 lease 的 scope 同一个值）。切会话、切项目时整条换成那个会话的页面；没有页面就不显示这一列，标题栏的地球图标用小点提示。别的会话的页面只是隐藏，原生视图、滚动、表单和登录态都保留，切回去原样回来；只有明确关闭标签或关闭会话标签页才销毁。
+
+agent 打开页面时 `browser:open` 事件带着 session scope，前端按各连接 `get_state` 的 `sessionId` 找到对应的会话标签页。后台会话的 run 开的页面只进入它自己的列，不会把正在看别的会话的读者拉走，也不会替它把收起的列打开；scope 对应不到任何标签页（例如子 agent 自己的 session id）时落到当前会话。前端重载后从 Rust 恢复的页面只带着 scope，等某个标签页打开那个 session 时再归位；用户在连接报告 session id 之前打开的页面，之后由 `attachBrowserScopes` 补上 scope 并经 `browser_view_sync` 同步给宿主，下次重载也能找回。
+
 ## 页面操作
 
 快照来自 Playwright AI accessibility tree，包含 frame、ref、语义、href、输入值和媒体状态，不附带坐标框。主文档正文不再重复贴一份；跨域 frame 的文本仍单独返回。取消脚本用的 CDP 会话按页面复用，不再每次快照都挂上再拆掉。ref 在控件未变时保持，包括后续快照；导航或控件语义变化后失效，且不回收旧 id。点击前做 hit test：被挡住、隐藏、禁用或在视口外则不发送，并说出挡住的元素。

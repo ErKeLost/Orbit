@@ -27,6 +27,8 @@ import {
   newWorkspaceTab,
   nextEditorPaneId,
   nextSessionPaneId,
+  sessionBrowserTabs,
+  workspaceForScope,
   type CollapsedRailMode,
   type DockPosition,
   type BrowserPipState,
@@ -36,7 +38,7 @@ import {
   type WorkspaceTab,
 } from "./shellModel";
 
-export { CHAT_PANE_ID, HOME_WORKSPACE_ID, isHomeWorkspace, projectWorkspaceTabs, browserTabPaths, newHomeWorkspace, newWorkspaceTab } from "./shellModel";
+export { CHAT_PANE_ID, HOME_WORKSPACE_ID, isHomeWorkspace, projectWorkspaceTabs, browserTabPaths, sessionBrowserTabs, newHomeWorkspace, newWorkspaceTab } from "./shellModel";
 
 /** 右侧检视栏的分段（monocode 的右栏）：文件树 / 提交历史。 */
 export type InspectorTab = "explorer" | "history";
@@ -173,21 +175,32 @@ type ShellState = {
   setTerminalPosition: (position: DockPosition) => void;
   /**
    * Browser Use's第三栏 (`docs/BROWSER_USE.md`). A shell-level column, not a
-   * pane: it belongs to the window, not to one workspace, because the web view
-   * behind it outlives any single session, pane and panel — the agent may start
-   * a task from another workspace, and the page must not disappear when the
-   * user splits, closes a pane or opens settings.
+   * pane: the web view behind a page outlives any pane and any single run — the
+   * page must not disappear when the user splits or closes a pane, or opens
+   * settings. Tabs live here rather than in a workspace's pane list for the same
+   * reason: a page that a link opened must survive the pane it was opened from.
    *
-   * Tabs live here rather than in a workspace's pane list: a page that a link
-   * opened must survive the pane it was opened from.
+   * What the column *shows* is per session tab. `browserTabs` is every page in
+   * the window, each with the session tab (`session`) whose column it sits in;
+   * the dock renders the tab in front and hides the rest with their views alive.
+   * A page opened in one conversation is that conversation's business — it must
+   * not follow the reader into another session (or another project) either.
    */
   browserTabs: BrowserTabInfo[];
-  browserActive: string | null;
+  /** The page in front in each session tab's column: session tab id → tab path. */
+  browserActiveBySession: Record<string, string>;
+  /**
+   * The column is not collapsed. Window-level on purpose: hiding the column is
+   * something the person did to the window, and it stays hidden while they look
+   * at another session's pages (the title bar's globe says so). Whether there is
+   * anything to show is the session's: a tab with no pages has no column.
+   */
   browserOpen: boolean;
   browserAutoReveal: boolean;
   browserWidth: number;
   setBrowserOpen: (open: boolean) => void;
   setBrowserWidth: (width: number) => void;
+  /** Bring a page to the front of its own session's column. */
   setBrowserActive: (path: string | null) => void;
   /**
    * 画中画：浮在窗口上的那一页。
@@ -236,17 +249,18 @@ type ShellState = {
    * `diff` opens the tab as a working-tree diff instead of an editable file;
    * `changes`/`commit` open the review tabs (synthetic paths, no real file). */
   openFile: (path: string, options?: { pin?: boolean; pane?: string; diff?: "staged" | "unstaged"; isDir?: boolean; changes?: true; commit?: { sha: string; shortSha: string; subject: string }; name?: string }) => void;
-  /** Open a browser tab (a real web view) in a pane, and return its tab path. */
-  openBrowser: (url: string, options?: { path?: string }) => string;
+  /** Open a browser tab (a real web view) for a session, and return its tab path. */
+  openBrowser: (url: string, options?: { path?: string; /** The session tab whose column gets the page; the tab in front when unnamed. */ session?: string; /** The Pi session the page was opened under, when the opener knows it. */ scope?: string }) => string;
   closeBrowserTabs: (path: string, mode: "current" | "others" | "right" | "all") => void;
   reorderBrowserTabs: (paths: string[]) => void;
   /**
    * Open an http(s) link from inside the app.
    *
    * A link in the transcript belongs beside the conversation, not in the user's
-   * own browser: this focuses the browser tab this workspace already has (and
-   * navigates it, the way a browser would) or opens one in a pane of its own on
-   * the right. It never grows a second `browser:` page per click.
+   * own browser: this focuses the page this session already has (and navigates
+   * it, the way a browser would) or opens one for the session on the right. It
+   * never grows a second `browser:` page per click, and never lands on another
+   * session's page.
    */
   openLink: (url: string) => string;
   /** The page a browser tab is showing, as the tab strip's label and the page itself report it. */
@@ -262,6 +276,13 @@ type ShellState = {
    */
   adoptBrowser: (path: string, url?: string) => void;
   releaseBrowser: (path: string) => void;
+  /**
+   * Put pages back in their session's column once that session is known here:
+   * a page restored from the host only knows its Pi session (`scope`), and it
+   * joins whichever tab opens that session. Also fills in the scope of a page the
+   * user opened before the session reported its id, so a reload can find it too.
+   */
+  attachBrowserScopes: (sessionIdOf: (connectionId: string) => string | undefined) => void;
   pinFile: (path: string, pane?: string) => void;
   closeFile: (path: string, pane?: string) => void;
   focusFile: (path: string | null, pane?: string) => void;
@@ -364,17 +385,27 @@ export const useShell = create<ShellState>((set, get) => {
     terminalOpen: (() => { try { return localStorage.getItem("orbit.terminal.open") === "true"; } catch { return false; } })(),
     setTerminalSize: (terminalSize) => { write("orbit.terminal.size", String(terminalSize)); set({ terminalSize }); },
     setTerminalOpen: (terminalOpen) => { write("orbit.terminal.open", String(terminalOpen)); set({ terminalOpen }); },
-    // 浏览器列（第三栏）：跟终端 dock 一样属于窗口，不属于某个工作区或面板——切工作区
-    // 标签、切设置、关面板都不该带走正在看的页面。
+    // 浏览器列（第三栏）：跟终端 dock 一样属于窗口，不属于某个面板——切设置、关面板都
+    // 不该带走正在看的页面。列里**显示什么**按会话标签页分（见 `browserTabs`）。
     browserTabs: [] as BrowserTabInfo[],
-    browserActive: null as string | null,
+    browserActiveBySession: {} as Record<string, string>,
     browserOpen: readBool("orbit.browser.open", false),
     // A manual collapse suppresses subsequent agent presentation requests.
     browserAutoReveal: true,
     browserWidth: readNumber("orbit.browser.size", 520),
     setBrowserOpen: (browserOpen) => { write("orbit.browser.open", String(browserOpen)); set({ browserOpen, browserAutoReveal: browserOpen }); },
     setBrowserWidth: (browserWidth) => { write("orbit.browser.size", String(browserWidth)); set({ browserWidth }); },
-    setBrowserActive: (browserActive) => set({ browserActive }),
+    setBrowserActive: (path) => {
+      const state = get();
+      // A page is brought to the front in its own session's column; a null clears
+      // the column in front.
+      const session = (path && state.browserTabs.find((tab) => tab.path === path)?.session) || state.activeWorkspaceId;
+      if (path ? state.browserActiveBySession[session] === path : !(session in state.browserActiveBySession)) return;
+      const browserActiveBySession = { ...state.browserActiveBySession };
+      if (path) browserActiveBySession[session] = path;
+      else delete browserActiveBySession[session];
+      set({ browserActiveBySession });
+    },
     // 画中画：位置记在本地，下次弹出还在原处。
     browserPip: null as BrowserPipState | null,
     toggleBrowserPip: (path) => {
@@ -394,11 +425,13 @@ export const useShell = create<ShellState>((set, get) => {
       const y = Math.max(0, Math.min(remembered.y, screen.height - height - 16));
       set({ browserPip: { tab: path, x, y, width, height } });
       // 浮起来的页也是"在前面的那一页"：agent 的通道默认对它说话。
-      set({ browserActive: path });
+      set({ browserActiveBySession: { ...get().browserActiveBySession, [tab.session ?? state.activeWorkspaceId]: path } });
     },
     dockBrowserPip: () => {
-      const tab = get().browserPip?.tab;
-      set({ browserPip: null, ...(tab ? { browserActive: tab, browserOpen: true, browserAutoReveal: true } : {}) });
+      const state = get();
+      const tab = state.browserPip?.tab;
+      const session = tab ? state.browserTabs.find((item) => item.path === tab)?.session : undefined;
+      set({ browserPip: null, ...(tab ? { browserActiveBySession: { ...state.browserActiveBySession, [session ?? state.activeWorkspaceId]: tab }, browserOpen: true, browserAutoReveal: true } : {}) });
     },
     moveBrowserPip: (patch) => {
       const state = get();
@@ -477,7 +510,12 @@ export const useShell = create<ShellState>((set, get) => {
       const activeByProject = Object.fromEntries(
         Object.entries(state.activeByProject).filter(([, workspaceId]) => workspaceId !== id),
       );
-      set({ workspaces, activeWorkspaceId: nextId, activeByProject, recentWorkspaces: state.recentWorkspaces.filter((item) => item !== id) });
+      // 页面跟着会话走：关掉这个标签页就关掉它的页面。原生视图由 `use-browser-views`
+      // 按名单收掉——它们属于一个没人再看得到的列了。
+      const browserTabs = state.browserTabs.filter((tab) => tab.session !== id);
+      const { [id]: _inFront, ...browserActiveBySession } = state.browserActiveBySession;
+      const browserPip = state.browserPip && state.browserTabs.some((tab) => tab.path === state.browserPip?.tab && tab.session === id) ? null : state.browserPip;
+      set({ workspaces, activeWorkspaceId: nextId, activeByProject, browserTabs, browserActiveBySession, browserPip, recentWorkspaces: state.recentWorkspaces.filter((item) => item !== id) });
     },
 
     promoteHomeWorkspace: () => {
@@ -486,11 +524,23 @@ export const useShell = create<ShellState>((set, get) => {
       const home = state.workspaces.find((workspace) => workspace.id === HOME_WORKSPACE_ID);
       if (!home) return null;
       // 首页第一条消息 → 变成真正的标签页（连同它已有的面板树一起），
-      // 后面再补一个干净的首页。
+      // 后面再补一个干净的首页。首页列里的页面跟着一起搬家。
       const tab: WorkspaceTab = { ...home, id: newWorkspaceId() };
       const rest = state.workspaces.filter((workspace) => workspace.id !== HOME_WORKSPACE_ID);
       const workspaces = [...rest, tab, newHomeWorkspace(home.cwd)];
-      set({ workspaces, activeWorkspaceId: tab.id, activeByProject: rememberActive(state.activeByProject, tab), recentWorkspaces: rememberRecent(state.recentWorkspaces, tab.id) });
+      const browserActiveBySession = { ...state.browserActiveBySession };
+      if (HOME_WORKSPACE_ID in browserActiveBySession) {
+        browserActiveBySession[tab.id] = browserActiveBySession[HOME_WORKSPACE_ID];
+        delete browserActiveBySession[HOME_WORKSPACE_ID];
+      }
+      set({
+        workspaces,
+        activeWorkspaceId: tab.id,
+        activeByProject: rememberActive(state.activeByProject, tab),
+        recentWorkspaces: rememberRecent(state.recentWorkspaces, tab.id),
+        browserTabs: state.browserTabs.map((item) => item.session === HOME_WORKSPACE_ID ? { ...item, session: tab.id } : item),
+        browserActiveBySession,
+      });
       return tab.id;
     },
 
@@ -626,35 +676,56 @@ export const useShell = create<ShellState>((set, get) => {
     },
 
     openBrowser: (url, options) => {
+      const state = get();
       // An agent can name the tab (`browser:open` carries the id the app itself
       // generated), which is what lets a run address the page it asked for
       // instead of whatever happens to be in front. Two rules keep that honest:
       // the same request twice navigates the existing tab instead of adding a
       // second one, and only a real browser path is accepted as a name.
       const asked = options?.path?.trim();
-      const reveal = !asked || get().browserAutoReveal;
-      const existing = asked ? get().browserTabs.find((tab) => tab.path === asked) : undefined;
+      // A run's page may present itself; a page nobody asked for (the strip's +,
+      // a link) always opens its column. Only the session in front may have its
+      // column opened for it: a run in a background tab adds its page to that
+      // tab's strip and waits, instead of pulling the reader away from what they
+      // are reading.
+      const present = !asked || state.browserAutoReveal;
+      const reveal = (session: string) => present && session === state.activeWorkspaceId;
+      const existing = asked ? state.browserTabs.find((tab) => tab.path === asked) : undefined;
       if (existing) {
-        set({ browserTabs: get().browserTabs.map(tab => tab.path === existing.path ? { ...tab, ...(url ? { url } : {}), agent: true as const, handoff: undefined } : tab), ...(reveal ? { browserActive: existing.path, browserOpen: true } : {}) });
+        const named = options?.session && state.workspaces.some((workspace) => workspace.id === options.session) ? options.session : undefined;
+        const session = existing.session ?? named ?? state.activeWorkspaceId;
+        set({
+          browserTabs: state.browserTabs.map(tab => tab.path === existing.path ? { ...tab, ...(url ? { url } : {}), agent: true as const, handoff: undefined, ...(existing.session ? {} : { session }) } : tab),
+          ...(reveal(session) ? { browserActiveBySession: { ...state.browserActiveBySession, [session]: existing.path }, browserOpen: true } : {}),
+        });
         return existing.path;
       }
       const path = asked && isBrowserPath(asked) ? asked : `browser:${crypto.randomUUID().slice(0, 8)}`;
       // A named tab is the agent's (`browser:open` carries the id the app minted
       // for a run). Marking it is what keeps a link the user clicks from landing
       // on a page that run will close the moment it finishes.
-      const tab: BrowserTabInfo = { path, url, ...(asked ? { agent: true as const } : {}) };
+      // A session that is already gone (its event arrived after the tab closed)
+      // would strand the page in a column nobody can open: the tab in front gets it.
+      const named = options?.session && state.workspaces.some((workspace) => workspace.id === options.session) ? options.session : undefined;
+      const session = named ?? state.activeWorkspaceId;
+      const tab: BrowserTabInfo = { path, url, session, ...(asked ? { agent: true as const } : {}), ...(options?.scope ? { scope: options.scope } : {}) };
       set({
-        browserTabs: [...get().browserTabs, tab],
-        browserActive: reveal || !get().browserActive ? path : get().browserActive,
-        ...(reveal ? { browserOpen: true, browserAutoReveal: true } : {}),
+        browserTabs: [...state.browserTabs, tab],
+        ...(reveal(session) || !state.browserActiveBySession[session] ? { browserActiveBySession: { ...state.browserActiveBySession, [session]: path } } : {}),
+        ...(reveal(session) ? { browserOpen: true, browserAutoReveal: true } : {}),
       });
       return path;
     },
 
     reorderBrowserTabs: (paths) => {
       const current = get().browserTabs;
-      const byPath = new Map(current.map(tab => [tab.path, tab]));
-      const ordered = [];
+      // The strip that reorders is one session's; other sessions' pages keep their
+      // places in the window's list (they are not drawn in this strip anyway).
+      const session = current.find((tab) => tab.path === paths[0])?.session;
+      if (session === undefined) return;
+      const own = sessionBrowserTabs(current, session);
+      const byPath = new Map(own.map(tab => [tab.path, tab]));
+      const ordered: BrowserTabInfo[] = [];
       for (const path of paths) {
         const tab = byPath.get(path);
         if (!tab) continue;
@@ -664,35 +735,54 @@ export const useShell = create<ShellState>((set, get) => {
       // Preserve tabs opened while a gesture was settling; never resurrect a
       // closed page or replace the native view's identity during a reorder.
       ordered.push(...byPath.values());
-      if (ordered.every((tab, index) => tab === current[index])) return;
-      set({ browserTabs: ordered });
+      if (ordered.every((tab, index) => tab === own[index])) return;
+      let next = 0;
+      set({ browserTabs: current.map(tab => tab.session === session ? ordered[next++] : tab) });
     },
 
     closeBrowserTabs: (path, mode) => {
       const state = get();
-      const index = state.browserTabs.findIndex(tab => tab.path === path);
-      if (index < 0) return;
-      const rest = state.browserTabs.filter((tab, position) => {
-        if (mode === "all") return false;
-        if (mode === "others") return tab.path === path;
-        if (mode === "right") return position <= index;
-        return tab.path !== path;
-      });
-      const retained = new Set(rest.map(tab => tab.path));
+      const target = state.browserTabs.find(tab => tab.path === path);
+      if (!target) return;
+      // "Others", "to the right" and "all" are this page's session's own pages:
+      // another session's strip is not this menu's business.
+      const own = target.session !== undefined ? sessionBrowserTabs(state.browserTabs, target.session) : [target];
+      const index = own.findIndex(tab => tab.path === path);
+      const closing = new Set(own.filter((tab, position) => {
+        if (mode === "all") return true;
+        if (mode === "others") return tab.path !== path;
+        if (mode === "right") return position > index;
+        return tab.path === path;
+      }).map(tab => tab.path));
+      const rest = state.browserTabs.filter(tab => !closing.has(tab.path));
+      const remaining = own.filter(tab => !closing.has(tab.path));
+      const browserActiveBySession = { ...state.browserActiveBySession };
+      const session = target.session ?? state.activeWorkspaceId;
+      const active = browserActiveBySession[session];
+      if (active && closing.has(active)) {
+        const next = remaining[Math.min(Math.max(index, 0), remaining.length - 1)]?.path;
+        if (next) browserActiveBySession[session] = next;
+        else delete browserActiveBySession[session];
+      }
+      // Closing the last page of the column in front is closing the column: an
+      // empty browser is the logo and an address bar nobody asked for.
+      const closesColumn = remaining.length === 0 && session === state.activeWorkspaceId;
       set({
         browserTabs: rest,
-        browserActive: state.browserActive && retained.has(state.browserActive) ? state.browserActive : (rest[Math.min(index, rest.length - 1)]?.path ?? null),
-        browserOpen: rest.length > 0 && state.browserOpen,
-        browserAutoReveal: rest.length > 0 && state.browserAutoReveal,
-        browserPip: state.browserPip && retained.has(state.browserPip.tab) ? state.browserPip : null,
+        browserActiveBySession,
+        browserOpen: state.browserOpen && !closesColumn,
+        browserPip: state.browserPip && !closing.has(state.browserPip.tab) ? state.browserPip : null,
       });
     },
 
     openLink: (url) => {
-      // The user's own page, if the window has one: a link navigates it and
-      // brings it forward, instead of leaving a stale page per click behind. A
-      // run's tab is never the destination — it is closed when the run ends.
-      const own = get().browserTabs.find((tab) => !tab.agent);
+      // The user's own page in this session, if it has one: a link navigates it
+      // and brings it forward, instead of leaving a stale page per click behind. A
+      // run's tab is never the destination — it is closed when the run ends. And
+      // another session's page is not either: the link belongs beside *this*
+      // conversation.
+      const session = get().activeWorkspaceId;
+      const own = get().browserTabs.find((tab) => tab.session === session && !tab.agent);
       if (own) {
         get().updateBrowser(own.path, { url });
         get().setBrowserActive(own.path);
@@ -705,18 +795,22 @@ export const useShell = create<ShellState>((set, get) => {
     adoptBrowser: (path, url) => {
       // A handoff changes who owns the page, not the page's lifetime. Keep
       // earlier sites so a later task cannot quietly close the user's context.
-      const tabs = get().browserTabs;
+      const state = get();
+      const tabs = state.browserTabs;
       const existing = tabs.find((tab) => tab.path === path);
+      const reveal = (session: string) => state.browserAutoReveal && session === state.activeWorkspaceId;
       if (!existing) {
-        set({ browserTabs: [...tabs, { path, url: url ?? "", handoff: true as const }], ...(get().browserAutoReveal ? { browserActive: path, browserOpen: true } : {}) });
+        const session = state.activeWorkspaceId;
+        set({ browserTabs: [...tabs, { path, url: url ?? "", handoff: true as const, session }], ...(reveal(session) ? { browserActiveBySession: { ...state.browserActiveBySession, [session]: path }, browserOpen: true } : {}) });
         return;
       }
       // `agent` has to go, not become false: `openLink` looks for a tab without
       // it, and a link the user clicks must be able to land on this page.
       const { agent: _wasTheRuns, ...rest } = existing;
+      const session = existing.session ?? state.activeWorkspaceId;
       set({
-        browserTabs: tabs.map((tab) => (tab.path === path ? { ...rest, url: url || tab.url, handoff: true as const } : tab)),
-        ...(get().browserAutoReveal ? { browserActive: path, browserOpen: true } : {}),
+        browserTabs: tabs.map((tab) => (tab.path === path ? { ...rest, url: url || tab.url, handoff: true as const, session } : tab)),
+        ...(reveal(session) ? { browserActiveBySession: { ...state.browserActiveBySession, [session]: path }, browserOpen: true } : {}),
       });
     },
 
@@ -728,6 +822,45 @@ export const useShell = create<ShellState>((set, get) => {
         const { agent: _owner, ...released } = tab;
         return released;
       }) });
+    },
+
+    attachBrowserScopes: (sessionIdOf) => {
+      const state = get();
+      const scopeOfTab = new Map<string, string>();
+      const scopeOfSession = (session: string) => {
+        if (!scopeOfTab.has(session)) {
+          const workspace = state.workspaces.find((item) => item.id === session);
+          scopeOfTab.set(session, [workspace?.connectionId, ...Object.values(workspace?.sessions ?? {}).map((pane) => pane.connectionId)]
+            .map((id) => (id ? sessionIdOf(id) : undefined)).find(Boolean) ?? "");
+        }
+        return scopeOfTab.get(session);
+      };
+      let changed = false;
+      const browserTabs: BrowserTabInfo[] = [];
+      for (const tab of state.browserTabs) {
+        if (tab.session) {
+          // A page the user opened before its session reported an id: learn it now.
+          if (tab.scope) { browserTabs.push(tab); continue; }
+          const scope = scopeOfSession(tab.session);
+          if (!scope) { browserTabs.push(tab); continue; }
+          changed = true;
+          browserTabs.push({ ...tab, scope });
+          continue;
+        }
+        // A restored page knows only its Pi session: it joins whichever tab is on
+        // that session, and waits (alive, hidden) if none is yet. One with no
+        // session at all belongs nowhere anyone can see — close it rather than
+        // keep a page alive that no column will ever show.
+        if (!tab.scope) { changed = true; continue; }
+        const workspace = workspaceForScope(state.workspaces, tab.scope, sessionIdOf);
+        if (!workspace) { browserTabs.push(tab); continue; }
+        changed = true;
+        browserTabs.push({ ...tab, session: workspace.id });
+      }
+      if (!changed) return;
+      const browserActiveBySession = { ...state.browserActiveBySession };
+      for (const tab of browserTabs) if (tab.session && !browserActiveBySession[tab.session]) browserActiveBySession[tab.session] = tab.path;
+      set({ browserTabs, browserActiveBySession });
     },
 
     updateBrowser: (path, patch) => {
