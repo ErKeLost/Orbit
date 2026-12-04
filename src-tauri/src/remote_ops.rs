@@ -52,6 +52,10 @@ use crate::{
 use crate::voice_gate;
 #[cfg(desktop)]
 use crate::rime;
+#[cfg(desktop)]
+use crate::dingtalk;
+#[cfg(desktop)]
+use crate::douyin;
 #[cfg(target_os = "macos")]
 use crate::ax;
 
@@ -171,6 +175,31 @@ pub const REMOTE_COMMANDS: &[&str] = &[
     "automation_run_now",
     "automations_claim_due",
     "automation_run_update",
+    // --- 钉钉 ---------------------------------------------------------------
+    // 收件箱和发送是「同一个用户在同一台机器上」的事：手机可确认草稿，也可切换某个群的回复方式。
+    // 登录、安装和整份配置是这台机器的账号与环境设置。
+    "dingtalk_status",
+    "dingtalk_binding_mode",
+    "dingtalk_inbox",
+    "dingtalk_inbox_update",
+    "dingtalk_inbox_clear",
+    "dingtalk_inbox_remove",
+    "dingtalk_send",
+    "dingtalk_context",
+    "dingtalk_groups",
+    "dingtalk_binding_session",
+    // 抖音频道同理：收件箱、发送、上下文、作品列表在手机上都能用；登录要扫码、安装要下载、
+    // 设置里有可执行文件路径，不镜像。
+    "douyin_status",
+    "douyin_inbox",
+    "douyin_inbox_update",
+    "douyin_inbox_clear",
+    "douyin_inbox_remove",
+    "douyin_send",
+    "douyin_context",
+    "douyin_videos",
+    "douyin_binding_session",
+    "douyin_poll_now",
     // --- pi configuration --------------------------------------------------
     "get_gui_settings",
     "set_gui_setting",
@@ -695,6 +724,98 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
             )
             .await?,
         ),
+        // --- 钉钉 ---------------------------------------------------------------
+        #[cfg(desktop)]
+        "dingtalk_status" => {
+            json(dingtalk::dingtalk_status(app.state(), opt::<bool>(&args, "refresh")?)?)
+        }
+        #[cfg(desktop)]
+        "dingtalk_binding_mode" => json(dingtalk::dingtalk_binding_mode(
+            app.state(),
+            text(&args, "conversationId")?,
+            text(&args, "mode")?,
+        )?),
+        #[cfg(desktop)]
+        "dingtalk_inbox" => json(dingtalk::dingtalk_inbox(app.state())?),
+        #[cfg(desktop)]
+        "dingtalk_inbox_update" => json(dingtalk::dingtalk_inbox_update(
+            app.state(),
+            text(&args, "id")?,
+            required(&args, "patch")?,
+        )?),
+        #[cfg(desktop)]
+        "dingtalk_inbox_clear" => json(dingtalk::dingtalk_inbox_clear(app.state(), opt::<bool>(&args, "all")?)?),
+        #[cfg(desktop)]
+        "dingtalk_inbox_remove" => {
+            dingtalk::dingtalk_inbox_remove(app.state(), text(&args, "id")?)?;
+            json(Value::Null)
+        }
+        #[cfg(desktop)]
+        "dingtalk_send" => json(dingtalk::dingtalk_send(
+            app.state(),
+            text(&args, "id")?,
+            text(&args, "text")?,
+            opt::<bool>(&args, "auto")?,
+        )?),
+        #[cfg(desktop)]
+        "dingtalk_groups" => json(dingtalk::dingtalk_groups(app.state())?),
+        #[cfg(desktop)]
+        "dingtalk_context" => json(dingtalk::dingtalk_context(
+            app.state(),
+            text(&args, "conversationId")?,
+            opt::<u32>(&args, "limit")?,
+            opt::<String>(&args, "excludeMessageId")?,
+        )?),
+        #[cfg(desktop)]
+        "dingtalk_binding_session" => {
+            dingtalk::dingtalk_binding_session(
+                app.state(),
+                text(&args, "bindingId")?,
+                text(&args, "sessionPath")?,
+            )?;
+            json(Value::Null)
+        }
+        #[cfg(desktop)]
+        "douyin_status" => {
+            json(douyin::douyin_status(app.state(), opt::<bool>(&args, "refresh")?)?)
+        }
+        #[cfg(desktop)]
+        "douyin_inbox" => json(douyin::douyin_inbox(app.state())?),
+        #[cfg(desktop)]
+        "douyin_inbox_update" => json(douyin::douyin_inbox_update(
+            app.state(),
+            text(&args, "id")?,
+            required(&args, "patch")?,
+        )?),
+        #[cfg(desktop)]
+        "douyin_inbox_clear" => json(douyin::douyin_inbox_clear(app.state(), opt::<bool>(&args, "all")?)?),
+        #[cfg(desktop)]
+        "douyin_inbox_remove" => {
+            douyin::douyin_inbox_remove(app.state(), text(&args, "id")?)?;
+            json(Value::Null)
+        }
+        #[cfg(desktop)]
+        "douyin_send" => json(douyin::douyin_send(
+            app.state(),
+            text(&args, "id")?,
+            text(&args, "text")?,
+            opt::<bool>(&args, "auto")?,
+        )?),
+        #[cfg(desktop)]
+        "douyin_context" => json(douyin::douyin_context(app.state(), text(&args, "id")?)?),
+        #[cfg(desktop)]
+        "douyin_videos" => json(douyin::douyin_videos(app.state())?),
+        #[cfg(desktop)]
+        "douyin_binding_session" => {
+            douyin::douyin_binding_session(
+                app.state(),
+                text(&args, "bindingId")?,
+                text(&args, "sessionPath")?,
+            )?;
+            json(Value::Null)
+        }
+        #[cfg(desktop)]
+        "douyin_poll_now" => json(douyin::douyin_poll_now(app.state())?),
         // --- pi configuration ----------------------------------------------
         "get_gui_settings" => gui_settings::get_gui_settings(),
         "set_gui_setting" => {
@@ -710,6 +831,7 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
         "list_provider_profiles" => json(providers::list_provider_profiles(app.clone()).await?),
         "probe_provider_models" => json(
             providers::probe_provider_models(
+                app.clone(),
                 text(&args, "provider")?,
                 text(&args, "baseUrl")?,
                 text(&args, "api")?,
@@ -730,8 +852,6 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
                 opt::<String>(&args, "apiKey")?,
                 flag(&args, "authHeader")?,
                 opt::<u64>(&args, "contextWindow")?,
-                opt::<String>(&args, "defaultEffort")?,
-                opt::<serde_json::Value>(&args, "modelEfforts")?,
             )
             .await?,
         ),

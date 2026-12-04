@@ -24,6 +24,7 @@ const CHAT_BG_KEY = "orbit.chatBackground";
 const CHAT_BG_OPACITY_KEY = "orbit.chatBackgroundOpacity";
 const IMAGE_PARALLAX_KEY = "orbit.imageParallax";
 const WALLPAPER_PARALLAX_KEY = "orbit.wallpaperParallax";
+const WALLPAPER_PARALLAX_PERCENT_KEY = "orbit.wallpaperParallaxPercent";
 const DIFF_KEY = "orbit.diffPalette";
 const HUE_KEY = "orbit.themeHue";
 const SATURATION_KEY = "orbit.themeSaturation";
@@ -32,6 +33,7 @@ const WORKSPACE_THEME_KEY = "orbit.workspaceTheme";
 
 /** MonoCode's neutral default: hue 240, saturation 0%, dark lightness 9%. */
 export const DEFAULT_APPEARANCE = { hue: 240, saturation: 0, darkLightness: 9 };
+export const WALLPAPER_PARALLAX_RANGE = { min: 25, max: 400, step: 25, initial: 100 };
 
 function read(key: string): string | null {
   try { return localStorage.getItem(key); } catch { return null; }
@@ -117,8 +119,10 @@ type AppearanceState = {
   chatBackgroundOpacity: number;
   imageParallax: boolean;
   wallpaperParallax: boolean;
+  wallpaperParallaxPercent: number;
   setImageParallax: (on: boolean) => void;
   setWallpaperParallax: (on: boolean) => void;
+  setWallpaperParallaxPercent: (percent: number) => void;
   setUiScale: (scale: number) => void;
   setShowExcludedFiles: (on: boolean) => void;
   setChatBackground: (path: string | null) => void;
@@ -215,6 +219,11 @@ export const useAppearance = create<AppearanceState>((set, get) => ({
   chatBackgroundOpacity: clamp(loadNumber(CHAT_BG_OPACITY_KEY, 0.22), 0, 1),
   imageParallax: read(IMAGE_PARALLAX_KEY) !== "false",
   wallpaperParallax: read(WALLPAPER_PARALLAX_KEY) !== "false",
+  wallpaperParallaxPercent: clamp(
+    loadNumber(WALLPAPER_PARALLAX_PERCENT_KEY, WALLPAPER_PARALLAX_RANGE.initial),
+    WALLPAPER_PARALLAX_RANGE.min,
+    WALLPAPER_PARALLAX_RANGE.max,
+  ),
   setImageParallax: imageParallax => {
     write(IMAGE_PARALLAX_KEY, String(imageParallax));
     set({ imageParallax });
@@ -222,6 +231,12 @@ export const useAppearance = create<AppearanceState>((set, get) => ({
   setWallpaperParallax: wallpaperParallax => {
     write(WALLPAPER_PARALLAX_KEY, String(wallpaperParallax));
     set({ wallpaperParallax });
+  },
+  setWallpaperParallaxPercent: percent => {
+    if (!Number.isFinite(percent)) return;
+    const wallpaperParallaxPercent = clamp(percent, WALLPAPER_PARALLAX_RANGE.min, WALLPAPER_PARALLAX_RANGE.max);
+    write(WALLPAPER_PARALLAX_PERCENT_KEY, String(wallpaperParallaxPercent));
+    set({ wallpaperParallaxPercent });
   },
   setPreference: preference => {
     write(SCHEME_KEY, preference);
@@ -267,8 +282,20 @@ export const useAppearance = create<AppearanceState>((set, get) => ({
     set({ chatBackgroundOpacity });
   },
   restoreDefaults: () => {
-    for (const key of [HUE_KEY, SATURATION_KEY, LIGHTNESS_KEY, WORKSPACE_THEME_KEY, ACCENT_KEY, DIFF_KEY, UI_SCALE_KEY, EXCLUDED_KEY, CHAT_BG_KEY, CHAT_BG_OPACITY_KEY, IMAGE_PARALLAX_KEY, WALLPAPER_PARALLAX_KEY]) write(key, null);
-    set({ ...DEFAULT_APPEARANCE, workspaceTheme: WORKSPACE_THEME_DEFAULT, accent: null, diffPalette: "default" as DiffPalette, uiScale: 1, showExcludedFiles: false, chatBackground: null, chatBackgroundOpacity: 0.22, imageParallax: true, wallpaperParallax: true });
+    for (const key of [HUE_KEY, SATURATION_KEY, LIGHTNESS_KEY, WORKSPACE_THEME_KEY, ACCENT_KEY, DIFF_KEY, UI_SCALE_KEY, EXCLUDED_KEY, CHAT_BG_KEY, CHAT_BG_OPACITY_KEY, IMAGE_PARALLAX_KEY, WALLPAPER_PARALLAX_KEY, WALLPAPER_PARALLAX_PERCENT_KEY]) write(key, null);
+    set({
+      ...DEFAULT_APPEARANCE,
+      workspaceTheme: WORKSPACE_THEME_DEFAULT,
+      accent: null,
+      diffPalette: "default",
+      uiScale: 1,
+      showExcludedFiles: false,
+      chatBackground: null,
+      chatBackgroundOpacity: 0.22,
+      imageParallax: true,
+      wallpaperParallax: true,
+      wallpaperParallaxPercent: WALLPAPER_PARALLAX_RANGE.initial,
+    });
   },
 }));
 

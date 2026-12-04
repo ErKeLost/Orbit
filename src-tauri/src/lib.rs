@@ -32,7 +32,6 @@ mod computer_use;
 mod gui_settings;
 mod mcp;
 mod pi_session;
-mod model_effort;
 mod providers;
 mod provider_auth;
 mod pi_runtime_settings;
@@ -70,6 +69,15 @@ mod artifacts;
 mod notes;
 mod quick_composer;
 mod automations;
+// 频道（钉钉 / 抖音）：以用户本人身份在消息平台上收话回话。依赖桌面专属的进程与窗口生命周期。
+#[cfg(desktop)]
+mod channels;
+// 钉钉桥接：监听 dws 的事件流，群 ↔ 项目绑定，收件箱与发送。
+#[cfg(desktop)]
+mod dingtalk;
+// 抖音频道：定时拉作品评论，作品 ↔ 项目绑定，收件箱与发送。
+#[cfg(desktop)]
+mod douyin;
 mod mobile_background;
 mod mobile_update;
 mod power;
@@ -276,6 +284,8 @@ pub fn run() {
     // error instead of "state not managed" when CEF is not the runtime.
     #[cfg(all(desktop, not(target_os = "linux")))]
     let builder = builder.manage(browser_cdp::NativeCdp::default());
+    #[cfg(desktop)]
+    let builder = builder.manage(dingtalk::DingtalkHost::default()).manage(douyin::DouyinHost::default());
     #[cfg(target_os = "android")]
     let builder = builder.plugin(mobile_update::init()).plugin(mobile_background::init());
     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -330,6 +340,12 @@ pub fn run() {
             app.state::<screen::ScreenHost>().attach(app.handle().clone());
             #[cfg(desktop)]
             rime::attach(app.handle().clone());
+            // 开着就接着监听钉钉：事件先落进收件箱，界面起来后再按群绑定的项目处理。
+            #[cfg(desktop)]
+            dingtalk::attach(app.handle());
+            // 抖音同理：开着就接着按周期拉评论。
+            #[cfg(desktop)]
+            douyin::attach(app.handle());
             #[cfg(desktop)]
             {
                 app.handle().plugin(tauri_plugin_process::init())?;
@@ -372,8 +388,6 @@ pub fn run() {
             #[cfg(desktop)]
             pi_runtime_settings::runtime_health,
             providers::list_provider_models,
-            model_effort::get_model_effort,
-            model_effort::probe_model_effort,
             providers::list_provider_profiles,
             provider_auth::list_provider_auth,
             provider_auth::logout_provider,
@@ -589,6 +603,66 @@ pub fn run() {
             automations::automation_run_now,
             automations::automations_claim_due,
             automations::automation_run_update,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_status,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_config_save,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_binding_mode,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_binding_session,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_inbox,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_inbox_update,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_inbox_clear,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_inbox_remove,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_send,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_groups,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_context,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_memory_recall,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_memory_clear,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_login,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_logout,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_install,
+            #[cfg(desktop)]
+            douyin::douyin_status,
+            #[cfg(desktop)]
+            douyin::douyin_config_save,
+            #[cfg(desktop)]
+            douyin::douyin_binding_session,
+            #[cfg(desktop)]
+            douyin::douyin_inbox,
+            #[cfg(desktop)]
+            douyin::douyin_inbox_update,
+            #[cfg(desktop)]
+            douyin::douyin_inbox_clear,
+            #[cfg(desktop)]
+            douyin::douyin_inbox_remove,
+            #[cfg(desktop)]
+            douyin::douyin_send,
+            #[cfg(desktop)]
+            douyin::douyin_context,
+            #[cfg(desktop)]
+            douyin::douyin_videos,
+            #[cfg(desktop)]
+            douyin::douyin_poll_now,
+            #[cfg(desktop)]
+            douyin::douyin_login,
+            #[cfg(desktop)]
+            douyin::douyin_logout,
+            #[cfg(desktop)]
+            douyin::douyin_install,
             mobile_background::background_connection_status,
             mobile_background::set_background_connection,
             mobile_update::mobile_update_install,
@@ -617,6 +691,11 @@ pub fn run() {
                 window.state::<pty_term::PtyHost>().kill_all();
                 window.state::<bridge::Bridge>().stop();
                 window.state::<remote::RemoteHost>().stop();
+                // dws 要优雅停（SIGTERM），强杀会在钉钉服务端泄漏订阅。
+                #[cfg(desktop)]
+                window.state::<dingtalk::DingtalkHost>().stop();
+                #[cfg(desktop)]
+                window.state::<douyin::DouyinHost>().stop();
             }
         })
         .build(tauri::generate_context!())
@@ -653,7 +732,9 @@ fn hid_the_window_instead_of_closing(window: &tauri::Window, event: &tauri::Wind
     if window.label() != "main" {
         return false;
     }
-    if !window.state::<remote::RemoteHost>().is_running() {
+    // 两件事都住在这个进程里：手机的 Host，和替你盯着钉钉的监听。窗口关了它们也得
+    // 继续——网页端是「在群绑定的项目里开会话」的那一半，窗口隐藏时它仍然活着。
+    if !window.state::<remote::RemoteHost>().is_running() && !window.state::<dingtalk::DingtalkHost>().is_active() && !window.state::<douyin::DouyinHost>().is_active() {
         return false;
     }
     api.prevent_close();

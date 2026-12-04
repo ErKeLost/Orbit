@@ -245,6 +245,7 @@ html[data-theme="dark"] .effort-slider {
 
 .effort-slider:focus-within .effort-slider-track { box-shadow: 0 0 0 2px color-mix(in srgb, var(--ds-effort-accent) 40%, transparent); }
 .effort-slider[data-disabled] .effort-slider-shell > input { cursor: not-allowed; }
+.effort-slider[data-fixed] .effort-slider-shell > input { cursor: default; }
 
 @media (prefers-reduced-motion: reduce) {
   .effort-slider,

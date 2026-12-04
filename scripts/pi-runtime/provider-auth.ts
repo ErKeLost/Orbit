@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import { ModelRuntime, readStoredCredential, SettingsManager } from "./index.ts";
 import { getSupportedThinkingLevels, type AuthPrompt, type Model, type Api } from "@earendil-works/pi-ai";
+import { getBuiltinProviders, getBuiltinModels, getBuiltinImageModels } from "@earendil-works/pi-ai/providers/all";
 
 const [operation, agentDir, providerId] = process.argv.slice(2);
 const controller = new AbortController();
@@ -50,17 +51,29 @@ function prompt(request: AuthPrompt): Promise<string> {
 }
 
 function catalogModel(model: Model<Api>) {
-  const levels = getSupportedThinkingLevels(model);
   return {
-    id: model.id, name: model.name,
+    id: model.id, provider: model.provider, type: "chat", name: model.name,
     context_window: model.contextWindow, max_output_tokens: model.maxTokens,
-    input_modalities: model.input, reasoning: model.reasoning,
-    thinking_levels: Object.fromEntries(levels.map(level => [level, level])),
+    input_modalities: model.input, output_modalities: ["text"], reasoning: model.reasoning,
+    thinking_levels: model.thinkingLevelMap,
+    effort_levels: model.reasoning ? getSupportedThinkingLevels(model) : [],
     pricing: model.cost,
   };
 }
 
-try {
+async function run() {
+  if (operation === "builtin-catalog") {
+    // Generated Pi metadata only. This also works with no agent config or credentials.
+    const data = getBuiltinProviders().flatMap(provider => [
+      ...getBuiltinModels(provider).map(catalogModel),
+      ...getBuiltinImageModels(provider).map(model => ({
+        id: model.id, provider, type: "image", name: model.name,
+        input_modalities: model.input, output_modalities: model.output,
+      })),
+    ]);
+    emit({ type: "result", data });
+    return;
+  }
   const runtime = await ModelRuntime.create({
     authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json"),
     allowModelNetwork: false, refreshOnCreate: false,
@@ -121,6 +134,10 @@ try {
   } else {
     throw new Error("未知的凭据操作");
   }
+}
+
+try {
+  await run();
 } catch (error) {
   // SDK errors may include token endpoint bodies. Keep those in the process;
   // expose only their top-level message, with common secret fields redacted.

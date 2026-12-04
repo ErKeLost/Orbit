@@ -1,6 +1,6 @@
 [package]
 name = "orbit"
-version = "1.0.82"
+version = "1.0.83"
 default-run = "orbit"
 description = "A local desktop workspace for Orbit"
 authors = ["you"]
@@ -81,6 +81,13 @@ cef = { version = "=151.8.1", default-features = false }
 tauri-runtime-cef = { git = "https://github.com/tauri-apps/tauri", rev = "9d1a5b176e337c8395362a4e7c99bac99b36a1d1", features = ["unstable", "macos-private-api", "devtools"] }
 
 aes-gcm = "=0.10.3"
+# DingTalk bridge: event parsing and the outbound guard (already in the tree via tauri).
+regex = "=1.13.1"
+# Douyin channel: download the official CLI release, verify its SHA256 and unpack the binary
+# (both already in the tree via tauri's updater).
+sha2 = "=0.10.9"
+tar = "=0.4.46"
+flate2 = "=1.1.10"
 openssl = { version = "=0.10.73", features = ["vendored"] }
 openssl-probe = "=0.1.6"
 tauri-plugin-updater = { git = "https://github.com/tauri-apps/plugins-workspace", rev = "835adce473e8f059f6ba84660dd07bcb19fb9030" }

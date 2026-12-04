@@ -70,6 +70,8 @@ function valueFromPointer(root: HTMLElement | null, clientX: number, maxIndex: n
 }
 
 export function EffortSlider({ levels, value, disabled, onChange }: EffortSliderProps) {
+  const fixed = levels.length === 1;
+  const canAdjust = !disabled && levels.length > 1;
   const maxIndex = Math.max(0, levels.length - 1);
   const selectedIndex = Math.max(0, levels.indexOf(value ?? levels[0]));
   const [activeLevel, setActiveLevel] = useState(levels[selectedIndex]);
@@ -110,7 +112,7 @@ export function EffortSlider({ levels, value, disabled, onChange }: EffortSlider
       root.toggleAttribute("data-off", nextLevel === "off");
     }
     // 最高档就是 Galaxy：像素轨道 + 光柱 + 蓝紫大脑。
-    const galaxy = effortIsGalaxy(nextLevel, levels);
+    const galaxy = !fixed && effortIsGalaxy(nextLevel, levels);
     if (galaxy !== galaxyRef.current) {
       galaxyRef.current = galaxy;
       if (galaxy) {
@@ -123,9 +125,10 @@ export function EffortSlider({ levels, value, disabled, onChange }: EffortSlider
       activeIndexRef.current = nextIndex;
       setActiveLevel(nextLevel);
     }
-  }, [levels, maxIndex]);
+  }, [fixed, levels, maxIndex]);
 
   const commit = useCallback((target = Math.round(continuousValueRef.current)) => {
+    if (!canAdjust) return;
     const snapped = clamp(target, 0, maxIndex);
     applyVisual(snapped);
     const next = levels[snapped];
@@ -133,7 +136,7 @@ export function EffortSlider({ levels, value, disabled, onChange }: EffortSlider
       lastCommittedRef.current = next;
       onChange(next);
     }
-  }, [applyVisual, levels, maxIndex, onChange]);
+  }, [applyVisual, canAdjust, levels, maxIndex, onChange]);
 
   useEffect(() => {
     const field = createGalaxyField({ rootRef, canvasRef, trackRef });
@@ -158,7 +161,7 @@ export function EffortSlider({ levels, value, disabled, onChange }: EffortSlider
     commit(target);
   };
 
-  if (levels.length < 2) return null;
+  if (levels.length === 0) return null;
 
   const style: EffortStyle = {
     "--ds-effort-progress": maxIndex ? selectedIndex / maxIndex : 0.5,
@@ -170,11 +173,12 @@ export function EffortSlider({ levels, value, disabled, onChange }: EffortSlider
       ref={rootRef}
       className="effort-slider"
       data-disabled={disabled || undefined}
+      data-fixed={fixed || undefined}
       data-off={levels[selectedIndex] === "off" ? "" : undefined}
       data-level={selectedIndex}
       aria-label={`Effort ${effortLabel(activeLevel)}`}
-      onPointerMove={moveLight}
-      onPointerLeave={clearLight}
+      onPointerMove={fixed ? undefined : moveLight}
+      onPointerLeave={fixed ? undefined : clearLight}
       style={style}
     >
       <div className="effort-slider-head">
@@ -227,11 +231,11 @@ export function EffortSlider({ levels, value, disabled, onChange }: EffortSlider
           max={maxIndex}
           step={0.001}
           defaultValue={selectedIndex}
-          disabled={disabled}
+          disabled={!canAdjust}
           aria-label="Effort"
           aria-valuetext={effortLabel(levels[selectedIndex])}
           onPointerDown={event => {
-            if (disabled) return;
+            if (!canAdjust) return;
             event.preventDefault();
             event.currentTarget.focus();
             pointerIdRef.current = event.pointerId;

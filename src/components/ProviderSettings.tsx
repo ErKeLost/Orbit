@@ -4,12 +4,12 @@ import {
   listProviderProfiles,
   listProviderModels,
   probeProviderModels,
+  syncProviderModels,
   saveProvider,
   deleteProvider,
   queryClient,
   imageConfig,
   saveImageConfig,
-  type ModelEffort,
   type ProviderModel,
   type ProviderProfile,
 } from "../lib/rpc";
@@ -69,20 +69,12 @@ function ProviderSettingsEditor({ profiles, initialProfile }: { profiles: UseQue
   const [deleting, setDeleting] = useState(false);
   // 搜索词不进表单 reducer：它只影响列表，不该带着整张表单和目录一起重渲。
   const [search, setSearch] = useState("");
-  const { provider, name, baseUrl, modelsUrl, api, apiKey, defaultModelId, authHeader, contextWindow, modelEfforts, models, busy } = form;
-  const providerDefaults = { contextWindow: contextWindow ? Number(contextWindow) : undefined, modelEfforts };
-  const effortFor = (id: string) => modelEfforts[id];
-  // 稳定引用：行是 memo 的，effort 回调用同一个函数，打字时 300 行才不会全量重渲。
-  const setEffortFor = useCallback((id: string, next?: ModelEffort) => {
-    const rest = { ...modelEfforts };
-    if (next && (next.levels.length > 0 || next.default)) rest[id] = next;
-    else delete rest[id];
-    update({ modelEfforts: rest });
-  }, [modelEfforts]);
+  const { provider, name, baseUrl, modelsUrl, api, apiKey, defaultModelId, authHeader, contextWindow, models, busy } = form;
+  const providerDefaults = { contextWindow: contextWindow ? Number(contextWindow) : undefined };
 
   const selected = profiles.data?.find((item) => item.id === editingProfileId);
-  const mergeConfiguredModels = (catalog: ProviderModel[]) => {
-    const configured = new Map((selected?.models ?? []).map(model => [model.id, model]));
+  const mergeConfiguredModels = (catalog: ProviderModel[], saved: ProviderModel[] = selected?.models ?? []) => {
+    const configured = new Map(saved.map(model => [model.id, model]));
     return catalog.map(model => ({ ...configured.get(model.id), ...model }));
   };
   const providerConflict = profiles.data?.find(item => item.id === provider.trim() && item.id !== editingProfileId);
@@ -94,7 +86,7 @@ function ProviderSettingsEditor({ profiles, initialProfile }: { profiles: UseQue
 
   async function selectProvider(id: string) {
     const profile = profiles.data?.find((item) => item.id === id);
-    if (!profile || switchingProviderId || running) return;
+    if (!profile || switchingProviderId || busy || running) return;
     lastSelectedProfileId.current = id;
     setEditingProfileId(id);
     setSearch("");
@@ -105,7 +97,7 @@ function ProviderSettingsEditor({ profiles, initialProfile }: { profiles: UseQue
     if (cached) return;
     setSwitchingProviderId(id);
     try {
-      update({ models: await loadCatalog(id) });
+      update({ models: mergeConfiguredModels(await loadCatalog(id), profile.models ?? []) });
     } catch (error) {
       gooeyToast.warning("模型目录刷新失败，显示已保存的模型", { description: error instanceof Error ? error.message : String(error), showTimestamp: false });
     } finally { setSwitchingProviderId(null); }
@@ -119,7 +111,7 @@ function ProviderSettingsEditor({ profiles, initialProfile }: { profiles: UseQue
     const previous = useWorkspace.getState().state;
     try {
       const activated = await syncAndActivate(
-        { provider: id, label: selected.name || id, defaultModel: selected.defaultModel, modelEfforts: selected.modelEfforts },
+        { provider: id, label: selected.name || id, defaultModel: selected.defaultModel },
         { cwd, online },
         previous,
       );
@@ -208,7 +200,7 @@ function ProviderSettingsEditor({ profiles, initialProfile }: { profiles: UseQue
   async function probe() {
     update({ busy: "probe" });
     try {
-      const catalog = selected?.native
+      const catalog = selected && (selected.native || !editorOpen)
         ? await listProviderModels(selected.id)
         : await probeProviderModels(provider.trim(), baseUrl.trim(), api, apiKey.trim() || undefined, authHeader, modelsUrl.trim() || undefined, providerDefaults.contextWindow);
       const next = Array.isArray(catalog.data) ? catalog.data : [];
@@ -217,13 +209,34 @@ function ProviderSettingsEditor({ profiles, initialProfile }: { profiles: UseQue
     } catch (error) { report(error); } finally { update({ busy: null }); }
   }
 
+  async function fillFromPi() {
+    if (!selected?.baseUrl || selected.native || busy || switchingProviderId || running) return;
+    update({ busy: "fill" });
+    try {
+      const result = await syncProviderModels(selected.id);
+      const next = result.data ?? [];
+      rememberCatalog(selected.id, next);
+      update({ models: next });
+      await profiles.refetch();
+      const matched = result.piMatched ?? 0;
+      gooeyToast.success(`Pi 目录匹配 ${matched} / ${result.count} 个模型`, {
+        description: "模型配置已保存，下次应用配置或连接时生效。",
+        showTimestamp: false,
+      });
+    } catch (error) {
+      report(error);
+    } finally {
+      update({ busy: null });
+    }
+  }
+
   async function applyModel(model: ProviderModel) {
     update({ busy: "use" });
     const previous = useWorkspace.getState().state;
     try {
       if (!selected?.native) await saveProvider({ provider: provider.trim(), name: name.trim() || undefined, baseUrl: baseUrl.trim(), modelsUrl: modelsUrl.trim() || undefined, api, apiKey: apiKey.trim() || undefined, authHeader, ...providerDefaults });
       await syncAndActivate(
-        { provider: provider.trim(), defaultModel: model.id, firstModelId: model.id, modelEfforts },
+        { provider: provider.trim(), defaultModel: model.id, firstModelId: model.id },
         { cwd, online },
         previous,
       );
@@ -265,13 +278,13 @@ function ProviderSettingsEditor({ profiles, initialProfile }: { profiles: UseQue
         editingId={editingProfileId}
         switchingId={switchingProviderId}
         onSelect={id => void selectProvider(id)}
-        onOpenPreset={openPreset}
-        onNew={newProvider}
+        onOpenPreset={preset => { if (!busy) openPreset(preset); }}
+        onNew={() => { if (!busy) newProvider(); }}
       />
 
       <div className="provider-detail">
         {selected ? <>
-          <header className="provider-detail-header"><span className="provider-detail-mark"><ProviderMark id={selected.id} name={selected.name} /></span><div className="provider-detail-title"><h2>{selected.name || selected.id}{activeProvider === selected.id ? <span className="provider-status">当前使用</span> : <span className="provider-status" data-tone="muted">已添加</span>}</h2><p>{models.length} 个{imageProvider ? "图片模型" : "模型"}{baseUrlHost(selected.baseUrl) ? <> · <code title={selected.baseUrl}>{baseUrlHost(selected.baseUrl)}</code></> : null}{switchingProviderId === selected.id ? " · 处理中…" : ""}</p></div><div className="provider-detail-actions">{!selected.native && <Button variant="outline" disabled={Boolean(switchingProviderId)} onClick={() => setEditorOpen(true)}><Icon name="pencil" />编辑配置</Button>}{!imageProvider && <Button variant="default" disabled={Boolean(switchingProviderId) || running} onClick={() => void applySelectedProvider()}><Icon name="check" />{switchingProviderId === selected.id ? "应用中…" : "应用配置"}</Button>}{!selected.native && <Button variant="ghost" className="provider-delete-button" size="icon" title="删除配置" disabled={Boolean(switchingProviderId)} onClick={() => confirmDelete(selected)}><Icon name="trash" /></Button>}</div></header>
+          <header className="provider-detail-header"><span className="provider-detail-mark"><ProviderMark id={selected.id} name={selected.name} /></span><div className="provider-detail-title"><h2>{selected.name || selected.id}{activeProvider === selected.id ? <span className="provider-status">当前使用</span> : <span className="provider-status" data-tone="muted">已添加</span>}</h2><p>{models.length} 个{imageProvider ? "图片模型" : "模型"}{baseUrlHost(selected.baseUrl) ? <> · <code title={selected.baseUrl}>{baseUrlHost(selected.baseUrl)}</code></> : null}{switchingProviderId === selected.id ? " · 处理中…" : ""}</p></div><div className="provider-detail-actions">{!selected.native && <Button variant="outline" disabled={Boolean(switchingProviderId || busy)} onClick={() => setEditorOpen(true)}><Icon name="pencil" />编辑配置</Button>}{!imageProvider && <Button variant="default" disabled={Boolean(switchingProviderId || busy) || running} onClick={() => void applySelectedProvider()}><Icon name="check" />{switchingProviderId === selected.id ? "应用中…" : "应用配置"}</Button>}{!selected.native && <Button variant="ghost" className="provider-delete-button" size="icon" title="删除配置" disabled={Boolean(switchingProviderId || busy)} onClick={() => confirmDelete(selected)}><Icon name="trash" /></Button>}</div></header>
           <div className="provider-detail-content">
             <section className="provider-card">
               <header className="provider-card-head">
@@ -299,21 +312,25 @@ function ProviderSettingsEditor({ profiles, initialProfile }: { profiles: UseQue
                   <h3>{imageProvider ? "图片模型" : "模型目录"}<span className="provider-card-count">{models.length}</span></h3>
                   <p>{imageProvider ? "供 generate_image 使用的模型。" : "已从该提供商获取的可用模型。"}</p>
                 </div>
-                {!imageProvider ? <Button variant="outline" disabled={!!busy} onClick={() => void probe()}><Icon name="refresh-cw" />{busy === "probe" ? "刷新中…" : "刷新模型"}</Button> : null}
+                <div className="provider-card-actions">
+                  {!selected.native && selected.baseUrl && selected.id !== "magpie" && (
+                    <Button variant="outline" disabled={!!busy || !!switchingProviderId || running} onClick={() => void fillFromPi()}>
+                      <Icon name="book-open" />{busy === "fill" ? "补齐中…" : "从 Pi 补齐"}
+                    </Button>
+                  )}
+                  {!imageProvider && <Button variant="outline" disabled={!!busy || !!switchingProviderId} onClick={() => void probe()}><Icon name="refresh-cw" />{busy === "probe" ? "刷新中…" : "刷新模型"}</Button>}
+                </div>
               </header>
             {imageProvider && <p className="provider-models-note">这些模型供 generate_image 使用。图片工具的端点、模型与密钥在「设置 → Pi 能力 → 图片模型 → 端点」里配置，不读取这里的 Base URL。</p>}
             <ProviderModelList
               models={models}
               search={search}
               onSearchChange={setSearch}
-              native={Boolean(selected.native)}
               disabled={imageProvider ? !!busy : (!!busy || running || !cwd)}
               imageProvider={imageProvider}
               currentImageModel={currentImageModel}
               defaultModelId={selected.defaultModel}
-              effortFor={effortFor}
               onUse={useChatModel}
-              onEffortChange={setEffortFor}
               onUseImage={useImageModel}
             />
             </section>

@@ -8,10 +8,10 @@ const env={...process.env}
 // the same pinned mirror used by the CEF bundler instead of a rolling 404.
 if(process.platform==='linux'&&!env.ANYLINUX_LIB_SOURCE)env.ANYLINUX_LIB_SOURCE='https://raw.githubusercontent.com/FabianLars/Anylinux-AppImages/3e280d1b2270fecfcb2c2c823b490c782ecf1277/useful-tools/lib/anylinux.c'
 const args=process.argv.slice(2)
-// Another project's Vite (or a second checkout) can already hold the default dev
-// port. ORBIT_DEV_PORT moves both the Vite server and Tauri's devUrl together.
+// ORBIT_DEV_PORT moves both Vite and Tauri to a different port. Match Vite's
+// IPv4 bind address so localhost cannot resolve to another server on ::1.
 if(args[0]==='dev'&&env.ORBIT_DEV_PORT){
-  args.push('--config',JSON.stringify({build:{devUrl:`http://localhost:${env.ORBIT_DEV_PORT}`}}))
+  args.push('--config',JSON.stringify({build:{devUrl:`http://127.0.0.1:${env.ORBIT_DEV_PORT}`}}))
 }
 const nativeTools=env.ORBIT_NATIVE_TOOLS??resolve(root,'work/build-tools/bin')
 if(existsSync(resolve(nativeTools,'cmake')))env.PATH=nativeTools+delimiter+(env.PATH??'')

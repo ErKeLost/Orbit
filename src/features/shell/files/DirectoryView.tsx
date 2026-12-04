@@ -15,7 +15,7 @@ import {
   type DirectoryGroups,
 } from "../../../lib/directory";
 import { listDir, type DirEntry } from "../../../lib/git";
-import { onFilesInvalidated } from "../../files/model/fileWatch";
+import { onFilesInvalidated, watchDirPath } from "../../files/model/fileWatch";
 import "../../../styles/directory-view.css";
 
 /**
@@ -193,11 +193,19 @@ export function DirectoryView({
     refetchOnWindowFocus: true,
   });
   // A save or a git operation announces itself on this bus; a folder on screen
-  // should follow a write the same way an open file does.
-  useEffect(
-    () => onFilesInvalidated(() => void queryClient.invalidateQueries({ queryKey: ["dir", path] })),
-    [path, queryClient],
-  );
+  // should follow a write the same way an open file does. The folder also
+  // registers itself for polling: 子项增删会改变目录 mtime，列表自己就能跟上。
+  useEffect(() => {
+    const stopWatching = watchDirPath(path);
+    const offInvalidated = onFilesInvalidated((paths) => {
+      if (paths && !paths.includes(path) && !paths.some((item) => item.startsWith(`${path}/`))) return;
+      void queryClient.invalidateQueries({ queryKey: ["dir", path] });
+    });
+    return () => {
+      stopWatching();
+      offInvalidated();
+    };
+  }, [path, queryClient]);
   const entries = listing.data ?? [];
   return (
     <DirectoryListing

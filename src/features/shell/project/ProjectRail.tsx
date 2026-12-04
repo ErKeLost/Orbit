@@ -30,6 +30,10 @@ import { useDragResize } from "../../../shared/hooks/useDragResize";
 import { useLockOverscroll } from "../../../shared/hooks/useLockOverscroll";
 import { toast } from "../../../shared/ui/toast";
 import { useInboxUnseenCount } from "../../inbox/model/inboxSeen";
+import { useDingtalkWaiting } from "../../dingtalk/useDingtalkWaiting";
+import { DingTalkMark } from "../../../shared/ui/DingTalkMark";
+import { DouyinMark } from "../../../shared/ui/DouyinMark";
+import { useDouyinWaiting } from "../../douyin/DouyinView";
 import { useLinkedSessionActivity } from "../../inbox/model/linkedSessionActivity";
 import {
   Archive,
@@ -69,10 +73,12 @@ type RailActionProps = {
   ariaLabel?: string;
   /** A dot for "there is something new in here" (the inbox). */
   badge?: boolean;
+  /** 品牌图标（钉钉）：按它自己的颜色画，不跟着线条图标的透明度走。 */
+  brand?: boolean;
 };
 
 /** Orbit `RailAction`. */
-export function RailAction({ label, icon: Icon, onClick, active = false, shortcut, ariaLabel, badge = false }: RailActionProps) {
+export function RailAction({ label, icon: Icon, onClick, active = false, shortcut, ariaLabel, badge = false, brand = false }: RailActionProps) {
   return (
     <button
       type="button"
@@ -83,7 +89,7 @@ export function RailAction({ label, icon: Icon, onClick, active = false, shortcu
         active ? "bg-selection text-ink-1" : "text-ink-3 hover:bg-fill-strong hover:text-ink-1"
       } disabled:cursor-default disabled:opacity-40`}
     >
-      <Icon className="size-4 shrink-0 opacity-70" strokeWidth={1.75} />
+      {brand ? <Icon className="size-4 shrink-0" /> : <Icon className="size-4 shrink-0 opacity-70" strokeWidth={1.75} />}
       <span className="min-w-0 flex-1 truncate text-sm font-medium leading-tight">{label}</span>
       {badge ? <span aria-hidden title="有新内容" className="size-1.5 shrink-0 rounded-full bg-accent" /> : null}
       {shortcut ? <span aria-hidden className="shrink-0 text-2xs text-ink-3">{shortcut}</span> : null}
@@ -289,7 +295,7 @@ const RailSessionCard = memo(function RailSessionCard({
   );
 });
 
-export const NAV: { id: Panel; label: string; icon: IconComponent }[] = [
+export const NAV: { id: Panel; label: string; icon: IconComponent; brand?: boolean }[] = [
   { id: "inbox", label: "收件箱", icon: InboxIcon },
   { id: "notes", label: "笔记", icon: File },
   { id: "artifacts", label: "产物", icon: ChartBreakoutSquare },
@@ -297,6 +303,10 @@ export const NAV: { id: Panel; label: string; icon: IconComponent }[] = [
   // 放进 composer 就只能退化成“语音输入法”，那正是它要避开的东西。
   { id: "voice", label: "语音", icon: Voice },
   { id: "automations", label: "自动化", icon: Zap },
+  // 钉钉桥接：群里 @ 你 → 在群绑定的项目里起草回复 → 这里确认。
+  { id: "dingtalk", label: "钉钉", icon: DingTalkMark, brand: true },
+  // 抖音频道：作品下的评论 → 在绑定的项目里起草回复 → 这里确认。
+  { id: "douyin", label: "抖音", icon: DouyinMark, brand: true },
   // 「技能与命令」和「常用工具」从侧栏撤下；面板保留，仍可从设置里进。
   { id: "mobile-access", label: "移动端", icon: SmartPhone },
 ];
@@ -337,6 +347,8 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
   }, []);
   const runtimeTarget = useWorkspace((state) => state.runtimeTarget);
   const inboxUnseen = useInboxUnseenCount();
+  const dingtalkWaiting = useDingtalkWaiting();
+  const douyinWaiting = useDouyinWaiting();
   const { updates: linkedUpdates } = useLinkedSessionActivity();
   const [menu, setMenu] = useState<{ project: Project; x: number; y: number } | null>(null);
   const [editing, setEditing] = useState<Project | null>(null);
@@ -565,7 +577,7 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
                   key={item.id}
                   label={item.label}
                   icon={item.icon}
-                  badge={item.id === "inbox" && inboxUnseen > 0}
+                  badge={(item.id === "inbox" && inboxUnseen > 0) || (item.id === "dingtalk" && dingtalkWaiting > 0) || (item.id === "douyin" && douyinWaiting > 0)}
                   active={panel === item.id}
                   onClick={() => useWorkspace.getState().set({ panel: panel === item.id ? "chat" : item.id })}
                 />

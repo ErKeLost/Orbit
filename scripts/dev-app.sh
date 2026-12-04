@@ -9,7 +9,7 @@
 #
 # 所以这里做一个最小 bundle：Info.plist 写用途声明，Resources 指回 target/debug/resources
 # （Tauri 用 BaseDirectory::Resource 找 Pi runtime，那套路径不变），二进制是同一份 debug 构建，
-# devUrl 仍然是 http://localhost:5173，所以前端照旧走 vite 的 HMR。
+# devUrl 仍然是 http://127.0.0.1:5191，所以前端照旧走 vite 的 HMR。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -70,4 +70,4 @@ ln -sfn "$RES" "$APP/Contents/Resources/resources"
 codesign --force --sign - "$APP" >/dev/null 2>&1 || true
 
 open -n "$APP"
-echo "已启动 $(basename "$APP")（devUrl: http://localhost:5173）"
+echo "已启动 $(basename "$APP")（devUrl: http://127.0.0.1:5191）"

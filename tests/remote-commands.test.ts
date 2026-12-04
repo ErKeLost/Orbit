@@ -69,8 +69,6 @@ const EXCLUDED: Record<string, string> = {
   cancel_provider_login: "local Provider settings and account management; remote setup is not exposed",
   magpie_status: "local Provider settings and account management; remote setup is not exposed",
   connect_magpie: "local Provider settings and account management; remote setup is not exposed",
-  get_model_effort: "reads the desktop's Provider configuration and Effort cache",
-  probe_model_effort: "queries the desktop's configured Provider with local credentials and updates its Effort cache",
   get_pi_runtime_settings: "local Pi process configuration; remote environment management is not exposed",
   save_pi_runtime_settings: "local executable, arguments and private process environment",
   probe_pi_runtime: "tests an executable on this desktop without creating a session",
@@ -161,6 +159,22 @@ const EXCLUDED: Record<string, string> = {
   quick_hide: "hides a desktop-only window",
   quick_send: "delivers into the desktop's main window",
   quick_scope: "tells the desktop-only window where the main window is",
+  // 钉钉桥接的「这台机器的账号与环境」那一半。收件箱、发送和状态是镜像的：在手机上
+  // 确认一条草稿和在桌面上点确认是同一个手势。登录要在桌面上弹浏览器授权，安装会在
+  // 这台机器上跑 npm，设置里的 dws 路径是这台机器上要被当子进程启动的可执行文件。
+  dingtalk_login: "opens a browser on this desktop to authorise dws; local account management",
+  dingtalk_logout: "signs this desktop's dws out; local account management",
+  dingtalk_install: "runs npm on this machine and writes its app_data",
+  dingtalk_config_save: "names the executable this desktop spawns as its dws; local settings",
+  // 项目记忆是这台电脑上的一个本地文件，起草只在这台机器上跑；手机既不需要也不该改它。
+  dingtalk_memory_recall: "selects scoped recall for a draft that runs on the desktop",
+  dingtalk_memory_clear: "clears this desktop's DingTalk memory and local Hindsight index",
+  // 抖音频道的同一半：扫码登录要在这台电脑上弹二维码，安装会下载官方发行包，设置里有
+  // douyin-open-cli 的路径。
+  douyin_login: "shows a QR code on this desktop and stores the ticket locally; local account management",
+  douyin_logout: "signs this desktop's douyin-open-cli out; local account management",
+  douyin_install: "downloads and unpacks the official CLI into this machine's app_data",
+  douyin_config_save: "names the executable this desktop spawns as its CLI; local settings",
 }
 
 describe("remote command boundary", () => {

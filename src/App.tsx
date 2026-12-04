@@ -34,6 +34,10 @@ import { ErrorBoundary } from "./shared/ui/ErrorBoundary";
 import { SearchView } from "./features/search/SearchView";
 import { AutomationsView } from "./features/automations/AutomationsView";
 import { useAutomationScheduler } from "./features/automations/useAutomationScheduler";
+import { DingtalkView } from "./features/dingtalk/DingtalkView";
+import { useDingtalkBridge } from "./features/dingtalk/useDingtalkBridge";
+import { DouyinView } from "./features/douyin/DouyinView";
+import { useDouyinChannel } from "./features/douyin/useDouyinChannel";
 import { useSessionTitles } from "./features/chat/sessionTitle";
 import { useBrowserViews } from "./features/browser/use-browser-views";
 import { setSplitRatio as setSplitRatioLayout, type LayoutNode } from "./features/shell/paneLayout";
@@ -228,7 +232,7 @@ function WorkArea() {
   // 但「移动端 / 笔记 / 产物 / 命令」这类侧栏页面就画在这个工作区里（`Panel`），所以
   // 只有那四个整页 overlay 才把整块 `hidden`——否则挂在这里的 `Panel` 会跟着一起
   // 藏掉，只剩一片黑。
-  const overlayPanel = panel === "settings" || panel === "inbox" || panel === "search" || panel === "automations";
+  const overlayPanel = panel === "settings" || panel === "inbox" || panel === "search" || panel === "automations" || panel === "dingtalk" || panel === "douyin";
   return (
     <>
       <section className={overlayPanel ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}>
@@ -308,6 +312,16 @@ function WorkArea() {
       ) : null}
       {panel === "search" ? <SearchView /> : null}
       {panel === "automations" ? <AutomationsView /> : null}
+      {panel === "dingtalk" ? (
+        <ErrorBoundary label="钉钉">
+          <DingtalkView />
+        </ErrorBoundary>
+      ) : null}
+      {panel === "douyin" ? (
+        <ErrorBoundary label="抖音">
+          <DouyinView />
+        </ErrorBoundary>
+      ) : null}
     </>
   );
 }
@@ -326,6 +340,10 @@ export default function App() {
   // only the rail and the new-session surface.
   const withSessions = workspaceMode === "project" && Boolean(cwd) && cwd !== homeDir;
   useAutomationScheduler();
+  // 钉钉桥接的网页端那一半：收下的 @ 消息在群绑定的项目里起会话起草，草稿写回收件箱。
+  useDingtalkBridge();
+  // 抖音频道同一套：评论在作品绑定的项目（或工作目录）里起草。
+  useDouyinChannel();
   // One project registry for both sides: the desktop publishes it to the Host,
   // the phone mirrors it, and a request from the phone is applied on the desktop.
   useProjectRegistry();

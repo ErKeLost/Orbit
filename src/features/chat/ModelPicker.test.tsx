@@ -7,15 +7,14 @@ import { useWorkspace } from "../../lib/store";
 import { ModelPicker } from "./ModelPicker";
 
 const rpc = vi.hoisted(() => ({
-  request: vi.fn(), refresh: vi.fn(), getModelEffort: vi.fn(), probeModelEffort: vi.fn(),
-  expectModel: vi.fn(), settleModel: vi.fn(), report: vi.fn(), persistDefaultModel: vi.fn(),
+  request: vi.fn(), refresh: vi.fn(), expectModel: vi.fn(), settleModel: vi.fn(), report: vi.fn(), persistDefaultModel: vi.fn(),
 }));
 vi.mock("../../lib/rpc", () => rpc);
 vi.mock("../../components/ModelMeta", () => ({ ModelLogo: () => null }));
 
 const model = {
   id: "test-model", name: "Test Model", provider: "fixture", api: "openai-responses", baseUrl: "https://fixture.test/v1",
-  contextWindow: 128000, maxTokens: 8192, reasoning: false, input: ["text"],
+  contextWindow: 128000, maxTokens: 8192, reasoning: true, input: ["text"],
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 } satisfies NonNullable<RpcSessionState["model"]>;
 const otherModel = { ...model, id: "other-model", name: "Other Model" };
@@ -24,7 +23,7 @@ let root: Root;
 let client: QueryClient;
 let session: RpcSessionState;
 let levels: NonNullable<RpcSessionState["thinkingLevel"]>[];
-type Command = { type: string; level?: RpcSessionState["thinkingLevel"]; message?: string; modelId?: string };
+type Command = { type: string; level?: RpcSessionState["thinkingLevel"]; modelId?: string };
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -51,13 +50,7 @@ beforeEach(() => {
         session = { ...session, model: otherModel };
         return;
       case "get_available_thinking_levels": return { levels };
-      case "get_commands": return { commands: [{ name: "gui-effort-apply", source: "extension" }] };
       case "get_state": return session;
-      case "prompt":
-        expect(command.message).toMatch(/^\/gui-effort-apply /);
-        levels = ["low", "high", "max"];
-        session = { ...session, thinkingLevel: "low" };
-        return { disposition: "handled" };
       case "set_thinking_level":
         session = { ...session, thinkingLevel: command.level };
         return;
@@ -78,19 +71,9 @@ function slider() {
   return document.querySelector<HTMLInputElement>('input[type="range"][aria-label="Effort"]');
 }
 
-function expectNoEffortButtons() {
-  expect(document.querySelector(".composer-effort-footer")).not.toBeNull();
-  expect(document.querySelector(".composer-effort-footer button")).toBeNull();
-}
-
-async function togglePicker() {
-  await act(async () => host.querySelector<HTMLButtonElement>("[data-model-control]")!.click());
-}
-
 async function openPicker() {
   await act(async () => root.render(<QueryClientProvider client={client}><ModelPicker /></QueryClientProvider>));
-  expect(rpc.getModelEffort).not.toHaveBeenCalled();
-  await togglePicker();
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-model-control]")!.click());
 }
 
 async function waitForPicker(assert: () => void) {
@@ -110,14 +93,12 @@ async function waitForSlider(value: string) {
 test.each(["submitted", "running", "compacting"] as const)("keeps the model menu searchable but read-only while %s", async (phase) => {
   const idle = useWorkspace.getState().transcript;
   useWorkspace.setState({ transcript: { ...idle, [phase]: true } });
-  rpc.getModelEffort.mockResolvedValue({ eligible: false });
+  levels = ["off", "high"];
   await openPicker();
-  await waitForPicker(() => expect(document.querySelectorAll(".composer-model-row")).toHaveLength(2));
-  // The Effort cache is a local file: read it while running too. Only the probe and
-  // the sync, which reach the provider and the session, wait for an idle session.
-  expect(rpc.getModelEffort).toHaveBeenCalledExactlyOnceWith(model);
-  expect(rpc.probeModelEffort).not.toHaveBeenCalled();
-  expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "prompt" }), expect.any(Number), expect.any(String));
+  await waitForPicker(() => {
+    expect(document.querySelectorAll(".composer-model-row")).toHaveLength(2);
+    expect(slider()?.disabled).toBe(true);
+  });
   expect(document.querySelector('[role="status"]')?.textContent).toContain("暂不可切换模型");
 
   const search = document.querySelector<HTMLInputElement>('input[placeholder="搜索模型"]')!;
@@ -140,7 +121,6 @@ test.each(["submitted", "running", "compacting"] as const)("keeps the model menu
 
 test("locks the effort slider when a turn starts with the menu open", async () => {
   levels = ["off", "low", "high"];
-  rpc.getModelEffort.mockResolvedValue({ eligible: false });
   await openPicker();
   await waitForSlider("Off");
   await act(async () => useWorkspace.setState(({ transcript }) => ({ transcript: { ...transcript, running: true } })));
@@ -149,75 +129,29 @@ test("locks the effort slider when a turn starts with the menu open", async () =
   expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "set_thinking_level" }), 30000, "connection-1");
 });
 
-test("shows the effort slider read-only when the menu first opens while the session runs", async () => {
-  // Nothing is cached in the picker yet: the levels must still come from the Effort
-  // cache and Pi, neither of which needs an idle session.
-  const idle = useWorkspace.getState().transcript;
-  useWorkspace.setState({ transcript: { ...idle, running: true } });
-  levels = ["low", "high", "max"];
-  session = { ...session, thinkingLevel: "low" };
-  rpc.getModelEffort.mockResolvedValue({ eligible: true, levels: ["low", "high", "max"] });
+test("uses every level reported by Pi and applies the selected stop", async () => {
+  levels = ["low", "medium", "high", "xhigh", "max"];
+  session = { ...session, thinkingLevel: "high" };
+  useWorkspace.setState({ state: session });
   await openPicker();
-  await waitForPicker(() => {
-    expect(slider()?.disabled).toBe(true);
-    expect(slider()?.getAttribute("aria-valuetext")).toBe("Low");
-  });
-  expect(rpc.probeModelEffort).not.toHaveBeenCalled();
-  expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "prompt" }), expect.any(Number), expect.any(String));
-  await act(async () => slider()!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
-  expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "set_thinking_level" }), 30000, "connection-1");
-
-  await act(async () => useWorkspace.setState({ transcript: idle }));
-  expect(slider()?.disabled).toBe(false);
-});
-
-test("shows cached levels read-only while running and syncs them into the session once idle", async () => {
-  const idle = useWorkspace.getState().transcript;
-  useWorkspace.setState({ transcript: { ...idle, running: true } });
-  rpc.getModelEffort.mockResolvedValue({ eligible: true, levels: ["low", "high", "max"] });
-  await openPicker();
-  // Pi still reports its own levels ("off"), but the slider already shows the cached ones.
-  await waitForPicker(() => {
-    expect(slider()?.disabled).toBe(true);
-    expect(slider()?.max).toBe("2");
-  });
-  expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "prompt" }), expect.any(Number), expect.any(String));
-
-  await act(async () => useWorkspace.setState({ transcript: idle }));
-  await waitForSlider("Low");
-  expect(rpc.request).toHaveBeenCalledWith(expect.objectContaining({ type: "prompt" }), 30000, "connection-1");
-});
-
-test("defers a cache-miss probe until the session is idle", async () => {
-  const idle = useWorkspace.getState().transcript;
-  useWorkspace.setState({ transcript: { ...idle, running: true } });
-  const discovery = { eligible: true, levels: ["low", "high", "max"] };
-  rpc.getModelEffort.mockResolvedValueOnce({ eligible: true }).mockResolvedValue(discovery);
-  rpc.probeModelEffort.mockResolvedValue(discovery);
-  await openPicker();
-  await waitForPicker(() => expect(document.querySelectorAll(".composer-model-row")).toHaveLength(2));
-  expect(rpc.getModelEffort).toHaveBeenCalledTimes(1);
-  expect(rpc.probeModelEffort).not.toHaveBeenCalled();
-  expect(slider()).toBeNull();
-
-  await act(async () => useWorkspace.setState({ transcript: idle }));
-  await waitForSlider("Low");
-  expect(rpc.probeModelEffort).toHaveBeenCalledExactlyOnceWith(model);
-});
-
-test("reads cached levels on open and applies the slider's selected level to the session", async () => {
-  rpc.getModelEffort.mockResolvedValue({ eligible: true, levels: ["low", "high", "max"] });
-  await openPicker();
-  await waitForSlider("Low");
-  expect(slider()?.max).toBe("2");
-  expectNoEffortButtons();
-  expect(rpc.getModelEffort).toHaveBeenCalledExactlyOnceWith(model);
-  expect(rpc.probeModelEffort).not.toHaveBeenCalled();
-  expect(rpc.request).toHaveBeenCalledWith(expect.objectContaining({ type: "prompt" }), 30000, "connection-1");
+  await waitForSlider("High");
+  expect(slider()?.max).toBe("4");
+  expect(document.querySelector(".composer-effort-footer button")).toBeNull();
 
   const track = document.querySelector<HTMLElement>(".effort-slider-track")!;
   vi.spyOn(track, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 240, 24));
   const range = slider()!;
+  const steps = [
+    { key: "Home", level: "low", label: "Low" },
+    { key: "ArrowRight", level: "medium", label: "Medium" },
+    { key: "ArrowRight", level: "high", label: "High" },
+    { key: "ArrowRight", level: "xhigh", label: "XHigh" },
+  ];
+  for (const { key, level, label } of steps) {
+    await act(async () => range.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true })));
+    await waitForSlider(label);
+    expect(rpc.request).toHaveBeenLastCalledWith({ type: "set_thinking_level", level }, 30000, "connection-1");
+  }
   await act(async () => {
     range.dispatchEvent(new PointerEvent("pointerdown", { pointerId: 1, clientX: 16, bubbles: true }));
     range.dispatchEvent(new PointerEvent("pointermove", { pointerId: 1, clientX: 224, bubbles: true }));
@@ -228,47 +162,26 @@ test("reads cached levels on open and applies the slider's selected level to the
   expect(document.querySelector(".effort-slider[data-galaxy]")).not.toBeNull();
 });
 
-test("automatically probes on a cache miss and reuses the result on later opens", async () => {
-  const discovery = { eligible: true, levels: ["low", "high", "max"] };
-  rpc.getModelEffort.mockResolvedValueOnce({ eligible: true }).mockResolvedValue(discovery);
-  rpc.probeModelEffort.mockResolvedValue(discovery);
-  await openPicker();
-  await waitForSlider("Low");
-  expectNoEffortButtons();
-
-  await togglePicker();
-  expect(slider()).toBeNull();
-  await togglePicker();
-  await waitForSlider("Low");
-  expect(rpc.getModelEffort).toHaveBeenCalledTimes(2);
-  expect(rpc.probeModelEffort).toHaveBeenCalledExactlyOnceWith(model);
-});
-
-test("shows a discovery failure and automatically retries on reopening", async () => {
-  rpc.getModelEffort.mockResolvedValue({ eligible: true });
-  rpc.probeModelEffort.mockRejectedValueOnce(new Error("Effort 查询失败（HTTP 429）"))
-    .mockResolvedValueOnce({ eligible: true, levels: ["low", "high", "max"] });
+test.each([["high", "High"], ["off", "Off"]] as const)("renders the styled effort control when only %s is configured", async (level, label) => {
+  levels = [level];
+  session = { ...session, thinkingLevel: level };
+  useWorkspace.setState({ state: session });
   await openPicker();
   await waitForPicker(() => {
-    expect(document.querySelector('[role="alert"]')?.textContent).toContain("Effort 查询失败（HTTP 429）");
+    expect(document.querySelector(".effort-slider[data-fixed] .effort-slider-brain")).not.toBeNull();
+    expect(slider()?.disabled).toBe(true);
+    expect(slider()?.getAttribute("aria-valuetext")).toBe(label);
   });
-  expectNoEffortButtons();
-
-  await togglePicker();
-  await togglePicker();
-  await waitForSlider("Low");
-  expect(rpc.probeModelEffort).toHaveBeenCalledTimes(2);
+  await act(async () => slider()!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
+  expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "set_thinking_level" }), 30000, "connection-1");
 });
 
-test("uses Pi's supported levels as slider stops when discovery is unavailable", async () => {
+test("uses Pi's reported levels for keyboard navigation", async () => {
   levels = ["off", "minimal", "xhigh"];
-  rpc.getModelEffort.mockResolvedValue({ eligible: false });
   await openPicker();
   await waitForSlider("Off");
-  expect(slider()?.max).toBe("2");
   await act(async () => slider()!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
   await waitForSlider("Minimal");
   await act(async () => slider()!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
   await waitForSlider("XHigh");
-  expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "prompt" }), expect.any(Number), expect.any(String));
 });

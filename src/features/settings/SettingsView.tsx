@@ -3,6 +3,7 @@ import { useWorkspace } from "../../lib/store";
 import { useAppearance } from "../../lib/appearance";
 import { useLockOverscroll } from "../../shared/hooks/useLockOverscroll";
 import { PageHeader } from "../../shared/ui/controls";
+import { ErrorBoundary } from "../../shared/ui/ErrorBoundary";
 import { RotateCcw, Search } from "../../shared/ui/icons";
 import { Popover } from "../../shared/ui/Popover";
 import { IS_MAC, TrafficLightSpacer } from "../shell/chrome";
@@ -24,6 +25,8 @@ const ComputerUsePage = lazy(() => import("./pages/ComputerUsePage").then((m) =>
 const VoiceSettingsPage = lazy(() => import("../voice/ui/VoiceSettingsPage").then((m) => ({ default: m.VoiceSettingsPage })));
 const DiagnosticsPage = lazy(() => import("./pages/DiagnosticsPage").then((m) => ({ default: m.DiagnosticsPage })));
 const UsagePage = lazy(() => import("./pages/UsagePage").then((m) => ({ default: m.UsagePage })));
+const DingtalkSettingsPage = lazy(() => import("./pages/DingtalkSettingsPage").then((m) => ({ default: m.DingtalkSettingsPage })));
+const DouyinSettingsPage = lazy(() => import("./pages/DouyinSettingsPage").then((m) => ({ default: m.DouyinSettingsPage })));
 
 function DesktopOnly({ what }: { what: string }) {
   return (
@@ -114,6 +117,8 @@ export function SettingsView() {
   else if (page === "pi-tools") content = <PiToolsPage />;
   else if (page === "diagnostics") content = desktop ? <DiagnosticsPage /> : <DesktopOnly what="运行诊断" />;
   else if (page === "usage") content = desktop ? <UsagePage /> : <DesktopOnly what="用量统计" />;
+  else if (page === "dingtalk") content = desktop ? <DingtalkSettingsPage /> : <DesktopOnly what="钉钉桥接" />;
+  else if (page === "douyin") content = desktop ? <DouyinSettingsPage /> : <DesktopOnly what="抖音频道" />;
   else content = <GeneralSettingsPage />;
 
   return (
@@ -145,7 +150,11 @@ export function SettingsView() {
       >
         <div className="settings-page mx-auto w-full max-w-5xl px-5 py-6 pb-16 @min-[560px]/settings:px-8 @min-[560px]/settings:py-8">
           <PageHeader title={section.label} description={section.description} />
-          <Suspense fallback={null}>{content}</Suspense>
+          <ErrorBoundary label={`${section.label}设置`} resetKey={page}>
+            <Suspense fallback={<p className="settings-empty-note" role="status">正在加载设置…</p>}>
+              {content}
+            </Suspense>
+          </ErrorBoundary>
         </div>
       </div>
     </div>

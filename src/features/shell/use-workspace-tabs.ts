@@ -688,15 +688,20 @@ function enforceConnectionBudget(protectedConnection?: string) {
 /**
  * 「后台新会话」：自动化、批量任务的入口。开一个独立连接 + 后台标签页，
  * 不抢当前焦点，跑完留在侧栏（Working.../完成），可随时点开看。
+ * `sessionPath` 时接着一个已有会话跑（钉钉桥接按群续会话）；读不了就退回新会话。
  */
-async function openBackground(cwd: string, options?: { prompt?: string }): Promise<string> {
+async function openBackground(cwd: string, options?: { prompt?: string; sessionPath?: string }): Promise<string> {
   const shell = useShell.getState();
   const target = `${cwd}#${crypto.randomUUID()}`;
   const workspace = shell.newWorkspace(cwd, target, { background: true });
   primeConnectionSnapshot(target);
   let connectionId = target;
   try {
-    const actual = await openWorkspaceConnection(cwd, target, { keepTranscript: true, background: true });
+    const actual = await openWorkspaceConnection(cwd, target, {
+      keepTranscript: true,
+      background: true,
+      ...(options?.sessionPath ? { sessionPath: options.sessionPath } : {}),
+    });
     if (actual && actual !== target) {
       connectionId = actual;
       primeConnectionSnapshot(actual);

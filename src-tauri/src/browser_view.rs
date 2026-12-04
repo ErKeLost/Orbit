@@ -174,6 +174,7 @@ fn with_tab_status(host: &BrowserViewHost, tab: &str) -> Result<BrowserViewStatu
 /// it is given, not only at creation.
 #[cfg(desktop)]
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments, reason = "keeps the existing model of the Tauri IPC arguments")]
 pub fn browser_view_sync(
     app: AppHandle,
     host: tauri::State<'_, BrowserViewHost>,

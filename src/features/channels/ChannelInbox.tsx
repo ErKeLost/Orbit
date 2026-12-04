@@ -1,0 +1,462 @@
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Check, CircleAlert, CircleX, Clock, FolderOpen, FolderPlus, Loader, Minus, PenLine, Settings, Trash, type IconComponent } from "../../shared/ui/icons";
+import { useWorkspace, type SettingsPage } from "../../lib/store";
+import { ProjectPicker } from "./ProjectPicker";
+import { report } from "../../lib/rpc";
+import type { DingtalkRecord, DingtalkRecordPatch, DingtalkStatus } from "../../lib/dingtalk";
+import { Button, Disclosure, Segmented, TextArea } from "../../shared/ui/controls";
+import { TrafficLightSpacer } from "../shell/chrome";
+import { useLockOverscroll } from "../../shared/hooks/useLockOverscroll";
+import { useWorkspaceTabs } from "../shell/use-workspace-tabs";
+import { toast } from "../../shared/ui/toast";
+import { relativeFromNow } from "../../lib/automations";
+import { STATUS_LABEL, confidencePercent, draftSummary, isOpen } from "../dingtalk/model/draft";
+
+/**
+ * 频道收件箱：钉钉的 @ 和抖音的评论共用的一张界面——左边列表，右边来龙去脉和「发送」。
+ * 频道之间的差别（状态条下一步是什么、来话怎么措辞、空态、绑定流程）由 [`InboxAdapter`] 给。
+ */
+
+export type ChannelStatusLike = {
+  config: { enabled: boolean; bindings: { id: string; cwd: string; allowCode?: boolean }[] };
+  counts: { waiting: number };
+};
+
+/** 状态条只说下一步。 */
+export type NextStep = {
+  text: string;
+  title?: string;
+  tone?: "warn";
+  badge?: { label: string; tone: PillTone };
+  action?: { label: string; onClick: () => void; disabled?: boolean };
+  running?: string;
+  failed?: string;
+};
+
+export type InboxAdapter = {
+  source: "dingtalk" | "douyin";
+  title: string;
+  mark: IconComponent;
+  statusKey: readonly string[];
+  inboxKey: readonly string[];
+  status: (refresh: boolean) => Promise<ChannelStatusLike>;
+  inbox: () => Promise<DingtalkRecord[]>;
+  update: (id: string, patch: DingtalkRecordPatch) => Promise<DingtalkRecord>;
+  /** 清掉已处理的，返回清了几条。 */
+  clear: (all: boolean) => Promise<number>;
+  /** 删掉一条记录（不管什么状态）。 */
+  remove: (id: string) => Promise<unknown>;
+  send: (id: string, text: string, auto: boolean) => Promise<DingtalkRecord>;
+  settingsPage: SettingsPage;
+  /** 空态与说明。 */
+  emptyList: (filter: Filter) => string;
+  emptyDetail: (status: ChannelStatusLike | undefined, openSettings: () => void) => ReactNode;
+  /** 状态条的下一步（都好了就返回运行中的那一句）。 */
+  nextStep: (status: ChannelStatusLike, refresh: () => void, setBusy: (busy: boolean) => void) => NextStep;
+  /** 来话怎么措辞：「在 后端组 @ 你」/「在作品「x」下评论」。 */
+  where: (record: DingtalkRecord) => ReactNode;
+  /** 没绑定项目时的处理（钉钉有；抖音用工作目录，不需要）。 */
+  unbound?: (record: DingtalkRecord, config: ChannelStatusLike["config"], refresh: () => void) => ReactNode;
+  /** 频道可在来话详情内显示与此来话关联的回复设置。 */
+  replySettings?: (record: DingtalkRecord, config: ChannelStatusLike["config"]) => ReactNode;
+  /** 发送前的过滤说明。 */
+  filterNote: (record: DingtalkRecord, config: ChannelStatusLike["config"]) => string;
+  /** 画在右侧上方的额外内容（抖音：登录二维码）。 */
+  overlay?: (status: ChannelStatusLike | undefined) => ReactNode;
+};
+
+type Filter = "waiting" | "open" | "all";
+
+const FILTERS: { value: Filter; label: string }[] = [
+  { value: "waiting", label: "等我" },
+  { value: "open", label: "进行中" },
+  { value: "all", label: "全部" },
+];
+
+/** 每个状态一个图标和一种颜色：和收件箱的状态列同一套写法（图标 + 文字色，不另起颜色）。 */
+const STATUS: Record<DingtalkStatus, { Icon: IconComponent; className: string }> = {
+  unbound: { Icon: FolderPlus, className: "text-ink-3" },
+  queued: { Icon: Clock, className: "text-ink-3" },
+  running: { Icon: Loader, className: "text-accent" },
+  drafted: { Icon: PenLine, className: "text-accent" },
+  needs_you: { Icon: CircleAlert, className: "text-warning" },
+  sent: { Icon: Check, className: "text-positive" },
+  failed: { Icon: CircleX, className: "text-negative" },
+  ignored: { Icon: Minus, className: "text-ink-3" },
+};
+
+type PillTone = "accent" | "warning" | "positive" | "negative" | "muted";
+const PILL_TONE: Record<PillTone, string> = {
+  accent: "text-accent bg-accent/10",
+  warning: "text-warning bg-warning/10",
+  positive: "text-positive bg-positive/10",
+  negative: "text-negative bg-negative/10",
+  muted: "text-ink-2 bg-fill-strong",
+};
+
+/** 和收件箱的 StatePill / InboxLabelChip 一个样子。 */
+function Pill({ tone = "muted", children, title }: { tone?: PillTone; children: ReactNode; title?: string }) {
+  return (
+    <span title={title} className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-px text-2xs font-medium ${PILL_TONE[tone]}`}>
+      {children}
+    </span>
+  );
+}
+
+/** 名字的第一个字当头像（收件箱的 `Avatar` 没有图片时也是这样）。 */
+function Initials({ name, size = 20 }: { name: string; size?: number }) {
+  return (
+    <span className="grid shrink-0 place-items-center rounded-full bg-fill-strong text-2xs font-semibold text-ink-2" style={{ width: size, height: size }}>
+      {(name || "?").slice(0, 1).toUpperCase()}
+    </span>
+  );
+}
+
+const OUTLINE = "inline-flex h-7 items-center gap-1.5 rounded-md border border-stroke px-3 text-xs";
+
+function matches(record: DingtalkRecord, filter: Filter): boolean {
+  if (filter === "all") return true;
+  if (filter === "open") return isOpen(record.status);
+  return record.status === "drafted" || record.status === "needs_you";
+}
+
+function Detail({ record, adapter, config }: { record: DingtalkRecord; config: ChannelStatusLike["config"]; adapter: InboxAdapter }) {
+  // 用户改过的回复；没改过就显示 agent 的草稿。组件按记录 id 重建，切换记录时自然清掉。
+  const [edited, setEdited] = useState<string | null>(null);
+  const draft = edited ?? record.draft;
+  const [busy, setBusy] = useState(false);
+  const tabs = useWorkspaceTabs();
+  const queryClient = useQueryClient();
+  const refresh = () => {
+    void queryClient.invalidateQueries({ queryKey: adapter.statusKey });
+    void queryClient.invalidateQueries({ queryKey: adapter.inboxKey });
+  };
+  const run = async (label: string, task: () => Promise<unknown>) => {
+    setBusy(true);
+    try {
+      await task();
+      refresh();
+    } catch (error) {
+      toast.error(`${label}失败`, { description: error instanceof Error ? error.message : String(error) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const openSession = () => {
+    if (!record.sessionPath) return;
+    useWorkspace.getState().set({ panel: "chat" });
+    void tabs.openSession({ path: record.sessionPath, cwd: record.cwd }).catch(report);
+  };
+  const editable = record.status === "drafted" || record.status === "needs_you" || record.status === "failed";
+  const ignore = () => void run("忽略", () => adapter.update(record.id, { status: "ignored" }));
+  const status = STATUS[record.status];
+  const project = record.cwd.split("/").filter(Boolean).at(-1) || record.cwd;
+  const confidenceTone = record.confidence != null && record.confidence >= 0.7 ? "positive" : "warning";
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+      <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-8 pb-16 pt-5">
+        {/* 头部：谁的、哪来的、什么状态——和收件箱详情的头部同一层级。 */}
+        <header className="flex flex-col gap-2">
+          <div className="flex min-w-0 items-center gap-2 text-xs text-ink-3">
+            <Initials name={record.sender} size={24} />
+            <span className="shrink-0 text-ink-2">{record.sender}</span>
+            <span className="min-w-0 truncate">{adapter.where(record)}</span>
+            <span className={`inline-flex shrink-0 items-center gap-1 ${status.className}`}>
+              <status.Icon className={`size-3.5 ${record.status === "running" ? "animate-spin" : ""}`} strokeWidth={1.75} />
+              {STATUS_LABEL[record.status]}
+            </span>
+            <span className="shrink-0 tabular-nums">{relativeFromNow(record.createdAt)}</span>
+          </div>
+          <h2 className="line-clamp-3 text-lg font-medium leading-snug">{record.text}</h2>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {record.confidence != null ? <Pill tone={confidenceTone}>把握 {confidencePercent(record.confidence)}</Pill> : null}
+            <Pill>{record.title || adapter.title}</Pill>
+            <Pill title={record.cwd}>
+              <FolderOpen className="size-3" strokeWidth={1.75} />
+              {project}
+            </Pill>
+            {record.sessionPath ? (
+              <button type="button" onClick={openSession} title={record.sessionPath} className="inline-flex min-w-0 max-w-56 items-center gap-1 rounded px-1.5 py-px text-2xs text-ink-2 hover:bg-fill hover:text-ink-1">
+                {record.sessionPath.split(/[\\/]/).at(-1)?.slice(0, 18)}
+              </button>
+            ) : null}
+            {record.auto ? <Pill>自动发送</Pill> : null}
+            <button
+              type="button"
+              title="删除这条记录（不影响群里的消息）"
+              aria-label="删除这条记录"
+              disabled={busy}
+              onClick={() => void run("删除", async () => { await adapter.remove(record.id); toast.success("已删除"); })}
+              className="ml-auto inline-flex h-6 items-center gap-1 rounded px-1.5 text-2xs text-ink-3 hover:bg-fill hover:text-ink-1 disabled:opacity-40"
+            >
+              <Trash className="size-3" strokeWidth={1.75} />
+              删除
+            </button>
+          </div>
+        </header>
+
+        {adapter.replySettings?.(record, config)}
+
+        {record.quoted ? (
+          <div className="rounded-md bg-fill-weak px-3 py-2 text-xs leading-relaxed">
+            <span className="text-ink-3">引用　</span>
+            <span className="text-ink-2">{record.quoted}</span>
+          </div>
+        ) : null}
+
+        {record.status === "unbound" && adapter.unbound ? adapter.unbound(record, config, refresh) : null}
+
+        {record.status === "sent" ? (
+          <section className="flex flex-col gap-2">
+            <span className="text-xs text-ink-3">
+              已{record.auto ? "自动" : "由你确认"}发送 · {record.sentAt ? relativeFromNow(record.sentAt) : ""}
+            </span>
+            <p className="whitespace-pre-wrap rounded-lg border border-line bg-fill-weak px-3 py-2.5 text-sm leading-relaxed">{record.reply}</p>
+          </section>
+        ) : null}
+
+        {record.error ? (
+          <p className="flex items-start gap-1.5 text-xs text-negative">
+            <CircleAlert className="mt-px size-3.5 shrink-0" />
+            {record.error}
+          </p>
+        ) : null}
+
+        {record.notes.length ? (
+          <Disclosure title={`备注与依据（${record.notes.length}）`} className="text-xs">
+            <ul className="flex flex-col gap-1 py-1.5 text-2xs leading-relaxed text-ink-3">
+              {record.notes.map((note, index) => (
+                <li key={index} className="break-words">
+                  {note}
+                </li>
+              ))}
+            </ul>
+          </Disclosure>
+        ) : null}
+
+        {editable ? (
+          <section className="flex flex-col gap-2">
+            <label className="text-xs font-medium text-ink-2" htmlFor="channel-draft">
+              回复
+            </label>
+            <TextArea id="channel-draft" rows={6} value={draft} onChange={(event) => setEdited(event.target.value)} className="text-sm leading-relaxed" />
+            <p className="text-2xs text-ink-3">{adapter.filterNote(record, config)}</p>
+            <div className="mt-1 flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={busy || !draft.trim()}
+                onClick={() => void run("发送", async () => { await adapter.send(record.id, draft, false); toast.success("已发送"); })}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md bg-ink-1 px-3 text-xs font-medium text-background-base hover:bg-ink-1/70 disabled:opacity-40"
+              >
+                <Check className="size-3" strokeWidth={1.75} />
+                发送
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void run("重新起草", async () => { await adapter.update(record.id, { status: "queued", draft: "", confidence: null, needsHuman: false, error: "", notes: [] }); })}
+                className={`${OUTLINE} text-ink-2 hover:bg-fill hover:text-ink-1 disabled:opacity-40`}
+              >
+                重新起草
+              </button>
+              <button type="button" disabled={busy} onClick={ignore} className={`${OUTLINE} border-transparent text-ink-3 hover:bg-fill hover:text-ink-1 disabled:opacity-40`}>
+                忽略
+              </button>
+            </div>
+          </section>
+        ) : null}
+
+        {record.status === "queued" || record.status === "running" || record.status === "ignored" ? (
+          <div className="flex flex-wrap items-center gap-2 text-xs text-ink-3">
+            {record.status === "running" ? (
+              <span className="inline-flex items-center gap-1.5">
+                <Loader className="size-3.5 animate-spin text-accent" /> Pi 正在 {project} 里起草…
+              </span>
+            ) : null}
+            {record.status === "queued" ? <span>排队中</span> : null}
+            {record.status !== "ignored" ? (
+              <button type="button" disabled={busy} onClick={ignore} className="text-ink-3 hover:text-ink-1">
+                忽略
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/** 绑定一个来处（群 / 作品）到项目：选项目即绑定。钉钉的未绑定群用。 */
+export function BindProject({ label, placeholder, onPick }: { label: string; placeholder: ReactNode; onPick: (cwd: string) => Promise<void> }) {
+  const [busy, setBusy] = useState(false);
+  const pick = async (cwd: string) => {
+    if (!cwd) return;
+    setBusy(true);
+    try {
+      await onPick(cwd);
+    } catch (error) {
+      toast.error(`${label}失败`, { description: error instanceof Error ? error.message : String(error) });
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <section className="rounded-lg border border-line bg-fill-weak p-4">
+      <h3 className="text-ui font-medium">{label}</h3>
+      <p className="mt-1 text-xs text-ink-3">{placeholder}</p>
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <ProjectPicker value="" onChange={(path) => void pick(path)} className="max-w-72" disabled={busy} />
+      </div>
+    </section>
+  );
+}
+
+/** 频道收件箱的整页界面。 */
+export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
+  const panel = useWorkspace((state) => state.panel);
+  const target = useWorkspace((state) => state.runtimeTarget);
+  const onComputer = target === "desktop" || target === "mobile";
+  const queryClient = useQueryClient();
+  const [filter, setFilter] = useState<Filter>("waiting");
+  const [selectedId, setSelectedId] = useState<string>("");
+  const [busy, setBusy] = useState(false);
+  const lockOverscroll = useLockOverscroll<HTMLDivElement>();
+  const status = useQuery({ queryKey: adapter.statusKey, queryFn: () => adapter.status(true), enabled: onComputer, refetchInterval: target === "mobile" ? 15_000 : false });
+  const inbox = useQuery({ queryKey: adapter.inboxKey, queryFn: adapter.inbox, enabled: onComputer, refetchInterval: target === "mobile" ? 15_000 : false });
+  const records = useMemo(() => inbox.data ?? [], [inbox.data]);
+  const visible = useMemo(() => records.filter((record) => matches(record, filter)), [records, filter]);
+  const selected = records.find((record) => record.id === selectedId) ?? visible[0];
+  const openSettings = () => useWorkspace.getState().set({ panel: "settings", settingsPage: adapter.settingsPage });
+  const refresh = () => void queryClient.invalidateQueries({ queryKey: adapter.statusKey });
+
+  useEffect(() => {
+    if (panel !== adapter.source) return;
+    void queryClient.invalidateQueries({ queryKey: adapter.statusKey });
+    void queryClient.invalidateQueries({ queryKey: adapter.inboxKey });
+  }, [panel, adapter, queryClient]);
+
+  const clear = async () => {
+    try {
+      const removed = await adapter.clear(false);
+      await queryClient.invalidateQueries({ queryKey: adapter.inboxKey });
+      toast.info(removed > 0 ? `已清理 ${removed} 条已处理的记录` : "没有已处理的记录", { showTimestamp: false });
+    } catch (error) {
+      report(error);
+    }
+  };
+
+  const Mark = adapter.mark;
+  const step = status.data ? adapter.nextStep(status.data, refresh, setBusy) : null;
+
+  return (
+    <div role="region" aria-label={adapter.title} className="flex min-h-0 min-w-0 flex-1 flex-col text-ink-1">
+      <div className="flex h-10 shrink-0 select-none items-center gap-2 border-b border-stroke px-3" data-tauri-drag-region="deep">
+        <TrafficLightSpacer />
+        <Mark className="size-4 shrink-0" />
+        <span className="text-ui font-medium">{adapter.title}</span>
+      </div>
+      <div className="flex h-9 shrink-0 items-center gap-2 border-b border-stroke px-3 text-xs">
+        {step?.running ? (
+          <span className="flex items-center gap-1.5 text-ink-3">
+            <Loader className="size-3.5 animate-spin" /> {step.running}
+          </span>
+        ) : null}
+        {step?.failed ? (
+          <span className="flex items-center gap-1 text-[var(--color-negative,#dc2626)]" title={step.failed}>
+            <CircleAlert className="size-3.5" /> {step.failed}
+          </span>
+        ) : null}
+        {step ? (
+          <>
+            <span role={step.badge ? "status" : undefined} className="flex min-w-0 items-center gap-2" title={step.title}>
+              {step.badge ? (
+                <Pill tone={step.badge.tone}>
+                  <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-current" />
+                  {step.badge.label}
+                </Pill>
+              ) : null}
+              {step.text ? (
+                <span className={`truncate ${step.tone === "warn" ? "text-warning" : "text-ink-3"}`} title={step.text}>
+                  {step.text}
+                </span>
+              ) : null}
+            </span>
+            {step.action ? (
+              <Button variant="ghost" disabled={busy || step.action.disabled} onClick={step.action.onClick}>
+                {step.action.label}
+              </Button>
+            ) : null}
+          </>
+        ) : null}
+        <Button variant="ghost" className="ml-auto" onClick={openSettings} aria-label={`${adapter.title}设置`}>
+          <Settings className="size-3.5" />
+        </Button>
+      </div>
+      <div className="flex min-h-0 flex-1">
+        <div className="flex h-full min-h-0 w-[300px] shrink-0 flex-col border-r border-stroke">
+          <div className="flex h-9 shrink-0 items-center gap-2 border-b border-stroke px-2">
+            <Segmented label="筛选" value={filter} options={FILTERS} onChange={setFilter} />
+            <button type="button" title="清理已处理的（已发送 / 失败 / 已忽略）" aria-label="清理已处理的" onClick={() => void clear()} className="ml-auto grid size-6 shrink-0 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1">
+              <Trash className="size-3.5" strokeWidth={1.75} />
+            </button>
+          </div>
+          <div ref={lockOverscroll} className="min-h-0 flex-1 overflow-y-auto overscroll-none p-1.5">
+            {visible.length === 0 ? <p className="px-3 py-6 text-center text-xs text-ink-3">{adapter.emptyList(filter)}</p> : null}
+            <div className="flex flex-col gap-0.5">
+              {visible.map((record) => {
+                const active = selected?.id === record.id;
+                const status = STATUS[record.status];
+                const summary = record.status === "drafted" || record.status === "needs_you" || record.status === "sent" ? draftSummary(record) : record.text;
+                const confidenceTone = record.confidence != null && record.confidence >= 0.7 ? "positive" : "warning";
+                return (
+                  <button
+                    key={record.id}
+                    type="button"
+                    title={record.text}
+                    aria-current={active ? "true" : undefined}
+                    onClick={() => setSelectedId(record.id)}
+                    className={`flex w-full flex-col rounded-md border border-transparent px-2.5 py-2 text-left ${active ? "bg-selection text-ink-1" : "text-ink-1 hover:bg-fill"}`}
+                  >
+                    <span className="flex min-w-0 items-center gap-2">
+                      <Initials name={record.sender} size={16} />
+                      <span className="flex min-w-0 flex-1 items-center gap-1.5 text-2xs text-ink-3">
+                        <status.Icon className={`size-3 shrink-0 ${status.className} ${record.status === "running" ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                        <span className="min-w-0 truncate">
+                          {record.title || adapter.title} · {STATUS_LABEL[record.status]}
+                        </span>
+                      </span>
+                      <span className="shrink-0 tabular-nums">{relativeFromNow(record.createdAt)}</span>
+                    </span>
+                    <span className="mt-1 line-clamp-1 pl-6 text-ui font-semibold leading-snug">
+                      {record.sender}：{record.text}
+                    </span>
+                    <span className="mt-1 flex min-w-0 items-center gap-2 pl-6">
+                      <span className="min-w-0 flex-1 truncate text-2xs text-ink-3">{summary}</span>
+                      {record.confidence != null && record.status !== "sent" ? <Pill tone={confidenceTone}>{confidencePercent(record.confidence)}</Pill> : null}
+                      {record.status === "running" ? <Pill tone="accent">起草中</Pill> : null}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {adapter.overlay?.(status.data)}
+          {selected && status.data ? (
+            <Detail key={selected.id} record={selected} config={status.data.config} adapter={adapter} />
+          ) : selected ? null : (
+            <div className="flex h-full flex-col items-center justify-center gap-3 px-6 py-16 text-center">
+              <span className="grid size-12 place-items-center rounded-2xl bg-fill">
+                <Mark className="size-6" />
+              </span>
+              {adapter.emptyDetail(status.data, openSettings)}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

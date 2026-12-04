@@ -1,0 +1,344 @@
+//! 出站过滤：回复发进钉钉群之前的最后一道关。
+//!
+//! agent 在项目里读过代码、跑过命令，它的回答里可能顺手带着不该出现在群里的东西：
+//! 密钥和 token、本机的绝对路径、内网地址、整段源码。提示词里说「别带」只是请求；
+//! 这里是确定性的检查，在 Rust 里、发送之前、不管内容是自动发还是人点了确认都会过。
+//! 它宁可多遮一点——被遮掉的内容仍然在会话里，需要时你自己看。
+
+use regex::{Captures, Regex};
+use std::sync::OnceLock;
+
+pub(crate) struct GuardOptions<'a> {
+    /// 项目目录：回答里出现的 `<cwd>/src/a.ts` 会改写成相对路径 `src/a.ts`。
+    pub cwd: &'a str,
+    /// 允许贴代码块。默认不允许：代码留在会话里，群里只说结论。
+    pub allow_code: bool,
+    pub max_chars: usize,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Sanitized {
+    pub text: String,
+    /// 做过什么，给界面展示（「隐藏了 2 处疑似密钥」）。
+    pub notes: Vec<String>,
+}
+
+const REDACTED: &str = "[已隐藏]";
+const LOCAL_PATH: &str = "[本机路径]";
+const INTERNAL_ADDRESS: &str = "[内网地址]";
+/// 读到这句话的是群里的同事，不是 Orbit 的用户：说「详见会话」对他们没有意义。
+pub(crate) const CODE_OMITTED: &str = "（代码略）";
+
+fn compiled(slot: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    slot.get_or_init(|| Regex::new(pattern).expect("static pattern"))
+}
+
+/// 删掉 ``` / ~~~ 围起来的代码块；没闭合的一直删到结尾。返回删了几块。
+fn strip_code_fences(text: &str) -> (String, usize) {
+    let mut out: Vec<&str> = Vec::new();
+    let mut removed = 0;
+    let mut fence: Option<&str> = None;
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let marker = if trimmed.starts_with("```") {
+            Some("```")
+        } else if trimmed.starts_with("~~~") {
+            Some("~~~")
+        } else {
+            None
+        };
+        match (fence, marker) {
+            (None, Some(open)) => {
+                fence = Some(open);
+                removed += 1;
+                out.push(CODE_OMITTED);
+            }
+            (Some(open), Some(close)) if open == close => fence = None,
+            (Some(_), _) => {}
+            (None, None) => out.push(line),
+        }
+    }
+    (out.join("\n"), removed)
+}
+
+/// 值看起来像密钥而不是一个普通单词：`token: string` 不该被遮，`token: ab12cd34` 该。
+fn looks_secret(value: &str) -> bool {
+    let has_digit = value.chars().any(|c| c.is_ascii_digit());
+    let has_upper = value.chars().any(|c| c.is_ascii_uppercase());
+    let has_lower = value.chars().any(|c| c.is_ascii_lowercase());
+    let has_symbol = value.chars().any(|c| "-_/+=.".contains(c));
+    let plain_word = value.chars().all(|c| c.is_alphabetic());
+    !plain_word && (has_digit || (has_upper && has_lower) || (has_symbol && value.chars().count() >= 12))
+}
+
+fn count(pattern: &Regex, text: &str) -> usize {
+    pattern.find_iter(text).count()
+}
+
+fn redact_secrets(text: &str) -> (String, usize) {
+    static PEM: OnceLock<Regex> = OnceLock::new();
+    static TOKEN: OnceLock<Regex> = OnceLock::new();
+    static BEARER: OnceLock<Regex> = OnceLock::new();
+    static ASSIGN: OnceLock<Regex> = OnceLock::new();
+    let pem = compiled(&PEM, r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)");
+    let token = compiled(
+        &TOKEN,
+        r"\b(?:sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{30,}|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})",
+    );
+    let bearer = compiled(&BEARER, r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/\-]{16,}=*");
+    let assign = compiled(
+        &ASSIGN,
+        r#"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|authorization)\b(["']?\s*[:=]\s*["']?)([^\s"',;)}\]]{6,})"#,
+    );
+    let mut hidden = count(pem, text) + count(token, text) + count(bearer, text);
+    let text = pem.replace_all(text, REDACTED);
+    let text = token.replace_all(&text, REDACTED);
+    let text = bearer.replace_all(&text, format!("$1 {REDACTED}").as_str());
+    let mut assigned = 0;
+    let text = assign.replace_all(&text, |caps: &Captures| {
+        if looks_secret(&caps[3]) {
+            assigned += 1;
+            format!("{}{}{REDACTED}", &caps[1], &caps[2])
+        } else {
+            caps[0].to_string()
+        }
+    });
+    hidden += assigned;
+    (text.into_owned(), hidden)
+}
+
+/// 项目目录之内的绝对路径改成相对路径；其余的用户目录路径整个遮掉。
+fn mask_paths(text: &str, cwd: &str) -> (String, usize) {
+    static UNIX: OnceLock<Regex> = OnceLock::new();
+    static HOME: OnceLock<Regex> = OnceLock::new();
+    static WINDOWS: OnceLock<Regex> = OnceLock::new();
+    let mut text = text.to_string();
+    let root = cwd.trim_end_matches(['/', '\\']);
+    if root.chars().count() > 1 {
+        text = text.replace(&format!("{root}/"), "").replace(&format!("{root}\\"), "");
+        text = text.replace(root, ".");
+    }
+    // 路径只在「开头 / 空白 / 引号 / 括号 / 冒号」之后才算开始，免得把 URL 里的 /Users/x 也遮了。
+    let unix = compiled(
+        &UNIX,
+        r#"(^|[\s"'(（\[：:=])((?:/Users|/home|/root|/var/folders|/private|/Volumes)/[^\s"'`)\]>,;，。；：、）】」”’]+)"#,
+    );
+    let home = compiled(&HOME, r#"(^|[\s"'(（\[：:=])(~/[^\s"'`)\]>,;，。；：、）】」”’]+)"#);
+    let windows = compiled(
+        &WINDOWS,
+        r#"(^|[\s"'(（\[：:=])([A-Za-z]:\\(?:Users|Documents and Settings)\\[^\s"'`)\]>,;，。；：、）】」”’]*)"#,
+    );
+    let mut masked = 0;
+    for pattern in [unix, home, windows] {
+        masked += count(pattern, &text);
+        text = pattern.replace_all(&text, format!("${{1}}{LOCAL_PATH}").as_str()).into_owned();
+    }
+    (text, masked)
+}
+
+fn mask_internal_addresses(text: &str) -> (String, usize) {
+    static PRIVATE: OnceLock<Regex> = OnceLock::new();
+    let pattern = compiled(
+        &PRIVATE,
+        r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b(?::\d{1,5})?",
+    );
+    let found = count(pattern, text);
+    (pattern.replace_all(text, INTERNAL_ADDRESS).into_owned(), found)
+}
+
+fn truncate(text: String, max_chars: usize) -> (String, bool) {
+    if text.chars().count() <= max_chars {
+        return (text, false);
+    }
+    let mut cut: String = text.chars().take(max_chars).collect();
+    cut.push('…');
+    (cut, true)
+}
+
+pub(crate) fn sanitize(text: &str, options: &GuardOptions) -> Sanitized {
+    static BLANKS: OnceLock<Regex> = OnceLock::new();
+    let mut notes = Vec::new();
+    let mut text = text.replace("\r\n", "\n");
+
+    if !options.allow_code {
+        let (without, removed) = strip_code_fences(&text);
+        if removed > 0 {
+            notes.push(format!("移除了 {removed} 个代码块"));
+        }
+        text = without;
+    }
+    let (next, secrets) = redact_secrets(&text);
+    if secrets > 0 {
+        notes.push(format!("隐藏了 {secrets} 处疑似密钥"));
+    }
+    let (next, paths) = mask_paths(&next, options.cwd);
+    if paths > 0 {
+        notes.push(format!("隐藏了 {paths} 处本机路径"));
+    }
+    let (next, addresses) = mask_internal_addresses(&next);
+    if addresses > 0 {
+        notes.push(format!("隐藏了 {addresses} 个内网地址"));
+    }
+    let next = compiled(&BLANKS, r"\n{3,}").replace_all(next.trim(), "\n\n").into_owned();
+    let (next, cut) = truncate(next, options.max_chars);
+    if cut {
+        notes.push(format!("超过 {} 字，已截断", options.max_chars));
+    }
+    Sanitized { text: next, notes }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CWD: &str = "/Users/me/projects/shop";
+
+    fn clean(text: &str) -> Sanitized {
+        sanitize(text, &GuardOptions { cwd: CWD, allow_code: false, max_chars: 1200 })
+    }
+
+    fn clean_with_code(text: &str) -> Sanitized {
+        sanitize(text, &GuardOptions { cwd: CWD, allow_code: true, max_chars: 1200 })
+    }
+
+    #[test]
+    fn plain_answers_pass_through_untouched() {
+        let result = clean("登录接口在 src/auth/login.ts，token 过期时间是 2 小时。");
+        assert_eq!(result.text, "登录接口在 src/auth/login.ts，token 过期时间是 2 小时。");
+        assert!(result.notes.is_empty());
+    }
+
+    #[test]
+    fn code_blocks_stay_in_the_session_by_default() {
+        let result = clean("原因在这里：\n```ts\nconst secretLogic = 1\n```\n改成 await 即可。");
+        assert!(!result.text.contains("secretLogic"));
+        assert!(result.text.contains(CODE_OMITTED));
+        assert!(result.text.contains("改成 await 即可"));
+        assert_eq!(result.notes, vec!["移除了 1 个代码块"]);
+    }
+
+    #[test]
+    fn an_unclosed_fence_and_tilde_fences_are_removed_too() {
+        let unclosed = clean("先看：\n```\nleak\nmore leak");
+        assert!(!unclosed.text.contains("leak"));
+        let tilde = clean("~~~\nhidden\n~~~\n完了");
+        assert!(!tilde.text.contains("hidden"));
+        assert!(tilde.text.contains("完了"));
+        // 两种栅栏不能互相闭合。
+        let mixed = clean("```\nalpha\n~~~\nbeta\n```\n后文");
+        assert!(!mixed.text.contains("beta") && !mixed.text.contains("alpha"));
+        assert!(mixed.text.contains("后文"));
+    }
+
+    #[test]
+    fn code_can_be_allowed_but_secrets_in_it_are_still_hidden() {
+        let result = clean_with_code("示例：\n```\nconst key = \"sk-abcdefghijklmnopqrstuvwx\"\n```");
+        assert!(result.text.contains("const key"));
+        assert!(!result.text.contains("sk-abcdefghij"));
+        assert!(result.text.contains(REDACTED));
+    }
+
+    #[test]
+    fn well_known_credential_formats_are_hidden() {
+        for secret in [
+            "sk-proj-abcdefghijklmnopqrstuvwxyz0123",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "github_pat_11ABCDEFG0123456789_abcdefghijklmnop",
+            "xoxb-1234567890-abcdefghij",
+            "AKIAIOSFODNN7EXAMPLE",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dBjftJeZ4CVPmB92K27uhbUJU1p1r",
+        ] {
+            let result = clean(&format!("密钥是 {secret} 请保管"));
+            assert!(!result.text.contains(secret), "leaked {secret}: {}", result.text);
+            assert!(result.text.contains(REDACTED));
+            assert_eq!(result.notes, vec!["隐藏了 1 处疑似密钥"]);
+        }
+    }
+
+    #[test]
+    fn private_key_blocks_are_hidden_even_when_unterminated() {
+        let result = clean("-----BEGIN RSA PRIVATE KEY-----\nMIIEow\nabc\n-----END RSA PRIVATE KEY-----\n后面");
+        assert!(!result.text.contains("MIIEow"));
+        assert!(result.text.contains("后面"));
+        let cut = clean("-----BEGIN PRIVATE KEY-----\nMIIEow");
+        assert!(!cut.text.contains("MIIEow"));
+    }
+
+    #[test]
+    fn bearer_tokens_and_assignments_are_hidden() {
+        let bearer = clean("请求头 Authorization: Bearer abcdef0123456789abcdef0123456789");
+        assert!(!bearer.text.contains("abcdef0123456789"));
+        let assigned = clean("配置 password=hunter2abc 和 API_KEY: Abc123XyzAbc 以及 \"secret\": \"s3cr3t-value\"");
+        assert!(!assigned.text.contains("hunter2abc"));
+        assert!(!assigned.text.contains("Abc123XyzAbc"));
+        assert!(!assigned.text.contains("s3cr3t-value"));
+        assert!(assigned.text.contains("password="), "the name stays so the answer still makes sense");
+    }
+
+    #[test]
+    fn ordinary_words_that_mention_a_secret_name_are_left_alone() {
+        for text in ["token: string 类型", "the password is required", "secret = undefined", "apiKey: optional", "password: required"] {
+            assert_eq!(clean(text).text, text, "false positive on {text:?}");
+        }
+    }
+
+    #[test]
+    fn project_paths_become_relative_and_other_local_paths_are_hidden() {
+        let relative = clean(&format!("入口在 {CWD}/src/main.ts 和 {CWD}"));
+        assert_eq!(relative.text, "入口在 src/main.ts 和 .");
+        assert!(relative.notes.is_empty(), "making a path relative is not a redaction");
+
+        let outside = clean("配置在 /Users/alice/.config/app.json，还有 ~/.ssh/id_rsa 和 C:\\Users\\bob\\notes.txt。");
+        assert!(!outside.text.contains("alice"));
+        assert!(!outside.text.contains(".ssh"));
+        assert!(!outside.text.contains("bob"));
+        assert_eq!(outside.text.matches(LOCAL_PATH).count(), 3);
+        assert_eq!(outside.notes, vec!["隐藏了 3 处本机路径"]);
+    }
+
+    #[test]
+    fn a_path_inside_a_url_or_a_word_is_not_a_local_path() {
+        let text = "文档在 https://example.com/Users/guide 和 https://git.example.com/home/page";
+        assert_eq!(clean(text).text, text);
+        assert_eq!(clean("路径是（/home/bob/app）。").text, "路径是（[本机路径]）。");
+    }
+
+    #[test]
+    fn private_network_addresses_are_hidden_but_loopback_and_public_ones_are_not() {
+        let result = clean("数据库 10.1.2.3:5432、网关 192.168.0.1、缓存 172.20.5.9");
+        assert!(!result.text.contains("10.1.2.3"));
+        assert!(!result.text.contains("192.168"));
+        assert!(!result.text.contains("172.20"));
+        assert_eq!(result.text.matches(INTERNAL_ADDRESS).count(), 3);
+        let fine = "本地开发访问 http://localhost:3000，公网 8.8.8.8，版本 10.2.3，172.32.0.1 不是内网";
+        assert_eq!(clean(fine).text, fine);
+    }
+
+    #[test]
+    fn long_replies_are_cut_on_a_character_boundary() {
+        let result = sanitize(&"字".repeat(50), &GuardOptions { cwd: CWD, allow_code: false, max_chars: 10 });
+        assert_eq!(result.text.chars().count(), 11);
+        assert!(result.text.ends_with('…'));
+        assert!(result.notes.iter().any(|note| note.contains("截断")));
+    }
+
+    #[test]
+    fn blank_runs_collapse_and_ends_are_trimmed() {
+        assert_eq!(clean("\n\n  第一段\n\n\n\n\n第二段  \n\n").text, "第一段\n\n第二段");
+    }
+
+    #[test]
+    fn empty_in_empty_out_and_running_twice_changes_nothing() {
+        assert_eq!(clean("").text, "");
+        assert_eq!(clean("   \n  ").text, "");
+        let messy = format!("见 {CWD}/a.ts 与 /Users/x/y，key=sk-abcdefghijklmnopqrstuvwx\n```\ncode\n```\n10.0.0.1");
+        let once = clean(&messy);
+        let twice = clean(&once.text);
+        assert_eq!(once.text, twice.text, "sanitising is idempotent");
+    }
+
+    #[test]
+    fn crlf_input_is_normalised() {
+        assert_eq!(clean("a\r\nb").text, "a\nb");
+    }
+}

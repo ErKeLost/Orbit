@@ -1,9 +1,8 @@
 import { memo, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
 import { isSessionBusy, useWorkspace, useWorkspaceStore } from "../../lib/store";
 import { modelLabel } from "../../lib/model-meta";
-import { expectModel, getModelEffort, persistDefaultModel, probeModelEffort, refresh, report, request, settleModel } from "../../lib/rpc";
-import type { ModelEffortDiscovery } from "../../lib/rpc-projects";
+import { expectModel, persistDefaultModel, refresh, report, request, settleModel } from "../../lib/rpc";
 import type { Model, RpcSessionState } from "../../lib/protocol";
 import { Popover } from "../../shared/ui/Popover";
 import { Check, ChevronDown, Search } from "../../shared/ui/icons";
@@ -14,11 +13,8 @@ import { useSessionTarget } from "../shell/use-session-target";
 
 type ThinkingLevel = NonNullable<RpcSessionState["thinkingLevel"]>;
 type EffortLevels = { levels: ThinkingLevel[] };
-const offOnly: ThinkingLevel[] = ["off"];
-const effortCommand = "gui-effort-apply";
+const emptyLevels: ThinkingLevel[] = [];
 const modelIdentity = (model?: Model) => [model?.provider, model?.id, model?.api, model?.baseUrl];
-const sameModel = (left?: Model, right?: Model) => !!left && !!right &&
-  left.provider === right.provider && left.id === right.id && left.api === right.api && left.baseUrl === right.baseUrl;
 
 const compactNumber = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1, notation: "compact" });
 const emptyModels: Model[] = [];
@@ -56,7 +52,6 @@ function ModelPickerImpl() {
   const sessionBusy = useWorkspace(isSessionBusy);
   const locked = !online || sessionBusy;
   const state = useWorkspace((workspace) => workspace.state);
-  const desktop = useWorkspace((workspace) => workspace.runtimeTarget === "desktop");
   const current = state?.model;
   const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -66,70 +61,10 @@ function ModelPickerImpl() {
     queryFn: () => request<{ models: Model[] }>({ type: "get_available_models" }, 30000, target),
     enabled: online,
   });
-  const queryClient = useQueryClient();
-  const effortKey = ["model-effort", ...modelIdentity(current)];
-  // 桌面端的 Effort 缓存只是一个本地文件，会话运行中也照常读，滑块才能以只读形态出现。
-  // 以前这条查询跟着 `!locked` 一起关掉：首次在运行中打开菜单就没有任何档位，整个 Effort 区域直接消失。
-  const effortCache = useQuery({
-    queryKey: effortKey,
-    queryFn: (): Promise<ModelEffortDiscovery> => (current ? getModelEffort(current) : Promise.resolve({ eligible: false })),
-    enabled: open && online && desktop && current?.api === "openai-responses",
-    // Read the persisted cache on each open; only a missing entry needs a provider probe.
-    staleTime: 0,
-    refetchOnWindowFocus: false,
-    retry: false,
-  });
-  // 探测要向 Provider 发请求，等会话空闲再做；运行中回到空闲时 enabled 翻转会自动补上。
-  const needsProbe = effortCache.data?.eligible === true && effortCache.data.levels === undefined;
-  const effortProbe = useQuery({
-    queryKey: [...effortKey, "probe"],
-    queryFn: () => probeModelEffort(current!),
-    enabled: open && !locked && needsProbe,
-    staleTime: Infinity,
-    refetchOnWindowFocus: false,
-    retry: false,
-  });
-  const cachedLevels = effortCache.data?.levels ?? (needsProbe ? effortProbe.data?.levels : undefined);
-  const expectedLevels = cachedLevels?.length === 0 ? offOnly : cachedLevels;
-  const sessionId = state?.sessionId;
-  // Pi 当前报告的档位是一个只读 RPC，会话运行中也能问；把档位同步进会话是下面另一条查询的事。
-  const levelsKey = ["pi", "levels", project, target, sessionId, ...modelIdentity(current)];
   const levels = useQuery({
-    queryKey: levelsKey,
+    queryKey: ["pi", "levels", project, target, state?.sessionId, ...modelIdentity(current)],
     enabled: online && !!current,
     queryFn: () => request<EffortLevels>({ type: "get_available_thinking_levels" }, 30000, target),
-  });
-  const needsSync = !!expectedLevels && !!levels.data && levels.data.levels.join() !== expectedLevels.join();
-  const sync = useQuery({
-    queryKey: ["pi", "levels-sync", project, target, sessionId, ...modelIdentity(current), expectedLevels],
-    // 同步要往会话里发一条命令，必须等空闲；运行中回到空闲时 enabled 翻转会自动补上。
-    enabled: !locked && needsSync,
-    refetchOnWindowFocus: false,
-    retry: false,
-    queryFn: async () => {
-      const available = await request<EffortLevels>({ type: "get_available_thinking_levels" }, 30000, target);
-      let confirmed = available;
-      if (expectedLevels && available.levels.join() !== expectedLevels.join()) {
-        const { commands } = await request<{ commands: { name: string; source: string }[] }>({ type: "get_commands" }, 30000, target);
-        if (!commands.some(({ name, source }) => name === effortCommand && source === "extension")) {
-          throw new Error("当前 Pi 会话无法同步 Effort 档位");
-        }
-        const live = await request<RpcSessionState>({ type: "get_state" }, 30000, target);
-        if (!sameModel(live.model, current) || live.sessionId !== sessionId || live.isStreaming || live.isCompacting || live.pendingMessageCount || isSessionBusy(workspace.getState())) {
-          throw new Error("当前会话忙碌或模型已切换，暂时无法同步 Effort 档位");
-        }
-        const { provider, id, api, baseUrl } = current!;
-        await request({ type: "prompt", message: `/${effortCommand} ${JSON.stringify({ provider, id, api, baseUrl, sessionId })}` }, 30000, target);
-        confirmed = await request<EffortLevels>({ type: "get_available_thinking_levels" }, 30000, target);
-        const next = await refresh(target);
-        if (!sameModel(next.model, current) || next.sessionId !== sessionId || confirmed.levels.join() !== expectedLevels.join()) {
-          throw new Error("Pi 未确认 Effort 档位，请重试");
-        }
-      }
-      // 同步结果写回只读那条查询：needsSync 随之为 false，这条同步查询就此停住，不会反复发命令。
-      queryClient.setQueryData(levelsKey, confirmed);
-      return confirmed;
-    },
   });
   const changingLevel = useMutation({
     mutationFn: async (level: ThinkingLevel) => {
@@ -192,18 +127,10 @@ function ModelPickerImpl() {
   }
 
   const label = current ? composerModelLabel(current.id, current.name) : models.isLoading ? "Loading…" : "选择模型";
-  const namedLevels = cachedLevels ?? levels.data?.levels ?? offOnly;
-  const showSlider = namedLevels.length > 1;
-  const fixedLevel = namedLevels.length === 1 && (cachedLevels !== undefined || namedLevels[0] !== "off") ? namedLevels[0] : undefined;
-  const showEffort = showSlider || fixedLevel !== undefined;
-  const probing = effortCache.isLoading || effortProbe.isLoading;
-  const effortError = sync.error ?? levels.error ?? effortProbe.error ?? effortCache.error;
-  const effortDisabled = locked || !levels.data || sync.isLoading || sync.isError || changingLevel.isPending;
-  const effortStatus = probing ? "正在查询 Effort 档位…"
-    : cachedLevels && (levels.isLoading || sync.isLoading) ? "正在同步档位…"
-    : cachedLevels?.length === 0 ? "此接口不支持 Effort 参数"
-    : fixedLevel ? `Effort · ${effortLabel(fixedLevel)}`
-    : null;
+  const namedLevels = levels.data?.levels ?? emptyLevels;
+  const showEffort = namedLevels.some(level => level !== "off") || (namedLevels.length > 0 && current?.reasoning);
+  const effortDisabled = locked || changingLevel.isPending;
+  const effortStatus = levels.isLoading ? "正在从 Pi 读取 Effort 档位…" : null;
 
   return (
     <>
@@ -228,7 +155,6 @@ function ModelPickerImpl() {
           if (models.isError || allModels.length === 0) void models.refetch();
           // `refetch` 不看 enabled，离线时别往 Pi 发请求。
           if (online && levels.isError) void levels.refetch();
-          if (!locked && sync.isError) void sync.refetch();
           setOpen(true);
         }}
         className={`flex h-6.5 shrink-0 items-center gap-1 rounded-md px-1.5 disabled:opacity-40 ${
@@ -294,10 +220,10 @@ function ModelPickerImpl() {
               </p>
             ) : null}
           </div>
-          {current && (showEffort || effortStatus || effortError) ? (
+          {current && (showEffort || effortStatus || levels.error) ? (
             <div className="composer-effort-footer">
               {effortStatus ? <p role="status" className="text-2xs text-ink-3">{effortStatus}</p> : null}
-              {showSlider && !probing ? (
+              {showEffort ? (
                 <EffortSlider
                   key={`${current.provider}/${current.id}/${namedLevels.join(",")}/${changingLevel.isError}`}
                   levels={namedLevels}
@@ -309,7 +235,7 @@ function ModelPickerImpl() {
                   }}
                 />
               ) : null}
-              {effortError ? <p role="alert" className="composer-model-error mt-1 text-2xs">{effortError instanceof Error ? effortError.message : String(effortError)}</p> : null}
+              {levels.error ? <p role="alert" className="composer-model-error mt-1 text-2xs">{levels.error.message}</p> : null}
             </div>
           ) : null}
         </Popover>

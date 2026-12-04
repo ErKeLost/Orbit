@@ -2,7 +2,6 @@ import { invoke } from "./native";
 import { useWorkspace } from "./store";
 import { runRemoteHostOperation } from "./remote-runtime";
 import { activeTarget, request } from "./rpc-core";
-import type { Model, RpcSessionState } from "./protocol";
 import { desktopRuntime, mobileRuntime, native, workspaceBackend } from "./runtime";
 
 /** Rust commands that are not connection state: providers, models, MCP,
@@ -16,18 +15,9 @@ export type ProviderModel={
   input_modalities?:string[]
   output_modalities?:string[]
   reasoning?:boolean
-  thinking_levels?:Record<string,string|null>
+  effort_levels?:string[]
   pricing?:Record<string,number>
   raw?:Record<string,unknown>
-}
-export type ModelEffort={levels:string[];default?:string}
-export type ModelEffortDiscovery = { eligible: boolean; levels?: NonNullable<RpcSessionState['thinkingLevel']>[] };
-type EffortModel = Pick<Model, 'provider' | 'id' | 'baseUrl'>;
-export function getModelEffort({ provider, id, baseUrl }: EffortModel): Promise<ModelEffortDiscovery> {
-  return invoke('get_model_effort', { provider, modelId: id, baseUrl });
-}
-export function probeModelEffort({ provider, id, baseUrl }: EffortModel): Promise<ModelEffortDiscovery> {
-  return invoke('probe_model_effort', { provider, modelId: id, baseUrl });
 }
 export type PiEnvironmentVariable={name:string;value:string;sensitive:boolean;valueRedacted?:boolean}
 export type PiRuntimeSettings={binaryPath:string;launchArgs:string;environment:PiEnvironmentVariable[]}
@@ -35,7 +25,7 @@ export type PiRuntimeSettingsView={driver:'pi';environment:'local';config:PiRunt
 export async function getPiRuntimeSettings():Promise<PiRuntimeSettingsView> { if(!desktopRuntime()) throw new Error('Pi 运行配置只在本机管理'); return invoke('get_pi_runtime_settings') }
 export async function savePiRuntimeSettings(config:PiRuntimeSettings):Promise<PiRuntimeSettingsView> { if(!desktopRuntime()) throw new Error('Pi 运行配置只在本机管理'); return invoke('save_pi_runtime_settings',{config}) }
 export async function probePiRuntime(config:PiRuntimeSettings):Promise<{ok:boolean;pi:string;version:string;source:string}> { if(!desktopRuntime()) throw new Error('Pi 运行配置只在本机管理'); return invoke('probe_pi_runtime',{config}) }
-export type ProviderProfile={id:string;name?:string;baseUrl?:string;modelsUrl?:string;api?:string;authHeader?:boolean;contextWindow?:number;modelEfforts?:Record<string,ModelEffort>;isDefault:boolean;defaultModel?:string;models?:ProviderModel[];hasApiKey:boolean;secretRef?:string|null;authType?:string;isOAuth?:boolean;native?:boolean;modelCount:number}
+export type ProviderProfile={id:string;name?:string;baseUrl?:string;modelsUrl?:string;api?:string;authHeader?:boolean;contextWindow?:number;isDefault:boolean;defaultModel?:string;models?:ProviderModel[];hasApiKey:boolean;secretRef?:string|null;authType?:string;isOAuth?:boolean;native?:boolean;modelCount:number}
 /** Redacted credentials: raw OAuth tokens stay in Pi's auth.json. */
 export type ProviderAuth={id:string;name:string;type?:string;configured:boolean;oauth:boolean;expiresAt?:number;isSubscription:boolean}
 export type ProviderLoginPrompt={type:'text'|'secret'|'manual_code'|'select';message:string;placeholder?:string;options?:{id:string;label:string;description?:string}[]}
@@ -55,9 +45,14 @@ export async function listProviderModels(provider:string):Promise<{data:Provider
 export async function listProjectFiles(project=useWorkspace.getState().cwd):Promise<string[]> { if(mobileRuntime())return runRemoteHostOperation<string[]>({name:'project.files',cwd:project});if(!native)throw new Error('文件索引需要桌面应用');return invoke<string[]>('list_project_files',{cwd:project}) }
 export async function listProviderProfiles():Promise<ProviderProfile[]> { if(!workspaceBackend()) throw new Error('Provider 配置请在电脑端修改'); return invoke<ProviderProfile[]>('list_provider_profiles') }
 export async function probeProviderModels(provider:string,baseUrl:string,api:string,apiKey?:string,authHeader=true,modelsUrl?:string,contextWindow?:number):Promise<{data:ProviderModel[]}> { if(!workspaceBackend()) throw new Error('模型目录设置请在电脑端修改'); return invoke<{data:ProviderModel[]}>('probe_provider_models',{provider,baseUrl,api,apiKey:apiKey||null,authHeader,modelsUrl:modelsUrl||null,contextWindow:contextWindow??null}) }
-export async function saveProvider(input:{provider:string;name?:string;baseUrl:string;modelsUrl?:string;api:string;apiKey?:string;authHeader:boolean;contextWindow?:number;modelEfforts?:Record<string,ModelEffort>}):Promise<{id:string;hasApiKey:boolean}> { if(!workspaceBackend()) throw new Error('Provider 配置请在电脑端修改'); return invoke<{id:string;hasApiKey:boolean}>('save_provider',{provider:input.provider,name:input.name||null,baseUrl:input.baseUrl,modelsUrl:input.modelsUrl||null,api:input.api,apiKey:input.apiKey||null,authHeader:input.authHeader,contextWindow:input.contextWindow??null,modelEfforts:input.modelEfforts??{}}) }
+export async function saveProvider(input:{provider:string;name?:string;baseUrl:string;modelsUrl?:string;api:string;apiKey?:string;authHeader:boolean;contextWindow?:number}):Promise<{id:string;hasApiKey:boolean}> { if(!workspaceBackend()) throw new Error('Provider 配置请在电脑端修改'); return invoke<{id:string;hasApiKey:boolean}>('save_provider',{provider:input.provider,name:input.name||null,baseUrl:input.baseUrl,modelsUrl:input.modelsUrl||null,api:input.api,apiKey:input.apiKey||null,authHeader:input.authHeader,contextWindow:input.contextWindow??null}) }
 export async function deleteProvider(provider:string):Promise<{id:string;deleted:boolean}> { if(!workspaceBackend()) throw new Error('Provider 配置请在电脑端修改'); return invoke<{id:string;deleted:boolean}>('delete_provider',{provider}) }
-export async function syncProviderModels(provider:string):Promise<{provider:string;count:number;previous:number;firstModelId?:string}> { if(!workspaceBackend()) throw new Error('同步模型请在电脑端执行'); return invoke<{provider:string;count:number;previous:number;firstModelId?:string}>('sync_provider_models',{provider}) }
+export async function syncProviderModels(provider:string) {
+  if (!workspaceBackend()) throw new Error('同步模型请在电脑端执行');
+  return invoke<{provider:string;count:number;previous:number;firstModelId?:string;data:ProviderModel[];piMatched:number}>(
+    'sync_provider_models', { provider },
+  );
+}
 export async function persistDefaultModel(provider:string,modelId:string):Promise<{provider:string;id:string}> { if(!workspaceBackend()) throw new Error('默认模型请在电脑端设置'); return invoke<{provider:string;id:string}>('set_default_model',{provider,modelId}) }
 export type ProjectTrustMode = 'ask' | 'always' | 'never'
 export async function getProjectTrustMode():Promise<ProjectTrustMode> { if(!workspaceBackend()) throw new Error('项目权限请在电脑端设置'); return invoke<ProjectTrustMode>('get_project_trust_mode') }

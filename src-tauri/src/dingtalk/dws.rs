@@ -1,0 +1,538 @@
+//! `dws`（钉钉官方 CLI）的接口：怎么找到它、怎么运行它、命令行怎么拼、输出怎么读。
+//!
+//! 命令形状来自对 `dws v1.0.71` 的 `--help` 核对：
+//! * 监听：`dws event consume user_im_message_receive_at --flatten -f ndjson`，stderr 打
+//!   `[event] ready` 之后才有事件；停机要用 SIGTERM 或关 stdin，不能 kill -9
+//!   （会跳过退订、在服务端泄漏订阅）。
+//! * 发送：`dws chat +messages-send --as user --group <cid> --text … --idempotency-key …`，
+//!   或 `+messages-reply` 引用回复；非交互环境必须带 `--yes`。
+//! * 历史：`dws chat +chat-messages --group <cid> --limit N -f json`。
+
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+use crate::channels::cli_process::{describe_failure, loose_object, Output};
+
+use super::event::{self, EVENT_KEY};
+
+pub(crate) const DWS_PACKAGE: &str = "dingtalk-workspace-cli";
+
+/// 钉钉拒了一个用过的幂等键：多半是上一次其实已经发成功了。
+pub(crate) fn is_duplicate_send(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("repeated with uuid") || lower.contains("idempotency key") && lower.contains("repea") || message.contains("幂等键已使用")
+}
+
+/// `dws event status` 说一个订阅都没有了：监听还连着也收不到消息，得重建。
+pub(crate) fn subscriptions_cleared(output: &str) -> bool {
+    let compact = output.to_lowercase().replace([' ', '\n', '\t'], "");
+    compact.contains("subscriptions:none") || compact.contains("subscriptions:0") || compact.contains("\"subscriptions\":[]") || compact.contains("\"subscriptions\":null")
+}
+
+/* ------------------------------------------------------------ 找到 dws */
+
+#[derive(Debug)]
+pub(crate) struct Resolved {
+    pub path: PathBuf,
+    /// Orbit 自己装的那份（在应用数据目录里）。
+    pub managed: bool,
+}
+
+/// Orbit 自己装的 dws 放在哪：`<数据目录>/dingtalk/node_modules/dingtalk-workspace-cli/vendor/dws`。
+/// 用 vendor 里的原生二进制，而不是 `.bin/dws` 那个 node 启动脚本——运行时不需要 node。
+pub(crate) fn managed_prefix(data_dir: &Path) -> PathBuf {
+    data_dir.join("dingtalk")
+}
+
+pub(crate) fn managed_package_dir(data_dir: &Path) -> PathBuf {
+    managed_prefix(data_dir).join("node_modules").join(DWS_PACKAGE)
+}
+
+pub(crate) fn managed_binary(data_dir: &Path) -> PathBuf {
+    let name = if cfg!(windows) { "dws.exe" } else { "dws" };
+    managed_package_dir(data_dir).join("vendor").join(name)
+}
+
+pub(crate) fn resolve(configured: &str, data_dir: &Path) -> Result<Resolved, String> {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        let path = PathBuf::from(configured);
+        return if path.is_file() {
+            Ok(Resolved { path, managed: false })
+        } else {
+            Err(format!("指定的 dws 路径不存在：{configured}"))
+        };
+    }
+    let managed = managed_binary(data_dir);
+    if managed.is_file() {
+        return Ok(Resolved { path: managed, managed: true });
+    }
+    crate::github_inbox::resolve_gui_binary("dws")
+        .map(|path| Resolved { path, managed: false })
+        .ok_or_else(|| "没有找到 dws。可以在设置里一键安装，或自己安装：npm install -g dingtalk-workspace-cli".to_string())
+}
+
+/// `dws version` 输出里的 `Version:   v1.0.71`。
+pub(crate) fn parse_version(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| {
+        let value = line.trim().strip_prefix("Version:")?.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
+}
+
+pub(crate) fn npm_install_args(prefix: &Path) -> Vec<String> {
+    vec![
+        "install".into(),
+        "--prefix".into(),
+        prefix.to_string_lossy().into_owned(),
+        DWS_PACKAGE.into(),
+        "--no-fund".into(),
+        "--no-audit".into(),
+        "--loglevel=error".into(),
+    ]
+}
+
+/* ------------------------------------------------------------ 命令行 */
+
+fn with_profile(profile: &str, mut args: Vec<String>) -> Vec<String> {
+    if !profile.is_empty() {
+        args.splice(0..0, ["--profile".to_string(), profile.to_string()]);
+    }
+    args
+}
+
+pub(crate) fn listener_args(profile: &str) -> Vec<String> {
+    with_profile(
+        profile,
+        ["event", "consume", EVENT_KEY, "--flatten", "-f", "ndjson"].map(String::from).to_vec(),
+    )
+}
+
+pub(crate) fn status_args(profile: &str) -> Vec<String> {
+    with_profile(profile, ["event", "status"].map(String::from).to_vec())
+}
+
+pub(crate) fn auth_status_args() -> Vec<String> {
+    ["auth", "status"].map(String::from).to_vec()
+}
+
+pub(crate) fn login_args() -> Vec<String> {
+    ["auth", "login"].map(String::from).to_vec()
+}
+
+pub(crate) fn logout_args() -> Vec<String> {
+    ["auth", "logout", "--yes"].map(String::from).to_vec()
+}
+
+pub(crate) struct SendRequest<'a> {
+    pub conversation_id: &'a str,
+    pub message_id: &'a str,
+    pub sender_id: &'a str,
+    pub text: &'a str,
+    /// 引用原消息回复；没有消息 id 时退回普通发送。
+    pub quote: bool,
+    pub at_sender: bool,
+    pub ai_tag: bool,
+    pub idempotency_key: &'a str,
+    pub profile: &'a str,
+}
+
+/// 发送命令。正文用 `--text=…` 的连写形式：内容以 `-` 开头、含换行都不会被当成别的参数。
+///
+/// 群里 @ 人：正文里要有 `<@openDingTalkId>` 占位符，同时用 `--at-open-dingtalk-ids`
+/// 声明，钉钉才会渲染成真正的 @ 提及，两者缺一不可（dws 文档与实测一致）。
+pub(crate) fn send_args(request: &SendRequest) -> Vec<String> {
+    let mention = request.at_sender && !request.sender_id.is_empty();
+    let body = if mention { format!("<@{}> {}", request.sender_id, request.text) } else { request.text.to_string() };
+    let quote = request.quote && !request.message_id.is_empty();
+    let mut args: Vec<String> = if quote {
+        vec![
+            "chat".into(),
+            "+messages-reply".into(),
+            "--group".into(),
+            request.conversation_id.into(),
+            "--message-id".into(),
+            request.message_id.into(),
+            format!("--content={body}"),
+        ]
+    } else {
+        vec![
+            "chat".into(),
+            "+messages-send".into(),
+            "--as".into(),
+            "user".into(),
+            "--group".into(),
+            request.conversation_id.into(),
+            format!("--text={body}"),
+        ]
+    };
+    if mention {
+        args.push("--at-open-dingtalk-ids".into());
+        args.push(request.sender_id.into());
+    }
+    args.push("--idempotency-key".into());
+    args.push(request.idempotency_key.into());
+    if !request.ai_tag {
+        args.push("--ai-tag=false".into());
+    }
+    // 非交互环境不带 --yes 会以 confirmation_required 失败。
+    args.push("--yes".into());
+    with_profile(request.profile, args)
+}
+
+pub(crate) fn context_args(conversation_id: &str, limit: u32, profile: &str) -> Vec<String> {
+    with_profile(
+        profile,
+        vec![
+            "chat".into(),
+            "+chat-messages".into(),
+            "--group".into(),
+            conversation_id.into(),
+            "--limit".into(),
+            limit.to_string(),
+            "-f".into(),
+            "json".into(),
+        ],
+    )
+}
+
+/// 我加入的群（`chat +my-groups`）：设置页绑定群时不用手抄 openConversationId。
+pub(crate) fn groups_args(profile: &str) -> Vec<String> {
+    with_profile(profile, vec!["chat".into(), "+my-groups".into(), "--page-all".into(), "-f".into(), "json".into()])
+}
+
+/* ------------------------------------------------------------ 输出 */
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Group {
+    pub conversation_id: String,
+    pub title: String,
+}
+
+/// `+my-groups` 的输出：`{"count":n,"groups":[{conversationId,name,…}]}`；也认 `items` / `data`。
+pub(crate) fn parse_groups(stdout: &str) -> Vec<Group> {
+    let Some(start) = stdout.find('{') else {
+        return Vec::new();
+    };
+    let tail = stdout.rfind('}').map(|end| &stdout[start..=end]).unwrap_or("");
+    let Ok(value) = serde_json::from_str::<Value>(stdout[start..].trim())
+        .or_else(|_| serde_json::from_str::<Value>(tail).map_err(|_| ()))
+    else {
+        return Vec::new();
+    };
+    let items: &[Value] = ["groups", "items", "data", "result"]
+        .iter()
+        .find_map(|key| value.get(key)?.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    items
+        .iter()
+        .filter_map(|item| {
+            let object = item.as_object()?;
+            let id = string_of(object, &["conversationId", "openConversationId", "conversation_id", "id"]);
+            let title = string_of(object, &["name", "title", "conversationName", "conversationTitle", "group_name"]);
+            (!id.is_empty()).then_some(Group { conversation_id: id, title })
+        })
+        .collect()
+}
+
+pub(crate) use crate::channels::ContextMessage;
+
+fn string_of(object: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
+    keys.iter()
+        .find_map(|key| object.get(*key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()))
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn message_array(value: &Value) -> Option<&Vec<Value>> {
+    if let Some(array) = value.as_array() {
+        return Some(array);
+    }
+    for pointer in ["/messages", "/data/messages", "/result/messages", "/items", "/data/items", "/data", "/result"] {
+        if let Some(array) = value.pointer(pointer).and_then(Value::as_array) {
+            return Some(array);
+        }
+    }
+    None
+}
+
+/// 读 `+chat-messages` 的 JSON。字段名不是我们定的，所以尽量宽松；认不出来就返回空——
+/// 上下文只是锦上添花，不该因此让回答失败。
+pub(crate) fn parse_context(stdout: &str, exclude_message_id: &str, limit: usize) -> Vec<ContextMessage> {
+    let Some(start) = stdout.find(['{', '[']) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(stdout[start..].trim()).or_else(|_| {
+        let end = stdout.rfind(['}', ']']).ok_or(())?;
+        serde_json::from_str::<Value>(&stdout[start..=end]).map_err(|_| ())
+    }) else {
+        return Vec::new();
+    };
+    let Some(items) = message_array(&value) else {
+        return Vec::new();
+    };
+    let mut messages: Vec<ContextMessage> = items
+        .iter()
+        .filter_map(Value::as_object)
+        .filter(|object| {
+            let id = string_of(object, &["messageId", "message_id", "openMessageId", "msgId"]);
+            exclude_message_id.is_empty() || id != exclude_message_id
+        })
+        .filter_map(|object| {
+            let text = ["text", "content", "markdown", "message"]
+                .iter()
+                .find_map(|key| object.get(*key).map(event::extract_text).filter(|text| !text.is_empty()))?;
+            let sender = string_of(object, &["senderName", "sender_name", "senderNick", "sender_nick", "sender", "name"]);
+            let at = ["createTime", "create_time", "time", "gmtCreate", "timestamp"]
+                .iter()
+                .find_map(|key| object.get(*key).and_then(event::time_millis));
+            Some(ContextMessage { sender, text, at })
+        })
+        .collect();
+    // 接口默认由新到旧；统一成由旧到新，读起来才是一段对话。
+    if let (Some(first), Some(last)) = (messages.first().and_then(|m| m.at), messages.last().and_then(|m| m.at)) {
+        if first > last {
+            messages.reverse();
+        }
+    }
+    let skip = messages.len().saturating_sub(limit);
+    messages.drain(..skip);
+    messages
+}
+
+pub(crate) struct AuthStatus {
+    pub authenticated: bool,
+    pub message: String,
+    /// 「张三 · 某公司」；dws 没给就空。
+    pub who: String,
+    /// 登录人自己的名字；用来识别「这条是用户自己发的」。
+    pub user_name: String,
+}
+
+pub(crate) fn parse_auth_status(output: &Output) -> AuthStatus {
+    let value = loose_object(&output.stdout).or_else(|| loose_object(&output.stderr));
+    let Some(value) = value else {
+        return AuthStatus { authenticated: false, message: describe_failure(output), who: String::new(), user_name: String::new() };
+    };
+    let authenticated = value.get("authenticated").and_then(Value::as_bool).unwrap_or(false);
+    let message = value.get("message").and_then(Value::as_str).unwrap_or_default().trim().to_string();
+    let pick = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|key| value.get(*key).or_else(|| value.pointer(&format!("/profile/{key}"))).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(String::from)
+    };
+    let user_name = pick(&["userName", "user_name", "nick", "name"]).unwrap_or_default();
+    let who = [Some(user_name.clone()), pick(&["corpName", "corp_name", "orgName", "org"])].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    AuthStatus { authenticated, message, who, user_name }
+}
+
+/* ------------------------------------------------------------ 停机 */
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn request<'a>() -> SendRequest<'a> {
+        SendRequest {
+            conversation_id: "cidABC",
+            message_id: "msg1",
+            sender_id: "u123",
+            text: "已经修复了",
+            quote: false,
+            at_sender: true,
+            ai_tag: true,
+            idempotency_key: "orbit-dingtalk-r1",
+            profile: "",
+        }
+    }
+    #[test]
+    fn the_listener_subscribes_to_at_me_only_with_flattened_ndjson() {
+        assert_eq!(
+            listener_args(""),
+            ["event", "consume", "user_im_message_receive_at", "--flatten", "-f", "ndjson"]
+        );
+        assert_eq!(
+            listener_args("corp1:user1")[..2],
+            ["--profile".to_string(), "corp1:user1".to_string()]
+        );
+        assert_eq!(status_args("p"), ["--profile", "p", "event", "status"]);
+    }
+    #[test]
+    fn a_plain_send_names_the_group_the_identity_and_an_idempotency_key() {
+        let args = send_args(&request());
+        assert_eq!(args[..2], ["chat", "+messages-send"]);
+        assert!(args.windows(2).any(|w| w == ["--as", "user"]));
+        assert!(args.windows(2).any(|w| w == ["--group", "cidABC"]));
+        assert!(args.contains(&"--text=<@u123> 已经修复了".to_string()), "mention placeholder and text: {args:?}");
+        assert!(args.windows(2).any(|w| w == ["--at-open-dingtalk-ids", "u123"]));
+        assert!(args.windows(2).any(|w| w == ["--idempotency-key", "orbit-dingtalk-r1"]));
+        assert_eq!(args.last().map(String::as_str), Some("--yes"));
+        assert!(!args.iter().any(|a| a == "--ai-tag=false"), "an automatic reply keeps the AI badge");
+    }
+    #[test]
+    fn a_confirmed_reply_drops_the_ai_badge() {
+        let args = send_args(&SendRequest { ai_tag: false, ..request() });
+        assert!(args.contains(&"--ai-tag=false".to_string()));
+    }
+    #[test]
+    fn mentioning_the_sender_is_optional_and_needs_an_id() {
+        let off = send_args(&SendRequest { at_sender: false, ..request() });
+        assert!(off.contains(&"--text=已经修复了".to_string()));
+        assert!(!off.contains(&"--at-open-dingtalk-ids".to_string()));
+        let anonymous = send_args(&SendRequest { sender_id: "", ..request() });
+        assert!(!anonymous.contains(&"--at-open-dingtalk-ids".to_string()));
+        assert!(anonymous.contains(&"--text=已经修复了".to_string()));
+    }
+    #[test]
+    fn a_quote_reply_cites_the_message_and_falls_back_without_one() {
+        let args = send_args(&SendRequest { quote: true, ..request() });
+        assert_eq!(args[..2], ["chat", "+messages-reply"]);
+        assert!(args.windows(2).any(|w| w == ["--message-id", "msg1"]));
+        assert!(args.contains(&"--content=<@u123> 已经修复了".to_string()));
+        let fallback = send_args(&SendRequest { quote: true, message_id: "", ..request() });
+        assert_eq!(fallback[..2], ["chat", "+messages-send"]);
+    }
+    #[test]
+    fn hostile_text_cannot_become_another_flag() {
+        let args = send_args(&SendRequest { text: "--yes\n--as bot --group evil", at_sender: false, ..request() });
+        // 整段正文是一个参数，而且是 `--text=` 的值。
+        let text_args: Vec<&String> = args.iter().filter(|a| a.starts_with("--text=")).collect();
+        assert_eq!(text_args.len(), 1);
+        assert!(text_args[0].contains("--as bot --group evil"));
+        assert_eq!(args.iter().filter(|a| a.as_str() == "--as").count(), 1, "only our own --as");
+    }
+    #[test]
+    fn a_profile_goes_in_front_of_every_command() {
+        let args = send_args(&SendRequest { profile: "corp:me", ..request() });
+        assert_eq!(args[..2], ["--profile", "corp:me"]);
+        assert_eq!(context_args("cid", 5, "corp:me")[..2], ["--profile", "corp:me"]);
+    }
+    #[test]
+    fn history_is_read_from_the_group_as_json() {
+        assert_eq!(
+            context_args("cidABC", 8, ""),
+            ["chat", "+chat-messages", "--group", "cidABC", "--limit", "8", "-f", "json"]
+        );
+    }
+    #[test]
+    fn duplicate_sends_and_cleared_subscriptions_are_recognised() {
+        assert!(is_duplicate_send("sendPersonalMessageByServerPush error: Request is repeated with uuid 'x'"));
+        assert!(is_duplicate_send("该幂等键已使用"));
+        assert!(!is_duplicate_send("群不存在"));
+        assert!(subscriptions_cleared("Subscriptions: none\n"));
+        assert!(subscriptions_cleared("subscriptions:none"));
+        assert!(!subscriptions_cleared("Subscriptions: 1 active"));
+    }
+    #[test]
+    fn the_version_comes_from_dws_version_output() {
+        let text = "Version:        v1.0.71\nEdition:        open\nBuild:          2026-12-03T02:51:35Z\n";
+        assert_eq!(parse_version(text).as_deref(), Some("v1.0.71"));
+        assert_eq!(parse_version("nothing here"), None);
+    }
+    #[test]
+    fn auth_status_is_read_from_the_json_dws_prints() {
+        let out = Output { code: Some(0), stdout: r#"{"success":true,"authenticated":false,"message":"未登录"}"#.into(), stderr: String::new(), timed_out: false };
+        let status = parse_auth_status(&out);
+        assert!(!status.authenticated);
+        assert_eq!(status.message, "未登录");
+        let logged = Output { code: Some(0), stdout: r#"{"authenticated":true,"userName":"张三","corpName":"某某公司"}"#.into(), stderr: String::new(), timed_out: false };
+        let status = parse_auth_status(&logged);
+        assert!(status.authenticated);
+        assert_eq!(status.who, "张三 · 某某公司");
+        let garbage = Output { code: Some(1), stdout: "boom".into(), stderr: String::new(), timed_out: false };
+        assert!(!parse_auth_status(&garbage).authenticated);
+    }
+    #[test]
+    fn history_parsing_is_tolerant_of_shape_and_orders_oldest_first() {
+        let newest_first = r#"{"success":true,"messages":[
+            {"messageId":"m3","senderName":"王五","text":"那就这样","createTime":"2027-01-15 08:03:00"},
+            {"messageId":"m2","senderName":"李四","text":"在 src/a.ts","createTime":"2027-01-15 08:02:00"},
+            {"messageId":"m1","senderName":"张三","text":"报错在哪","createTime":"2027-01-15 08:01:00"}]}"#;
+        let messages = parse_context(newest_first, "", 10);
+        assert_eq!(messages.iter().map(|m| m.sender.as_str()).collect::<Vec<_>>(), ["张三", "李四", "王五"]);
+        assert!(messages[0].at.unwrap() < messages[2].at.unwrap());
+
+        // 触发这次回答的那条消息不重复放进上下文。
+        let without = parse_context(newest_first, "m3", 10);
+        assert_eq!(without.len(), 2);
+        assert!(without.iter().all(|m| m.text != "那就这样"));
+
+        // 只留最近几条。
+        assert_eq!(parse_context(newest_first, "", 2).len(), 2);
+        assert_eq!(parse_context(newest_first, "", 2)[1].sender, "王五");
+
+        // 别的包装形状、别的字段名。
+        let wrapped = r#"{"data":{"messages":[{"message_id":"a","sender_nick":"甲","content":{"text":"你好"},"create_time":1799999990}]}}"#;
+        let parsed = parse_context(wrapped, "", 5);
+        assert_eq!(parsed, vec![ContextMessage { sender: "甲".into(), text: "你好".into(), at: Some(1_799_999_990_000) }]);
+        let bare = r#"[{"sender":"乙","text":"hi"}]"#;
+        assert_eq!(parse_context(bare, "", 5)[0].sender, "乙");
+    }
+    #[test]
+    fn history_that_cannot_be_read_is_simply_empty() {
+        assert!(parse_context("", "", 5).is_empty());
+        assert!(parse_context("not json", "", 5).is_empty());
+        assert!(parse_context(r#"{"success":true}"#, "", 5).is_empty());
+        assert!(parse_context(r#"{"messages":[{"messageId":"x"}]}"#, "", 5).is_empty(), "a message without text is dropped");
+    }
+    #[test]
+    fn the_managed_install_lives_under_the_app_data_dir_and_uses_the_native_binary() {
+        let data = Path::new("/data/orbit");
+        let binary = managed_binary(data);
+        assert!(binary.starts_with("/data/orbit/dingtalk/node_modules/dingtalk-workspace-cli/vendor"));
+        assert!(!binary.to_string_lossy().contains(".bin"), "not the node launcher script");
+        let args = npm_install_args(&managed_prefix(data));
+        assert!(args.windows(2).any(|w| w == ["--prefix", "/data/orbit/dingtalk"]));
+        assert!(args.contains(&DWS_PACKAGE.to_string()));
+    }
+    #[test]
+    fn resolution_prefers_an_explicit_path_then_the_managed_copy() {
+        let dir = std::env::temp_dir().join(format!("orbit-dws-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let explicit = dir.join("custom-dws");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&explicit, "").unwrap();
+        let resolved = resolve(explicit.to_str().unwrap(), &dir).unwrap();
+        assert!(!resolved.managed);
+        assert_eq!(resolved.path, explicit);
+        // 手动指定了却不存在：明确报错，而不是悄悄换一个。
+        assert!(resolve("/no/such/dws", &dir).unwrap_err().contains("不存在"));
+        // 装在应用目录里的那份。
+        let managed = managed_binary(&dir);
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::write(&managed, "").unwrap();
+        let resolved = resolve("", &dir).unwrap();
+        assert!(resolved.managed);
+        assert_eq!(resolved.path, managed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn group_lists_are_read_from_whatever_shape_dws_prints() {
+        let groups = parse_groups(r#"{"count":2,"groups":[{"conversationId":"cidA","name":"后端组","memberCount":12},{"conversationId":"cidB","title":"产品群"}],"pagesFetched":1}"#);
+        assert_eq!(groups.len(), 2);
+        assert_eq!((groups[0].conversation_id.as_str(), groups[0].title.as_str()), ("cidA", "后端组"));
+        assert_eq!(groups[1].title, "产品群");
+        assert_eq!(groups_args(""), ["chat", "+my-groups", "--page-all", "-f", "json"]);
+        assert!(parse_groups("not json").is_empty());
+    }
+}
+
+/// 发送成功后 dws 回的那条消息的 id：记下来，它要是触发了 @ 事件（比如 @ 回的人就是你自己）就跳过。
+pub(crate) fn sent_message_id(stdout: &str) -> Option<String> {
+    let value = loose_object(stdout)?;
+    let keys = ["messageId", "message_id", "openMessageId", "open_message_id", "msgId", "msg_id"];
+    for source in [Some(&value), value.get("data"), value.get("result")] {
+        let Some(object) = source.and_then(Value::as_object) else { continue };
+        for key in keys {
+            match object.get(key) {
+                Some(Value::String(text)) if !text.trim().is_empty() => return Some(text.trim().to_string()),
+                Some(Value::Number(number)) => return Some(number.to_string()),
+                _ => {}
+            }
+        }
+    }
+    None
+}

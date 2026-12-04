@@ -185,7 +185,7 @@ pub async fn connect_magpie(
     };
     let token = magpie_token(&auth, api_key.as_deref());
     let raw = fetch_magpie_json(&root, &token, "/v1/models").await?;
-    let catalog = normalize_catalog(&raw, None, PROVIDER_ID, &root, None);
+    let catalog = normalize_catalog(&raw, PROVIDER_ID, "", None, None);
     let models = catalog["data"]
         .as_array()
         .into_iter()

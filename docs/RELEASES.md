@@ -6,6 +6,14 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.83
+
+- 新增钉钉和抖音频道。Orbit 在绑定的项目里为钉钉 @ 消息和抖音作品评论起草回复，待处理的内容集中显示在频道收件箱。
+- 钉钉收件箱用状态标签标出监听、连接和异常，旁边显示最近的事件或重试时间。
+- 自定义模型端点可用 Pi 内置目录补齐上下文、输入输出类型和思考档位。聊天菜单直接读取 Pi 的 Effort 档位，单档位也显示滑杆样式。
+- 「设置 → 外观 → 窗口背景」新增视差幅度滑杆，支持从 25% 调到 400%，调整会立即反映在壁纸上。
+- 改进文件树跟随目录变化时的刷新和大目录展开体验。
+
 ## v1.0.82
 
 - 修复多个项目各有会话在跑时切换项目 / 会话的几种错乱：正在跑的会话不再被自己停掉（之前某些路径会拿旧连接 id 重起进程，或在刚发出消息的那一瞬原地切会话——pi 会先中止当前一轮）；不会再突然出现一条空的、离线的会话挂在页面上；会话的标题和正文不再分属两个会话，transcript 缓存也不会串进别的会话。

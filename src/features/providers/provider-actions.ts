@@ -8,10 +8,8 @@ import {
   saveProvider,
   settleModel,
   syncProviderModels,
-  type ModelEffort,
 } from "../../lib/rpc";
 import type { RpcSessionState } from "../../lib/protocol";
-import { effortLevels } from "./effort-levels";
 
 /** 「应用配置」和「使用此模型」共用的一条落盘链路所需的全部输入。 */
 export type ActivationPlan = {
@@ -21,15 +19,9 @@ export type ActivationPlan = {
   defaultModel?: string;
   /** `syncProviderModels` 回来的首个模型，作为目标模型的兜底。 */
   firstModelId?: string;
-  modelEfforts?: Record<string, ModelEffort>;
 };
 
 export type ActivationContext = { cwd: string; online: boolean };
-
-async function applyThinkingLevel(level: string | undefined, cwd: string) {
-  const validLevel = effortLevels.find(value => value === level);
-  if (validLevel) await request({ type: "set_thinking_level", level: validLevel }, 30_000, cwd);
-}
 
 /**
  * 把一个 provider 的模型真正交给 Pi：写意图 chip → 重启 Pi（disconnect + connect，
@@ -53,7 +45,6 @@ export async function activateProvider(plan: ActivationPlan, ctx: ActivationCont
     if (!target) throw new Error(`${plan.label || provider} 没有可用模型，请检查配置`);
     expectModel(cwd, { provider, id: target.id });
     await request({ type: "set_model", provider, modelId: target.id }, 30_000, cwd);
-    await applyThinkingLevel(plan.modelEfforts?.[plan.defaultModel ?? ""]?.default, cwd);
     const [current] = await Promise.all([refresh(cwd), persistDefaultModel(provider, target.id)]);
     if (current.model?.provider !== provider || current.model.id !== target.id) {
       settleModel(cwd, current);
@@ -83,7 +74,6 @@ export type ProviderPayload = {
   apiKey?: string;
   authHeader: boolean;
   contextWindow?: number;
-  modelEfforts: Record<string, ModelEffort>;
 };
 
 /**
@@ -120,7 +110,6 @@ export async function saveAndActivate(input: {
       ?? available.models.find(model => model.provider === result.id);
     if (!target) throw new Error(`Pi 没有加载 ${result.id} 的可用模型`);
     await request({ type: "set_model", provider: target.provider, modelId: target.id }, 30_000, context.cwd);
-    await applyThinkingLevel(payload.modelEfforts?.[target.id]?.default, context.cwd);
     const current = await refresh(context.cwd);
     if (current.model?.provider !== target.provider || current.model?.id !== target.id) {
       throw new Error(`Pi 仍在使用 ${current.model?.provider ?? "未知 Provider"}/${current.model?.id ?? "未知模型"}`);

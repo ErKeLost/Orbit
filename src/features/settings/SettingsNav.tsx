@@ -16,8 +16,10 @@ import {
   Wrench,
   type IconComponent,
 } from "../../shared/ui/icons";
+import { DingTalkMark } from "../../shared/ui/DingTalkMark";
+import { DouyinMark } from "../../shared/ui/DouyinMark";
 
-export type SettingsSection = { id: SettingsPage; label: string; description: string; icon: IconComponent; desktopOnly?: boolean };
+export type SettingsSection = { id: SettingsPage; label: string; description: string; icon: IconComponent; desktopOnly?: boolean; brand?: boolean };
 
 export const SETTINGS_GROUPS: { id: string; label: string; sections: SettingsSection[] }[] = [
   {
@@ -40,6 +42,8 @@ export const SETTINGS_GROUPS: { id: string; label: string; sections: SettingsSec
       { id: "providers", label: "Providers", description: "Pi 的模型端点、API Key 与模型目录。", icon: Bot, desktopOnly: true },
       { id: "integrations", label: "第三方接入", description: "生成能力与 Web Search 的端点、开关和凭据。", icon: Wrench, desktopOnly: true },
       { id: "computer-use", label: "操作电脑", description: "让 Pi 用自然语言点选本机界面所用的决策模型。", icon: CursorMagicSelection, desktopOnly: true },
+      { id: "dingtalk", label: "钉钉", description: "群里有人 @ 你时，Orbit 在对应项目里起草回复。", icon: DingTalkMark, desktopOnly: true, brand: true },
+      { id: "douyin", label: "抖音", description: "作品下有新评论时，Orbit 在对应项目里起草回复。", icon: DouyinMark, desktopOnly: true, brand: true },
       { id: "browser", label: "浏览器", description: "把其他浏览器的登录导入 Orbit 自己的浏览器资料。", icon: Globe, desktopOnly: true },
       { id: "skills", label: "技能", description: "查看与管理 Pi 加载的技能和命令。", icon: Sparkles },
       { id: "pi-tools", label: "常用工具", description: "直接在终端里运行的 Pi 命令。", icon: Wrench },
@@ -61,7 +65,7 @@ export function sectionOf(page: SettingsPage) {
   return ALL_SECTIONS.find((section) => section.id === page) ?? ALL_SECTIONS[0];
 }
 
-function NavRow({ label, icon: Icon, active = false, disabled = false, onClick }: { label: string; icon: IconComponent; active?: boolean; disabled?: boolean; onClick: () => void }) {
+function NavRow({ label, icon: Icon, active = false, disabled = false, onClick, brand = false }: { label: string; icon: IconComponent; active?: boolean; disabled?: boolean; onClick: () => void; brand?: boolean }) {
   return (
     <button
       type="button"
@@ -73,7 +77,7 @@ function NavRow({ label, icon: Icon, active = false, disabled = false, onClick }
         active ? "bg-selection text-ink-1" : "text-ink-3 hover:bg-fill hover:text-ink-1"
       }`}
     >
-      <Icon className="size-4 shrink-0 opacity-70" strokeWidth={1.75} />
+      {brand ? <Icon className="size-4 shrink-0" /> : <Icon className="size-4 shrink-0 opacity-70" strokeWidth={1.75} />}
       <span className="min-w-0 flex-1 truncate text-sm font-medium leading-tight">{label}</span>
     </button>
   );
@@ -98,6 +102,7 @@ export function SettingsNav() {
                 key={item.id}
                 label={item.label}
                 icon={item.icon}
+                brand={item.brand}
                 active={item.id === page}
                 disabled={Boolean(item.desktopOnly && !desktop)}
                 onClick={() => useWorkspace.getState().set({ settingsPage: item.id })}

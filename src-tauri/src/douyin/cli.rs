@@ -1,0 +1,626 @@
+//! `douyin-open-cli`（抖音开放 CLI）的接口：怎么找到它、命令行怎么拼、输出怎么读。
+//!
+//! 命令形状来自对 `douyin-open-cli 1.0.3` 的 `--help` 核对：
+//! * 输出统一是 JSON 信封 `{"ok":bool,"data":…,"error":{"code","message","retryable"},"meta":…}`；
+//!   业务数据在 `data` 里原样透传服务端 JSON——**响应字段文档没写**，所以下面的解析器
+//!   对 PascalCase / snake_case 都认，首次轮询会把结构记进日志。
+//! * 登录是非阻塞的：`auth login --begin` 返回二维码 PNG 路径，再按 `retry_after_seconds`
+//!   轮询 `auth login --complete`；`auth status` 只看本地票据。
+//! * 评论：`comment list --video-id ID --page-size 20`、`comment reply --video-id ID
+//!   --comment-id ID --text … --yes`。ID 都是正整数（64 位）。写入没有幂等键：超时或
+//!   `WRITE_OUTCOME_UNKNOWN` 不能自动重发。
+
+use serde::Serialize;
+use serde_json::{Map, Value};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::channels::cli_process::{self, Output};
+
+pub(crate) const CLI_NAME: &str = "douyin-open-cli";
+const VERSION_URL: &str = "https://open.douyin.com/api/douyin/v1/cli/version/";
+const RELEASE_BASE: &str = "https://lf-aihub.douyinpic.com/obj/developer/douyin-open-cli";
+
+/* ------------------------------------------------------------ 找到 CLI */
+
+#[derive(Debug)]
+pub(crate) struct Resolved {
+    pub path: PathBuf,
+    /// Orbit 自己装的那份（在应用数据目录里）。
+    pub managed: bool,
+}
+
+pub(crate) fn managed_bin(data_dir: &Path) -> PathBuf {
+    data_dir.join("douyin").join("bin").join(CLI_NAME)
+}
+
+pub(crate) fn default_user_bin() -> PathBuf {
+    std::env::var_os("HOME").map_or_else(|| PathBuf::from(".local/bin").join(CLI_NAME), |home| PathBuf::from(home).join(".local").join("bin").join(CLI_NAME))
+}
+
+/// 配置里写的路径 → Orbit 自己装的 → 官方安装脚本的默认位置 → PATH。
+pub(crate) fn resolve(configured: &str, data_dir: &Path) -> Result<Resolved, String> {
+    let configured = configured.trim();
+    if !configured.is_empty() {
+        let path = PathBuf::from(configured);
+        return if path.is_file() {
+            Ok(Resolved { path, managed: false })
+        } else {
+            Err(format!("配置的 douyin-open-cli 路径不存在：{configured}"))
+        };
+    }
+    let managed = managed_bin(data_dir);
+    if managed.is_file() {
+        return Ok(Resolved { path: managed, managed: true });
+    }
+    let user = default_user_bin();
+    if user.is_file() {
+        return Ok(Resolved { path: user, managed: false });
+    }
+    match crate::github_inbox::resolve_gui_binary(CLI_NAME) {
+        Some(path) => Ok(Resolved { path, managed: false }),
+        None => Err("没有找到 douyin-open-cli。可以在这里安装一份到 Orbit，或自己运行官方安装脚本".into()),
+    }
+}
+
+/* ------------------------------------------------------------ 参数 */
+
+pub(crate) fn version_args() -> Vec<String> {
+    vec!["--version".into()]
+}
+pub(crate) fn auth_status_args() -> Vec<String> {
+    vec!["auth".into(), "status".into(), "--output".into(), "json".into()]
+}
+pub(crate) fn login_begin_args() -> Vec<String> {
+    vec!["auth".into(), "login".into(), "--begin".into()]
+}
+pub(crate) fn login_complete_args() -> Vec<String> {
+    vec!["auth".into(), "login".into(), "--complete".into()]
+}
+pub(crate) fn logout_args() -> Vec<String> {
+    vec!["auth".into(), "logout".into()]
+}
+pub(crate) fn comments_args(video_id: &str, page_size: u32, page_token: &str) -> Vec<String> {
+    vec!["comment".into(), "list".into(), "--video-id".into(), video_id.into(), "--page-size".into(), page_size.to_string(), "--page-token".into(), page_token.into()]
+}
+pub(crate) fn replies_args(video_id: &str, comment_id: &str, page_size: u32) -> Vec<String> {
+    vec!["comment".into(), "reply-list".into(), "--video-id".into(), video_id.into(), "--comment-id".into(), comment_id.into(), "--page-size".into(), page_size.to_string()]
+}
+/// 回复一条一级评论。正文走 `--text-file -`（stdin）不安全：`run` 把 stdin 接空；所以走参数，
+/// 参数里的换行和引号由 `Command` 原样传递，不会变成另一个 flag（正文不以 `-` 开头即可）。
+pub(crate) fn reply_args(video_id: &str, comment_id: &str, text: &str) -> Vec<String> {
+    vec!["comment".into(), "reply".into(), "--video-id".into(), video_id.into(), "--comment-id".into(), comment_id.into(), "--text".into(), text.into(), "--yes".into()]
+}
+pub(crate) fn videos_args(count: u32) -> Vec<String> {
+    vec!["video".into(), "list".into(), "--count".into(), count.to_string()]
+}
+pub(crate) fn video_text_args(video_id: &str) -> Vec<String> {
+    vec!["video".into(), "text".into(), "--video-id".into(), video_id.into()]
+}
+
+/// 评论正文不能以 `-` 开头，否则会被当成 flag；前面补个空格就够了。
+pub(crate) fn safe_text(text: &str) -> String {
+    if text.trim_start().starts_with('-') {
+        format!(" {}", text)
+    } else {
+        text.to_string()
+    }
+}
+
+/* ------------------------------------------------------------ 信封 */
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CliError {
+    pub code: String,
+    pub message: String,
+    pub retryable: bool,
+    pub log_id: String,
+    /// 写入结果不确定：可能已经发出去了。不能自动重发。
+    pub outcome_unknown: bool,
+}
+
+pub(crate) type Envelope = Result<Value, CliError>;
+
+/// 读 `{"ok","data","error"}` 信封；没有 `ok` 字段的 JSON 当成裸的 `data`。
+pub(crate) fn parse_envelope(output: &Output) -> Envelope {
+    if output.timed_out {
+        return Err(CliError { code: "TIMEOUT".into(), message: "douyin-open-cli 命令执行超时".into(), retryable: true, log_id: String::new(), outcome_unknown: true });
+    }
+    let Some(value) = cli_process::loose_object(&output.stdout).or_else(|| cli_process::loose_object(&output.stderr)) else {
+        let message = cli_process::describe_failure(output);
+        return Err(CliError { code: "NON_JSON".into(), message, retryable: false, log_id: String::new(), outcome_unknown: !output.success() });
+    };
+    let ok = value.get("ok").and_then(Value::as_bool);
+    match ok {
+        Some(true) => Ok(value.get("data").cloned().unwrap_or(Value::Null)),
+        Some(false) => {
+            let error = value.get("error").cloned().unwrap_or(Value::Null);
+            let data = value.get("data").cloned().unwrap_or(Value::Null);
+            let write_outcome = string_at(&data, &["write_outcome", "writeOutcome"]).map(|text| text.to_lowercase()).unwrap_or_default();
+            Err(CliError {
+                code: string_at(&error, &["code"]).unwrap_or_default(),
+                message: string_at(&error, &["message", "msg"]).unwrap_or_else(|| "douyin-open-cli 返回了失败".into()),
+                retryable: error.get("retryable").and_then(Value::as_bool).unwrap_or(false),
+                log_id: string_at(&error, &["log_id", "logid"]).or_else(|| string_at(&data, &["log_id", "logid"])).unwrap_or_default(),
+                outcome_unknown: write_outcome.contains("unknown"),
+            })
+        }
+        None => Ok(value),
+    }
+}
+
+fn string_at(value: &Value, keys: &[&str]) -> Option<String> {
+    let object = value.as_object()?;
+    keys.iter().find_map(|key| object.get(*key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(String::from))
+}
+
+fn pick_string(object: &Map<String, Value>, keys: &[&str]) -> String {
+    keys.iter().find_map(|key| object.get(*key).and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty()).map(String::from)).unwrap_or_default()
+}
+
+/// 64 位整数 ID 以数字形式回来时 serde_json 会丢精度（它按 f64 读大数），所以数字一律从原文取。
+fn pick_id(object: &Map<String, Value>, keys: &[&str]) -> String {
+    for key in keys {
+        match object.get(*key) {
+            Some(Value::String(text)) if !text.trim().is_empty() => return text.trim().to_string(),
+            Some(Value::Number(number)) => return number.to_string(),
+            _ => {}
+        }
+    }
+    String::new()
+}
+
+fn pick_time_ms(object: &Map<String, Value>, keys: &[&str]) -> Option<i64> {
+    for key in keys {
+        match object.get(*key) {
+            Some(Value::Number(number)) => {
+                let raw = number.to_string();
+                let parsed = raw.parse::<i64>().unwrap_or(0);
+                // 10 位是秒，13 位是毫秒。
+                return Some(if parsed < 100_000_000_000 { parsed * 1000 } else { parsed });
+            }
+            Some(Value::String(text)) => {
+                if let Ok(parsed) = text.trim().parse::<i64>() {
+                    return Some(if parsed < 100_000_000_000 { parsed * 1000 } else { parsed });
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// 在 `data` 和它的一层子对象里找名为 `keys` 之一的数组，把里面的对象都拿出来。
+fn items_of(data: &Value, keys: &[&str]) -> Vec<Map<String, Value>> {
+    fn arrays_in<'a>(object: &'a Map<String, Value>, keys: &[&str]) -> Vec<&'a Vec<Value>> {
+        keys.iter().filter_map(|key| object.get(*key).and_then(Value::as_array)).collect()
+    }
+    let mut found: Vec<&Vec<Value>> = Vec::new();
+    if let Some(object) = data.as_object() {
+        found.extend(arrays_in(object, keys));
+        for nested in object.values().filter_map(Value::as_object) {
+            found.extend(arrays_in(nested, keys));
+        }
+    }
+    found.into_iter().flatten().filter_map(|item| item.as_object().cloned()).collect()
+}
+
+/* ------------------------------------------------------------ 解析 */
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AuthStatus {
+    pub logged_in: bool,
+    pub credential_status: String,
+    pub open_id: String,
+    pub missing_scopes: Vec<String>,
+    /// 有没有回评论的权限（`douyin_comment_write`）。
+    pub can_reply: bool,
+    /// 有没有投稿权限（`video.create`）。
+    pub can_publish: bool,
+    pub message: String,
+    /// 没拿到登录态（CLI 出错 / 超时）：和「没登录」区分开。
+    pub failed: bool,
+}
+
+pub(crate) fn parse_auth_status(envelope: Envelope) -> AuthStatus {
+    match envelope {
+        Ok(data) => {
+            let object = data.as_object().cloned().unwrap_or_default();
+            let missing_scopes: Vec<String> = ["missing_scopes", "missingScopes"]
+                .iter()
+                .find_map(|key| object.get(*key).and_then(Value::as_array))
+                .map(|items| items.iter().filter_map(Value::as_str).map(String::from).collect())
+                .unwrap_or_default();
+            AuthStatus {
+                logged_in: object.get("logged_in").and_then(Value::as_bool).unwrap_or(false),
+                credential_status: pick_string(&object, &["credential_status", "credentialStatus"]),
+                open_id: pick_string(&object, &["open_id", "openId"]),
+                can_reply: !missing_scopes.iter().any(|scope| scope == "douyin_comment_write"),
+                can_publish: !missing_scopes.iter().any(|scope| scope == "video.create"),
+                missing_scopes,
+                message: String::new(),
+                failed: false,
+            }
+        }
+        Err(error) => AuthStatus {
+            logged_in: false,
+            credential_status: String::new(),
+            open_id: String::new(),
+            missing_scopes: Vec::new(),
+            can_reply: false,
+            can_publish: false,
+            message: error.message,
+            failed: true,
+        },
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct LoginBegin {
+    pub qr_path: String,
+    pub verification_url: String,
+    pub retry_after_secs: u64,
+    /// 二维码过期时间（毫秒）；拿不到就按 5 分钟算。
+    pub expires_at: i64,
+}
+
+pub(crate) fn parse_login_begin(envelope: Envelope) -> Result<LoginBegin, CliError> {
+    let data = envelope?;
+    let object = data.as_object().cloned().unwrap_or_default();
+    let retry_after_secs = ["retry_after_seconds", "retryAfterSeconds", "interval", "seconds"].iter().find_map(|key| object.get(*key).and_then(Value::as_u64)).unwrap_or(5).clamp(1, 60);
+    let expires_at = pick_time_ms(&object, &["login_expires_at", "expires_at", "deadline"]).unwrap_or_else(|| crate::channels::now_ms() + 5 * 60_000);
+    Ok(LoginBegin {
+        qr_path: pick_string(&object, &["qr_image_path", "qr_path", "qrImagePath"]),
+        verification_url: pick_string(&object, &["verification_url", "verification_uri", "verificationUri"]),
+        retry_after_secs,
+        expires_at,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Comment {
+    pub id: String,
+    pub text: String,
+    pub created_at: i64,
+    pub author: String,
+    pub author_id: String,
+    /// 是我自己发的。
+    pub is_author: bool,
+    /// 被回复的一级评论：非空说明这是回复的回复，不走快捷回复。
+    pub parent_id: String,
+}
+
+/// 评论区列表。字段名只能猜：PascalCase（请求体是 `ItemId`/`Count` 这种）和 snake_case 都认。
+pub(crate) fn parse_comments(data: &Value) -> Vec<Comment> {
+    items_of(data, &["Comments", "comments", "CommentList", "comment_list", "list", "items", "ItemList", "item_list"])
+        .into_iter()
+        .filter_map(|item| {
+            let id = pick_id(&item, &["CommentId", "comment_id", "cid", "id"]);
+            if id.is_empty() {
+                return None;
+            }
+            let user = item.get("User").or_else(|| item.get("user")).or_else(|| item.get("Author")).or_else(|| item.get("author")).and_then(Value::as_object);
+            let text = pick_string(&item, &["Text", "text", "Content", "content"]);
+            Some(Comment {
+                id,
+                text: truncate(text, 2000),
+                created_at: pick_time_ms(&item, &["CreateTime", "create_time", "createTime", "Created_at"]).unwrap_or(0),
+                author: user.map(|user| pick_string(user, &["Nickname", "nickname", "nick_name", "NickName", "Name", "name"])).unwrap_or_default(),
+                author_id: user.map(|user| pick_id(user, &["OpenId", "open_id", "Open_id", "UserId", "user_id", "SecUid", "sec_uid"])).unwrap_or_default(),
+                is_author: ["IsAuthor", "is_author", "is_author_comment", "IsAuthorComment"].iter().any(|key| item.get(*key).and_then(Value::as_bool).unwrap_or(false)),
+                parent_id: {
+                    let parent = pick_id(&item, &["ReplyId", "reply_id", "ReplyToReplyId", "reply_to_reply_id", "parent_id", "ParentId", "reply_comment_id"]);
+                    if parent.is_empty() || parent == "0" { String::new() } else { parent }
+                },
+            })
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Video {
+    pub item_id: String,
+    pub title: String,
+    pub created_at: i64,
+}
+
+pub(crate) fn parse_videos(data: &Value) -> Vec<Video> {
+    items_of(data, &["Videos", "videos", "ItemList", "item_list", "List", "list", "items", "Items", "AwemeList", "aweme_list"])
+        .into_iter()
+        .filter_map(|item| {
+            let item_id = pick_id(&item, &["ItemId", "item_id", "AwemeId", "aweme_id", "VideoId", "video_id", "id"]);
+            if item_id.is_empty() {
+                return None;
+            }
+            Some(Video {
+                item_id,
+                title: pick_string(&item, &["Title", "title", "Desc", "desc", "Description", "description"]).chars().take(120).collect(),
+                created_at: pick_time_ms(&item, &["CreateTime", "create_time", "createTime", "PublishTime", "publish_time"]).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/// 作品文案（`video text` 返回 `high_quality_text`）。
+pub(crate) fn parse_video_text(data: &Value) -> String {
+    let Some(object) = data.as_object() else { return String::new() };
+    pick_string(object, &["high_quality_text", "highQualityText", "text", "Text", "content", "Content"])
+}
+
+pub(crate) fn parse_version(stdout: &str) -> Option<String> {
+    stdout.lines().find_map(|line| line.trim().strip_prefix("douyin-open-cli version ").map(str::trim).map(String::from)).or_else(|| stdout.trim().strip_prefix('v').map(str::to_string))
+}
+
+fn truncate(text: String, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text;
+    }
+    text.chars().take(max).collect()
+}
+
+/* ------------------------------------------------------------ 安装 */
+
+#[derive(Clone)]
+pub(crate) struct Release {
+    pub file_name: String,
+    pub sha256: String,
+}
+
+fn platform() -> Result<(&'static str, &'static str), String> {
+    let os = if cfg!(target_os = "macos") {
+        "darwin"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        return Err("这个系统请手动安装：运行官方 install.ps1 或把 douyin-open-cli 放进 PATH".into());
+    };
+    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else if cfg!(target_arch = "x86_64") { "amd64" } else { return Err("不支持的 CPU 架构".into()) };
+    Ok((os, arch))
+}
+
+/// 问版本接口要最新版本号。
+pub(crate) fn fetch_latest_version() -> Result<String, String> {
+    let body = http_get(VERSION_URL, Duration::from_secs(20))?;
+    let value: Value = serde_json::from_str(&body).map_err(|e| format!("版本接口返回的不是 JSON：{e}"))?;
+    value.pointer("/data/latest_version").and_then(Value::as_str).map(str::trim).map(String::from).ok_or_else(|| "版本接口里没有 latest_version".into())
+}
+
+/// 按平台挑发行包，并从校验文件里取出它的 SHA256。
+pub(crate) fn pick_release(version: &str, sums: &str) -> Result<Release, String> {
+    let (os, arch) = platform()?;
+    let file_name = format!("{CLI_NAME}-{version}-{os}-{arch}.tar.gz");
+    let sha256 = sums
+        .lines()
+        .find(|line| line.trim().ends_with(&file_name) || line.split_whitespace().nth(1) == Some(file_name.as_str()))
+        .and_then(|line| line.split_whitespace().next())
+        .map(str::to_lowercase)
+        .ok_or_else(|| format!("校验文件里没有 {file_name}"))?;
+    if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("{file_name} 的校验和格式不对"));
+    }
+    Ok(Release { file_name, sha256 })
+}
+
+pub(crate) fn release_base() -> &'static str {
+    RELEASE_BASE
+}
+
+pub(crate) fn fetch_text(url: &str) -> Result<String, String> {
+    http_get(url, Duration::from_secs(30))
+}
+
+fn http_get(url: &str, timeout: Duration) -> Result<String, String> {
+    ureq::get(url).timeout(timeout).call().map_err(|error| format!("请求 {url} 失败：{error}"))?.into_string().map_err(|e| e.to_string())
+}
+
+/// 下载发行包、校验 SHA256、只解出可执行文件放到 `dest`。
+pub(crate) fn install(release: &Release, dest: &Path) -> Result<(), String> {
+    let url = format!("{RELEASE_BASE}/{}", release.file_name);
+    let mut reader = ureq::get(&url).timeout(Duration::from_secs(600)).call().map_err(|error| format!("下载 {url} 失败：{error}"))?.into_reader();
+    let mut archive = Vec::new();
+    std::io::Read::read_to_end(&mut reader, &mut archive).map_err(|e| format!("下载 {url} 失败：{e}"))?;
+    unpack(release, &archive, dest)
+}
+
+/// 校验 SHA256，再从 `.tar.gz` 里只解出可执行文件放到 `dest`。先解 gzip 再读 tar。
+pub(crate) fn unpack(release: &Release, archive: &[u8], dest: &Path) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let digest: String = Sha256::digest(archive).iter().map(|byte| format!("{byte:02x}")).collect();
+    if digest != release.sha256 {
+        return Err(format!("{} 校验和不符：期望 {}，实际 {digest}", release.file_name, release.sha256));
+    }
+    // 发行包是 .tar.gz：先过 gzip 再读 tar（tar 本身不会解压）。
+    let gz = flate2::read::GzDecoder::new(archive);
+    let mut tar = tar::Archive::new(gz);
+    let entries = tar.entries().map_err(|e| format!("解压失败：{e}"))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path().map_err(|e| e.to_string())?.to_path_buf();
+        if path.file_name().and_then(|name| name.to_str()) == Some(CLI_NAME) && entry.header().entry_type().is_file() {
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755));
+            }
+            return Ok(());
+        }
+    }
+    Err(format!("{} 里没有 {}", release.file_name, CLI_NAME))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+
+    fn output(stdout: &str) -> Output {
+        Output { code: Some(0), stdout: stdout.into(), stderr: String::new(), timed_out: false }
+    }
+
+    #[test]
+    fn envelopes_are_unwrapped_and_failures_keep_their_code() {
+        assert_eq!(parse_envelope(&output(r#"{"ok":true,"data":{"x":1},"meta":{}}"#)).unwrap(), serde_json::json!({"x":1}));
+        let error = parse_envelope(&output(r#"{"ok":false,"error":{"code":"AUTH_REQUIRED","message":"请先登录","retryable":false},"meta":{}}"#)).unwrap_err();
+        assert_eq!((error.code.as_str(), error.message.as_str(), error.retryable), ("AUTH_REQUIRED", "请先登录", false));
+        assert!(!error.outcome_unknown);
+        let unknown = parse_envelope(&output(r#"{"ok":false,"data":{"write_outcome":"WRITE_OUTCOME_UNKNOWN"},"error":{"code":"TIMEOUT","message":"x"}}"#)).unwrap_err();
+        assert!(unknown.outcome_unknown, "a write that timed out may have landed");
+        let timed_out = parse_envelope(&Output { code: None, stdout: String::new(), stderr: String::new(), timed_out: true }).unwrap_err();
+        assert!(timed_out.outcome_unknown && timed_out.retryable);
+        assert_eq!(parse_envelope(&output(r#"{"dry_run":true}"#)).unwrap(), serde_json::json!({"dry_run":true}), "no envelope: the object itself is the data");
+        assert!(parse_envelope(&Output { code: Some(7), stdout: "boom".into(), stderr: "bad luck".into(), timed_out: false }).unwrap_err().message.contains("bad luck"));
+    }
+
+    #[test]
+    fn auth_status_tells_login_scopes_and_failure_apart() {
+        let status = parse_auth_status(Ok(serde_json::json!({"logged_in":true,"credential_status":"valid","open_id":"ou1","missing_scopes":["video.create"]})));
+        assert!(status.logged_in && status.can_reply && !status.can_publish);
+        assert_eq!(status.open_id, "ou1");
+        let missing = parse_auth_status(Ok(serde_json::json!({"logged_in":false,"credential_status":"credentials_missing","missing_scopes":["douyin_comment_write"]})));
+        assert!(!missing.logged_in && !missing.can_reply && !missing.failed);
+        let failed = parse_auth_status(Err(CliError { code: "TIMEOUT".into(), message: "超时".into(), retryable: true, log_id: String::new(), outcome_unknown: false }));
+        assert!(failed.failed && !failed.logged_in);
+    }
+
+    #[test]
+    fn login_begin_reads_the_qr_code_location() {
+        let begin = parse_login_begin(Ok(serde_json::json!({"qr_image_path":"/tmp/qr.png","verification_url":"https://v","retry_after_seconds":3,"login_expires_at":1796400000000i64}))).unwrap();
+        assert_eq!((begin.qr_path.as_str(), begin.retry_after_secs, begin.expires_at), ("/tmp/qr.png", 3, 1_796_400_000_000));
+        let defaults = parse_login_begin(Ok(serde_json::json!({"qr_path":"q.png"}))).unwrap();
+        assert_eq!((defaults.qr_path.as_str(), defaults.retry_after_secs), ("q.png", 5));
+    }
+
+    #[test]
+    fn comments_are_read_in_either_naming_style() {
+        let pascal = parse_comments(&serde_json::json!({"Comments":[{"CommentId":7300000000000000001u64,"Text":"求教程","CreateTime":1796400000,"User":{"Nickname":"小王","OpenId":"ou9"},"IsAuthor":false},{"CommentId":"7300000000000000002","Text":"我的评论","IsAuthor":true},{"CommentId":"7300000000000000003","Text":"回复的回复","ReplyId":"7300000000000000001"}],"HasMore":false}));
+        assert_eq!(pascal.len(), 3);
+        assert_eq!(pascal[0].id, "7300000000000000001");
+        assert_eq!((pascal[0].author.as_str(), pascal[0].author_id.as_str()), ("小王", "ou9"));
+        assert_eq!(pascal[0].created_at, 1_796_400_000_000, "seconds become milliseconds");
+        assert!(pascal[1].is_author);
+        assert_eq!(pascal[2].parent_id, "7300000000000000001");
+        let snake = parse_comments(&serde_json::json!({"data":{"list":[{"comment_id":"11","text":"hi","create_time":1796400000123i64,"user":{"nickname":"A"},"is_author":false}],"has_more":true}}));
+        assert_eq!((snake.len(), snake[0].created_at), (1, 1_796_400_000_123));
+        assert!(parse_comments(&serde_json::json!({"Comments":[{"Text":"no id"}]})).is_empty());
+    }
+
+    #[test]
+    fn videos_and_their_text_are_read() {
+        let videos = parse_videos(&serde_json::json!({"ItemList":[{"ItemId":7300000000000000000u64,"Title":"第一个 vlog","CreateTime":1796400000},{"item_id":"42","desc":"第二个"}]}));
+        assert_eq!(videos.len(), 2);
+        assert_eq!((videos[0].item_id.as_str(), videos[0].title.as_str()), ("7300000000000000000", "第一个 vlog"));
+        assert_eq!(videos[1].title, "第二个");
+        assert_eq!(parse_video_text(&serde_json::json!({"high_quality_text":"大家好这是文案"})), "大家好这是文案");
+        assert_eq!(parse_video_text(&serde_json::json!({"text":"t"})), "t");
+    }
+
+    #[test]
+    fn release_files_are_picked_by_platform_and_checked() {
+        let sums = "d8126ea9824d244d23362a97bf981e09f9548274f578a5f2e9ba4dc7d4de0d31  douyin-open-cli-1.0.3-darwin-amd64.tar.gz\n82fd06e02596cb48a0e889adba83164a64ae4ec264c136a415b9955f4ce8cc22  douyin-open-cli-1.0.3-darwin-arm64.tar.gz\n";
+        let release = pick_release("1.0.3", sums).unwrap();
+        let (os, arch) = platform().unwrap();
+        assert_eq!(release.file_name, format!("{CLI_NAME}-1.0.3-{os}-{arch}.tar.gz"));
+        assert_eq!(release.sha256.len(), 64);
+        assert!(pick_release("9.9.9", sums).is_err());
+    }
+
+    #[test]
+    fn unpacking_checks_the_checksum_and_extracts_only_the_binary_from_a_tar_gz() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("orbit-douyin-unpack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+        // 和官方包一样的形状：douyin-open-cli-9.9.9-darwin-arm64/douyin-open-cli + skills/…
+        let mut builder = tar::Builder::new(Vec::new());
+        let append = |builder: &mut tar::Builder<Vec<u8>>, path: &str, body: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, path, body).unwrap();
+        };
+        append(&mut builder, "douyin-open-cli-9.9.9-darwin-arm64/douyin-open-cli", b"#!/bin/sh\necho 9.9.9\n");
+        append(&mut builder, "douyin-open-cli-9.9.9-darwin-arm64/skills/douyin-open-cli/SKILL.md", b"---\nname: x\n");
+        let plain = builder.into_inner().unwrap();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&plain).unwrap();
+        let archive = gz.finish().unwrap();
+        let digest: String = Sha256::digest(&archive).iter().map(|byte| format!("{byte:02x}")).collect();
+        let release = Release { file_name: "douyin-open-cli-9.9.9-darwin-arm64.tar.gz".into(), sha256: digest };
+
+        let dest = dir.join("out").join(CLI_NAME);
+        unpack(&release, &archive, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "#!/bin/sh\necho 9.9.9\n");
+        assert!(!dir.join("out").join("skills").exists(), "skills are not unpacked into Orbit");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(std::fs::metadata(&dest).unwrap().permissions().mode() & 0o111 != 0, "the binary stays executable");
+        }
+
+        let mut wrong = release.clone();
+        wrong.sha256 = "0".repeat(64);
+        assert!(unpack(&wrong, &archive, &dest).unwrap_err().contains("校验和不符"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reply_arguments_name_the_video_the_comment_and_the_text() {
+        assert_eq!(reply_args("730", "11", "谢谢支持"), ["comment", "reply", "--video-id", "730", "--comment-id", "11", "--text", "谢谢支持", "--yes"]);
+        assert_eq!(comments_args("730", 20, "0"), ["comment", "list", "--video-id", "730", "--page-size", "20", "--page-token", "0"]);
+        assert_eq!(safe_text("-x"), " -x");
+        assert_eq!(safe_text("ok"), "ok");
+        assert_eq!(parse_version("douyin-open-cli version 1.0.3\n").as_deref(), Some("1.0.3"));
+    }
+
+    #[test]
+    fn resolution_prefers_the_configured_path_then_the_managed_copy() {
+        let dir = std::env::temp_dir().join(format!("orbit-douyin-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(resolve("/no/such/cli", &dir).unwrap_err().contains("不存在"));
+        let managed = managed_bin(&dir);
+        std::fs::create_dir_all(managed.parent().unwrap()).unwrap();
+        std::fs::write(&managed, "").unwrap();
+        let found = resolve("", &dir).unwrap();
+        assert!(found.managed && found.path == managed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod live {
+    //! 真的从官方 CDN 装一次。默认不跑：`cargo test --lib douyin::cli::live -- --ignored`。
+    use super::*;
+    use crate::channels::cli_process::run;
+
+    #[test]
+    #[ignore]
+    fn installs_the_real_release_from_the_cdn() {
+        let dir = std::env::temp_dir().join(format!("orbit-douyin-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        eprintln!("live: fetching version");
+        let version = fetch_latest_version().unwrap();
+        eprintln!("live: version {version}, fetching sums");
+        let sums = fetch_text(&format!("{}/SHA256SUMS-{version}", release_base())).unwrap();
+        let release = pick_release(&version, &sums).unwrap();
+        let dest = dir.join(CLI_NAME);
+        eprintln!("live: downloading {}", release.file_name);
+        install(&release, &dest).unwrap();
+        eprintln!("live: installed, running --version");
+        let output = run(&dest, &version_args(), None, Duration::from_secs(20)).unwrap();
+        eprintln!("live: ran --version: {}", output.stdout.trim());
+        assert!(output.stdout.contains(&version), "{}", output.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

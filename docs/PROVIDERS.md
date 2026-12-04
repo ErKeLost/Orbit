@@ -62,7 +62,11 @@ subscription tokens from inheriting an old gateway's transport.
 
 Native Pi models are discovered through the SDK. Saving their default selection
 writes `settings.json` without creating placeholder custom models in
-`models.json`. Ordinary custom endpoints retain the existing model-catalog editor.
+`models.json`. For an API gateway, its `/models` endpoint supplies the IDs and
+any advertised capabilities. Orbit fills missing metadata from the packaged Pi
+catalog and writes model definitions to `models.json` when syncing. The chat
+picker uses Pi's `get_available_thinking_levels` and `set_thinking_level` RPCs.
+Per-model startup effort can be set in Pi's `modelThinkingLevels` settings.
 
 ## Magpie
 

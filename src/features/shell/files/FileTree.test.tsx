@@ -3,6 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, test, vi } from "vitest";
 import type { DirEntry } from "../../../lib/git";
+import { invalidateWatchedFiles } from "../../files/model/fileWatch";
 import { FileTree } from "./FileTree";
 
 const listDir = vi.hoisted(() => vi.fn<(path: string) => Promise<DirEntry[]>>());
@@ -110,6 +111,39 @@ test("shares a pending directory read with the folder tab and refreshes only its
     expect(listDir.mock.calls).toEqual([[cwd], [cwd]]);
     expect(queryClient.getQueryState(unrelated)?.isInvalidated).toBe(false);
     await act(async () => { await vi.waitFor(() => expect(host.textContent).toContain("updated.ts")); });
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    queryClient.clear();
+    listDir.mockReset();
+    vi.unstubAllGlobals();
+  }
+});
+
+test("follows disk changes announced on the invalidation bus without a manual refresh", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const cwd = "/bus-fixture";
+  const unrelated = ["dir", `${cwd}-other`];
+  queryClient.setQueryData(unrelated, [entry(`${cwd}-other/file`)]);
+  listDir.mockResolvedValueOnce([entry(`${cwd}/old.ts`)]).mockResolvedValue([entry(`${cwd}/new.ts`)]);
+  try {
+    await act(async () => {
+      root.render(<QueryClientProvider client={queryClient}><FileTree cwd={cwd} /></QueryClientProvider>);
+    });
+    await act(async () => { await vi.waitFor(() => expect(host.textContent).toContain("old.ts")); });
+
+    // Agent 新建文件的信号：事件路径是文件，但它的父目录列表要重读。
+    await act(async () => invalidateWatchedFiles([`${cwd}/new.ts`]));
+    await act(async () => { await vi.waitFor(() => expect(host.textContent).toContain("new.ts")); });
+    expect(host.textContent).not.toContain("old.ts");
+
+    // 无参数的全局信号（git 操作广播）失效整棵树，但不波及别的目录。
+    await act(async () => invalidateWatchedFiles());
+    expect(queryClient.getQueryState(unrelated)?.isInvalidated).toBe(false);
+    expect(listDir.mock.calls).toEqual([[cwd], [cwd], [cwd]]);
   } finally {
     await act(async () => root.unmount());
     host.remove();

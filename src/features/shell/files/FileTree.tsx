@@ -27,10 +27,12 @@ import {
   RefreshCw,
   Trash,
 } from "../../../shared/ui/icons";
+import { invalidateWatchedFiles, onFilesInvalidated, watchDirPath, workspaceHasBackend } from "../../files/model/fileWatch";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { FileTypeIcon } from "../FileTypeIcon";
 import { useShell } from "../shellStore";
 import { useAppearance } from "../../../lib/appearance";
+import { useWorkspace } from "../../../lib/store";
 
 const GIT_STATUS_COLOR: Record<string, string> = {
   M: "text-warning",
@@ -361,6 +363,62 @@ export function FileTree({ cwd, rootLabel, activeFile, visible = true }: {
     });
   }, [cwd, queryClient]);
 
+  // 磁盘变更感知：树把根目录和每个展开中的目录注册进轮询总线。目录的直接
+  // 子项增删或改名会改变目录自身的 mtime，轮询发现后广播失效信号，无需手动
+  // 点刷新——Agent 新建的文件、git 切分支增删的文件都会自己长出来。
+  const watchStops = useRef(new Map<string, () => void>());
+  const runtimeTarget = useWorkspace((state) => state.runtimeTarget);
+  useEffect(() => {
+    const stops = watchStops.current;
+    if (!visible || !workspaceHasBackend()) {
+      for (const stop of stops.values()) stop();
+      stops.clear();
+      return;
+    }
+    const scope = `${trimSlash(cwd)}/`;
+    const wanted = new Set<string>([
+      trimSlash(cwd),
+      ...[...expanded].filter((path) => path.startsWith(scope)).slice(0, 200),
+    ]);
+    for (const [path, stop] of [...stops]) {
+      if (!wanted.has(path)) {
+        stop();
+        stops.delete(path);
+      }
+    }
+    for (const path of wanted) {
+      // 增量注册：切换其它目录的展开状态不会重置已注册目录的基线。
+      if (!stops.has(path)) stops.set(path, watchDirPath(path));
+    }
+  }, [visible, cwd, expanded, runtimeTarget]);
+  useEffect(() => () => {
+    for (const stop of watchStops.current.values()) stop();
+    watchStops.current.clear();
+  }, []);
+
+  // 失效信号的另一端：事件路径可能是目录本身（列表要重读），也可能只是文件
+  // （目录列表没变，但 git 状态色要跟上）。无参数的全局信号（git 操作广播）
+  // 走 refreshTree 失效整棵树的目录列表。
+  useEffect(() => {
+    if (!visible) return;
+    return onFilesInvalidated((paths) => {
+      const scope = trimSlash(cwd);
+      if (!paths) {
+        refreshTree();
+        void queryClient.invalidateQueries({ queryKey: ["git", "changed-files", cwd] });
+        return;
+      }
+      const dirs = new Set<string>();
+      for (const path of paths) {
+        if (path !== scope && !path.startsWith(`${scope}/`)) continue;
+        dirs.add(path);
+        dirs.add(parentDir(path, scope));
+      }
+      for (const dir of dirs) void queryClient.invalidateQueries({ queryKey: ["dir", dir] });
+      if (dirs.size > 0) void queryClient.invalidateQueries({ queryKey: ["git", "changed-files", cwd] });
+    });
+  }, [visible, cwd, queryClient, refreshTree]);
+
   const toggle = useCallback(
     (path: string) =>
       setExpanded((current) => {
@@ -490,7 +548,7 @@ export function FileTree({ cwd, rootLabel, activeFile, visible = true }: {
         <HeaderIcon label="新建文件夹" onClick={() => beginCreate(createTargetFor(queryClient, selected, cwd), "folder")}>
           <FolderPlus className="size-3.5" strokeWidth={1.75} />
         </HeaderIcon>
-        <HeaderIcon label="刷新" onClick={refreshTree}>
+        <HeaderIcon label="刷新" onClick={() => invalidateWatchedFiles()}>
           <RefreshCw className="size-3.5" strokeWidth={1.75} />
         </HeaderIcon>
         <HeaderIcon label={showIgnored ? "隐藏忽略的文件" : "显示忽略的文件"} active={!showIgnored} onClick={() => setShowIgnored((value) => !value)}>

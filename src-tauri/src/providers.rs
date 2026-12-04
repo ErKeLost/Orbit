@@ -5,7 +5,6 @@ use serde_json::{json, Value};
 use std::{
     fs,
     path::PathBuf,
-    sync::Mutex,
     time::Duration,
 };
 use tauri::AppHandle;
@@ -123,9 +122,10 @@ async fn fetch_model_catalog(
 }
 
 // ==================== 模型元数据归一化 ====================
-// 单一管道：models.dev 目录是基础事实层，provider 接口返回的字段直接覆盖其上。
-// 各家目录格式的字段别名（OpenRouter、Vercel Gateway、OpenAI/Anthropic 官方、各类中转站）
-// 只在 normalize_provider_model 一处处理；价格统一为美元/百万 tokens。
+// Provider metadata is authoritative. Catalogs fill missing fields before generic fallbacks.
+const THINKING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+type ThinkingLevelMap = serde_json::Map<String, Value>;
 
 #[derive(Default)]
 struct ModelMeta {
@@ -135,7 +135,7 @@ struct ModelMeta {
     input_modalities: Option<Vec<String>>,
     output_modalities: Option<Vec<String>>,
     reasoning: Option<bool>,
-    thinking_levels: Option<Vec<(String, String)>>,
+    thinking_levels: Option<ThinkingLevelMap>,
     pricing: Option<serde_json::Map<String, Value>>,
 }
 
@@ -186,13 +186,10 @@ fn decimal_scaled(text: &str, places: usize) -> Option<f64> {
     Some(if negative { -value } else { value })
 }
 
-/// pricing/cost 对象 → 统一「美元/百万 tokens」费率。
-/// 字符串价格是 per-token 十进制字面量（OpenRouter），直接移位 ×1e6；
-/// 数字价格已是 per-M（models.dev）或按 scale 放大。
+/// OpenRouter per-token prices → USD per million tokens.
 fn meta_pricing(
     pricing: &Value,
     rates: &[(&str, &str)],
-    scale: f64,
 ) -> Option<serde_json::Map<String, Value>> {
     let object = pricing.as_object()?;
     let mut cost = serde_json::Map::from_iter(
@@ -205,9 +202,9 @@ fn meta_pricing(
             continue;
         };
         let value = match raw {
-            Value::Number(number) => number.as_f64().map(|value| value * scale),
+            Value::Number(number) => number.as_f64().map(|value| value * 1_000_000.0),
             Value::String(text) => decimal_scaled(text, 6)
-                .or_else(|| text.parse::<f64>().ok().map(|value| value * scale)),
+                .or_else(|| text.parse::<f64>().ok().map(|value| value * 1_000_000.0)),
             _ => None,
         };
         if let Some(value) = value {
@@ -256,6 +253,24 @@ fn meta_modalities_from_tags(item: &Value, direction: &str) -> Option<Vec<String
     (!modalities.is_empty()).then_some(modalities)
 }
 
+/// A provider allowlist is complete. Null disables Pi's implicit levels.
+fn advertised_thinking_levels(levels: impl Iterator<Item = String>) -> Option<ThinkingLevelMap> {
+    let mut map = ThinkingLevelMap::new();
+    for wire in levels {
+        let level = if wire == "none" { "off" } else { wire.as_str() };
+        if THINKING_LEVELS.contains(&level) {
+            map.insert(level.to_owned(), json!(wire));
+        }
+    }
+    if map.is_empty() {
+        return None;
+    }
+    for level in THINKING_LEVELS {
+        map.entry(level.to_owned()).or_insert(Value::Null);
+    }
+    Some(map)
+}
+
 /// provider 目录条目 → 规范元数据。
 fn normalize_provider_model(item: &Value) -> ModelMeta {
     let mut meta = ModelMeta {
@@ -289,98 +304,33 @@ fn normalize_provider_model(item: &Value) -> ModelMeta {
                     ("input_cache_read", "cacheRead"),
                     ("input_cache_write", "cacheWrite"),
                 ],
-                1_000_000.0,
             )
         }),
     };
-    if meta.reasoning.is_none() {
-        if let Some(levels) = meta_strings(
-            item.get("reasoning")
-                .and_then(|value| value.get("supported_efforts")),
-        ) {
+    if meta.reasoning != Some(false) {
+        meta.thinking_levels = item["thinkingLevelMap"].as_object().and_then(|levels| {
+            let levels: ThinkingLevelMap = levels.iter()
+                .filter(|(level, wire)| THINKING_LEVELS.contains(&level.as_str()) && (wire.is_string() || wire.is_null()))
+                .map(|(level, wire)| (level.clone(), wire.clone()))
+                .collect();
+            (!levels.is_empty()).then_some(levels)
+        }).or_else(|| {
+            let advertised = meta_strings(item["reasoning"].get("supported_efforts"))
+                .or_else(|| {
+                    item["supported_reasoning_levels"].as_array().map(|levels| {
+                        levels.iter()
+                            .filter_map(|entry| entry.get("effort").or(Some(entry)).and_then(Value::as_str))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                })?;
+            advertised_thinking_levels(advertised.into_iter())
+        });
+        if meta.thinking_levels.is_some() {
             meta.reasoning = Some(true);
-            meta.thinking_levels = Some(
-                levels
-                    .into_iter()
-                    .map(|level| (level.clone(), level))
-                    .collect(),
-            );
-        }
-    }
-    // Magpie's live catalog uses a compact list of `{ effort }` objects rather
-    // than Pi's `reasoning.supported_efforts` shape. Keep this normalization
-    // here so every catalog consumer sees the same thinking-level contract.
-    if meta.thinking_levels.is_none() {
-        if let Some(levels) = item
-            .get("supported_reasoning_levels")
-            .and_then(Value::as_array)
-            .map(|levels| {
-                levels
-                    .iter()
-                    .filter_map(|entry| entry.get("effort").and_then(Value::as_str))
-                    .filter(|level| !level.is_empty())
-                    .map(|level| (level.to_string(), level.to_string()))
-                    .collect::<Vec<_>>()
-            })
-            .filter(|levels| !levels.is_empty())
-        {
-            meta.reasoning = Some(true);
-            meta.thinking_levels = Some(levels);
         }
     }
     meta
-}
-
-/// models.dev 条目 → 规范元数据（cost 本身就是美元/百万 tokens）。
-fn normalize_modelsdev_model(entry: &Value) -> ModelMeta {
-    ModelMeta {
-        name: entry
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        context_window: entry
-            .get("limit")
-            .and_then(|limit| limit.get("context"))
-            .and_then(Value::as_u64),
-        max_output_tokens: entry
-            .get("limit")
-            .and_then(|limit| limit.get("output"))
-            .and_then(Value::as_u64),
-        input_modalities: meta_strings(
-            entry.get("modalities").and_then(|value| value.get("input")),
-        ),
-        output_modalities: meta_strings(
-            entry
-                .get("modalities")
-                .and_then(|value| value.get("output")),
-        ),
-        reasoning: entry.get("reasoning").and_then(Value::as_bool),
-        thinking_levels: None,
-        pricing: entry.get("cost").and_then(|cost| {
-            meta_pricing(
-                cost,
-                &[
-                    ("input", "input"),
-                    ("output", "output"),
-                    ("cache_read", "cacheRead"),
-                    ("cache_write", "cacheWrite"),
-                ],
-                1.0,
-            )
-        }),
-    }
-}
-
-/// 用 models.dev 的数据填充接口未返回的字段。
-fn merge_meta(base: &mut ModelMeta, fill: ModelMeta) {
-    base.name = base.name.take().or(fill.name);
-    base.context_window = base.context_window.take().or(fill.context_window);
-    base.max_output_tokens = base.max_output_tokens.take().or(fill.max_output_tokens);
-    base.input_modalities = base.input_modalities.take().or(fill.input_modalities);
-    base.output_modalities = base.output_modalities.take().or(fill.output_modalities);
-    base.reasoning = base.reasoning.take().or(fill.reasoning);
-    base.thinking_levels = base.thinking_levels.take().or(fill.thinking_levels);
-    base.pricing = base.pricing.take().or(fill.pricing);
 }
 
 impl ModelMeta {
@@ -405,15 +355,7 @@ impl ModelMeta {
             value.insert("reasoning".into(), Value::from(reasoning));
         }
         if let Some(levels) = &self.thinking_levels {
-            value.insert(
-                "thinking_levels".into(),
-                Value::Object(
-                    levels
-                        .iter()
-                        .map(|(key, level)| (key.clone(), Value::from(level.as_str())))
-                        .collect(),
-                ),
-            );
+            value.insert("thinking_levels".into(), Value::Object(levels.clone()));
         }
         if let Some(pricing) = &self.pricing {
             value.insert("pricing".into(), Value::Object(pricing.clone()));
@@ -422,113 +364,79 @@ impl ModelMeta {
     }
 }
 
-/// models.dev 目录的进程内缓存（TTL 1 小时）。拉取失败时元数据留空，不阻塞模型列表。
-static MODELSDEV_CACHE: Mutex<Option<(std::time::Instant, Value)>> = Mutex::new(None);
-
-const MODELSDEV_TTL: Duration = Duration::from_secs(60 * 60);
-
-async fn modelsdev_catalog() -> Option<Value> {
-    if let Some((at, catalog)) = MODELSDEV_CACHE.lock().ok().and_then(|guard| guard.clone()) {
-        if at.elapsed() < MODELSDEV_TTL {
-            return Some(catalog);
-        }
-    }
-    let catalog = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .ok()?
-        .get("https://models.dev/api.json")
-        .send()
-        .await
-        .ok()?
-        .error_for_status()
-        .ok()?
-        .json::<Value>()
-        .await
-        .ok()?;
-    if catalog.as_object().is_some() {
-        if let Ok(mut guard) = MODELSDEV_CACHE.lock() {
-            *guard = Some((std::time::Instant::now(), catalog.clone()));
-        }
-        return Some(catalog);
-    }
-    None
-}
-
-fn modelsdev_model<'a>(models: &'a Value, id: &str) -> Option<&'a Value> {
-    if let Some(entry) = models.get(id) {
-        return Some(entry);
-    }
-    // OpenRouter 等目录用 "z-ai/glm-4.6" 这类带前缀的 id，models.dev 按 "glm-4.6" 索引
-    let short = id.rsplit('/').next()?;
-    (short != id).then(|| models.get(short)).flatten()
-}
-
 fn normalized_identifier(value: &str) -> String {
     value
         .chars()
-        .filter(|character| character.is_ascii_alphanumeric())
-        .flat_map(char::to_lowercase)
+        .filter(char::is_ascii_alphanumeric)
+        .map(|character| character.to_ascii_lowercase())
         .collect()
 }
 
-fn normalized_endpoint(value: &str) -> String {
-    value.trim().trim_end_matches('/').to_ascii_lowercase()
+/// The packaged catalog is static for the lifetime of Orbit. Failed loads can be retried.
+static PI_CATALOG: tokio::sync::OnceCell<Vec<Value>> = tokio::sync::OnceCell::const_new();
+
+async fn pi_catalog(app: AppHandle) -> Result<&'static [Value], String> {
+    PI_CATALOG.get_or_try_init(|| async move {
+        match crate::provider_auth::query(app, "builtin-catalog", None).await? {
+            Value::Array(models) if !models.is_empty() => Ok(models),
+            _ => Err("Pi 内置模型目录不可用，请更新 Orbit 的 Pi runtime".into()),
+        }
+    }).await.map(Vec::as_slice)
 }
 
-/// 只根据运行时配置和目录自身的数据定位模型，不维护厂商或域名映射表。
-fn modelsdev_lookup<'a>(
-    catalog: &'a Value,
-    provider: &str,
-    base_url: &str,
-    id: &str,
-) -> Option<&'a Value> {
-    let providers = catalog.as_object()?;
-    let endpoint = normalized_endpoint(base_url);
-    let provider_id = normalized_identifier(provider);
-    let namespace = id
-        .split_once('/')
-        .map(|(prefix, _)| normalized_identifier(prefix));
-    let matches_identity = |key: &str, item: &Value, expected: &str| {
-        normalized_identifier(key) == expected
-            || item
-                .get("id")
-                .and_then(Value::as_str)
-                .is_some_and(|value| normalized_identifier(value) == expected)
+fn pi_catalog_model<'a>(catalog: &'a [Value], provider: &str, api: &str, item: &Value) -> Option<&'a Value> {
+    let id = item["id"].as_str()?;
+    let kind = match item["type"].as_str() {
+        Some("image" | "classifier" | "embedding" | "audio" | "video") => item["type"].as_str()?,
+        _ => "chat",
     };
-    let model = |item: &'a Value| {
-        item.get("models")
-            .and_then(|models| modelsdev_model(models, id))
+    let matching_kind = |entry: &&Value| entry["type"] == kind;
+    let owner = item["owned_by"].as_str();
+    let namespace = id.split_once('/').map(|(prefix, _)| prefix);
+    let api_provider = match api {
+        "openai-responses" | "openai-completions" => Some("openai"),
+        "azure-openai-responses" => Some("azure"),
+        "anthropic-messages" => Some("anthropic"),
+        "google-generative-ai" => Some("google"),
+        "mistral-conversations" => Some("mistral"),
+        _ => None,
     };
-
-    providers
-        .iter()
-        .find_map(|(_, item)| {
-            item.get("api")
-                .and_then(Value::as_str)
-                .filter(|api| normalized_endpoint(api) == endpoint)
-                .and_then(|_| model(item))
-        })
-        .or_else(|| {
-            providers.iter().find_map(|(key, item)| {
-                matches_identity(key, item, &provider_id)
-                    .then(|| model(item))
-                    .flatten()
-            })
-        })
-        .or_else(|| {
-            namespace.as_deref().and_then(|namespace| {
-                providers.iter().find_map(|(key, item)| {
-                    matches_identity(key, item, namespace)
-                        .then(|| model(item))
-                        .flatten()
-                })
-            })
-        })
+    let short_id = id.rsplit('/').next().unwrap_or(id);
+    for identity in [Some(provider), owner, namespace, api_provider].into_iter().flatten() {
+        let identity = normalized_identifier(identity);
+        if let Some(entry) = catalog.iter().filter(matching_kind).find(|entry| {
+            (entry["id"] == id || entry["id"] == short_id)
+                && entry["provider"].as_str().is_some_and(|name| normalized_identifier(name) == identity)
+        }) {
+            return Some(entry);
+        }
+    }
+    let mut exact = catalog.iter().filter(matching_kind).filter(|entry| entry["id"] == id);
+    if let Some(first) = exact.next() {
+        // Shared IDs can have different token limits on different services.
+        let fields = ["context_window", "max_output_tokens", "input_modalities", "output_modalities", "reasoning", "thinking_levels"];
+        return exact.all(|entry| fields.iter().all(|&field| entry[field] == first[field])).then_some(first);
+    }
+    // Some gateways publish an alias ID alongside the full upstream display name.
+    let owner = normalized_identifier(owner?);
+    let name = normalized_identifier(item["display_name"].as_str().or_else(|| item["name"].as_str())?);
+    if name.is_empty() {
+        return None;
+    }
+    let mut aliases = catalog.iter().filter(matching_kind).filter(|entry| {
+        entry["provider"].as_str().is_some_and(|provider| normalized_identifier(provider) == owner)
+            && entry["name"].as_str().is_some_and(|display| normalized_identifier(display) == name)
+    });
+    let first = aliases.next()?;
+    aliases.next().is_none().then_some(first)
 }
 
-/// 模型目录归一化管道：provider 接口字段优先，缺失字段由 models.dev 补齐，
-/// 输出统一规范条目（id + 元数据 + raw 原始条目）。
+#[derive(Default)]
+struct CatalogDefaults<'a> {
+    context_window: Option<u64>,
+    pi: Option<&'a [Value]>,
+}
+
 async fn normalized_model_catalog(
     provider: &str,
     base_url: &str,
@@ -536,46 +444,90 @@ async fn normalized_model_catalog(
     api_key: &str,
     api: &str,
     auth_header: bool,
-    context_window: Option<u64>,
+    defaults: CatalogDefaults<'_>,
 ) -> Result<Value, String> {
     let raw = fetch_model_catalog(base_url, models_url, api_key, api, auth_header).await?;
-    let dev = if provider == crate::magpie::PROVIDER_ID { None } else { modelsdev_catalog().await };
-    Ok(normalize_catalog(&raw, dev.as_ref(), provider, base_url, context_window))
+    Ok(normalize_catalog(&raw, provider, api, defaults.context_window, defaults.pi))
 }
 
-pub(crate) fn normalize_catalog(raw: &Value, dev: Option<&Value>, provider: &str, base_url: &str, context_window: Option<u64>) -> Value {
+fn reported_efforts(map: &Value) -> Option<Value> {
+    let map = map.as_object()?;
+    Some(json!(THINKING_LEVELS.into_iter().filter(|level| {
+        map.get(*level).is_some_and(Value::is_string)
+    }).collect::<Vec<_>>()))
+}
+
+pub(crate) fn normalize_catalog(
+    raw: &Value,
+    provider: &str,
+    api: &str,
+    context_window: Option<u64>,
+    pi: Option<&[Value]>,
+) -> Value {
     let Some(items) = raw.get("data").and_then(Value::as_array) else {
         return raw.clone();
     };
+    let mut pi_matched = 0;
     let mut data = Vec::with_capacity(items.len());
     for item in items {
-        let Some(id) = item.get("id").and_then(Value::as_str) else {
+        let Some(id) = item.get("id").and_then(Value::as_str).filter(|id| !id.trim().is_empty()) else {
             continue;
         };
         let mut meta = normalize_provider_model(item);
-        if let Some(entry) = dev
-            .and_then(|dev| modelsdev_lookup(dev, provider, base_url, id))
-        {
-            merge_meta(&mut meta, normalize_modelsdev_model(entry));
-        }
-        meta.context_window = Some(meta.context_window.filter(|value| *value > 0).or(context_window).unwrap_or(128000));
+        meta.context_window = meta.context_window.filter(|&value| value > 0);
+        meta.max_output_tokens = meta.max_output_tokens.filter(|&value| value > 0);
         let mut entry = meta.to_json();
-        entry["id"] = Value::from(id);
+        if let Some(builtin) = pi.and_then(|catalog| pi_catalog_model(catalog, provider, api, item)) {
+            for field in ["name", "context_window", "max_output_tokens", "input_modalities", "output_modalities", "reasoning"] {
+                if entry.get(field).is_none() {
+                    if let Some(value) = builtin.get(field) {
+                        entry[field] = value.clone();
+                    }
+                }
+            }
+            if entry["reasoning"] == true && builtin["reasoning"] == true && entry.get("thinking_levels").is_none() {
+                for field in ["thinking_levels", "effort_levels"] {
+                    if let Some(value) = builtin.get(field) {
+                        entry[field] = value.clone();
+                    }
+                }
+            }
+            pi_matched += 1;
+        }
+        if entry.get("context_window").is_none() {
+            entry["context_window"] = json!(context_window.unwrap_or(128000));
+        }
+        entry["id"] = json!(id);
+        if let Some(kind) = item["type"].as_str().filter(|kind| matches!(*kind, "chat" | "image")) {
+            entry["type"] = json!(kind);
+        }
         if provider == crate::magpie::PROVIDER_ID {
             let anthropic = item["native_endpoints"].as_array().is_some_and(|endpoints| endpoints.iter().any(|endpoint| endpoint == "/v1/messages") && !endpoints.iter().any(|endpoint| endpoint == "/v1/responses"));
             if let Some(levels) = crate::magpie::thinking_levels(item, anthropic) { entry["thinking_levels"] = levels; }
         }
+        if entry["reasoning"] == false {
+            entry["effort_levels"] = json!([]);
+        } else if entry.get("effort_levels").is_none() {
+            if let Some(levels) = reported_efforts(&entry["thinking_levels"]) {
+                entry["effort_levels"] = levels;
+            }
+        }
         entry["raw"] = item.clone();
         data.push(entry);
     }
-    json!({"object": "list", "data": data})
+    json!({"object": "list", "data": data, "piMatched": pi_matched})
 }
 
 /// 规范条目 → Pi models.json 模型条目（sync 用）。Pi 会据此驱动上下文窗口与 token 预算。
 pub(crate) fn pi_model_from_meta(entry: &Value, provider: &str, provider_base_url: Option<&str>) -> Option<Value> {
     let id = entry.get("id").and_then(Value::as_str)?.to_string();
-    let mut model = json!({"id": id.clone()});
-    if let Some(name) = entry.get("name").and_then(Value::as_str) {
+    let mut model = json!({"id": id});
+    for (source, target) in [("type", "type"), ("output_modalities", "outputModalities")] {
+        if let Some(value) = entry.get(source) {
+            model[target] = value.clone();
+        }
+    }
+    if let Some(name) = entry.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) {
         model["name"] = Value::from(name);
     }
     let input = entry
@@ -610,11 +562,7 @@ pub(crate) fn pi_model_from_meta(entry: &Value, provider: &str, provider_base_ur
     if let Some(reasoning) = entry.get("reasoning").and_then(Value::as_bool) {
         model["reasoning"] = Value::from(reasoning);
     }
-    if let Some(levels) = entry
-        .get("thinking_levels")
-        .and_then(Value::as_object)
-        .filter(|levels| !levels.is_empty())
-    {
+    if let Some(levels) = entry.get("thinking_levels").and_then(Value::as_object) {
         model["reasoning"] = Value::from(true);
         model["thinkingLevelMap"] = Value::Object(levels.clone());
     }
@@ -632,38 +580,6 @@ pub(crate) fn pi_model_from_meta(entry: &Value, provider: &str, provider_base_ur
         crate::magpie::apply_transport(&mut model, &entry["raw"], provider_base_url);
     }
     Some(model)
-}
-
-/// Fill missing model capabilities without overriding explicit server metadata.
-fn apply_provider_defaults(model: &mut Value, defaults: &Value) {
-    if model.get("contextWindow").is_none() {
-        model["contextWindow"] = json!(defaults["contextWindow"].as_u64().unwrap_or(128000));
-    }
-    // Effort levels are per model: a provider can serve models with very
-    // different ladders, so nothing is inferred from the provider alone.
-    let Some(levels) = model
-        .get("id")
-        .and_then(Value::as_str)
-        .and_then(|id| defaults["modelEfforts"].get(id))
-        .and_then(|entry| entry.get("levels"))
-        .and_then(Value::as_array)
-        .filter(|levels| !levels.is_empty())
-    else {
-        return;
-    };
-    // Explicit configuration is authoritative. Null disables every unselected
-    // level; omitting keys would let Pi fall back to inferred defaults.
-    let mut map = json!({"off":null,"minimal":null,"low":null,"medium":null,"high":null,"xhigh":null,"max":null});
-    if let Some(existing) = model.get("thinkingLevelMap").and_then(Value::as_object) {
-        for (key, value) in existing {
-            map[key] = value.clone();
-        }
-    }
-    for level in levels.iter().filter_map(Value::as_str) {
-        map[level] = json!(level);
-    }
-    model["reasoning"] = json!(true);
-    model["thinkingLevelMap"] = map;
 }
 
 fn provider_store_path(dir: &std::path::Path) -> PathBuf {
@@ -801,7 +717,9 @@ pub async fn list_provider_models(app: AppHandle, provider: String) -> Result<Va
     let dir = agent_dir()?;
     let models = read_json_file(dir.join("models.json"), "Pi models.json").unwrap_or_else(|_| json!({"providers": {}}));
     let auth = read_json_file(dir.join("auth.json"), "Pi auth.json").unwrap_or_else(|_| json!({}));
-    if auth_type(&auth, &provider) == Some("oauth") || models["providers"].get(&provider).is_none() {
+    if auth_type(&auth, &provider) == Some("oauth")
+        || models["providers"][&provider]["baseUrl"].as_str().is_none()
+    {
         return crate::provider_auth::query(app, "catalog", Some(provider)).await;
     }
     let provider_config = models
@@ -812,7 +730,6 @@ pub async fn list_provider_models(app: AppHandle, provider: String) -> Result<Va
         .get("baseUrl")
         .and_then(Value::as_str)
         .ok_or("该 provider 没有 baseUrl")?;
-    let auth = read_json_file(dir.join("auth.json"), "Pi auth.json").unwrap_or_else(|_| json!({}));
     let api = provider_config
         .get("api")
         .and_then(Value::as_str)
@@ -824,6 +741,11 @@ pub async fn list_provider_models(app: AppHandle, provider: String) -> Result<Va
     let models_url = provider_config.get("modelsUrl").and_then(Value::as_str);
     let store = load_provider_store(&dir)?;
     let context_window = store["providers"][&provider]["contextWindow"].as_u64();
+    let pi = if provider != crate::magpie::PROVIDER_ID {
+        Some(pi_catalog(app).await?)
+    } else {
+        None
+    };
     normalized_model_catalog(
         &provider,
         base_url,
@@ -831,9 +753,29 @@ pub async fn list_provider_models(app: AppHandle, provider: String) -> Result<Va
         &stored_api_key(&auth, &provider).unwrap_or_default(),
         api,
         auth_header,
-        context_window,
+        CatalogDefaults { context_window, pi },
     )
     .await
+}
+
+fn model_catalog_display(model: &Value, overrides: &Value) -> Value {
+    let mut display = json!({"id": model["id"]});
+    for (source, target) in [
+        ("name", "name"), ("type", "type"), ("contextWindow", "context_window"),
+        ("maxTokens", "max_output_tokens"), ("input", "input_modalities"),
+        ("outputModalities", "output_modalities"), ("reasoning", "reasoning"),
+        ("thinkingLevelMap", "thinking_levels"), ("cost", "pricing"),
+    ] {
+        if let Some(value) = overrides.get(source).or_else(|| model.get(source)) {
+            display[target] = value.clone();
+        }
+    }
+    if display["reasoning"] == false {
+        display["effort_levels"] = json!([]);
+    } else if let Some(levels) = reported_efforts(&display["thinking_levels"]) {
+        display["effort_levels"] = levels;
+    }
+    display
 }
 
 #[tauri::command]
@@ -865,7 +807,21 @@ pub async fn list_provider_profiles(app: AppHandle) -> Result<Value, String> {
         let saved = store.get("providers").and_then(|items| items.get(&id)).unwrap_or(&Value::Null);
         let native_profile = native_profiles.iter().find(|profile| profile["id"] == id);
         let native = auth_type(&auth, &id) == Some("oauth") || config.get("baseUrl").is_none();
-        let profile_models = if native { native_profile.and_then(|profile| profile.get("models")) } else { config.get("models") };
+        let profile_models = if native {
+            native_profile.and_then(|profile| profile.get("models")).cloned()
+        } else {
+            config["models"].as_array().map(|models| Value::Array(models.iter().map(|model| {
+                let overrides = model["id"].as_str().and_then(|id| config["modelOverrides"].get(id));
+                let mut display = model_catalog_display(model, overrides.unwrap_or(&Value::Null));
+                if let Some(efforts) = native_profile.and_then(|profile| profile["models"].as_array())
+                    .and_then(|items| items.iter().find(|item| item["id"] == model["id"]))
+                    .and_then(|item| item.get("effort_levels"))
+                {
+                    display["effort_levels"] = efforts.clone();
+                }
+                display
+            }).collect()))
+        }.unwrap_or_else(|| json!([]));
         json!({
             "id": id,
             "name": saved.get("name").and_then(Value::as_str).or_else(|| config.get("name").and_then(Value::as_str)).or_else(|| native_profile.and_then(|profile| profile["name"].as_str())),
@@ -874,23 +830,24 @@ pub async fn list_provider_profiles(app: AppHandle) -> Result<Value, String> {
             "api": saved.get("api").and_then(Value::as_str).or_else(|| config.get("api").and_then(Value::as_str)),
             "authHeader": saved.get("authHeader").and_then(Value::as_bool).or_else(|| config.get("authHeader").and_then(Value::as_bool)),
             "contextWindow": saved.get("contextWindow"),
-            "modelEfforts": saved.get("modelEfforts"),
             "isDefault": default_provider == Some(id.as_str()),
             "defaultModel": if default_provider == Some(id.as_str()) { default_model } else { saved.get("defaultModel").and_then(Value::as_str) },
-            "models": profile_models.cloned().unwrap_or_else(|| Value::Array(Vec::new())),
+            "models": profile_models,
             "native": native && native_profile.is_some(),
             "hasApiKey": stored_api_key(&auth, &id).is_some(),
             "secretRef": crate::secrets::ref_for(&dir, &id),
             "authType": auth_type(&auth, &id),
             "isOAuth": auth_type(&auth, &id) == Some("oauth"),
-            "modelCount": profile_models.and_then(Value::as_array).map(Vec::len).unwrap_or(0)
+            "modelCount": profile_models.as_array().map(Vec::len).unwrap_or(0)
         })
     }).collect::<Vec<_>>();
     Ok(Value::Array(profiles))
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments, reason = "the Tauri command mirrors the provider form")]
 pub async fn probe_provider_models(
+    app: AppHandle,
     provider: String,
     base_url: String,
     api: String,
@@ -911,6 +868,7 @@ pub async fn probe_provider_models(
         .filter(|value| !value.trim().is_empty())
         .or_else(|| stored_api_key(&auth, &provider))
         .unwrap_or_default();
+    let pi = if provider == crate::magpie::PROVIDER_ID { None } else { Some(pi_catalog(app).await?) };
     normalized_model_catalog(
         &provider,
         &base_url,
@@ -918,7 +876,7 @@ pub async fn probe_provider_models(
         &key,
         &api,
         auth_header,
-        context_window.filter(|value| *value > 0),
+        CatalogDefaults { context_window: context_window.filter(|value| *value > 0), pi },
     )
     .await
 }
@@ -937,34 +895,10 @@ pub async fn save_provider(
     api_key: Option<String>,
     auth_header: bool,
     context_window: Option<u64>,
-    default_effort: Option<String>,
-    model_efforts: Option<Value>,
 ) -> Result<Value, String> {
     if context_window == Some(0) {
         return Err("上下文长度必须大于 0".into());
     }
-    let model_efforts = model_efforts.unwrap_or_else(|| json!({}));
-    if !model_efforts.is_object() && !model_efforts.is_null() {
-        return Err("模型 Effort 配置格式不正确".into());
-    }
-    if let Some(models) = model_efforts.as_object() {
-        for (id, entry) in models {
-            let levels = entry
-                .get("levels")
-                .and_then(Value::as_array)
-                .map(|items| items.iter().filter_map(Value::as_str).collect::<Vec<_>>())
-                .unwrap_or_default();
-            if levels.iter().any(|level| !matches!(*level, "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")) {
-                return Err(format!("{id} 包含不支持的 Effort 档位"));
-            }
-            if let Some(level) = entry.get("default").and_then(Value::as_str) {
-                if !levels.contains(&level) {
-                    return Err(format!("{id} 的默认 Effort 不在其支持档位中"));
-                }
-            }
-        }
-    }
-    let _ = default_effort;
     if !valid_provider_id(&provider) {
         return Err("Provider ID 只能包含字母、数字、-、_、.".into());
     }
@@ -1038,7 +972,6 @@ pub async fn save_provider(
         .filter(|value| !value.is_empty());
     let mut entry = json!({"name":name,"baseUrl":base_url.trim_end_matches('/'),"modelsUrl":normalized_models_url,"api":api,"authHeader":auth_header});
     entry["contextWindow"] = json!(context_window);
-    entry["modelEfforts"] = model_efforts;
     if let Some(model) = previous_default_model {
         entry["defaultModel"] = model;
     }
@@ -1106,8 +1039,8 @@ pub async fn sync_provider_models(app: AppHandle, provider: String) -> Result<Va
     let path = dir.join("models.json");
     let mut config = read_json_file(path.clone(), "Pi models.json").unwrap_or_else(|_| json!({"providers":{}}));
     let auth = read_json_file(dir.join("auth.json"), "Pi auth.json").unwrap_or_else(|_| json!({}));
-    if auth_type(&auth, &provider) == Some("oauth") || config["providers"].get(&provider).is_none() {
-        return Ok(json!({"provider":provider,"count":remote.len(),"previous":remote.len(),"firstModelId":remote.first().and_then(|model| model["id"].as_str())}));
+    if auth_type(&auth, &provider) == Some("oauth") || config["providers"][&provider]["baseUrl"].as_str().is_none() {
+        return Ok(json!({"provider":provider,"count":remote.len(),"previous":remote.len(),"firstModelId":remote.first().and_then(|model| model["id"].as_str()),"data":remote,"piMatched":0}));
     }
     let provider_base_url = config["providers"][&provider]["baseUrl"].as_str().map(str::to_owned);
     let provider_config = config
@@ -1115,33 +1048,30 @@ pub async fn sync_provider_models(app: AppHandle, provider: String) -> Result<Va
         .and_then(Value::as_object_mut)
         .and_then(|items| items.get_mut(&provider))
         .ok_or_else(|| format!("Pi 未配置 provider：{provider}"))?;
-    let existing = provider_config
-        .get("models")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let store = load_provider_store(&dir)?;
-    let defaults = &store["providers"][&provider];
-    let models = remote
-        .iter()
+    let previous = provider_config["models"].as_array().map_or(0, Vec::len);
+    let models = remote.iter()
         .filter_map(|entry| pi_model_from_meta(entry, &provider, provider_base_url.as_deref()))
-        .map(|mut model| { apply_provider_defaults(&mut model, defaults); model })
         .collect::<Vec<_>>();
     if models.is_empty() {
         return Err("模型目录没有可同步的模型".into());
     }
-    provider_config["models"] = Value::Array(models.clone());
+    let first_model_id = models.first().and_then(|model| model["id"].as_str()).map(str::to_owned);
+    let count = models.len();
+    provider_config["models"] = Value::Array(models);
     let backup = path.with_extension("json.bak");
     let _ = fs::copy(&path, backup);
-    let serialized = serde_json::to_string_pretty(&config).map_err(|e| e.to_string())? + "\n";
-    fs::write(&path, serialized).map_err(|e| format!("写入 Pi models.json 失败：{e}"))?;
-    let first_model_id = models
-        .first()
-        .and_then(|model| model.get("id"))
-        .and_then(Value::as_str);
-    Ok(
-        json!({"provider":provider,"count":models.len(),"previous":existing.len(),"firstModelId":first_model_id}),
-    )
+    let temporary = dir.join(format!(".models.json.{}.tmp", uuid::Uuid::new_v4()));
+    let result = write_private_json(&temporary, &config).and_then(|()| {
+        fs::rename(&temporary, &path).map_err(|error| format!("写入 Pi models.json 失败：{error}"))
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result?;
+    Ok(json!({
+        "provider": provider, "count": count, "previous": previous,
+        "firstModelId": first_model_id, "data": remote, "piMatched": catalog["piMatched"],
+    }))
 }
 
 fn set_default_model_in(
@@ -1171,8 +1101,10 @@ fn set_default_model_in(
         .any(|model| model.get("id").and_then(Value::as_str) == Some(model_id.as_str()));
     if !exists {
         let store = load_provider_store(dir)?;
-        let mut model = json!({"id": model_id, "input": ["text"]});
-        apply_provider_defaults(&mut model, &store["providers"][&provider]);
+        let mut model = json!({"id": model_id});
+        if let Some(tokens) = store["providers"][&provider]["contextWindow"].as_u64() {
+            model["contextWindow"] = json!(tokens);
+        }
         model_list.push(model);
         fs::write(
             &models_path,
@@ -1344,71 +1276,6 @@ mod metadata_tests {
     use super::*;
 
     #[test]
-    fn effort_levels_are_configured_per_model() {
-        let defaults = json!({
-            "contextWindow": 200000,
-            "modelEfforts": {
-                "sol": {"levels": ["low", "xhigh"], "default": "xhigh"},
-                "plain": {"levels": []}
-            }
-        });
-        let mut configured = json!({"id": "sol"});
-        apply_provider_defaults(&mut configured, &defaults);
-        assert_eq!(configured["contextWindow"], json!(200000));
-        assert_eq!(configured["thinkingLevelMap"]["low"], json!("low"));
-        assert_eq!(configured["thinkingLevelMap"]["xhigh"], json!("xhigh"));
-        assert!(configured["thinkingLevelMap"]["high"].is_null());
-
-        // A model with no configured list keeps whatever it declared itself.
-        let mut untouched = json!({"id": "other"});
-        apply_provider_defaults(&mut untouched, &defaults);
-        assert!(untouched.get("thinkingLevelMap").is_none());
-        assert_eq!(untouched["contextWindow"], json!(200000));
-    }
-
-    fn dev_catalog() -> Value {
-        json!({
-            "zhipuai": {"api": "https://open.bigmodel.cn/api/paas/v4", "models": {
-                "glm-5": {"name": "GLM-5", "limit": {"context": 204800, "output": 131072}, "modalities": {"input": ["text"], "output": ["text"]}, "reasoning": true, "cost": {"input": 1.0, "output": 3.2, "cache_read": 0.2, "cache_write": 0.0}}
-            }},
-            "zai": {"models": {"glm-4.6": {"limit": {"context": 204800}}}}
-        })
-    }
-
-    #[test]
-    fn lookup_uses_runtime_endpoint_and_provider_identity() {
-        let catalog = dev_catalog();
-        assert!(modelsdev_lookup(
-            &catalog,
-            "Zhipu",
-            "https://open.bigmodel.cn/api/paas/v4",
-            "glm-5"
-        )
-        .is_some());
-        assert!(
-            modelsdev_lookup(&catalog, "z-ai", "https://api.z.ai/api/paas/v4", "glm-4.6").is_some()
-        );
-        assert!(
-            modelsdev_lookup(&catalog, "whatever", "https://example.com/v1", "glm-5").is_none()
-        );
-        assert!(modelsdev_lookup(
-            &catalog,
-            "whatever",
-            "https://example.com/v1",
-            "glm-unknown"
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn lookup_resolves_prefixed_model_ids() {
-        let catalog = json!({"zai": {"models": {"glm-4.6": {"limit": {"context": 204800}}}}});
-        assert!(
-            modelsdev_lookup(&catalog, "z-ai", "https://api.z.ai/v1", "z-ai/glm-4.6").is_some()
-        );
-    }
-
-    #[test]
     fn normalizes_catalog_field_aliases() {
         // OpenRouter 风格：context_length、architecture.input_modalities、per-token 字符串价格
         let item = json!({
@@ -1448,44 +1315,28 @@ mod metadata_tests {
     }
 
     #[test]
-    fn merge_fills_only_missing_fields() {
-        let item = json!({"id": "glm-5"});
-        let mut meta = normalize_provider_model(&item);
-        assert_eq!(meta.context_window, None);
-        let dev = dev_catalog();
-        let entry = modelsdev_lookup(
-            &dev,
-            "Zhipu",
-            "https://open.bigmodel.cn/api/paas/v4",
-            "glm-5",
-        )
-        .unwrap();
-        merge_meta(&mut meta, normalize_modelsdev_model(entry));
-        assert_eq!(meta.context_window, Some(204800));
-        assert_eq!(meta.max_output_tokens, Some(131072));
-        assert_eq!(meta.reasoning, Some(true));
-        assert_eq!(meta.name.as_deref(), Some("GLM-5"));
-        assert_eq!(meta.pricing.as_ref().unwrap()["output"], 3.2);
-
-        // 接口已有值不被覆盖；models.dev 未覆盖的字段保持 None
-        let item =
-            json!({"id": "glm-5", "context_length": 999, "input_modalities": ["text", "image"]});
-        let mut meta = normalize_provider_model(&item);
-        let dev = dev_catalog();
-        let entry = modelsdev_lookup(
-            &dev,
-            "Zhipu",
-            "https://open.bigmodel.cn/api/paas/v4",
-            "glm-5",
-        )
-        .unwrap();
-        merge_meta(&mut meta, normalize_modelsdev_model(entry));
-        assert_eq!(meta.context_window, Some(999));
-        assert_eq!(
-            meta.input_modalities.as_deref(),
-            Some(["text".to_string(), "image".to_string()].as_slice())
-        );
-        assert_eq!(meta.max_output_tokens, Some(131072));
+    fn fills_gateway_ids_from_pi_without_replacing_advertised_metadata() {
+        let raw = json!({"data": [
+            {"id": "gpt-6.2-sol", "owned_by": "openai"},
+            {"id": "alias", "owned_by": "openai", "display_name": "GPT-6.2 (Sol)", "context_window": 300000, "reasoning": false},
+            {"id": "unknown"},
+        ]});
+        let builtin = json!({
+            "id": "gpt-6.2-sol", "provider": "openai", "type": "chat", "name": "GPT-6.2 Sol",
+            "context_window": 272000, "max_output_tokens": 128000,
+            "input_modalities": ["text", "image"], "output_modalities": ["text"],
+            "reasoning": true, "thinking_levels": {"off": null, "minimal": null,"low":"low","medium":"medium","high":"high","xhigh":"xhigh","max":"max"},
+            "effort_levels": ["low", "medium", "high", "xhigh", "max"],
+        });
+        let catalog = normalize_catalog(&raw, "dcloud", "openai-responses", Some(512000), Some(&[builtin]));
+        assert_eq!(catalog["piMatched"], 2);
+        let models = catalog["data"].as_array().unwrap();
+        assert_eq!(models[0]["effort_levels"], json!(["low", "medium", "high", "xhigh", "max"]));
+        assert_eq!(pi_model_from_meta(&models[0], "dcloud", None).unwrap()["thinkingLevelMap"]["max"], "max");
+        assert_eq!(models[1]["context_window"], 300000);
+        assert_eq!(models[1]["effort_levels"], json!([]));
+        assert_eq!(models[2]["context_window"], 512000);
+        assert!(models[2].get("thinking_levels").is_none());
     }
 
     #[test]

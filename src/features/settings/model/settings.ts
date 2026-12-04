@@ -27,6 +27,7 @@ export const SETTINGS_INDEX: SettingIndexEntry[] = [
   { id: "chat-background-opacity", section: "appearance", label: "背景不透明度", keywords: "背景图 图片 透明度 opacity wallpaper" },
   { id: "image-parallax", section: "appearance", label: "图片视差", keywords: "图片 GPU 渲染 景深 悬停 parallax image" },
   { id: "wallpaper-parallax", section: "appearance", label: "窗口背景视差", keywords: "壁纸 背景图 GPU 渲染 悬停 parallax wallpaper" },
+  { id: "wallpaper-parallax-strength", section: "appearance", label: "视差幅度", keywords: "壁纸 背景图 景深 视差 波动 强度 parallax strength amplitude" },
   { id: "collapsed-rail", section: "appearance", label: "收起时的项目栏", keywords: "图标栏 隐藏 紧凑 collapsed rail" },
   { id: "ui-scale", section: "appearance", label: "界面缩放", keywords: "缩放 大小 zoom scale" },
   { id: "show-excluded-files", section: "appearance", label: "显示被忽略的文件", keywords: "git ignore 忽略 构建产物" },
@@ -48,6 +49,15 @@ export const SETTINGS_INDEX: SettingIndexEntry[] = [
   { id: "usage", section: "usage", label: "用量与费用", keywords: "cost usage token 缓存 命中 费用 花费 统计 cache" },
   { id: "diagnostics", section: "diagnostics", label: "运行诊断", keywords: "diagnostics doctor 诊断 node pi 版本 stderr 退出码 探测" },
   { id: "inbox-sources", section: "inbox", label: "收件箱来源", keywords: "通知 inbox github" },
+  // 钉钉
+  { id: "dingtalk-dws", section: "dingtalk", label: "钉钉 dws 连接", keywords: "钉钉 dingtalk dws 登录 安装 监听 @我" },
+  { id: "dingtalk-mode", section: "dingtalk", label: "钉钉回复方式", keywords: "钉钉 自动回复 草稿 把握 阈值 引用 @ ai 角标 dingtalk auto draft" },
+  { id: "dingtalk-bindings", section: "dingtalk", label: "钉钉群绑定项目", keywords: "钉钉 群 项目 绑定 conversation dingtalk binding group" },
+  // 抖音
+  { id: "douyin-cli", section: "douyin", label: "抖音 CLI 连接", keywords: "抖音 douyin tiktok cli 登录 扫码 安装 评论" },
+  { id: "douyin-workspace", section: "douyin", label: "抖音起草目录", keywords: "抖音 工作目录 人设 口吻 douyin workspace persona" },
+  { id: "douyin-mode", section: "douyin", label: "抖音回复方式", keywords: "抖音 自动回复 评论 草稿 把握 阈值 douyin auto comment" },
+  { id: "douyin-bindings", section: "douyin", label: "抖音作品绑定项目", keywords: "抖音 作品 项目 绑定 视频 douyin video binding" },
   { id: "screen", section: "screen", label: "屏幕共享", keywords: "手机看电脑 screen 权限" },
 ];
 

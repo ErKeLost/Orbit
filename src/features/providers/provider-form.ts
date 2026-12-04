@@ -1,4 +1,4 @@
-import type { ModelEffort, ProviderModel, ProviderProfile } from "../../lib/rpc";
+import type { ProviderModel, ProviderProfile } from "../../lib/rpc";
 
 export const apiTypes = [
   "openai-completions",
@@ -19,9 +19,8 @@ export type ProviderFormState = {
   defaultModelId: string;
   authHeader: boolean;
   contextWindow: string;
-  modelEfforts: Record<string, ModelEffort>;
   models: ProviderModel[];
-  busy: "save" | "probe" | "use" | null;
+  busy: "save" | "probe" | "use" | "fill" | null;
 };
 
 export function initialForm(profile?: ProviderProfile): ProviderFormState {
@@ -35,7 +34,6 @@ export function initialForm(profile?: ProviderProfile): ProviderFormState {
     defaultModelId: profile?.defaultModel ?? "",
     authHeader: profile?.authHeader !== false,
     contextWindow: profile?.contextWindow ? String(profile.contextWindow) : "",
-    modelEfforts: profile?.modelEfforts ?? {},
     models: profile?.models ?? [],
     busy: null,
   };

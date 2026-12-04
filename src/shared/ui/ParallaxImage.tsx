@@ -35,6 +35,7 @@ declare module "react" {
 }
 
 const TAG = "img-auto-parallax";
+const WALLPAPER_BASE_STRENGTH = 0.025;
 const reducedMotion = typeof window === "undefined" ? undefined : window.matchMedia?.("(prefers-reduced-motion: reduce)");
 const subscribeToMotion = (listener: () => void) => {
   reducedMotion?.addEventListener("change", listener);
@@ -60,7 +61,9 @@ export function ParallaxImage({
   effect = "image", intrinsic = false, deferUntilHover = false, ref, onImageLoad, onError,
   crossOrigin, fetchPriority, referrerPolicy, srcSet, onPointerEnter, ...props
 }: Props) {
-  const enabled = useAppearance((state) => effect === "wallpaper" ? state.wallpaperParallax : effect === "image" && state.imageParallax);
+  const wallpaper = effect === "wallpaper";
+  const enabled = useAppearance((state) => wallpaper ? state.wallpaperParallax : effect === "image" && state.imageParallax);
+  const wallpaperPercent = useAppearance((state) => wallpaper ? state.wallpaperParallaxPercent : 100);
   const reduced = useSyncExternalStore(subscribeToMotion, prefersReducedMotion, () => false);
   const [hovered, setHovered] = useState(false);
   const active = enabled && !reduced && (!deferUntilHover || hovered) && isStillPhoto(props.src) && canUseParallax();
@@ -99,7 +102,6 @@ export function ParallaxImage({
     );
   }
 
-  const wallpaper = effect === "wallpaper";
   return (
     <img-auto-parallax
       {...props}
@@ -113,7 +115,7 @@ export function ParallaxImage({
       onPointerEnter={onPointerEnter}
       data-intrinsic={intrinsic ? "" : undefined}
       trigger={wallpaper ? "page-hover" : "self-hover"}
-      strength={wallpaper ? "0.025" : "0.03"}
+      strength={wallpaper ? String(WALLPAPER_BASE_STRENGTH * (wallpaperPercent / 100)) : "0.03"}
       smoothing={wallpaper ? "280" : "180"}
     />
   );

@@ -490,7 +490,7 @@ generated Gradle project keeps a separate resource copy, so `bun run tauri andro
 directly, run `bun run icons:android` before building.
 
 For a browser-only layout preview, run `bun run dev` and open
-`http://127.0.0.1:5173/?preview=mobile`. This preview renders the pairing screen
+`http://127.0.0.1:5191/?preview=mobile`. This preview renders the pairing screen
 without connecting to a Host; the signed APK is required for device camera and
 Android install behavior.
 

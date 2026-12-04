@@ -12,7 +12,7 @@ const TreePanel = lazy(() => import("./panels/TreePanel").then((module) => ({ de
 const ChangesPanel = lazy(() => import("./panels/ChangesPanel").then((module) => ({ default: module.ChangesPanel })));
 
 /** 这些整页界面由 `App` 自己画在旁边（设置/收件箱/搜索/自动化），`Panel` 里不该有内容。 */
-const OVERLAY_PANELS = new Set<PanelName>(["settings", "inbox", "search", "automations"]);
+const OVERLAY_PANELS = new Set<PanelName>(["settings", "inbox", "search", "automations", "dingtalk", "douyin"]);
 
 function panelComponent(panel: PanelName) {
   if (panel === "commands") return <CommandsPanel />;

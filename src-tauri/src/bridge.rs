@@ -626,6 +626,10 @@ fn required_resources(
             "Workspace roots helper",
         ),
         (
+            resources_dir.join("session-guard.ts"),
+            "Session guard helper",
+        ),
+        (
             resources_dir.join("subagents/index.ts"),
             "Subagent extension",
         ),

@@ -25,6 +25,10 @@ import {
 import { MOD, IS_MAC } from "../chrome";
 import { useShell, type SidebarTab } from "../shellStore";
 import { useInboxUnseenCount } from "../../inbox/model/inboxSeen";
+import { useDingtalkWaiting } from "../../dingtalk/useDingtalkWaiting";
+import { DingTalkMark } from "../../../shared/ui/DingTalkMark";
+import { DouyinMark } from "../../../shared/ui/DouyinMark";
+import { useDouyinWaiting } from "../../douyin/DouyinView";
 import { toast } from "../../../shared/ui/toast";
 
 /**
@@ -40,6 +44,7 @@ function CompactRailAction({
   active = false,
   dot = false,
   disabled = false,
+  brand = false,
   onClick,
 }: {
   label: string;
@@ -48,6 +53,8 @@ function CompactRailAction({
   active?: boolean;
   dot?: boolean;
   disabled?: boolean;
+  /** 品牌图标（钉钉）按自己的颜色画。 */
+  brand?: boolean;
   onClick?: () => void;
 }) {
   return (
@@ -64,7 +71,7 @@ function CompactRailAction({
         active ? "bg-selection text-ink-1" : "text-ink-3 hover:bg-fill-strong hover:text-ink-1"
       }`}
     >
-      <Icon className={`size-4 ${dot ? "compact-rail-icon-with-dot" : ""}`} strokeWidth={1.75} />
+      {brand ? <Icon className={`size-4 ${dot ? "compact-rail-icon-with-dot" : ""}`} /> : <Icon className={`size-4 ${dot ? "compact-rail-icon-with-dot" : ""}`} strokeWidth={1.75} />}
       {dot ? <span aria-hidden className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-accent" /> : null}
     </button>
   );
@@ -78,10 +85,12 @@ const WORKSPACE_TABS: { id: SidebarTab; label: string; icon: IconComponent }[] =
 ];
 
 /** 与展开项目栏一致的导航面板（设置里可撤下的那组）。 */
-const NAV_PANELS: { id: "inbox" | "notes" | "automations" | "mobile-access"; label: string; icon: IconComponent }[] = [
+const NAV_PANELS: { id: "inbox" | "notes" | "automations" | "dingtalk" | "douyin" | "mobile-access"; label: string; icon: IconComponent; brand?: boolean }[] = [
   { id: "inbox", label: "收件箱", icon: InboxIcon },
   { id: "notes", label: "笔记", icon: File },
   { id: "automations", label: "自动化", icon: Zap },
+  { id: "dingtalk", label: "钉钉", icon: DingTalkMark, brand: true },
+  { id: "douyin", label: "抖音", icon: DouyinMark, brand: true },
   { id: "mobile-access", label: "移动端", icon: SmartPhone },
 ];
 
@@ -102,7 +111,9 @@ export function CompactRail() {
   const stats = useGitDiffStats(withSessions ? cwd : undefined, !sidebarOpen).data;
   const hasChanges = (stats?.files ?? 0) > 0;
   const inboxUnseen = useInboxUnseenCount();
-  const chromeless = panel === "settings" || panel === "inbox" || panel === "search" || panel === "automations" || panel === "mobile-access" || panel === "notes";
+  const dingtalkWaiting = useDingtalkWaiting();
+  const douyinWaiting = useDouyinWaiting();
+  const chromeless = panel === "settings" || panel === "inbox" || panel === "search" || panel === "automations" || panel === "dingtalk" || panel === "douyin" || panel === "mobile-access" || panel === "notes";
 
   const openWorkspaceTab = (next: SidebarTab) => {
     // 先退出当前全屏面板（搜索/设置等），否则侧栏被 chromeless 规则藏著，
@@ -114,7 +125,7 @@ export function CompactRail() {
     shell.setInspectorTab(next === "files" ? "explorer" : "explorer");
   };
 
-  const togglePanel = (id: "inbox" | "notes" | "automations" | "mobile-access") => {
+  const togglePanel = (id: "inbox" | "notes" | "automations" | "dingtalk" | "douyin" | "mobile-access") => {
     useWorkspace.getState().set({ panel: panel === id ? "chat" : id });
   };
 
@@ -163,8 +174,9 @@ export function CompactRail() {
             key={item.id}
             label={item.label}
             icon={item.icon}
+            brand={item.brand}
             active={panel === item.id}
-            dot={item.id === "inbox" && inboxUnseen > 0}
+            dot={(item.id === "inbox" && inboxUnseen > 0) || (item.id === "dingtalk" && dingtalkWaiting > 0) || (item.id === "douyin" && douyinWaiting > 0)}
             onClick={() => togglePanel(item.id)}
           />
         ))}

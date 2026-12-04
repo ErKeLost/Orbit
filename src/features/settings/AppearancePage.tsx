@@ -4,7 +4,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { ImagePlus } from "../../shared/ui/icons";
 import { ParallaxImage } from "../../shared/ui/ParallaxImage";
 import { SecondaryButton, Segmented, Select, Slider, Toggle } from "../../shared/ui/controls";
-import { UI_SCALE_PERCENTS, useAppearance, type DiffPalette, type ThemePreference } from "../../lib/appearance";
+import { UI_SCALE_PERCENTS, WALLPAPER_PARALLAX_RANGE, useAppearance, type DiffPalette, type ThemePreference } from "../../lib/appearance";
 import { WorkspaceThemePicker } from "./ui/WorkspaceThemePicker";
 import { useShell } from "../shell/shellStore";
 
@@ -290,7 +290,7 @@ export function AppearancePage() {
             <div className="relative flex min-h-[148px] items-center justify-center overflow-hidden rounded-xl bg-fill">
               {appearance.chatBackground ? (
                 <>
-                  <ParallaxImage src={convertFileSrc(appearance.chatBackground)} alt="窗口背景" className="max-h-[220px] w-full object-cover" />
+                  <ParallaxImage effect="wallpaper" src={convertFileSrc(appearance.chatBackground)} alt="窗口背景" className="max-h-[220px] w-full object-cover" />
                   <div className="absolute right-2 top-2 flex gap-1.5">
                     <SecondaryButton onClick={() => void chooseBackground()}>更换</SecondaryButton>
                     <SecondaryButton danger onClick={() => appearance.setChatBackground(null)}>移除</SecondaryButton>
@@ -321,9 +321,25 @@ export function AppearancePage() {
           <div data-setting-id="wallpaper-parallax" className="flex items-center justify-between gap-4 border-t border-line px-4 py-3.5">
             <div className="min-w-0">
               <h3 className="text-sm font-medium text-ink-1">窗口背景视差</h3>
-              <p className="mt-1 text-sm text-ink-3">鼠标在窗口内移动时，壁纸随指针轻微移动。</p>
+              <p className="mt-1 text-sm text-ink-3">壁纸随窗口内的指针移动。</p>
             </div>
             <Toggle label="窗口背景视差" on={appearance.wallpaperParallax} onChange={appearance.setWallpaperParallax} />
+          </div>
+          <div data-setting-id="wallpaper-parallax-strength" className="flex items-center justify-between gap-6 border-t border-line px-4 py-3.5">
+            <div className="min-w-0">
+              <h3 className="text-sm font-medium text-ink-1">视差幅度</h3>
+              <p className="mt-1 text-sm text-ink-3">数值越高，壁纸随指针移动的幅度越大。</p>
+            </div>
+            <Slider
+              label="视差幅度"
+              value={appearance.wallpaperParallaxPercent}
+              display={`${appearance.wallpaperParallaxPercent}%`}
+              min={WALLPAPER_PARALLAX_RANGE.min}
+              max={WALLPAPER_PARALLAX_RANGE.max}
+              step={WALLPAPER_PARALLAX_RANGE.step}
+              disabled={!appearance.wallpaperParallax}
+              onChange={appearance.setWallpaperParallaxPercent}
+            />
           </div>
         </Surface>
       </Section>
