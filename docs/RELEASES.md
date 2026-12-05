@@ -6,6 +6,14 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.86
+
+- 发布包按发布标准编译（thin LTO、单 codegen unit、去掉调试信息）：二进制 43.3 → 33.8 MB。同机基准实测冷启动到可输入从 2,090 ms 降到约 1,330 ms（快了约三分之一）。分段数据第一次写进 docs/PERF.md §9.5：七成耗时在 Orbit 第一行代码之前，是 macOS 对 ad-hoc 签名二进制的 exec 时校验，随二进制体积走；「CEF 初始化」本体约 250 ms。下一步最大的一块是用真正的证书签名。
+- 启动时不再为钉钉记忆服务预先建立 TLS 客户端（160–290 ms，读系统钥匙串），改为第一次请求时再建；`setup` 钩子现在逐步计时并随总数写进日志，哪一步变慢会直接看见。
+- 模型图标改从 `@lobehub/icons` 的纯 SVG 组件按同一张表加载：chunk 1.92 MB / 1,065 模块 → 0.49 MB / 156 模块，antd / rc-component / cssinjs 整个家族不再进包。匹配规则不变，有测试钉住；表由 `scripts/sync-model-icons.mjs` 生成，`bun run check` 校验它与 lobehub 同步。设置页的配对二维码改用 `uqr` 画内联 SVG，`antd` 不再是直接依赖。
+- 删除 352 个没有任何引用的导出和一个只有测试在用的组件。新增两个守卫并接进 `bun run check`：`check:dead-exports`（`src/` 里没人引用的导出让 CI 失败）和 `check:model-icons`。
+- 修复：`localStorage` 写满或被禁用时，打开会话不再以一条红条收场，历史照常装载（项目 → 会话表改为内存常驻，写失败只影响磁盘副本）。
+
 ## v1.0.85
 
 - 钉钉群可以勾选数字员工技能（Agent Skills）：设置里有「默认技能」，每个群可以「跟随默认」或从用户目录和本项目的技能里多选。起草按三种来话（聊天 / 需求 / 要本人决定）的通用标准判断；判为需求后，开发会话开工前先读完整的 SKILL.md，并核对它是否真的读了（记进收件箱）。新增数字员工 Skill 规范（docs/DINGTALK_SKILLS.md），本机附带通用的 `deliver-mr` 和 IDE 组的 `ide-agent-team` 两个示例。
