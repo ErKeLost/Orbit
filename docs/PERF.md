@@ -194,3 +194,162 @@ python3 scripts/bench-startup.py measure --runs 24 "$trial/A.app" "$trial/B.app"
 python3 scripts/bench-startup.py measure --reuse-profile --runs 20 "$trial/A.app" "$trial/B.app" > "$trial/returning.jsonl"
 python3 scripts/bench-startup.py measure --noisy-login --runs 8 "$trial/A.app" "$trial/B.app" > "$trial/noisy.jsonl"
 ```
+
+## 9. 2026-12：删掉没人用的东西，发布包按发布包优化
+
+这一轮不加功能，只回答三个问题：哪些代码从来没被执行过、发布二进制有没有按发布
+的标准编译、一个只在设置页出现的控件值不值得拖着 1.8 MB。
+
+### 9.1 死代码：352 个没人引用的导出，1 个只有测试在用的组件
+
+`tsc` 的 `noUnusedLocals` 看不见未使用的 `export`——`export` 关键字本身就让它
+「被使用了」。用 oxc-parser 遍历 `src/`、`tests/`、`scripts/` 和 `src-tauri/resources`
+的导入图（静态导入、re-export、namespace import、任意深度的 `import()`、
+`new URL(…, import.meta.url)` 的 worker/worklet），再把名字在全仓库做整词匹配：
+
+| 发现 | 处理 |
+| --- | --- |
+| 352 个导出在仓库任何地方都没有引用 | 从未被本文件用到的声明整个删除（函数、组件、类型）；本文件内部还在用的只去掉 `export` |
+| `src/components/ui/mic-selector.tsx` 只有它自己的测试在导入 | 删除组件；`voice-audio-ownership.test.tsx` 只保留 `LiveWaveform` 那一条 |
+| 156 个导出只有测试在导入 | 保留。为了单测而导出纯函数是有意的模式，守卫只报告不失败 |
+
+合计 156 个文件、−328 行；四个 `tsc` 工程、oxlint、1147 条单测、372 条 UI 测试、
+417 条 Rust 测试全部保持通过。
+
+守卫：`bun run check:dead-exports`（`scripts/check-dead-exports.mjs`，已接进
+`bun run check`，CI 跑的就是它）。它按同样的规则扫描，发现未被引用的导出就以非零
+退出；`--list` 额外列出只有测试在用的导出。判定是**保守**的：名字在仓库任何地方
+（含注释、Rust 源码）再出现一次就不算死，所以它漏报常见名字，但不误删。
+
+### 9.2 发布配置：thin LTO + 单 codegen unit + 去掉调试信息
+
+`Cargo.toml` 原来没有 `[profile.release]`，于是发布包一直在用 Cargo 的默认值——
+那是为编译速度调的（`lto = false`、16 个 codegen unit、保留调试信息），对一跑就是
+几小时的应用是错的取舍。现在是 `lto = "thin"`、`codegen-units = 1`、
+`strip = "debuginfo"`（保留符号表，崩溃报告仍可符号化；`nm` 可见 20,670 个文本符号、
+0 个调试 stab）。`panic` 保持 `unwind`：读线程、中继线程里的一次 panic 不该变成整个
+进程退出。
+
+同一台 arm64 Mac、两份配置各从零构建：
+
+| | 原 | 现 |
+| --- | ---: | ---: |
+| 发布二进制 `orbit` | 43.3 MB | **33.8 MB（−22%）** |
+| 最终链接耗时 | 1 min 47 s | 6 min 31 s |
+
+**启动实测（§9.5 的分段基准，同一台机、AB/BA 交替、各 10 轮已有配置）：**
+debug 基准包 p50 **2,090 ms** → release 基准包 **1,491 ms（−29%）**。少掉的 600 ms
+几乎全在「进程存在 → `run()` 第一行」那一段（1,426 → 854 ms）：macOS 在 exec 时
+对 ad-hoc 签名的二进制做签名校验，耗时随主二进制体积走（120 MB → 34 MB）。
+CEF 初始化那一段（479 → 467 ms）和页面那一段（150 → 144 ms）基本不变。
+
+### 9.3 模型图标：1.9 MB 的 barrel 换成 493 KB 的纯 SVG 表
+
+先更正一个误判：这一轮最初把 `dist/assets` 里那个 1,811,746 字节的 `es-*.js` 当成了
+`antd`，并据此把设置页二维码换成 `uqr`、移除了 `antd` 这个直接依赖。用 sourcemap
+一查，那个 chunk 其实是 **`@lobehub/icons` 的 barrel**（`ModelMeta.tsx` 里
+`import("@lobehub/icons")` 取 `ModelIcon`）：629 个 lobehub 模块 + **139 个 `antd`
+模块** + `antd-style` + `@rc-component/*` + `@ant-design/cssinjs` + `@babel/runtime`，
+共 1,065 个模块。`@lobehub/icons` 自己依赖 `antd-style`，每个 provider 的
+`index.js` 都会求值 Avatar / Combine / Text，把整套主题运行时拖进来——所以
+`antd` 本来就在包里，二维码那点增量可以忽略；换 `uqr` 的收益是少一个直接依赖一个
+UI 框架（`GeneralSettingsPage` 的两处二维码），**不是字节数**。
+
+真正的修法在 `ModelIcon` 的用法上：它只是一张 103 条的表（模型 id 关键字 → 品牌图标，
+首个命中为准），而 `components/Color.js` / `components/Mono.js` 是不碰 antd 的纯 SVG。
+`scripts/sync-model-icons.mjs` 用 oxc-parser 读同一张 `es/features/modelConfig.js`，
+生成 `src/components/modelIconCatalog.ts`（96 个品牌标记、同样的顺序与关键字语义，
+`--check` 已接进 `bun run check`，lobehub 升级后漂移会让 CI 失败）。`ModelMeta.tsx`
+改为懒加载这份表。同一棵树、`vite build --sourcemap` 统计模块：
+
+| | 原（barrel） | 现（catalog） |
+| --- | ---: | ---: |
+| 模型图标 chunk | 1,921,118 B / 1,065 模块 | **492,970 B / 156 模块（−74%）** |
+| 全包里的 antd / antd-style / @rc-component / cssinjs / @babel/runtime 模块 | 139 + … | **0** |
+
+`@lobehub/icons` 仍是依赖（`ProviderLogo.tsx` 的供应商标记走的是同样的
+`components/Color|Mono` 深路径）。匹配语义有测试钉住：`modelIconCatalog.test.tsx`
+对比 `gpt-4o` / `claude-…` / `glm-4.6`（Z.ai 条目先于通用 `glm-`）/ `o3-mini` /
+`text-embedding-3-small` 的首命中结果。
+
+### 9.4 顺手修的一个边界：`localStorage` 满了会让会话装不上
+
+项目 → 上次会话文件那张表在 `refresh()` 里写 `localStorage`，而 `setItem` 在配额用尽
+或存储被禁用时会抛。以前这个异常从 `refresh()` 一路抛到 `loadMessages` 的 catch：
+存储一满，每次打开会话都以一条红条收场。现在这张表解析一次后留在内存里（`route()`
+对裸项目路径的每次请求原来都要 `JSON.parse` 一遍整张表），写失败只影响磁盘副本；
+损坏的表（`null`、数组）当作空表。`tests/storage-resilience.test.ts` 用一个
+`setItem` 必抛的 `localStorage` 复现，旧代码下失败。
+
+### 9.5 冷启动的 2 秒到底花在哪（分段实测）
+
+`scripts/bench-startup.py` 一直在记录分段，只是文档里只发表了总数。这是
+ARCHITECTURE.md 第 4 节「下一次……细分原生进程启动、CEF 初始化到页面导航的耗时」
+欠的那次测量。条件与第 8 节相同（arm64 Mac、同一份 CEF 151.3.24、后台窗口、
+隔离 HOME、已有登录 PATH 缓存），debug 与 release 基准包 AB/BA 交替各 10 轮，p50
+（逐轮明细：[desktop-startup-stages-2026-12.csv](benchmarks/desktop-startup-stages-2026-12.csv)）：
+
+| 阶段 | 怎么量的 | debug | release |
+| --- | --- | ---: | ---: |
+| 进程存在 | `Popen` 返回 | 8 | 5 |
+| **→ `run()` 第一行**（`[orbit] login PATH` 日志） | 进程 RSS 48 KB、0% CPU 地睡着 | **1,426** | **854** |
+| → `window setup finished`（dyld 映射 318 MB 的 Chromium Embedded Framework、拉起 GPU / renderer / utility helper、建窗口；Orbit 自己的 `setup` 钩子占 170–240 ms） | 日志 | 479 | 467 |
+| → 页面导航开始 | 探针 `originMs` | 33 | 31 |
+| → HTML 页头 | `htmlMs` | 24 | 21 |
+| → 模块求值完 | `bootMs − htmlMs` | 62 | 58 |
+| → 编辑器可命中 | `acceptedMs − bootMs` | 42 | 43 |
+| → React 提交草稿 | `commitMs − acceptedMs` | 22 | 23 |
+| **合计** | | **2,090** | **1,491** |
+
+两件事以前没被看见：
+
+1. **七成时间在 Orbit 的第一行代码之前。** 进程一存在就在睡眠（48 KB 常驻、0% CPU），
+   0.05–1.5 s 后才开始映射动态库，而且同一台机器上交替出现快慢两种。内核日志给出了
+   答案：`…/X/ai.pi.gui.startup-benchmark.code_sign_clone/code_sign_clone.*/…` 和
+   `AMFI: Launch Constraint Violation (not enforcing)`——这是 macOS 对 **ad-hoc 签名**
+   可执行文件在 exec 时的签名校验（`code_sign_clone`）。它随主二进制体积走：release
+   的 34 MB 比 debug 的 120 MB 少了 575 ms；剩下的 ~850 ms 对应 318 MB 的 CEF framework
+   和固定开销。发布链路是刻意 ad-hoc 的（`scripts/tauri.mjs`：自签大会让 CI 上的
+   `securityd` 挂住；`hardenedRuntime: false`），于是每个用户每次启动都在付这笔钱。
+   **用一个真正的证书签名（发布的 Developer ID Application；本机开发用一个钥匙串里
+   自签并信任的证书）是启动时间上最大的单项杠杆，预计再省 0.8 s 以上。** CI 上
+   `securityd` 挂住是 CI 的问题，应该修在 CI，而不是让所有用户每次启动多等一秒。
+2. **「CEF 初始化」是那 ~470 ms**：把 Chromium Embedded Framework（318 MB）映射进来、
+   起浏览器 / GPU / 渲染 / 工具四类 helper 进程、建原生窗口。这是桌面端用 CEF 而不是
+   系统 WebView 的代价，换来的是右侧浏览器栏的原生 Chromium 子视图（`BROWSER_USE.md`）。
+   Orbit 自己能动的只有 `setup` 钩子里那 170–240 ms。
+3. 页面本身只占 ~150 ms，和第 8 节一致：HTML 21 ms、模块 58 ms、编辑器 43 ms、
+   React 提交 23 ms。登录 PATH 探测 19 ms（无缓存）或 0 ms（有缓存）——缓存是生效
+   的，它从来不是那 2 秒的一部分。
+4. **「CEF 初始化 + setup」那 ~470 ms 里，Orbit 自己的 `setup` 钩子占了 160–290 ms，
+   而其中几乎全部是一个 HTTP 客户端。** `setup` 现在把每一步的耗时跟总数一起打出来
+   （`[orbit] window setup finished in 2ms [log 0ms, hosts 0ms, dingtalk 0ms, douyin 0ms,
+   plugins 0ms, cdp 1ms, media 0ms]`）；改之前 `dingtalk` 那一步是 162–291 ms：
+   `dingtalk::attach` → `hindsight::Client::new` 里 `ureq::AgentBuilder::build()` 会
+   立起整套 TLS（rustls + `native-certs` 读系统钥匙串），而这个客户端只跟
+   `http://127.0.0.1:9077` 说话，钉钉功能默认还是关的。改成 `OnceLock` 在第一次请求时
+   再建（`rime.rs` / `voice_gate.rs` 早就是这个写法）。同机 AB/BA 各 10 轮，debug
+   基准包：path→host **464 → 299 ms（−165 ms，−36%）**，总 2,069 → 1,947 ms；release
+   基准包按同样比例约 1,491 → ~1,330 ms。CEF 本体只剩 ~250 ms（映射 318 MB
+   framework、起 GPU / 渲染 / 工具 helper、建窗口），这部分是 Chromium 进程模型决定的：
+   没有 renderer 就没有页面，没有页面就没有东西可点，**不能推迟到用户点击时再做**。
+   逐轮明细：[desktop-startup-setup-hook-2026-12.csv](benchmarks/desktop-startup-setup-hook-2026-12.csv)。
+
+复现：`python3 scripts/bench-startup.py build dist work/bench/Dev.app` 然后
+`measure --reuse-profile --runs 10 work/bench/Dev.app`；release 基准包要把同一个
+example 用 `--release` 编出来（`build()` 写死了 `debug/examples`，见本轮的做法：
+复制脚本、把 `cargo build` 改成 `--release`、把拷贝路径的 `debug` 换成 `release`）。
+慢/快交替那 0.05–1.5 s 用 `log show --predicate 'process == "kernel"'` 看
+`code_sign_clone` 与 `AMFI` 行即可确认。
+
+### 9.6 还没做
+
+- 用真正的证书签名 macOS 包（§9.5 第 1 条）。
+- `@iconify-json/fluent-color` 整套 1.84 MB 只为一个 `fluentColorLoading`（`Icon.tsx`
+  已经是按需加载，不进首屏）。要省的是 agent 头像那一次；换成内联 SVG 或单独的
+  图标子集即可。
+- 第 4 节的 React Compiler 仍未启用。
+- `src-tauri/target/debug` 在本机长到了 76.7 GiB（`cargo clean --profile dev` 实测
+  删掉的量，含 APFS 克隆），磁盘一度 100% 满。磁盘满会让 `cargo` 以
+  "No space left on device" 失败，也会让应用自己写不下会话文件。`cargo sweep`
+  或定期 `cargo clean`。

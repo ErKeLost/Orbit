@@ -129,7 +129,7 @@ Rust 侧 `remote_ops.rs` 是默认拒绝的安全边界：`REMOTE_COMMANDS` 列�
 | --- | --- | --- |
 | 会话文件与 Pi 进程 | Rust 负责文件索引、图片偏移和改名。Pi 持有当前选择的分支，发生歧义时由当前连接取回消息。 | 分支会话在桌面重新打开的首帧时间、手机端大响应接近 relay 帧上限时的恢复行为。 |
 | RPC 与 React | 同一帧里的增量共享一份私有草稿。生命周期事件先提交此前的帧，已发布的快照继续支持并发渲染。 | 用同一段长会话在 CEF 和移动 WebView 记录输入到绘制的 p95。归约微基准只覆盖其中的数据处理。 |
-| React 与原生资源 | 整页、文件视图和 xterm 按需加载。会话正文分段挂载，不可变工具调用复用解析结果。 | macOS 的新进程到首字已有分段基准。下一次用可见发布包细分原生进程启动、CEF 初始化到页面导航的耗时，并记录首字实际绘制时间。 |
+| React 与原生资源 | 整页、文件视图和 xterm 按需加载。会话正文分段挂载，不可变工具调用复用解析结果。 | macOS 的新进程到首字已有分段基准（PERF.md §9.5）：七成在 `run()` 之前，是 macOS 对 ad-hoc 签名的 exec 时校验；CEF 初始化约 470 ms。仍待测：用真正的证书签名后的可见发布包，以及首字实际绘制时间。 |
 
 本地基准的输入规模、复测命令和结果见 [PERF.md](PERF.md)。
 
@@ -147,6 +147,9 @@ Rust 侧 `remote_ops.rs` 是默认拒绝的安全边界：`REMOTE_COMMANDS` 列�
   `sessions.rs` 的扫描与缓存用例；`cargo test --lib` 是 Rust 门禁。
 - 纯逻辑优先放 `tests/` 或 feature 的 `model/`（可被 bun 直接跑）；需要渲染的放
   co-located `ui/`（Vitest）。测试文件名统一 `*.test.ts` / `*.test.tsx`。
+- `bun run check:dead-exports` 是死代码守卫：`src/` 里没人引用的 `export` 让 `check`
+  失败（只有测试在导入的导出只报告）。`tsc` 的 `noUnusedLocals` 看不见它们——
+  `export` 关键字本身就让它「被使用」了。
 
 ## 6. 有意的重复
 
