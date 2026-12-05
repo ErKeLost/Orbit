@@ -1,28 +1,38 @@
 import { useSyncExternalStore, type ComponentType } from "react";
+import { Brain } from "lucide-react";
+import type { ModelIconEntry } from "./modelIconCatalog";
 
 /**
- * `@lobehub/icons` is ~2.3 MB — the largest thing that used to sit in the boot
- * chunk, for 14px model marks. Like Orbit's Material icon pack, it loads
- * after first paint and a same-sized blank holds the slot until it lands.
+ * Model marks for the composer, the picker and the provider catalogue.
+ *
+ * The table and the SVG marks come from `@lobehub/icons` — but not through its barrel.
+ * `import { ModelIcon } from "@lobehub/icons"` evaluates every provider's `index.js`, and
+ * each of those drags in Avatar/Combine/Text: the `antd-style` theme runtime,
+ * `@ant-design/cssinjs`, `@rc-component/*`. Measured: a 1.9 MB / 1,065-module chunk and
+ * ~300 ms of main thread for 14px logos. `scripts/sync-model-icons.mjs` copies the same
+ * 103-entry table bound to the pure-SVG `components/Color|Mono` files instead (no antd),
+ * with identical first-match semantics; see `ProviderLogo.tsx` for the provider marks.
+ *
+ * The result is still loaded after first paint: the first `ModelLogo` sits on the boot
+ * composer, and the marks are decoration. A same-sized blank holds the slot until it lands.
  */
-type ModelIconComponent = ComponentType<{ model: string; type?: "color" | "mono"; size?: number }>;
+type ModelIconComponent = ComponentType<{ size?: number }>;
 
-let icon: ModelIconComponent | null = null;
+let catalog: ModelIconEntry[] | null = null;
 let loading: Promise<void> | null = null;
 const listeners = new Set<() => void>();
 
-/** 首个 `ModelLogo` 挂在首屏 composer 上；直接 `import()` 会让这 1.6 MB 和首帧抢
- *  主线程。空闲时再取，槽位继续用占位尺寸顶着。 */
+/** 首个 `ModelLogo` 挂在首屏 composer 上；空闲时再取，槽位继续用占位尺寸顶着。 */
 const whenIdle: (run: () => void) => void = typeof requestIdleCallback === "function"
   ? (run) => { requestIdleCallback(run, { timeout: 2000 }); }
   : (run) => { setTimeout(run, 300); };
 
 function load() {
-  if (icon || loading) return;
+  if (catalog || loading) return;
   loading = new Promise<void>((resolve) => {
     whenIdle(() => {
-      void import("@lobehub/icons").then((mod) => {
-        icon = mod.ModelIcon as unknown as ModelIconComponent;
+      void import("./modelIconCatalog").then((mod) => {
+        catalog = mod.modelIconCatalog;
         for (const listener of listeners) listener();
         resolve();
       }, (error) => {
@@ -43,13 +53,21 @@ function subscribe(onChange: () => void) {
   };
 }
 
-const snapshot = () => icon;
+const snapshot = () => catalog;
+
+/** `ModelIcon` 的匹配规则：小写模型 id 上做大小写不敏感的正则，第一条命中为准。 */
+export function matchModelIcon(table: ModelIconEntry[], modelId: string): ModelIconEntry | undefined {
+  const model = modelId.toLowerCase();
+  return table.find((entry) => entry.pattern.test(model));
+}
 
 export function ModelLogo({ modelId, size = 18 }: { modelId: string; size?: number }) {
-  const Icon = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const table = useSyncExternalStore(subscribe, snapshot, snapshot);
+  const entry = table ? matchModelIcon(table, modelId) : undefined;
+  const Icon: ModelIconComponent | undefined = entry?.Icon;
   return (
     <span className="model-logo inline-grid shrink-0 place-items-center" style={{ width: size, height: size }} aria-hidden="true">
-      {Icon ? <Icon model={modelId} type="color" size={size} /> : null}
+      {!table ? null : Icon ? <Icon size={size} {...entry?.props} /> : <Brain size={size} strokeWidth={1.75} className="text-ink-3" />}
     </span>
   );
 }

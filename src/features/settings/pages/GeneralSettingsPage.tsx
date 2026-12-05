@@ -5,7 +5,7 @@ import { confirm } from "@tauri-apps/plugin-dialog";
 import { getVersion } from "@tauri-apps/api/app";
 import { toast as gooeyToast } from "../../../shared/ui/toast";
 import { Eye, X as EyeOff, Share as ScanLine } from "../../../shared/ui/icons";
-import QRCode from "antd/es/qr-code";
+import { QrCode } from "../../../shared/ui/QrCode";
 import type { RpcCommand, RpcSessionState } from "@earendil-works/pi-coding-agent";
 import { useWorkspace, type Panel } from "../../../lib/store";
 import { useRuntimeDiscovery, type RuntimeDiscovery } from "../../../lib/runtime-diagnostics";
@@ -693,7 +693,7 @@ export function DesktopHostSettings({ pageMode = false }: { pageMode?: boolean }
 
       <SettingsGroup title="扫码连接" icon="smart-phone" description="手机与电脑连接同一 Wi-Fi 后扫码配对。">
         {host ? <div className="mobile-access-qr-block">
-          <div className="mobile-access-qr"><QRCode type="svg" errorLevel="M" value={host.pairingUri} size={176} bordered={false} color="#111111" bgColor="#ffffff" /></div>
+          <div className="mobile-access-qr"><QrCode value={host.pairingUri} size={176} /></div>
           <p className="mobile-access-qr-copy">{host.mode === "relay" ? "任何网络均可连接" : "同一 Wi-Fi 下直连电脑，连接速度更快"}</p>
           <Button variant="ghost" title="复制配对链接" aria-label="复制配对链接" onClick={() => void copyPairingUri()}>复制配对链接</Button>
           {connectionFeedback && <p className="remote-host-feedback" role="status">{connectionFeedback}</p>}
@@ -730,7 +730,7 @@ export function DesktopHostSettings({ pageMode = false }: { pageMode?: boolean }
             <Button variant="ghost" size="icon" title={showQr ? "隐藏二维码" : "显示二维码"} aria-pressed={showQr} onClick={() => setShowQr(value => !value)}><ScanLine /></Button>
           </div>
         </div>
-        {showQr && <div className="remote-host-qr"><QRCode type="svg" errorLevel="M" value={host.pairingUri} size={240} bordered={false} color="#111111" bgColor="#ffffff" /><span>用手机 Orbit 扫描此二维码，连接这台电脑</span></div>}
+        {showQr && <div className="remote-host-qr"><QrCode value={host.pairingUri} size={240} /><span>用手机 Orbit 扫描此二维码，连接这台电脑</span></div>}
         {connectionFeedback && <p className="remote-host-feedback" role="status">{connectionFeedback}</p>}
         <p className="remote-host-security"><Icon name="shield" />配对链接包含访问凭据，请只发送到自己的设备。</p>
         <div className="remote-host-devices">
