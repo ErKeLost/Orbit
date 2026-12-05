@@ -14,11 +14,11 @@ import { blocksFromLines, type UnifiedBlock, type UnifiedLine } from "../../sour
  * detail-pane decisions. Data loading stays in `lib/inbox` + react-query.
  */
 
-export type InboxKindFilter = "all" | WorkItemKind;
-export type InboxTabId = "overview" | "discussion" | "changes" | "checks";
+type InboxKindFilter = "all" | WorkItemKind;
+type InboxTabId = "overview" | "discussion" | "changes" | "checks";
 export type InboxRowItem = WorkItem & { key: string };
 
-export type InboxDiffFileModel = {
+type InboxDiffFileModel = {
   id: string;
   path: string;
   label: string;
@@ -92,13 +92,13 @@ export const STATE_LABEL: Record<string, string> = {
   merged: "已合并",
 };
 
-export const REVIEW_DECISION_LABEL: Record<string, string> = {
+const REVIEW_DECISION_LABEL: Record<string, string> = {
   APPROVED: "已批准",
   CHANGES_REQUESTED: "等待修改",
   REVIEW_REQUIRED: "等待评审",
 };
 
-export const CHECK_DOT: Record<string, string> = {
+const CHECK_DOT: Record<string, string> = {
   pass: "bg-emerald-400",
   fail: "bg-red-400",
   pending: "bg-amber-400 animate-pulse",
@@ -230,7 +230,7 @@ export function buildInboxDiffFiles(diff: PrDiff, fullFile: boolean): InboxDiffF
 /* -------------------------------------------------------------- settings */
 
 export type GithubConnectionTone = "ok" | "warn" | "off";
-export type GithubConnectionState = "pending" | "connected" | "installed" | "missing";
+type GithubConnectionState = "pending" | "connected" | "installed" | "missing";
 
 export function describeGithubConnection(input: {
   pending: boolean;

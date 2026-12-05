@@ -57,7 +57,6 @@ export function newSessionId(): Uint8Array {
 }
 
 /** The sequence number reserved for the auth frame (first frame of a session). */
-export const AUTH_SEQ = 0
 
 export function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
   if (left.length !== right.length) return false
@@ -87,7 +86,7 @@ export async function encryptRemoteFrame(
   return encodeBase64Url(frame)
 }
 
-export type DecryptedRemoteFrame = { plaintext: string; sessionId: Uint8Array; seq: number }
+type DecryptedRemoteFrame = { plaintext: string; sessionId: Uint8Array; seq: number }
 
 export async function decryptRemoteFrame(value: string, key: string): Promise<DecryptedRemoteFrame> {
   const frame = decodeBase64Url(value)

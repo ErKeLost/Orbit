@@ -33,7 +33,6 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   avif: "image/avif",
 };
 
-
 /**
  * The type of an attachment, from the picker or from the name.
  *
@@ -125,7 +124,7 @@ export async function prepareImageAttachment(
 }
 
 /** The real one: `createImageBitmap` where it exists, a DOM canvas otherwise. */
-export function browserImageCodec(): ImageCodec {
+function browserImageCodec(): ImageCodec {
   return {
     async measure(blob) {
       if (typeof createImageBitmap === "function") {

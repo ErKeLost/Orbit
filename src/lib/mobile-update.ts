@@ -1,9 +1,9 @@
 import { invoke } from "./native";
 import { native } from "./rpc";
 
-export const RELEASES_API = "https://api.github.com/repos/ErKeLost/Orbit/releases/latest";
-export const CHECK_TIMEOUT_MS = 15_000;
-export const CHECK_RETRIES = 2;
+const RELEASES_API = "https://api.github.com/repos/ErKeLost/Orbit/releases/latest";
+const CHECK_TIMEOUT_MS = 15_000;
+const CHECK_RETRIES = 2;
 
 type GithubAsset = {
   name?: unknown;

@@ -27,13 +27,13 @@ export function requestOpenInboxItem(request: InboxOpenRequest) {
 }
 
 /** Hand the pending request to its one consumer. */
-export function takeInboxOpenRequest(): InboxOpenRequest | null {
+function takeInboxOpenRequest(): InboxOpenRequest | null {
   const request = pending;
   pending = null;
   return request;
 }
 
-export function subscribeInboxOpenRequest(listener: () => void): () => void {
+function subscribeInboxOpenRequest(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);

@@ -6,7 +6,7 @@
 
 export type ChangesView = "list" | "tree";
 
-export const CHANGES_VIEW_DEFAULT: ChangesView = "list";
+const CHANGES_VIEW_DEFAULT: ChangesView = "list";
 
 const CHANGES_VIEW_KEY = "orbit.changesView";
 

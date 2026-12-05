@@ -21,7 +21,7 @@
 export const PROMPT_SUGGESTION_STATUS = "gui-suggest";
 
 /** Preference key: suggestions are a model call per pause, so they are opt-in. */
-export const PROMPT_SUGGESTION_KEY = "orbit.promptSuggestion";
+const PROMPT_SUGGESTION_KEY = "orbit.promptSuggestion";
 
 /** Typing pause before asking. Below ~400ms every sentence costs several calls. */
 export const PROMPT_SUGGESTION_DEBOUNCE_MS = 500;
@@ -32,7 +32,7 @@ const MAX_SUGGESTION_CHARS = 160;
 /** Shortest suffix overlap worth removing; shorter ones are real continuations. */
 const MIN_OVERLAP = 6;
 
-export type SuggestionPayload = {
+type SuggestionPayload = {
   /** The draft the reply was computed for. `""` means "guess the next sentence". */
   draft: string;
   /** Which turn a next-sentence guess belongs to; absent on a typing completion. */

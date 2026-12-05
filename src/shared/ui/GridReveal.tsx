@@ -5,7 +5,7 @@ import type { ComponentProps } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { cn } from "@/lib/utils";
 
-export type GridRevealProps = Omit<ComponentProps<"div">, "children"> & {
+type GridRevealProps = Omit<ComponentProps<"div">, "children"> & {
   src?: string | null;
   alt?: string;
   progress?: number;

@@ -1,5 +1,5 @@
 /** A harness command's source, as the chip beside it reads. */
-export type CommandSource = { source: string; sourceInfo?: { path?: string; origin?: string } };
+type CommandSource = { source: string; sourceInfo?: { path?: string; origin?: string } };
 
 /**
  * 「技能」只是一个来源，不是一个身份：技能本身还分**个人**（装在 `~/.pi/agent/`）

@@ -30,7 +30,7 @@ export type TurnStep = {
   live: boolean;
 };
 
-export type WorkCategory = "edit" | "research" | "run" | "agent" | "computer" | "other";
+type WorkCategory = "edit" | "research" | "run" | "agent" | "computer" | "other";
 
 export type Phase = {
   key: string;
@@ -39,7 +39,7 @@ export type Phase = {
   steps: TurnStep[];
 };
 
-export type ProjectedTurn = {
+type ProjectedTurn = {
   /** The user message that opened the turn, if any. */
   user?: DisplayMessage;
   /** Assistant/tool messages that answered it, in order. */
@@ -347,7 +347,7 @@ export function formatWorkingDuration(elapsedMs: number | null | undefined, mode
  * `href` marks a fetch, which gets a site-logo chip. A search with no URL is
  * the results strip, not this row.
  */
-export type ToolLabel = { action: string; target: string; file: boolean; /** Set on web rows, which carry a site-logo chip. */ web?: boolean; href?: string };
+type ToolLabel = { action: string; target: string; file: boolean; /** Set on web rows, which carry a site-logo chip. */ web?: boolean; href?: string };
 
 /** The web-search tool, however the extension registers it. */
 const WEB_TOOL = /^(web[_-]?search|search[_-]?web|websearch)$/i;

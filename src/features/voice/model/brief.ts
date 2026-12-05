@@ -65,7 +65,7 @@ export function noteSpoken(state: BriefState, text: string): BriefState {
   return { ...state, echoes: [...state.echoes, echo].slice(-12) }
 }
 
-export function sameUtterance(said: string, task: string): boolean {
+function sameUtterance(said: string, task: string): boolean {
   const left = norm(said)
   const right = norm(task)
   if (!left || !right) return false

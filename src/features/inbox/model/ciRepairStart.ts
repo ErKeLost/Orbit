@@ -15,7 +15,7 @@ export type RepairLink = { itemKey: string; provider: "github" | "gitlab"; url: 
 const activeRepairs = new Set<string>();
 
 /** Observe the repair's turn on its own connection, independently of the Checks tab. */
-export function watchRepairTurn(connectionId: string, settle: (outcome: CiRepairOutcome) => void): () => void {
+function watchRepairTurn(connectionId: string, settle: (outcome: CiRepairOutcome) => void): () => void {
   let wasRunning = false;
   const stop = subscribeSnapshot(connectionId, () => {
     const snapshot = connectionSnapshot(connectionId);

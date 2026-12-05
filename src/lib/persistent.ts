@@ -78,9 +78,6 @@ function durableStore(): LazyStore | null {
 }
 
 /** Whether this runtime has a durable backend at all. */
-export function hasDurableStorage(): boolean {
-  return durableStore() !== null
-}
 
 /**
  * Restore durable values into `localStorage`.

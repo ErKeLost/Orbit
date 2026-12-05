@@ -1,4 +1,4 @@
-export type PrDiffLineKind = "add" | "del" | "context" | "hunk";
+type PrDiffLineKind = "add" | "del" | "context" | "hunk";
 
 export type PrDiffLine = {
   kind: PrDiffLineKind;
@@ -7,7 +7,7 @@ export type PrDiffLine = {
   newNumber: number | null;
 };
 
-export type PrDiffStatus = "added" | "deleted" | "renamed" | "modified";
+type PrDiffStatus = "added" | "deleted" | "renamed" | "modified";
 
 export type PrDiffFile = {
   path: string;
@@ -19,7 +19,7 @@ export type PrDiffFile = {
   lines: PrDiffLine[];
 };
 
-export type PrDiffMetaFile = {
+type PrDiffMetaFile = {
   path: string;
   additions: number;
   deletions: number;

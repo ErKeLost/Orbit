@@ -19,7 +19,7 @@ const modelIdentity = (model?: Model) => [model?.provider, model?.id, model?.api
 const compactNumber = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1, notation: "compact" });
 const emptyModels: Model[] = [];
 
-export function composerModelLabel(id: string, fallback?: string) {
+function composerModelLabel(id: string, fallback?: string) {
   return modelLabel(id, fallback).replace(/^gpt-/i, "GPT-").replace(/[_]+/g, " ");
 }
 

@@ -11,7 +11,7 @@
 const EXCERPT_LINES = 4;
 const EXCERPT_CHARS = 360;
 
-export type DescriptionExcerpt = {
+type DescriptionExcerpt = {
   text: string;
   images: number;
   /** True when the excerpt drops anything the full render would show. */

@@ -1,6 +1,6 @@
 import { invoke } from "./native";
 
-export type TextGenConfig = {
+type TextGenConfig = {
   enabled: boolean;
   baseUrl: string;
   model: string;

@@ -1,6 +1,6 @@
 import type {Event} from './protocol'
 export type Usage={input:number;output:number;cacheRead:number;cacheWrite:number;totalTokens:number;cost?:{input:number;output:number;cacheRead:number;cacheWrite:number;total:number}}
-export type Compaction={status:'running'|'complete'|'cancelled'|'error';reason:string;startedAt:number;endedAt?:number;tokensBefore?:number;estimatedTokensAfter?:number;summary?:string;error?:string;willRetry?:boolean;usage?:Usage}
+type Compaction={status:'running'|'complete'|'cancelled'|'error';reason:string;startedAt:number;endedAt?:number;tokensBefore?:number;estimatedTokensAfter?:number;summary?:string;error?:string;willRetry?:boolean;usage?:Usage}
 export type Telemetry={usage:Usage|null;compaction:Compaction|null;retry:{status:string;attempt?:number;maxAttempts?:number;delayMs?:number;error?:string}|null;events:{type:string;at:number;detail:string}[]}
 export const emptyTelemetry=():Telemetry=>({usage:null,compaction:null,retry:null,events:[]})
 export function observe(previous:Telemetry,event:Event,now=Date.now()):Telemetry{

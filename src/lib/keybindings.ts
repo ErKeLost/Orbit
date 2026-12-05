@@ -14,7 +14,7 @@ export { IS_MAC };
 const MOD = IS_MAC ? "Command" : "Control";
 const mod = (code: string) => `${MOD}+${code}`;
 
-export type KeybindingRow = {
+type KeybindingRow = {
   /** Stable id, also persisted as the override key. */
   command: string;
   /** Canonical default chord, or "" when unbound by default. */
@@ -25,7 +25,7 @@ export type KeybindingRow = {
   when: string;
 };
 
-export const KEYBINDINGS: KeybindingRow[] = [
+const KEYBINDINGS: KeybindingRow[] = [
   { command: "App: Settings", default: mod("Comma"), label: "打开设置", when: "Always" },
   { command: "App: Search", default: mod("KeyK"), label: "搜索全部", when: "Always" },
   { command: "App: Quick Open", default: mod("KeyP"), label: "转到文件 / 命令", when: "Always" },
@@ -47,9 +47,9 @@ export const KEYBINDINGS: KeybindingRow[] = [
 ];
 
 export type KeybindingOverride = { disabled?: boolean; shortcut?: string };
-export type KeybindingOverrides = Record<string, KeybindingOverride>;
+type KeybindingOverrides = Record<string, KeybindingOverride>;
 
-export type ShortcutEvent = Pick<KeyboardEvent, "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">;
+type ShortcutEvent = Pick<KeyboardEvent, "code" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey">;
 
 const OVERRIDES_KEY = "orbit.keybindings.v1";
 const CHANGE_EVENT = "orbit:keybindings-change";
@@ -69,7 +69,7 @@ export function shortcutFromKeyEvent(event: ShortcutEvent): string {
 }
 
 /** Normalise/validate a stored chord; returns null when it could never fire. */
-export function canonicalShortcut(value: string): string | null {
+function canonicalShortcut(value: string): string | null {
   const parts = value.split("+").filter(Boolean);
   if (parts.length < 2) return null;
   const code = parts[parts.length - 1];
@@ -176,12 +176,12 @@ export function currentShortcut(command: string): string {
   return defaultShortcut(command);
 }
 
-export function defaultShortcut(command: string): string {
+function defaultShortcut(command: string): string {
   return KEYBINDINGS.find((row) => row.command === command)?.default ?? "";
 }
 
 /** Reject a chord already owned by another command, so nothing gets shadowed. */
-export function validateKeybindingShortcut(command: string, shortcut: string): string {
+function validateKeybindingShortcut(command: string, shortcut: string): string {
   const canonical = canonicalShortcut(shortcut);
   if (!canonical) throw new Error("这个组合不能作为快捷键");
   for (const row of KEYBINDINGS) {

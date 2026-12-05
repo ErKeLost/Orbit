@@ -58,7 +58,7 @@ export function pastedTextAttachment(text: string): PastedTextAttachment {
 }
 
 /** Extensions we are willing to re-open through `read_file_attachment`. */
-export const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp"]);
+const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp"]);
 
 /** A connection can be reused to run a different session. Drafts follow the session. */
 export function sessionComposerKey(file?: string, id?: string): string | undefined {
@@ -66,7 +66,7 @@ export function sessionComposerKey(file?: string, id?: string): string | undefin
   if (id) return `session-id:${id}`;
 }
 
-export function cloneAttachment(attachment: Attachment): Attachment {
+function cloneAttachment(attachment: Attachment): Attachment {
   if (attachment.kind === "image") {
     return { ...attachment, id: crypto.randomUUID(), blob: attachment.blob.slice(0, attachment.blob.size, attachment.blob.type) };
   }
@@ -133,7 +133,7 @@ export function imageAttachment(image: PreparedImage): ImageAttachment {
 }
 
 /** What a paste is asking for, before any of it is awaited. */
-export type PasteIntent<T> =
+type PasteIntent<T> =
   | { kind: "images"; images: T[] }
   /** Real files the DOM handed us, and at least one is not an image: the paths come from the native clipboard. */
   | { kind: "files"; files: T[] }
@@ -256,14 +256,14 @@ export function showsOptimisticPreview(partCount: number, running: boolean, beha
   return partCount > 0 && !(running && behavior === "steer");
 }
 
-export type PreviewPart = { type: "text"; text: string } | { type: "image"; mimeType: string; url: string };
+type PreviewPart = { type: "text"; text: string } | { type: "image"; mimeType: string; url: string };
 
 /** Text alone stays a string; anything with an image goes as parts. */
 export function previewUserMessage(message: string, parts: PreviewPart[]): string | PreviewPart[] {
   return parts.length === 1 && parts[0]?.type === "text" ? message : parts;
 }
 
-export type CaretRange = { start: number; end: number; length: number };
+type CaretRange = { start: number; end: number; length: number };
 
 /**
  * Whether an arrow key is history navigation rather than caret movement.
@@ -330,7 +330,7 @@ export function suggestCommandMessage(draft: string, turn: string): string {
   return `/gui-suggest ${JSON.stringify({ draft, turn })}`;
 }
 
-export type DraftKeyInput = {
+type DraftKeyInput = {
   key: string;
   shiftKey: boolean;
   altKey: boolean;
@@ -338,7 +338,7 @@ export type DraftKeyInput = {
   composing: boolean;
 };
 
-export type DraftKeyIntent = "palette" | "history" | "ghost" | "dismiss-ghost" | "composer";
+type DraftKeyIntent = "palette" | "history" | "ghost" | "dismiss-ghost" | "composer";
 
 const PALETTE_KEYS = new Set(["ArrowUp", "ArrowDown", "Enter", "Tab", "Escape"]);
 

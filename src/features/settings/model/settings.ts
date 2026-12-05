@@ -7,14 +7,14 @@ import { WORKSPACE_THEMES } from "./workspaceThemes";
  * `anchorId` 对应该行 Row 上的 `data-setting-id`，命中后跳页并滚动定位。
  */
 
-export type SettingIndexEntry = {
+type SettingIndexEntry = {
   id: string;
   section: SettingsPage;
   label: string;
   keywords?: string;
 };
 
-export const SETTINGS_INDEX: SettingIndexEntry[] = [
+const SETTINGS_INDEX: SettingIndexEntry[] = [
   // 外观
   { id: "theme", section: "appearance", label: "主题", keywords: "深色 浅色 跟随系统 dark light theme" },
   { id: "workspace-theme", section: "appearance", label: "配色", keywords: `设计令牌 柔和色系 渐变 渐层 design token gradient workspace theme 主题色 ${WORKSPACE_THEMES.map((theme) => theme.label).join(" ")}` },
@@ -61,7 +61,7 @@ export const SETTINGS_INDEX: SettingIndexEntry[] = [
   { id: "screen", section: "screen", label: "屏幕共享", keywords: "手机看电脑 screen 权限" },
 ];
 
-export type SettingsSearchResult = {
+type SettingsSearchResult = {
   section: SettingsPage;
   sectionLabel: string;
   /** 要滚动到的行锚点；整区命中时为 null。 */

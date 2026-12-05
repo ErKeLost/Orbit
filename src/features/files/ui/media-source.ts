@@ -5,7 +5,7 @@ import { readMediaFile, useMediaMeta, type MediaKind, type MediaMeta } from "../
 import { base64ToBytes, planMediaPreview } from "../../../lib/media-preview";
 
 /** An object URL's payload as the wire sends it: base64 in, `Blob` out. */
-export type MediaBytesPayload = { mime: string; data: string };
+type MediaBytesPayload = { mime: string; data: string };
 
 /**
  * One object URL per payload, revoked when it is replaced or the view goes away.

@@ -1,6 +1,6 @@
 import type { UnifiedLine } from "./unifiedDiff";
 
-export type DiffCommentTarget = {
+type DiffCommentTarget = {
   path: string;
   line: UnifiedLine;
 };

@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, Loader } from "../../../shared/ui/icons";
-import { formatRelativeTime, type PrDiff, type WorkItemThread } from "../../../lib/inbox";
+import {  type PrDiff } from "../../../lib/inbox";
 import { Markdown } from "../../../components/Markdown";
 import { descriptionExcerpt } from "../model/inboxExcerpt";
 
@@ -133,11 +133,3 @@ export function InboxPrChangesGlance({
 }
 
 /** Header line of a summary: who wrote it, and when it last moved. */
-export function InboxThreadSummaryLine({ thread, updatedAt }: { thread?: WorkItemThread; updatedAt: string }) {
-  const comments = thread?.comments.length ?? 0;
-  return (
-    <p className="text-2xs text-ink-3">
-      {comments > 0 ? `${comments} 条讨论 · ` : null}更新于 {formatRelativeTime(updatedAt)}
-    </p>
-  );
-}

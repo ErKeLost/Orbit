@@ -4,7 +4,7 @@ export type PiProgramStatus = {
   message?: string;
 };
 
-export const PI_STATUS_LABELS = {
+const PI_STATUS_LABELS = {
   idle: "空闲", working: "运行中", blocked: "等待输入", done: "已完成", error: "出错",
 };
 

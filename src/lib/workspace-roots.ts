@@ -10,7 +10,7 @@ export function extraRootsFromStatus(statuses: Record<string, string>): string[]
 }
 
 /** 状态文本可能损坏（旧版本/手改），解析失败按没有附加 root 处理。 */
-export function sessionRootsFromStatuses(statuses: Record<string, string>): string[] {
+function sessionRootsFromStatuses(statuses: Record<string, string>): string[] {
   try {
     return extraRootsFromStatus(statuses)
   } catch {

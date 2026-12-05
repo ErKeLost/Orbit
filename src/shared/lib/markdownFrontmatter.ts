@@ -1,4 +1,4 @@
-export type MarkdownDocumentParts = {
+type MarkdownDocumentParts = {
   metadata: string | null;
   body: string;
 };

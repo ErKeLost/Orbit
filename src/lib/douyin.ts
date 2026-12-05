@@ -1,6 +1,6 @@
 import { invoke } from "./native";
 import { listen, type EventCallback, type UnlistenFn } from "@tauri-apps/api/event";
-import type { DingtalkRecord, DingtalkRecordPatch, DingtalkStatus } from "./dingtalk";
+import type { DingtalkRecord, DingtalkRecordPatch } from "./dingtalk";
 
 /**
  * 抖音频道的数据层。JSON 形状与 Rust 侧 `src-tauri/src/douyin/` 一致（camelCase）。
@@ -41,14 +41,13 @@ export type DouyinConfig = {
 };
 
 export type DouyinRecord = DingtalkRecord & { source: "douyin" };
-export type DouyinRecordPatch = DingtalkRecordPatch;
-export type DouyinStatus = DingtalkStatus;
+type DouyinRecordPatch = DingtalkRecordPatch;
 
-export type DouyinVideo = { itemId: string; title: string; createdAt: number };
+type DouyinVideo = { itemId: string; title: string; createdAt: number };
 export type DouyinDraftContext = { itemId: string; videoTitle: string; videoText: string; replies: { sender: string; text: string; at: number | null }[] };
-export type DouyinProgress = { state: "idle" | "running" | "ok" | "failed"; message: string };
-export type DouyinLogin = DouyinProgress & { qrPng: string; verificationUrl: string };
-export type DouyinPoller = { state: "stopped" | "idle" | "polling" | "error"; since: number; lastPollAt: number | null; error: string; nextPollAt: number | null };
+type DouyinProgress = { state: "idle" | "running" | "ok" | "failed"; message: string };
+type DouyinLogin = DouyinProgress & { qrPng: string; verificationUrl: string };
+type DouyinPoller = { state: "stopped" | "idle" | "polling" | "error"; since: number; lastPollAt: number | null; error: string; nextPollAt: number | null };
 
 export type DouyinStatusReport = {
   supported: boolean;
@@ -66,8 +65,8 @@ export const DOUYIN_STATUS_KEY = ["douyin", "status"] as const;
 export const DOUYIN_INBOX_KEY = ["douyin", "inbox"] as const;
 export const DOUYIN_VIDEOS_KEY = ["douyin", "videos"] as const;
 
-export const DOUYIN_CHANGED_EVENT = "orbit:douyin-changed";
-export const DOUYIN_MESSAGE_EVENT = "orbit:douyin-message";
+const DOUYIN_CHANGED_EVENT = "orbit:douyin-changed";
+const DOUYIN_MESSAGE_EVENT = "orbit:douyin-message";
 
 export const douyinStatus = (refresh = false) => invoke<DouyinStatusReport>("douyin_status", { refresh });
 export const douyinSaveConfig = (config: DouyinConfig) => invoke<DouyinConfig>("douyin_config_save", { config });

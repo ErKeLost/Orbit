@@ -13,7 +13,7 @@ export function setQuote(quote: Quote | null) {
   emit();
 }
 
-export function getQuote(): Quote | null {
+function getQuote(): Quote | null {
   return current;
 }
 

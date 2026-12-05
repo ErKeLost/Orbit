@@ -21,7 +21,7 @@ export type RowWindow = {
   padBottom: number;
 };
 
-export type RowLayout = {
+type RowLayout = {
   /** Cumulative row positions. `offsets[index]` is the top of that row. */
   offsets: number[];
   totalHeight: number;

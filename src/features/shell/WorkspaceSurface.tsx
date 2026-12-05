@@ -11,7 +11,7 @@ import { FileView } from "./lazySurfaces";
 import { ErrorBoundary } from "../../shared/ui/ErrorBoundary";
 import { useWorkspaceTabs } from "./use-workspace-tabs";
 
-export type WorkspaceSurfaceProps = {
+type WorkspaceSurfaceProps = {
   active: boolean;
   previewLayout: LayoutNode | null;
   entering: Record<string, PaneEdge>;

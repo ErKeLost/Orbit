@@ -10,10 +10,10 @@ import { useWorkspace } from "./store";
 
 export type WorkItemKind = "issue" | "pr";
 export type InboxProvider = "github" | "gitlab";
-export type WorkItemState = "open" | "all";
+type WorkItemState = "open" | "all";
 
 export type InboxLabel = { name: string; color: string };
-export type InboxAssignee = { login: string; avatarUrl?: string };
+type InboxAssignee = { login: string; avatarUrl?: string };
 
 export type WorkItem = {
   provider: InboxProvider;
@@ -31,10 +31,10 @@ export type WorkItem = {
   attentionReason?: string;
 };
 
-export type GithubStatus = { connected: boolean; installed: boolean; authenticated: boolean };
-export type GitlabStatus = { connected: boolean; url: string };
+type GithubStatus = { connected: boolean; installed: boolean; authenticated: boolean };
+type GitlabStatus = { connected: boolean; url: string };
 
-export type WorkItemDetails = {
+type WorkItemDetails = {
   body: string;
   author: string;
   authorAvatarUrl?: string;
@@ -59,7 +59,7 @@ export type WorkItemComment = {
   replies: WorkItemComment[];
 };
 
-export type WorkItemCommit = { oid: string; messageHeadline: string; author: string; committedDate: string; url: string };
+type WorkItemCommit = { oid: string; messageHeadline: string; author: string; committedDate: string; url: string };
 
 export type WorkItemThread = {
   comments: WorkItemComment[];
@@ -94,7 +94,7 @@ export type PrCheck = {
 export type PrChecks = { headOid: string; checks: PrCheck[] };
 
 /** GitHub Actions job detail behind one check row: steps plus error annotations. */
-export type GithubCheckStep = { name: string; state: string; startedAt: string | null; completedAt: string | null };
+type GithubCheckStep = { name: string; state: string; startedAt: string | null; completedAt: string | null };
 export type GithubCheckAnnotation = { path: string; line: number; message: string; level: string };
 export type GithubCheckDetails = { steps: GithubCheckStep[]; annotations: GithubCheckAnnotation[]; notice: string | null };
 
@@ -117,7 +117,7 @@ function itemKey(repo: string, kind: WorkItemKind, number: number): string {
   return `${repo.trim().toLowerCase()}:${kind}:${number}`;
 }
 
-export function clearInboxCaches() {
+function clearInboxCaches() {
   repoByPath.clear();
   repositoriesByPath.clear();
   workItemByKey.clear();
@@ -133,21 +133,6 @@ export function clearInboxCaches() {
 
 /** Relative time lives in `lib/time`; re-exported so existing importers keep working. */
 export { formatRelativeTime } from "./time";
-
-export function formatGithubQuery(query: {
-  assignedToMe: boolean;
-  kind: WorkItemKind;
-  state: WorkItemState;
-  search: string;
-}): string {
-  const parts: string[] = [];
-  if (query.assignedToMe) parts.push("assignee:@me");
-  parts.push(query.kind === "pr" ? "is:pr" : "is:issue");
-  if (query.state === "open") parts.push("is:open");
-  const text = query.search.trim();
-  if (text) parts.push(text);
-  return parts.join(" ");
-}
 
 export function githubAvatarUrl(login: string, size = 64): string {
   const name = login.trim();
@@ -169,7 +154,7 @@ const threadInflight = new Map<string, Promise<WorkItemThread>>();
 const diffByKey = new Map<string, PrDiff>();
 const diffInflight = new Map<string, Promise<PrDiff>>();
 
-export function githubStatus(): Promise<GithubStatus> {
+function githubStatus(): Promise<GithubStatus> {
   return invoke<GithubStatus>("git_github_status");
 }
 
@@ -182,19 +167,6 @@ export async function githubRepo(cwd: string): Promise<string> {
   const repo = await invoke<string>("git_github_repo", { cwd });
   repoByPath.set(key, repo);
   return repo;
-}
-
-export async function githubRepositories(cwd: string): Promise<string[]> {
-  const key = normalizePathKey(cwd);
-  const cached = repositoriesByPath.get(key);
-  if (cached) return cached;
-  const repositories = await invoke<string[]>("git_github_repositories", { cwd });
-  if (repositories.length === 0) {
-    throw new Error("GitHub did not return a repository");
-  }
-  repositoriesByPath.set(key, repositories);
-  repoByPath.set(key, repositories[0]);
-  return repositories;
 }
 
 type GithubWorkItemRow = {
@@ -373,12 +345,12 @@ export function githubCheckDetails(cwd: string, repo: string, jobId: string): Pr
 
 export const GITLAB_CHANGE_EVENT = "orbit:gitlab-change";
 
-export function notifyGitlabChange() {
+function notifyGitlabChange() {
   if (typeof window === "undefined") return;
   window.dispatchEvent(new Event(GITLAB_CHANGE_EVENT));
 }
 
-export type CodeRabbitStatus = { installed: boolean; authenticated: boolean };
+type CodeRabbitStatus = { installed: boolean; authenticated: boolean };
 
 /* ------------------------------------------------------- review context */
 
@@ -401,11 +373,11 @@ export function reviewContextPack(root: string, paths: string[], budget?: number
 }
 
 /** Optional local review CLI; the Review pane works without it. */
-export function coderabbitStatus(): Promise<CodeRabbitStatus> {
+function coderabbitStatus(): Promise<CodeRabbitStatus> {
   return invoke<CodeRabbitStatus>("coderabbit_status");
 }
 
-export function gitlabStatus(): Promise<GitlabStatus> {
+function gitlabStatus(): Promise<GitlabStatus> {
   return invoke<GitlabStatus>("gitlab_status");
 }
 

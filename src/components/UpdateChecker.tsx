@@ -11,7 +11,7 @@ const RETRY_DELAY_MS = 3_000
 
 type DesktopUpdateOptions = { notifyNoUpdate?: boolean }
 
-export async function installMobileUpdate(update: MobileUpdate) {
+async function installMobileUpdate(update: MobileUpdate) {
   const installation = invoke("mobile_update_install", {
     url: update.downloadUrl,
     version: update.version,

@@ -19,7 +19,7 @@ import { useRemoteWorkspace } from "./remote-workspace"
 export type RemoteClientState = "offline" | "connecting" | "online"
 export type RemoteForegroundReason = "app-resume" | "network-change" | "focus"
 
-export type RemoteClientOptions = {
+type RemoteClientOptions = {
   reconnectBaseMs?: number
   reconnectMaxMs?: number
   heartbeatMs?: number

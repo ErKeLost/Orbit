@@ -4,7 +4,7 @@ import { invoke } from "./native";
 import { mobileRuntime } from "./runtime";
 
 /** A part's synchronous source: inline bytes, a materialised file, or a URL. */
-export function imageSrc(part?: { data?: string; file?: string; mimeType?: string; url?: string }): string | undefined {
+function imageSrc(part?: { data?: string; file?: string; mimeType?: string; url?: string }): string | undefined {
   if (!part) return undefined;
   if (part.data && part.mimeType) return `data:${part.mimeType};base64,${part.data}`;
   if (part.file) return mobileRuntime() ? undefined : convertFileSrc(part.file);
@@ -63,7 +63,7 @@ function remember(key: string, url: string) {
   }
 }
 
-export async function loadSessionImage(part: SessionImage): Promise<string | undefined> {
+async function loadSessionImage(part: SessionImage): Promise<string | undefined> {
   const direct = imageSrc(part);
   if (direct) return direct;
   const key = cacheKey(part);

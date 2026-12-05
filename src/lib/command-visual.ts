@@ -1,4 +1,4 @@
-export type CommandVisual={icon:string;tone:string}
+type CommandVisual={icon:string;tone:string}
 
 const rules:{terms:string[];icon:string;tone:string}[]=[
  {terms:['youtube'],icon:'play',tone:'youtube'},

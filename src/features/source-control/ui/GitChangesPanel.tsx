@@ -1082,7 +1082,7 @@ type ChangeRowProps = {
   onFolderAction: (relative: string, action: "stage" | "unstage") => void;
 };
 
-export function ChangeList({ files, view, ...rest }: ChangeRowProps) {
+function ChangeList({ files, view, ...rest }: ChangeRowProps) {
   const tree = useMemo(() => buildChangeTree(files), [files]);
   if (view === "tree") {
     return <ChangeDirChildren dir={tree} depth={0} {...rest} />;

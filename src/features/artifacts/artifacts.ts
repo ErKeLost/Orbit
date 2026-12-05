@@ -3,7 +3,6 @@ import { invoke } from "../../lib/native";
 
 /** 新增一类产物时，渲染器和存储要一起扩；这个 union 就是那份清单。 */
 export type ArtifactKind = "document" | "html";
-export const ARTIFACT_KINDS: readonly ArtifactKind[] = ["document", "html"];
 
 export type Artifact = {
   id: string;
@@ -16,7 +15,7 @@ export type Artifact = {
   updatedAt: number;
 };
 
-export type ArtifactUpsert = Omit<Artifact, "createdAt" | "updatedAt">;
+type ArtifactUpsert = Omit<Artifact, "createdAt" | "updatedAt">;
 export type ArtifactCard = Pick<Artifact, "id" | "kind" | "title"> & { summary?: string };
 
 /** 存过或删过之后广播；读的人和列表各自刷新自己的那一份。 */
@@ -52,6 +51,3 @@ export async function saveArtifact(artifact: ArtifactUpsert): Promise<Artifact> 
  * 契约和 monocode 的 `postArtifact` 一样——卡片是**引用**，内容存在产物表里。
  * 所以同一条回复里重发同一个 id 是「更新」，不是「加一张新卡」。
  */
-export function upsertArtifactCard(cards: readonly ArtifactCard[], card: ArtifactCard): ArtifactCard[] {
-  return [...cards.filter((entry) => entry.id !== card.id), card];
-}

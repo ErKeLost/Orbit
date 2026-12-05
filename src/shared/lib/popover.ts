@@ -16,9 +16,9 @@ export type AnchorRect = {
 };
 
 export type Size = { width: number; height: number };
-export type ViewportSize = { width: number; height: number };
+type ViewportSize = { width: number; height: number };
 
-export type PopoverOptions = {
+type PopoverOptions = {
   /** Preferred side of the anchor; flips only when the space runs out. */
   side?: PopoverSide;
   /** Cross-axis alignment against the anchor. */

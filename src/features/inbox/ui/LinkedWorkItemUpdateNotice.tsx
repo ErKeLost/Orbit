@@ -43,7 +43,7 @@ function ActivityIcon({ entry }: { entry: LinkedWorkItemActivityEntry }) {
 }
 
 /** The pane's copy of the notice: reveals the card for its own session, nothing to render otherwise. */
-export function LinkedWorkItemNotice({ sessionId, visible = true }: { sessionId: string; visible?: boolean }) {
+function LinkedWorkItemNotice({ sessionId, visible = true }: { sessionId: string; visible?: boolean }) {
   const { updates, cards } = useLinkedSessionActivity();
   const updatedAt = updates.get(sessionId)?.updatedAt;
   const since = updates.get(sessionId)?.since;

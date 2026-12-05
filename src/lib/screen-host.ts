@@ -2,7 +2,7 @@ import { invoke } from "./native";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event"
 
 /** Mirror of `screen::capture::DisplayInfo` on the desktop side. */
-export type ScreenDisplay = {
+type ScreenDisplay = {
   id: number
   name: string
   logicalX: number
@@ -55,10 +55,6 @@ export function onScreenHostStatus(handler: (status: ScreenHostStatus | null) =>
 
 export function screenHostStatus(): Promise<ScreenHostStatus> {
   return invoke<ScreenHostStatus>("screen_status")
-}
-
-export function screenHostDisplays(): Promise<ScreenDisplay[]> {
-  return invoke<ScreenDisplay[]>("screen_displays")
 }
 
 /**

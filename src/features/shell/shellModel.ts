@@ -29,7 +29,7 @@ export type OpenFile = { path: string; name: string; preview: boolean; /** Set o
 export type PaneState = { files: OpenFile[]; activeFile: string | null };
 
 /** The path prefix that marks a tab as a browser page rather than a file. */
-export const BROWSER_PATH_PREFIX = "browser:";
+const BROWSER_PATH_PREFIX = "browser:";
 
 export function isBrowserPath(path: string): boolean {
   return path.startsWith(BROWSER_PATH_PREFIX);

@@ -266,7 +266,7 @@ export type RemoteEvent =
   | { type: "remote.result"; requestId?: string; ok: boolean; result?: RemoteJson; error?: string }
   | { type: "remote.error"; requestId?: string; error: string }
 
-export type RemoteMessage = RemoteRequest | RemoteEvent
+type RemoteMessage = RemoteRequest | RemoteEvent
 
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
@@ -276,11 +276,11 @@ function stringValue(value: unknown): value is string {
   return typeof value === "string" && value.length > 0
 }
 
-export function isRemoteTheme(value: unknown): value is RemoteTheme {
+function isRemoteTheme(value: unknown): value is RemoteTheme {
   return value === "light" || value === "dark"
 }
 
-export function isRemoteProject(value: unknown): value is RemoteProject {
+function isRemoteProject(value: unknown): value is RemoteProject {
   return record(value) && stringValue(value.path) && stringValue(value.name)
     && (value.roots === undefined || (Array.isArray(value.roots) && value.roots.every(stringValue)))
 }
@@ -292,7 +292,7 @@ export function isRemoteHostSnapshot(value: unknown): value is RemoteHostSnapsho
   return value.connections.every(connection => record(connection) && stringValue(connection.id) && stringValue(connection.cwd))
 }
 
-export function isRemoteHostOperation(value: unknown): value is RemoteHostOperation {
+function isRemoteHostOperation(value: unknown): value is RemoteHostOperation {
   if (!record(value) || typeof value.name !== "string") return false
   if (value.name === "session.list" || value.name === "project.files") return stringValue(value.cwd)
   if (value.name === "session.turnDurations" || value.name === "session.delete") return stringValue(value.sessionPath)
@@ -423,7 +423,7 @@ export type DirectRemoteEndpoint = {
   encryptionKey?: string
 }
 
-export type RelayRemoteEndpoint = {
+type RelayRemoteEndpoint = {
   mode: "relay"
   relayUrl: string
   hostId: string
@@ -432,7 +432,6 @@ export type RelayRemoteEndpoint = {
 }
 
 export type RemoteEndpoint = DirectRemoteEndpoint | RelayRemoteEndpoint
-export type RemoteEndpointSet = { endpoints: RemoteEndpoint[] }
 
 export function remoteWebSocketUrl(endpoint: RemoteEndpoint): string {
   if (endpoint.mode === "relay") {

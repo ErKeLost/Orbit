@@ -27,7 +27,7 @@ export function useMediaQuery(query: string): boolean {
 }
 
 /** The single-column breakpoint shared by the inbox and the mobile shell. */
-export const NARROW_LAYOUT_QUERY = "(max-width: 900px)";
+const NARROW_LAYOUT_QUERY = "(max-width: 900px)";
 
 export function useNarrowLayout(): boolean {
   return useMediaQuery(NARROW_LAYOUT_QUERY);

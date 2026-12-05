@@ -236,7 +236,7 @@ export function registerFindTarget(view: EditorView): () => void {
 }
 
 /** How many matches the query has, capped: a count is not worth a hang. */
-export const COUNT_LIMIT = 10_000
+const COUNT_LIMIT = 10_000
 
 /**
  * Count the query's matches.

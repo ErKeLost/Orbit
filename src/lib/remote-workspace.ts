@@ -45,9 +45,6 @@ export function remoteCanInvoke(command: string): boolean {
 }
 
 /** The desktop's project registry, or an empty list before the first snapshot. */
-export function remoteProjects(): RemoteProject[] {
-  return useRemoteWorkspace.getState().projects
-}
 
 export function useRemoteProjects(): RemoteProject[] {
   return useRemoteWorkspace((state) => state.projects)

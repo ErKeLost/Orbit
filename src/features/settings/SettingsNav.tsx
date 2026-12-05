@@ -19,9 +19,9 @@ import {
 import { DingTalkMark } from "../../shared/ui/DingTalkMark";
 import { DouyinMark } from "../../shared/ui/DouyinMark";
 
-export type SettingsSection = { id: SettingsPage; label: string; description: string; icon: IconComponent; desktopOnly?: boolean; brand?: boolean };
+type SettingsSection = { id: SettingsPage; label: string; description: string; icon: IconComponent; desktopOnly?: boolean; brand?: boolean };
 
-export const SETTINGS_GROUPS: { id: string; label: string; sections: SettingsSection[] }[] = [
+const SETTINGS_GROUPS: { id: string; label: string; sections: SettingsSection[] }[] = [
   {
     id: "app",
     label: "应用",

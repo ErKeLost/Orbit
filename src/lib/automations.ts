@@ -4,10 +4,10 @@ import { listen } from "@tauri-apps/api/event";
 /** Automation types and commands. The JSON shape matches the Rust store. */
 export type AutomationScheduleKind = "hourly" | "daily" | "weekdays" | "weekly";
 export type AutomationTriggerKind = "time" | "github" | "gitlab";
-export type AutomationRunStatus = "pending" | "running" | "succeeded" | "failed" | "skipped" | "cancelled";
+type AutomationRunStatus = "pending" | "running" | "succeeded" | "failed" | "skipped" | "cancelled";
 export type AutomationRuntimeMode = "supervised" | "auto-accept-edits" | "auto" | "full-access";
 
-export type AutomationTrigger = {
+type AutomationTrigger = {
   id: string;
   kind: AutomationTriggerKind;
   event: string;
@@ -69,9 +69,9 @@ export type AutomationRun = {
   prompt?: string;
 };
 
-export type DueAutomationRun = { automation: Automation; run: AutomationRun };
+type DueAutomationRun = { automation: Automation; run: AutomationRun };
 
-export const AUTOMATIONS_CHANGED_EVENT = "orbit:automations-changed";
+const AUTOMATIONS_CHANGED_EVENT = "orbit:automations-changed";
 
 export const automationsList = () => invoke<Automation[]>("automations_list");
 export const automationsUpsert = (input: AutomationUpsert, now = Date.now()) => invoke<Automation>("automations_upsert", { input, now });
@@ -115,7 +115,7 @@ function parseTime(value: string): [number, number] {
   return [Number.isFinite(hour) ? clamp(hour, 0, 23) : 9, Number.isFinite(minute) ? clamp(minute, 0, 59) : 0];
 }
 
-export function formatClock(value: string): string {
+function formatClock(value: string): string {
   const [hour, minute] = parseTime(value);
   return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
 }

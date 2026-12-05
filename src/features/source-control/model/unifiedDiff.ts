@@ -2,11 +2,10 @@ import { Chunk } from "@codemirror/merge";
 import { Text } from "@codemirror/state";
 import { LINE_DIFF_CONFIG } from "./lineDiff";
 
+const UNIFIED_CONTEXT_DEFAULT = 3;
+const UNIFIED_FOLD_STEP = 20;
 
-export const UNIFIED_CONTEXT_DEFAULT = 3;
-export const UNIFIED_FOLD_STEP = 20;
-
-export type UnifiedLineKind = "add" | "del" | "context" | "hunk";
+type UnifiedLineKind = "add" | "del" | "context" | "hunk";
 
 export type UnifiedLine = {
   kind: UnifiedLineKind;

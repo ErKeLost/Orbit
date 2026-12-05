@@ -13,7 +13,7 @@ export type HistoryField = "subject" | "author" | "sha" | "ref";
 /** 命中的字段按固定顺序回报：查询词的先后不该改变界面拿到的形状。 */
 const FIELD_ORDER: readonly HistoryField[] = ["subject", "author", "sha", "ref"];
 
-export type HistoryMatch = {
+type HistoryMatch = {
   commit: GitHistoryCommit;
   /** 命中的字段，界面用来说明「为什么这条留下了」。 */
   fields: HistoryField[];

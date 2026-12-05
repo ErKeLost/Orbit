@@ -23,7 +23,7 @@ const INTENT_KEY = "orbit.background.connection";
 export type BackgroundConnectionStatus = { running: boolean; supported: boolean; error: string | null };
 
 /** Whether the user has asked for this. Restored on launch, like the Host's own intent. */
-export function backgroundConnectionWanted(): boolean {
+function backgroundConnectionWanted(): boolean {
   return localStorage.getItem(INTENT_KEY) === "true";
 }
 

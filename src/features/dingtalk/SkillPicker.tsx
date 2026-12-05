@@ -3,7 +3,7 @@ import { Input, Toggle } from "../../shared/ui/controls";
 import type { DingtalkSkill } from "../../lib/dingtalk";
 
 /** 和 Rust 侧 `MAX_SKILLS_PER_BINDING` 一致：选得越多，每轮起草和开发前要读的越多。 */
-export const MAX_SKILLS = 8;
+const MAX_SKILLS = 8;
 
 type Props = {
   skills: DingtalkSkill[];

@@ -13,10 +13,10 @@ export type McpServerInfo = {
   tools: string[];
   extensionPath?: string;
 };
-export type VirtualModelInfo = { provider: string; id: string; name: string; thinkingLevels?: string[] };
-export type CodemodeSettings = { mode?: "on" | "only"; inlineBudget?: number } | null;
+type VirtualModelInfo = { provider: string; id: string; name: string; thinkingLevels?: string[] };
+type CodemodeSettings = { mode?: "on" | "only"; inlineBudget?: number } | null;
 
-export type PiCapabilities = {
+type PiCapabilities = {
   tools: {
     total: number;
     active: number;
@@ -38,13 +38,6 @@ export type PiCapabilities = {
 
 export const CODEMODE_TOOL = "codemode";
 export const TOOL_SEARCH_TOOL = "tool_search";
-
-export const BUILTIN_EXTENSION_LABELS: Record<string, string> = {
-  "builtin:codemode": "Codemode",
-  "builtin:tool-search": "Tool Search",
-  "builtin:mcp": "MCP",
-  "builtin:llama.cpp": "llama.cpp",
-};
 
 export const CACHE_WARMING_LABELS: Record<string, string> = {
   off: "关闭",

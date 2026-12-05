@@ -9,7 +9,7 @@ export type Change =
   | ChangeBase & { kind: "snippet"; before: string; after: string }
   | ChangeBase & { kind: "file"; contents: string };
 
-export type ToolCodePresentation = { request?: Change; result?: Change };
+type ToolCodePresentation = { request?: Change; result?: Change };
 
 function object(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};

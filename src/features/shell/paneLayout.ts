@@ -8,8 +8,8 @@
  * boundary with a draggable sash, and panes move between edges with `movePane`.
  */
 
-export type SplitDir = "right" | "down";
-export type PanePlace = "before" | "after";
+type SplitDir = "right" | "down";
+type PanePlace = "before" | "after";
 export type PaneEdge = "left" | "right" | "top" | "bottom";
 
 export type LayoutNode =
@@ -24,7 +24,7 @@ export type LayoutNode =
 
 export type LayoutRect = { x: number; y: number; w: number; h: number };
 
-export type LayoutLeaf = { id: string; rect: LayoutRect; axis: "x" | "y" };
+type LayoutLeaf = { id: string; rect: LayoutRect; axis: "x" | "y" };
 
 export type LayoutSash = {
   splitId: string;
@@ -35,7 +35,7 @@ export type LayoutSash = {
 };
 
 /** Orbit `layout.ts` MIN_SIZE: no pane may be squeezed below 8% of its split. */
-export const MIN_PANE_SHARE = 0.08;
+const MIN_PANE_SHARE = 0.08;
 
 export function leaf(id: string): LayoutNode {
   return { type: "leaf", id };
@@ -256,7 +256,7 @@ export function paneEdgeFromPoint(
   return ny < 0 ? "top" : "bottom";
 }
 
-export function edgeSplit(edge: PaneEdge): { dir: SplitDir; place: PanePlace } {
+function edgeSplit(edge: PaneEdge): { dir: SplitDir; place: PanePlace } {
   if (edge === "left") return { dir: "right", place: "before" };
   if (edge === "right") return { dir: "right", place: "after" };
   if (edge === "top") return { dir: "down", place: "before" };

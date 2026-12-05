@@ -7,11 +7,11 @@
  * 选择器写样式。
  */
 
-import type { ComponentProps, HTMLAttributes } from "react"
+import type {  HTMLAttributes } from "react"
 
 import { cn } from "@/lib/utils"
 
-export type MessageProps = HTMLAttributes<HTMLDivElement> & {
+type MessageProps = HTMLAttributes<HTMLDivElement> & {
   from: "user" | "assistant"
 }
 
@@ -26,7 +26,7 @@ export const Message = ({ className, from, ...props }: MessageProps) => (
   />
 )
 
-export type MessageContentProps = HTMLAttributes<HTMLDivElement>
+type MessageContentProps = HTMLAttributes<HTMLDivElement>
 
 export const MessageContent = ({ className, ...props }: MessageContentProps) => (
   <div
@@ -40,8 +40,3 @@ export const MessageContent = ({ className, ...props }: MessageContentProps) => 
   />
 )
 
-export type MessageAvatarProps = ComponentProps<"div">
-
-export const MessageAvatar = ({ className, ...props }: MessageAvatarProps) => (
-  <div className={cn("size-8 shrink-0 overflow-hidden rounded-full", className)} {...props} />
-)

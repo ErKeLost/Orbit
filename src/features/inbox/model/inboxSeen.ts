@@ -14,7 +14,7 @@ import { useEffect, useState } from "react";
 
 const KEY = "orbit.inboxSeen";
 
-export type InboxSeenEntry = { key: string; updatedAt: string };
+type InboxSeenEntry = { key: string; updatedAt: string };
 
 type SeenMap = Record<string, number>;
 
@@ -39,11 +39,11 @@ export function rememberInboxItems(entries: readonly InboxSeenEntry[]) {
   }
 }
 
-export function knownInboxEntries(): InboxSeenEntry[] {
+function knownInboxEntries(): InboxSeenEntry[] {
   return [...knownItems.values()];
 }
 
-export function inboxUpdatedAt(item: { updatedAt: string }): number {
+function inboxUpdatedAt(item: { updatedAt: string }): number {
   const value = Date.parse(item.updatedAt);
   return Number.isFinite(value) ? value : 0;
 }
@@ -132,7 +132,7 @@ export function inboxHasUnseenItems(items: readonly InboxSeenEntry[]): boolean {
   return items.some((item) => entryIsUnseen(item, store.items));
 }
 
-export function subscribeInboxSeen(listener: Listener): () => void {
+function subscribeInboxSeen(listener: Listener): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);

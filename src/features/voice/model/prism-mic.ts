@@ -18,7 +18,7 @@ function pcm16(frame: Float32Array) {
   return out
 }
 
-export function pcmToBase64(pcm: Int16Array) {
+function pcmToBase64(pcm: Int16Array) {
   const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength)
   let binary = ""
   for (const byte of bytes) binary += String.fromCharCode(byte)

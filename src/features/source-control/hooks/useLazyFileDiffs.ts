@@ -3,7 +3,7 @@ import type { GitFileDiff } from "../../../platform/tauri/fs";
 import { buildUnifiedFileAsync } from "../model/asyncUnifiedDiff";
 import type { UnifiedFileDiff } from "../model/unifiedDiff";
 
-export type LoadedDiff = {
+type LoadedDiff = {
   binary: boolean;
   tooLarge: boolean;
   unified: UnifiedFileDiff | null;

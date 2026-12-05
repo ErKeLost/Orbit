@@ -36,7 +36,7 @@ const HEAVY_DIRS = new Set([
 const INDEX_LIMIT = 20_000;
 const INDEX_DEPTH = 7;
 
-export type PathHit = {
+type PathHit = {
   /** Absolute, in the workspace's own separators — what `openFile` wants. */
   path: string;
   isDir: boolean;
@@ -54,7 +54,7 @@ function extensionOf(name: string) {
   return dot <= 0 ? "" : name.slice(dot + 1).toLowerCase();
 }
 
-export function baseName(path: string) {
+function baseName(path: string) {
   const cut = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
   return cut < 0 ? path : path.slice(cut + 1);
 }
@@ -71,7 +71,7 @@ function join(base: string, rest: string) {
 }
 
 /** Does this inline code look like a file name or a path at all? */
-export function looksLikePath(raw: string) {
+function looksLikePath(raw: string) {
   const { text } = splitLocation(raw);
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > 240) return false;
@@ -168,7 +168,7 @@ async function walk(cwd: string, index: WorkspaceIndex, budget: { left: number }
 }
 
 /** Walk the workspace once per session, lazily, and keep it. */
-export function workspaceIndex(cwd: string) {
+function workspaceIndex(cwd: string) {
   if (indexCache?.cwd === cwd) return indexCache.promise;
   const index: WorkspaceIndex = { byName: new Map(), depth: new Map(), paths: [] };
   const promise = walk(cwd, index, { left: INDEX_LIMIT }).then(() => index);
@@ -216,7 +216,7 @@ async function resolveUncached(trimmed: string, cwd: string, home: string): Prom
 }
 
 /** Where this piece of inline code actually points, if anywhere. */
-export function resolveWorkspacePath(
+function resolveWorkspacePath(
   raw: string,
   cwd: string,
   home: string,

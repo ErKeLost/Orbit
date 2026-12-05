@@ -14,8 +14,8 @@ const KEY = "orbit.notifyMuted.v1";
 const CHANGE = "orbit:notify-muted-change";
 
 /** `until` 是毫秒时间戳；`null` 表示一直静音。 */
-export type MuteEntry = { until: number | null };
-export type MuteState = Record<string, MuteEntry>;
+type MuteEntry = { until: number | null };
+type MuteState = Record<string, MuteEntry>;
 
 function read(): MuteState {
   try {

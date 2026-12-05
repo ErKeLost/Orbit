@@ -7,7 +7,7 @@ import type { HighlightResult, HighlightToken } from "./types";
  */
 
 /** 两套调色板一起进出：切主题只换 CSS 变量，不用重算。 */
-export const HIGHLIGHT_THEMES = {
+const HIGHLIGHT_THEMES = {
   light: "vitesse-light",
   dark: "vitesse-dark",
 } as const;

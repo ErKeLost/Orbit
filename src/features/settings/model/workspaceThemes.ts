@@ -40,7 +40,7 @@ export type WorkspacePalette = {
   syntax: SyntaxPalette;
 };
 
-export type SyntaxPalette = Record<(typeof SYNTAX_KEYS)[number], string>;
+type SyntaxPalette = Record<(typeof SYNTAX_KEYS)[number], string>;
 
 const SYNTAX_KEYS = [
   "keyword",
@@ -55,7 +55,7 @@ const SYNTAX_KEYS = [
   "invalid",
 ] as const;
 
-export type WorkspaceTheme = {
+type WorkspaceTheme = {
   id: WorkspaceThemeId;
   label: string;
   dark: WorkspacePalette;

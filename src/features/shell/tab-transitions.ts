@@ -25,13 +25,13 @@
  */
 
 /** 一次 `show` 的 key：`工作区id:范围cwd`。 */
-export type ShowKey = string;
+type ShowKey = string;
 /** 一次启动的 key：连接 target id。 */
-export type StartTarget = string;
+type StartTarget = string;
 /** 一条正在被放弃的连接 id。 */
-export type ClosingId = string;
+type ClosingId = string;
 
-export type TabTransitions = {
+type TabTransitions = {
   /**
    * 显示一个面：同一 `key` 已经有在飞的任务时直接复用（返回**同一个** promise），
    * 否则执行 `task` 并登记，等它 settle（成功或失败）后自动注销。

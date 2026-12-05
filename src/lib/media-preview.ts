@@ -32,9 +32,9 @@ export { base64ToBytes };
 export const MAX_REMOTE_PREVIEW_BYTES = 24 * 1024 * 1024;
 
 /** The noun a preview names, so a refusal says which kind it is refusing. */
-export const MEDIA_LABEL: Record<MediaKind, string> = { image: "图片", audio: "音频", video: "视频", pdf: "PDF" };
+const MEDIA_LABEL: Record<MediaKind, string> = { image: "图片", audio: "音频", video: "视频", pdf: "PDF" };
 
-export type MediaPreviewPlan =
+type MediaPreviewPlan =
   /** The desktop: let the asset protocol stream it, with no size limit. */
   | { mode: "asset" }
   /** A phone: fetch the bytes over the pairing socket. */

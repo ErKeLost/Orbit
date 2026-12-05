@@ -22,7 +22,7 @@ export function autoSendBlocker(config: DouyinConfig, record: Pick<DouyinRecord,
   return null;
 }
 
-export type CommentPromptInput = {
+type CommentPromptInput = {
   videoTitle: string;
   videoText: string;
   replies: DouyinDraftContext["replies"];

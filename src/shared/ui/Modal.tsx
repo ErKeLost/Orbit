@@ -7,7 +7,7 @@ import { useLockOverscroll } from "../hooks/useLockOverscroll";
 import { LAYER } from "../lib/layers";
 import { GlassBackdrop } from "./GlassBackdrop";
 
-export type ModalSize = "sm" | "md";
+type ModalSize = "sm" | "md";
 
 const WIDTH: Record<ModalSize, string> = {
   sm: "w-[min(420px,calc(100vw-24px))]",

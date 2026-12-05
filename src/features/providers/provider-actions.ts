@@ -12,7 +12,7 @@ import {
 import type { RpcSessionState } from "../../lib/protocol";
 
 /** 「应用配置」和「使用此模型」共用的一条落盘链路所需的全部输入。 */
-export type ActivationPlan = {
+type ActivationPlan = {
   provider: string;
   label?: string;
   /** 想要的目标模型；没有就退到 Pi 返回的第一个。 */
@@ -21,7 +21,7 @@ export type ActivationPlan = {
   firstModelId?: string;
 };
 
-export type ActivationContext = { cwd: string; online: boolean };
+type ActivationContext = { cwd: string; online: boolean };
 
 /**
  * 把一个 provider 的模型真正交给 Pi：写意图 chip → 重启 Pi（disconnect + connect，
@@ -31,7 +31,7 @@ export type ActivationContext = { cwd: string; online: boolean };
  * Pi 最后说的才算数，对不上就把被意图盖过的那份换回来。
  * 失败时把状态回滚到 `previous`，调用方只负责 toast。
  */
-export async function activateProvider(plan: ActivationPlan, ctx: ActivationContext, previous?: RpcSessionState | null): Promise<{ provider: string; modelId: string }> {
+async function activateProvider(plan: ActivationPlan, ctx: ActivationContext, previous?: RpcSessionState | null): Promise<{ provider: string; modelId: string }> {
   const { cwd, online } = ctx;
   const provider = plan.provider;
   try {
@@ -65,7 +65,7 @@ export async function syncAndActivate(plan: ActivationPlan, ctx: ActivationConte
   return { ...result, count: synced.count };
 }
 
-export type ProviderPayload = {
+type ProviderPayload = {
   provider: string;
   name?: string;
   baseUrl: string;

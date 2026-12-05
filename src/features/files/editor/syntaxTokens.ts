@@ -61,7 +61,3 @@ export async function highlightDiffFile(
 }
 
 /** Plain-text passthrough kept for callers outside the diff view. */
-export function highlightSource(text: string): SyntaxToken[][] {
-  if (!text) return [[]];
-  return text.split("\n").map((line) => (line ? [{ text: line }] : []));
-}

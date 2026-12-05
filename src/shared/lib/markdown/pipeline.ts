@@ -75,7 +75,7 @@ function readGithubAlert(node: MarkdownAstNode): void {
   };
 }
 
-export function remarkGithubAlerts() {
+function remarkGithubAlerts() {
   return (tree: MarkdownAstNode) => {
     const visit = (node: MarkdownAstNode) => {
       node.children?.forEach(visit);
@@ -182,7 +182,7 @@ function blocksFromIndentedCode(node: MarkdownAstNode, parser: MarkdownParser): 
   };
 }
 
-export function remarkNormalizeListItemIndentation(this: MarkdownParser) {
+function remarkNormalizeListItemIndentation(this: MarkdownParser) {
   return (tree: MarkdownAstNode, file: MarkdownFile) => {
     if (typeof file.value !== "string") {
       return;
@@ -258,7 +258,7 @@ function breakLinesAroundImages(paragraph: Paragraph) {
   });
 }
 
-export function remarkBreakAroundImageLines() {
+function remarkBreakAroundImageLines() {
   return (tree: Root) => {
     const visit = (node: Root | RootContent) => {
       if (node.type === "paragraph") breakLinesAroundImages(node);
@@ -273,7 +273,7 @@ export function remarkBreakAroundImageLines() {
  * 文件名，后者让 `src/lib/utils.ts` 这种行内 code 换成可点击的 path chip。
  * ------------------------------------------------------------------ */
 
-export function remarkPreserveCodeMeta() {
+function remarkPreserveCodeMeta() {
   return (tree: MarkdownAstNode) => {
     const visit = (node: MarkdownAstNode) => {
       if (node.type === "code" && typeof node.meta === "string" && node.meta.trim().length > 0) {
@@ -292,7 +292,7 @@ export function remarkPreserveCodeMeta() {
   };
 }
 
-export function remarkTagInlineCode() {
+function remarkTagInlineCode() {
   return (tree: MarkdownAstNode) => {
     const visit = (node: MarkdownAstNode, insideLink: boolean) => {
       if (node.type === "inlineCode" && !insideLink) {
@@ -346,7 +346,7 @@ function markStandaloneImages(node: MarkdownAstNode) {
 }
 
 /** 把图片的 title 留在 data 属性上：标题是尺寸提示（`=360x`）时不该同时当 tooltip。 */
-export function rehypeMarkImages() {
+function rehypeMarkImages() {
   return (tree: MarkdownAstNode) => {
     const visit = (node: MarkdownAstNode) => {
       if (node.type === "element" && node.tagName === "img") {

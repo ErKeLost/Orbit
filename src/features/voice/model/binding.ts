@@ -69,25 +69,3 @@ export function noteDispatch() {
   if (binding) binding.owed += 1
 }
 
-export function noteAbort() {
-  if (!binding) return
-  binding.skipSettle = true
-  if (binding.owed > 0) binding.owed -= 1
-}
-
-export function takeSettle(connectionId: string) {
-  if (!binding || binding.connectionId !== connectionId) return false
-  if (binding.skipSettle) {
-    binding.skipSettle = false
-    return false
-  }
-  if (binding.owed <= 0) return false
-  binding.owed -= 1
-  return true
-}
-
-export function notePending(connectionId: string, request: UiRequest) {
-  if (!binding || binding.connectionId !== connectionId || binding.owed <= 0) return false
-  binding.pending = request
-  return true
-}

@@ -6,7 +6,7 @@ import { MOD } from "../../../platform/tauri/platform";
 import { requestAddToChat } from "../../sessions/model/quoteDraft";
 import type { UnifiedLine } from "../model/unifiedDiff";
 
-export type DiffCommentComposerTarget = {
+type DiffCommentComposerTarget = {
   line: UnifiedLine;
   anchor: PopoverAnchor;
 };

@@ -38,7 +38,7 @@ function hostOf(href: string | undefined) {
   }
 }
 
-export function LinkFavicon({ href }: { href: string | undefined }) {
+function LinkFavicon({ href }: { href: string | undefined }) {
   const host = hostOf(href);
   const origin = host ? `https://${host}` : "";
   const sources = useMemo(() => (host ? faviconSources(origin, host) : []), [host, origin]);

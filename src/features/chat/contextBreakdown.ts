@@ -55,7 +55,7 @@ export function estimateTextTokens(text: string | null | undefined): number {
 
 type ToolSnapshot = { result?: unknown; args?: unknown; images?: readonly unknown[] };
 
-export type ContextSourcesInput = {
+type ContextSourcesInput = {
   systemPrompt?: string | null;
   /** 工具定义的序列化字符数（`runtime.breakdown.toolChars`）。 */
   toolSchemaChars?: number;
@@ -123,10 +123,10 @@ export function fitToUsed(sources: ContextSources, used: number): ContextSources
   return { system: tokens[0], conversation: tokens[1], tools: tokens[2], app: tokens[3] };
 }
 
-export type ContextUsage = { used: number; window: number };
+type ContextUsage = { used: number; window: number };
 
 /** Pi 的压缩设置（只取 GUI 用得到的两个字段）。 */
-export type CompactionBudget = { enabled?: boolean; reserveTokens?: number };
+type CompactionBudget = { enabled?: boolean; reserveTokens?: number };
 
 /** Pi 在 `used > window - reserveTokens` 时才自动压缩。 */
 export function compactionThreshold(usage: ContextUsage | undefined, compaction: CompactionBudget | null | undefined): { tokens: number; ratio: number } | null {
@@ -138,7 +138,7 @@ export function compactionThreshold(usage: ContextUsage | undefined, compaction:
   return { tokens, ratio: tokens / usage.window };
 }
 
-export type ContextSegment = { key: ContextSourceKey; left: number; width: number };
+type ContextSegment = { key: ContextSourceKey; left: number; width: number };
 
 /**
  * 条形图的每一段，单位是窗口的百分比。

@@ -1,4 +1,4 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { Markdown } from "../../../components/Markdown";
 import { report } from "../../../lib/rpc";
@@ -33,7 +33,7 @@ function timeOf(value: string): number {
   return Number.isFinite(parsed) ? parsed : 0;
 }
 
-export function activityTimeline(thread: WorkItemThread): Entry[] {
+function activityTimeline(thread: WorkItemThread): Entry[] {
   const entries: Entry[] = thread.comments.map((comment) => ({ at: timeOf(comment.createdAt), kind: "comment" as const, comment }));
   for (const commit of thread.commits ?? []) {
     entries.push({ at: timeOf(commit.committedDate), kind: "commit", oid: commit.oid, message: commit.messageHeadline, author: commit.author, url: commit.url });
@@ -267,6 +267,3 @@ function TimelineEntry({ entry, onReply }: { entry: Entry; onReply: (comment: Wo
 }
 
 /** Wrapper so a summary can put the timeline behind a heading of its own. */
-export function InboxCommentsSection(props: Parameters<typeof InboxComments>[0]): ReactNode {
-  return <InboxComments {...props} />;
-}

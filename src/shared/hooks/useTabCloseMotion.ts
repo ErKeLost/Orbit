@@ -6,7 +6,7 @@ import { useCallback, useLayoutEffect, useRef, useState } from "react";
  * Tab width motion is opt-in (Orbit ships it off by default); the flag
  * lives in localStorage under `orbit.tab-animations`.
  */
-export type TabMotionEntry<T extends { id: string }> = {
+type TabMotionEntry<T extends { id: string }> = {
   id: string;
   item: T;
   closing: boolean;

@@ -14,7 +14,7 @@ export type MentionFile = {
   isDir: boolean;
 };
 
-export type MentionToken = {
+type MentionToken = {
   start: number;
   end: number;
   query: string;
@@ -28,14 +28,14 @@ export type MentionIndex = {
   labelOf: Map<string, string>;
 };
 
-export type MentionHit = {
+type MentionHit = {
   start: number;
   end: number;
   label: string;
   file: MentionFile;
 };
 
-export type MentionTextPart = {
+type MentionTextPart = {
   text: string;
   file?: MentionFile;
 };
@@ -123,7 +123,7 @@ export function mentionLabel(file: MentionFile, index: MentionIndex): string {
   return index.labelOf.get(file.path) ?? file.relative;
 }
 
-export type RankedMention = MentionFile & { score: number; positions: number[] };
+type RankedMention = MentionFile & { score: number; positions: number[] };
 
 /** Files the picker offers: fuzzy when the user is typing, otherwise nearest first. */
 export function rankMentionFiles(files: MentionFile[], query: string, limit = MAX_PICKER): RankedMention[] {
@@ -192,7 +192,7 @@ export function expandMentionLabels(text: string, labels: ReadonlyMap<string, Me
 }
 
 /** Parent folders of indexed files, so `@` can point at a directory. */
-export function withMentionDirectories(files: MentionFile[]): MentionFile[] {
+function withMentionDirectories(files: MentionFile[]): MentionFile[] {
   const dirs = new Map<string, MentionFile>();
   for (const file of files) {
     if (file.isDir) {

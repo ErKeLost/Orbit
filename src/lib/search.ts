@@ -27,11 +27,11 @@ const hasBackend = () => {
 };
 export const MIN_QUERY = 2;
 
-export function searchFiles(cwd: string, query: string) {
+function searchFiles(cwd: string, query: string) {
   return invoke<SearchFileHit[]>("search_files", { cwd, query });
 }
 
-export function searchSessions(query: string) {
+function searchSessions(query: string) {
   return invoke<SearchSessionHit[]>("search_sessions", { query });
 }
 

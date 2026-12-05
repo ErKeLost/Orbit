@@ -70,7 +70,7 @@ export function gitFileDiff(
   });
 }
 
-export type GitHistoryRef = {
+type GitHistoryRef = {
   name: string;
   kind: "local" | "remote" | "tag" | string;
 };
@@ -86,7 +86,7 @@ export type GitHistoryCommit = {
   head: boolean;
 };
 
-export type GitHistory = {
+type GitHistory = {
   head: string | null;
   commits: GitHistoryCommit[];
 };
@@ -108,14 +108,6 @@ export function gitCommitFileDiff(
   relative: string,
 ): Promise<GitFileDiff> {
   return invoke<GitFileDiff>("git_commit_file_diff", { cwd, sha, relative });
-}
-
-export function gitStageContents(
-  cwd: string,
-  relative: string,
-  contents: string,
-): Promise<void> {
-  return invoke<void>("git_stage_contents", { cwd, relative, contents });
 }
 
 export function gitStageFile(cwd: string, relative: string): Promise<void> {
@@ -154,7 +146,7 @@ export function gitHeadMessage(cwd: string): Promise<string> {
   return invoke<string>("git_head_message", { cwd });
 }
 
-export type GitStagedContext = {
+type GitStagedContext = {
   branch: string | null;
   summary: string;
   patch: string;
@@ -209,7 +201,7 @@ export function gitPrCreate(
   return invoke<string>("git_pr_create", { cwd, title, body, base, head });
 }
 
-export type GitBranchInfo = {
+type GitBranchInfo = {
   name: string;
   current: boolean;
   remote: string | null;
@@ -237,19 +229,7 @@ export function gitCreateBranch(cwd: string, name: string): Promise<string> {
   return invoke<string>("git_create_branch", { cwd, name });
 }
 
-export function gitStash(cwd: string, message?: string): Promise<void> {
-  return invoke<void>("git_stash", { cwd, message: message ?? null });
-}
-
 /** Git refused a checkout because the working tree would be overwritten. */
-export function isCheckoutBlockedByChanges(message: string): boolean {
-  const text = message.toLowerCase();
-  return (
-    text.includes("would be overwritten") ||
-    text.includes("commit your changes or stash") ||
-    text.includes("please move or remove them before")
-  );
-}
 
 const GIT_CHANGED = "orbit-git-changed";
 

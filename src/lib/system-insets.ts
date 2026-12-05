@@ -25,13 +25,13 @@ export type InsetStyle = {
 export const INSETS_GLOBAL = "__orbitInsets";
 
 /** The pull bridge (`addJavascriptInterface`). */
-export const INSETS_INTERFACE = "orbitNative";
+const INSETS_INTERFACE = "orbitNative";
 
 /** The custom properties the shells read. */
 export const SYSTEM_INSET_TOP_VAR = "--android-inset-top";
 export const SYSTEM_INSET_BOTTOM_VAR = "--android-inset-bottom";
 
-export type SystemBarInsets = { top: number; bottom: number };
+type SystemBarInsets = { top: number; bottom: number };
 
 /**
  * Read the native answer — `"top,bottom"`, already in CSS pixels.
@@ -61,7 +61,7 @@ function write(style: InsetStyle, name: string, value: number): void {
   style.setProperty(name, next);
 }
 
-export type SystemInsetDeps = {
+type SystemInsetDeps = {
   /** Where the insets are published. Defaults to `document.documentElement.style`. */
   style?: InsetStyle;
   /** The `window` the bridges are installed on. */

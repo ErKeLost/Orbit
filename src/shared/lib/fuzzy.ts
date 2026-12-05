@@ -1,12 +1,12 @@
 /** Sequential fuzzy match — all query characters in order, with bonuses
  *  for consecutive runs, path separators, and camelCase boundaries. */
 
-export type FuzzyHit = {
+type FuzzyHit = {
   score: number;
   positions: number[];
 };
 
-export function fuzzyMatch(query: string, text: string): FuzzyHit | null {
+function fuzzyMatch(query: string, text: string): FuzzyHit | null {
   const tokens = query.trim().split(/\s+/).filter(Boolean);
   if (tokens.length === 0) return { score: 0, positions: [] };
   if (tokens.length === 1) return matchToken(tokens[0], text);

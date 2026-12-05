@@ -23,7 +23,7 @@ export function reportBrowserFailure(message: string): void {
  * Where a bare word goes. Baidu is the default because the column's users are
  * reading Chinese sites; changing this one constant changes the omnibox.
  */
-export const SEARCH_TEMPLATE = "https://www.baidu.com/s?wd=%s"
+const SEARCH_TEMPLATE = "https://www.baidu.com/s?wd=%s"
 
 /**
  * The address bar is an omnibox: a URL is a URL, anything else is a search.

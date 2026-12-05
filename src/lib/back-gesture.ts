@@ -15,7 +15,7 @@
  */
 
 /** Whether a surface took the press. Anything else counts as "not mine". */
-export type BackHandler = () => boolean;
+type BackHandler = () => boolean;
 
 /** The global `MainActivity` calls. Its absence is "nothing to handle". */
 export const BACK_GLOBAL = "__orbitBack";

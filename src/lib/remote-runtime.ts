@@ -27,13 +27,6 @@ export function storedPairingUri(): string {
   return localStorage.getItem(PAIRING_KEY)?.trim() ?? ""
 }
 
-export function forgetPairing(): void {
-  localStorage.removeItem(PAIRING_KEY)
-  persistState(PAIRING_KEY, null)
-  client?.close()
-  client = null
-}
-
 /** How often a connected client asks whether a better route has come back. */
 const ROUTE_PREFLIGHT_MS = 60_000
 /** How long to wait after a drop before trying the other routes. */

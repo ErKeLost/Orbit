@@ -1,6 +1,6 @@
 import type { RemoteEvent } from "./remote-protocol"
 
-export type VoiceRemoteEvent = {
+type VoiceRemoteEvent = {
   kind?: string
   text?: string
   audio?: string

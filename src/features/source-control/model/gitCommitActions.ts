@@ -6,7 +6,7 @@ import type {
 } from "../../../platform/tauri/fs";
 import { changeBasename } from "./gitChanges";
 
-export type CommitGateInput = {
+type CommitGateInput = {
   index: GitDiffIndex | null;
   pr: GitPr | null;
   /** Files with staged changes; drives commit availability. */
@@ -21,7 +21,7 @@ export type CommitGateInput = {
   remoteProject: boolean;
 };
 
-export type CommitGate = {
+type CommitGate = {
   hasRemote: boolean;
   hasOpenPr: boolean;
   diverged: boolean;

@@ -24,7 +24,7 @@ export type ChannelStatusLike = {
 };
 
 /** 状态条只说下一步。 */
-export type NextStep = {
+type NextStep = {
   text: string;
   title?: string;
   tone?: "warn";

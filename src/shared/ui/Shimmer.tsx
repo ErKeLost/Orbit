@@ -1,6 +1,6 @@
 import { memo, useMemo, type CSSProperties, type ElementType } from "react";
 
-export interface ShimmerProps {
+interface ShimmerProps {
   children: string;
   as?: ElementType;
   className?: string;

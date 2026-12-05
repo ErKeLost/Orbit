@@ -1,4 +1,4 @@
-export type ToolKind = "read" | "search" | "command" | "edit" | "computer" | "other";
+type ToolKind = "read" | "search" | "command" | "edit" | "computer" | "other";
 
 const summaryLabels: Record<ToolKind, string> = {
   read: "读取",

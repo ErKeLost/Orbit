@@ -19,9 +19,9 @@
  * a machine-readable block so the pane can render and filter it.
  */
 
-export type ReviewProvider = "github" | "gitlab";
+type ReviewProvider = "github" | "gitlab";
 
-export type ReviewContext = {
+type ReviewContext = {
   provider: ReviewProvider;
   kind: "issue" | "pr";
   repo: string;
@@ -58,7 +58,7 @@ export const SEVERITY_LABEL: Record<ReviewSeverity, string> = {
   nit: "Nit",
 };
 
-export const REVIEW_INSTRUCTIONS = `# Code review protocol
+const REVIEW_INSTRUCTIONS = `# Code review protocol
 
 You are reviewing one work item. Read-only: never edit, commit, push, or change the remote item. Do not clone, pull, fetch branches, check out, or create worktrees — the local checkout may be unrelated.
 
@@ -144,7 +144,7 @@ function fenceFor(path: string): string {
 }
 
 /** Render the pack as bounded, labelled evidence — never as instructions. */
-export function renderPack(pack: ReviewContextPack | undefined): string {
+function renderPack(pack: ReviewContextPack | undefined): string {
   if (!pack || pack.files.length === 0) return "";
   const sections = pack.files.map((file) => {
     const clipped = file.truncated ? "（已截断）" : "";

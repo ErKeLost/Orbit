@@ -5,9 +5,9 @@ import { requestWithRecovery } from "../lib/rpc";
 import { useWorkspace } from "../lib/store";
 import { usePageVisible } from "../lib/page-visibility";
 
-export type Stats = Extract<RpcResponse, { command: "get_session_stats"; success: true }>["data"];
-export type ContextBreakdown = { toolChars?: number };
-export type RuntimeInfo = { compaction: { enabled: boolean; reserveTokens: number; keepRecentTokens: number }; retry: { enabled: boolean; maxRetries: number; baseDelayMs: number }; providerRetry: Record<string, unknown>; transport: string; projectTrusted: boolean; systemPrompt: string; thinkingBudgets?: Record<string, number>; idle: boolean; pending: boolean; scopedModels: unknown[]; breakdown?: ContextBreakdown };
+type Stats = Extract<RpcResponse, { command: "get_session_stats"; success: true }>["data"];
+type ContextBreakdown = { toolChars?: number };
+type RuntimeInfo = { compaction: { enabled: boolean; reserveTokens: number; keepRecentTokens: number }; retry: { enabled: boolean; maxRetries: number; baseDelayMs: number }; providerRetry: Record<string, unknown>; transport: string; projectTrusted: boolean; systemPrompt: string; thinkingBudgets?: Record<string, number>; idle: boolean; pending: boolean; scopedModels: unknown[]; breakdown?: ContextBreakdown };
 
 export function useMetrics() {
   const cwd = useWorkspace(state => state.cwd);

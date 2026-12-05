@@ -18,7 +18,7 @@ const KEY = "orbit.reviewEngine";
 
 export type ReviewEngine = "agent" | "coderabbit";
 
-export function loadReviewEngine(): ReviewEngine {
+function loadReviewEngine(): ReviewEngine {
   try {
     const raw = localStorage.getItem(KEY);
     if (raw === "coderabbit" || raw === "agent") return raw;
@@ -28,7 +28,7 @@ export function loadReviewEngine(): ReviewEngine {
   return "agent";
 }
 
-export function saveReviewEngine(engine: ReviewEngine) {
+function saveReviewEngine(engine: ReviewEngine) {
   try {
     localStorage.setItem(KEY, engine);
   } catch {

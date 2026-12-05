@@ -4,7 +4,7 @@ import { useEffect, useRef, type HTMLAttributes } from "react"
 
 import { cn } from "@/lib/utils"
 
-export type LiveWaveformProps = HTMLAttributes<HTMLDivElement> & {
+type LiveWaveformProps = HTMLAttributes<HTMLDivElement> & {
   active?: boolean
   /** Project an existing audio owner; supplying this never opens a microphone. */
   level?: number

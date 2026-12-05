@@ -29,7 +29,7 @@ import "../../../styles/directory-view.css";
  * Local thumbnails stream from Tauri's asset protocol and load lazily. The phone
  * shows file icons because the image is on the paired machine.
  */
-export function DirectoryListing({
+function DirectoryListing({
   path,
   cwd,
   entries,

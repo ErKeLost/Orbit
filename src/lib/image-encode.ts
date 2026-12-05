@@ -15,7 +15,7 @@
 import { bytesToBase64 } from "./image-bytes";
 import { MAX_IMAGE_EDGE } from "./image-limits";
 
-export type RgbaImage = { width: number; height: number; rgba: Uint8Array };
+type RgbaImage = { width: number; height: number; rgba: Uint8Array };
 
 const ENCODE_TIMEOUT_MS = 20_000;
 
@@ -24,7 +24,7 @@ type Base64Request = { kind: "base64"; id: number; buffer: ArrayBuffer };
 type WorkerRequest = EncodeRequest | Base64Request;
 type EncodeResponse = { id: number; blob?: Blob; mimeType?: string; base64?: string; error?: string };
 /** 编码结果：PNG 可能是 JPEG（见 worker 的尺寸回退），所以 mimeType 跟着一起回来。 */
-export type EncodedImage = { blob: Blob; mimeType: string };
+type EncodedImage = { blob: Blob; mimeType: string };
 
 let worker: Worker | null = null;
 let nextId = 1;

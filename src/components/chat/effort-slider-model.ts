@@ -1,4 +1,4 @@
-export type EffortFieldMode = "off" | "minimal" | "low" | "medium" | "high" | "extra" | "max";
+type EffortFieldMode = "off" | "minimal" | "low" | "medium" | "high" | "extra" | "max";
 
 type Rgb = readonly [number, number, number];
 

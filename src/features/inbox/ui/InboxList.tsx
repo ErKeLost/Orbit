@@ -88,7 +88,7 @@ export function InboxLabelChip({ label }: { label: { name: string; color: string
   );
 }
 
-export function LabelChips({ item }: { item: WorkItem }) {
+function LabelChips({ item }: { item: WorkItem }) {
   if (item.labels.length === 0) return null;
   return (
     <span className="flex shrink-0 items-center gap-1">
@@ -105,7 +105,7 @@ export function kindLabel(provider: InboxProvider, kind: WorkItemKind): string {
   return provider === "gitlab" ? "Merge request" : "Pull request";
 }
 
-export type InboxStatusMark = { Icon: typeof CircleAlert; className: string; label: string };
+type InboxStatusMark = { Icon: typeof CircleAlert; className: string; label: string };
 
 /** Status reads from the glyph first and the colour second (colour blindness). */
 export function inboxStatusMark(item: WorkItem): InboxStatusMark {

@@ -31,7 +31,7 @@
 
 /** Retina-independent backdrops; matches the terminal grid rhythm. */
 export const CELL = 6;
-export const GAP = 1;
+const GAP = 1;
 export const PITCH = CELL + GAP;
 
 /**
@@ -132,7 +132,7 @@ export type GalaxyStar = {
 export type GalaxyDrift = { x: number; y: number };
 
 /** Everything a frame needs that was found in the artwork. */
-export type GalaxyStamp = {
+type GalaxyStamp = {
   stars: GalaxyStar[];
   /**
    * Whether the picture has room to float on each axis without pulling an edge
@@ -142,7 +142,7 @@ export type GalaxyStamp = {
   float: { x: boolean; y: boolean };
 };
 
-export type GalaxyPaintOptions = {
+type GalaxyPaintOptions = {
   image: CanvasImageSource;
   /** Intrinsic size of `image`, for the cover fit. */
   imageWidth: number;
@@ -537,7 +537,7 @@ export type GalaxyMeteor = {
 };
 
 /** One heading, for a streak crossing on its own. */
-export function meteorHeading() {
+function meteorHeading() {
   const fromLeft = Math.random() < 0.5;
   const slope = 0.35 + Math.random() * 0.5;
   const run = Math.hypot(1, slope);
@@ -650,7 +650,6 @@ export function paintGalaxySweep(
   ctx.fillRect(0, 0, width, height);
   ctx.globalCompositeOperation = "source-over";
 }
-
 
 /* --------------------------------------------------------------------------
  * Ink

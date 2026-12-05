@@ -6,7 +6,7 @@ import { decodeImageUrl, isScanCanceled, scanQrNative } from "../../lib/qr-scan"
 import { parsePairingUri } from "../../lib/remote-protocol";
 import "../../styles/remote-access.css";
 
-export type RemotePairingScreenProps = {
+type RemotePairingScreenProps = {
   pairingUri: string;
   connecting: boolean;
   error?: string | null;

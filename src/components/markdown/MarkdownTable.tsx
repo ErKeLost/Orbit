@@ -10,7 +10,7 @@ function escapeCell(text: string): string {
   return text.replace(/\r?\n+/g, " ").replace(/\|/g, "\\|").trim();
 }
 
-export function serializeTableToMarkdown(table: HTMLTableElement): string {
+function serializeTableToMarkdown(table: HTMLTableElement): string {
   const rows = Array.from(table.rows).map((row) =>
     Array.from(row.cells).map((cell) => escapeCell(cell.textContent ?? "")),
   );

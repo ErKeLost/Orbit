@@ -10,7 +10,7 @@ import { paneEdgeFromPoint, type PaneEdge } from "./paneLayout";
 export type PaneDrop = { fromId: string; overId: string; edge: PaneEdge };
 
 /** Where a file tab drag would land: another pane's strip, or a pane edge. */
-export type TabDrop = {
+type TabDrop = {
   path: string;
   fromPane: string;
   toPane: string;
@@ -27,8 +27,8 @@ export function paneDropFromPoint(x: number, y: number): { id: string; edge: Pan
 }
 
 /** 把整个面板拖进标题栏某个标签页的前后（monocode 的 TitleTabDrop）。 */
-export type TitleTabDropPosition = "before" | "after";
-export type TitleTabDrop = { fromId: string; targetTabId: string; position: TitleTabDropPosition };
+type TitleTabDropPosition = "before" | "after";
+type TitleTabDrop = { fromId: string; targetTabId: string; position: TitleTabDropPosition };
 
 /** 面板拖拽进行中时，标题栏在目标标签页上显示的插入位置提示。 */
 let titleTabDrop: TitleTabDrop | null = null;

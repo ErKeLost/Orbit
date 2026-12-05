@@ -25,7 +25,7 @@ const MAX_IN_FLIGHT = 2;
 /** 兜底轮询：事件丢了（窗口刚起来、监听重连）也不能让排队的消息一直等。 */
 const SWEEP_MS = 30_000;
 
-export type DraftTarget = {
+type DraftTarget = {
   cwd: string;
   /** 接着这个会话起草（空 = 新会话）。 */
   sessionPath: string;
@@ -319,7 +319,7 @@ export class ChannelRuntime {
 }
 
 /** 一次性只读会话的输入：规范进系统提示，用户消息只有数据。 */
-export type IsolatedTurn = { cwd: string; readonly: boolean; systemPrompt: string; prompt: string; timeoutSecs?: number };
+type IsolatedTurn = { cwd: string; readonly: boolean; systemPrompt: string; prompt: string; timeoutSecs?: number };
 export type IsolatedRunner = (turn: IsolatedTurn) => Promise<string>;
 
 /**

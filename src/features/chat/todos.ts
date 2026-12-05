@@ -17,7 +17,7 @@ export type Todo = {
 
 const STATUSES = new Set<TodoStatus>(["pending", "in_progress", "completed", "cancelled"]);
 
-export function isTodoToolName(name: string) {
+function isTodoToolName(name: string) {
   return /^(?:todo[_-]?write|todo[_-]?read)$/i.test(name);
 }
 
@@ -43,7 +43,7 @@ export function todosFromValue(value: unknown): Todo[] | null {
   return todos;
 }
 
-export function todosFromCall(part: Part | undefined, tool: Tool | undefined): Todo[] | null {
+function todosFromCall(part: Part | undefined, tool: Tool | undefined): Todo[] | null {
   const details = tool?.details as { todos?: unknown } | undefined;
   const fromDetails = todosFromValue(details?.todos);
   if (fromDetails) return fromDetails;
@@ -61,7 +61,7 @@ export function currentTodo(todos: readonly Todo[]) {
   );
 }
 
-export type TaskChild = {
+type TaskChild = {
   key: string;
   label: string;
   durationMs?: number;
@@ -266,11 +266,3 @@ export function parsePlanKey(key: string): TaskPlan | null {
   return { todos, running: parsed[0] === 1, children: [] };
 }
 
-export function formatTaskDuration(elapsedMs: number | null | undefined) {
-  if (elapsedMs == null || !Number.isFinite(elapsedMs) || elapsedMs < 500) return null;
-  const totalSec = Math.max(1, Math.round(elapsedMs / 1000));
-  if (totalSec < 60) return `${totalSec}s`;
-  const minutes = Math.floor(totalSec / 60);
-  const seconds = totalSec % 60;
-  return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`;
-}

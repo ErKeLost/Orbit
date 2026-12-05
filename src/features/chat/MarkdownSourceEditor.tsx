@@ -1,11 +1,11 @@
 import { Fragment, type Ref } from "react";
 
 /** ATX headings (`# …`) get their own source color, matching the file editor. */
-export function isAtxHeadingLine(line: string): boolean {
+function isAtxHeadingLine(line: string): boolean {
   return /^\s{0,3}#{1,6}(?:\s|$)/.test(line);
 }
 
-export function MarkdownSourceHighlight({ text }: { text: string }) {
+function MarkdownSourceHighlight({ text }: { text: string }) {
   if (!text) return null;
   return (
     <>

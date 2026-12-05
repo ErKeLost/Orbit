@@ -76,7 +76,7 @@ export function describeCheckCounts(counts: Record<CheckState, number>): string 
   return parts.length > 0 ? parts.join("，") : null;
 }
 
-export type PrChecksOverall =
+type PrChecksOverall =
   | { kind: "loading"; description: string }
   | { kind: "error"; description: string }
   | { kind: "fail"; failed: number; description: string }

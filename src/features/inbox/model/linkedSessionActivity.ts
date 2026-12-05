@@ -35,7 +35,7 @@ import {
  * that was dismissed stays dismissed until the item moves again.
  */
 
-export type LinkedActivityState = {
+type LinkedActivityState = {
   sessions: readonly LinkedSession[];
   workItems: ReadonlyMap<string, WorkItem>;
   updates: ReadonlyMap<string, LinkedSessionUpdate>;
@@ -64,7 +64,7 @@ export function getLinkedSessionActivity(): LinkedActivityState {
   return state;
 }
 
-export function subscribeLinkedSessionActivity(listener: () => void): () => void {
+function subscribeLinkedSessionActivity(listener: () => void): () => void {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
@@ -210,7 +210,7 @@ export function acknowledgeLinkedSessionUpdate(sessionId: string, updatedAt = st
   dismissLinkedSessionUpdate(sessionId);
 }
 
-export function dismissLinkedSessionUpdate(sessionId: string) {
+function dismissLinkedSessionUpdate(sessionId: string) {
   if (!state.cards.has(sessionId)) return;
   const cards = new Map(state.cards);
   cards.delete(sessionId);

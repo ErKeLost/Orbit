@@ -21,7 +21,7 @@ function trimSlash(path: string): string {
 }
 
 /** Stable comparison key for Windows paths without changing their display case. */
-export function pathKey(path: string): string {
+function pathKey(path: string): string {
   const normalized = trimSlash(path);
   return /^[A-Za-z]:(?:\/|$)/.test(normalized) || normalized.startsWith("//")
     ? normalized.toLowerCase()

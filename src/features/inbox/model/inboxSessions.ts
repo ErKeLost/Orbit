@@ -1,4 +1,3 @@
-import { useWorkspace } from "../../../lib/store";
 import { connectionSnapshot } from "../../../lib/rpc";
 import type { InboxRowItem } from "./inboxView";
 
@@ -16,7 +15,7 @@ import type { InboxRowItem } from "./inboxView";
 const POLL_MS = 300;
 const SESSION_WAIT_MS = 20_000;
 
-export function inboxItemUrl(item: Pick<InboxRowItem, "url" | "repo" | "number" | "kind" | "provider">): string {
+function inboxItemUrl(item: Pick<InboxRowItem, "url" | "repo" | "number" | "kind" | "provider">): string {
   if (item.url) return item.url;
   if (item.provider === "github") {
     return `https://github.com/${item.repo}/${item.kind === "pr" ? "pull" : "issues"}/${item.number}`;
@@ -63,7 +62,3 @@ export async function waitForSessionFile(connectionId: string, timeoutMs = SESSI
 }
 
 /** Open a linked session in the chat panel. */
-export async function openInboxSession(sessionFile: string, cwd: string, open: (input: { path: string; cwd: string }) => Promise<void>) {
-  useWorkspace.getState().set({ panel: "chat" });
-  await open({ path: sessionFile, cwd });
-}

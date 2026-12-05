@@ -1,6 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 
-export type MarkdownViewMode = "preview" | "source";
+type MarkdownViewMode = "preview" | "source";
 
 const remembered = new Map<string, MarkdownViewMode>();
 

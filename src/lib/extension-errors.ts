@@ -36,4 +36,3 @@ export function isStaleExtensionContextError(value: unknown): boolean {
  * 显示的时机只有一处：用户刚点的动作确实没生效（例如它所属的会话已经被另一台
  * 设备切走）。诊断信息（英文原文）不往界面上放。
  */
-export const SESSION_REPLACED_MESSAGE = '会话已切换，这一步跟着旧会话作废了'

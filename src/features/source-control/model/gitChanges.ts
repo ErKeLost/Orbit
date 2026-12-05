@@ -15,7 +15,7 @@ export type ChangeDir = {
   status: string | null;
 };
 
-export type StagedChanges = {
+type StagedChanges = {
   staged: GitChangedFile[];
   unstaged: GitChangedFile[];
 };
@@ -105,7 +105,7 @@ export function buildChangeTree(files: GitChangedFile[]): ChangeDir {
 }
 
 /** Sorts each level (folders first) and rolls descendant status upward. */
-export function sortChangeDir(dir: ChangeDir): string | null {
+function sortChangeDir(dir: ChangeDir): string | null {
   dir.dirs.sort((a, b) => a.name.localeCompare(b.name));
   dir.files.sort((a, b) =>
     changeBasename(a.relative).localeCompare(changeBasename(b.relative)),

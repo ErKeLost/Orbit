@@ -1,13 +1,11 @@
 import { invoke } from "../../lib/native";
 
-export const NOTE_IMAGE_PREFIX = "/note-assets/";
-
 export type NoteImageAsset = {
   name: string;
   markdownPath: string;
 };
 
-export type MarkdownInsertion = {
+type MarkdownInsertion = {
   value: string;
   cursor: number;
 };
@@ -83,7 +81,7 @@ export async function saveNoteImagesFromPaths(
   return saved;
 }
 
-export function noteImageMarkdown(image: NoteImageAsset): string {
+function noteImageMarkdown(image: NoteImageAsset): string {
   const alt = image.name
     .replace(/[\r\n]+/g, " ")
     .replace(/\\/g, "\\\\")
@@ -129,6 +127,3 @@ export function insertNoteImagesMarkdown(
   };
 }
 
-export function isNoteImagePath(value: string): boolean {
-  return value.startsWith(NOTE_IMAGE_PREFIX);
-}

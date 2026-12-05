@@ -2,8 +2,6 @@ import { invoke } from "../../lib/native";
 import { projectName } from "../../shared/lib/paths";
 import { looksLikeProject } from "../projects/model/recents";
 
-export const NOTE_MENTION_PREFIX = "note/";
-
 export type Note = {
   id: string;
   slug: string;
@@ -27,7 +25,7 @@ export type NoteUpsert = {
 };
 
 /** Note chip shown in the composer and on the user turn in the thread. */
-export type NoteCardMeta = {
+type NoteCardMeta = {
   id: string;
   slug: string;
   title: string;
@@ -53,17 +51,13 @@ export const NOTES_CHANGED_EVENT = "orbit:notes-changed";
 
 const MAX_TITLE = 200;
 export const MAX_NOTE_TAGS = 20;
-export const MAX_NOTE_TAG_LENGTH = 48;
+const MAX_NOTE_TAG_LENGTH = 48;
 
 let cache: Note[] | null = null;
 let inflight: Promise<Note[]> | null = null;
 
 export function peekNotes(): Note[] | null {
   return cache;
-}
-
-export function invalidateNotes() {
-  cache = null;
 }
 
 export async function loadNotes(refresh = false): Promise<Note[]> {
@@ -84,11 +78,6 @@ export async function loadNotes(refresh = false): Promise<Note[]> {
     });
   inflight = promise;
   return promise;
-}
-
-export async function getNote(id: string): Promise<Note | null> {
-  const note = await invoke<Note | null>("notes_get", { id });
-  return note;
 }
 
 export async function upsertNote(note: NoteUpsert): Promise<Note> {
@@ -236,23 +225,7 @@ export function injectNotePrompt(text: string, notes: Note[]): string {
   return [text.trimEnd(), "", "---", ...blocks].join("\n");
 }
 
-export async function applyNotesToTurn(text: string): Promise<string> {
-  const slugs = noteSlugsInText(text);
-  if (slugs.length === 0) return text;
-  const notes = await loadNotes();
-  const picked: Note[] = [];
-  const seen = new Set<string>();
-  for (const slug of slugs) {
-    const note = notes.find((item) => item.slug === slug);
-    if (!note || seen.has(note.id)) continue;
-    seen.add(note.id);
-    picked.push(note);
-  }
-  if (picked.length === 0) return text;
-  return injectNotePrompt(text, picked);
-}
-
-export function noteComposerCard(note: Note): NoteComposerCard {
+function noteComposerCard(note: Note): NoteComposerCard {
   return {
     id: note.id,
     slug: note.slug,

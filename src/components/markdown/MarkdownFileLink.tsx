@@ -16,7 +16,7 @@ import { useWorkspace } from "../../lib/store";
 const SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 
 /** `foo.ts#L1-L10` / `foo.ts:12` → 路径与行号范围。 */
-export function parseFileHref(href: string | undefined) {
+function parseFileHref(href: string | undefined) {
   if (!href) return null;
   const trimmed = href.trim();
   const hash = /#L(\d+)(?:-L?(\d+))?$/i.exec(trimmed);
@@ -62,7 +62,7 @@ export function filePathFromHref(href: string | undefined): string | null {
   return /\.[A-Za-z0-9_-]+$/.test(clean) || /\/$/.test(clean) ? clean : null;
 }
 
-export function lineFromHref(href: string | undefined) {
+function lineFromHref(href: string | undefined) {
   const parsed = parseFileHref(href);
   if (!parsed || parsed.line === undefined) return undefined;
   return parsed.lineEnd !== undefined ? `${parsed.line}-${parsed.lineEnd}` : String(parsed.line);

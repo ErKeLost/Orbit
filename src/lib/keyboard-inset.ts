@@ -42,7 +42,7 @@ export type ViewportMetrics = {
   viewportOffsetTop: number;
 };
 
-export type KeyboardInsetDeps = {
+type KeyboardInsetDeps = {
   /** Where the inset is published. Defaults to `document.documentElement.style`. */
   style?: InsetStyle;
   /** Resizes when the keyboard appears. Defaults to `window.visualViewport`. */

@@ -63,7 +63,7 @@ function decodeFilePath(url: string) {
 }
 
 /** 把作者写的地址落到一个可渲染的来源上；分不清的一律不猜。 */
-export function resolveMediaSource(raw: string, cwd: string): ResolvedSource {
+function resolveMediaSource(raw: string, cwd: string): ResolvedSource {
   const source = raw.trim().replace(/^<(.*)>$/, "$1");
   if (!source) return { kind: "blocked", label: "" };
 
@@ -113,7 +113,7 @@ function RemoteLocalMedia(props: {
   return <MediaElement {...props} src={objectUrl} />;
 }
 
-export function MarkdownMediaUnavailable({ alt, detail }: { alt?: string; detail?: string }) {
+function MarkdownMediaUnavailable({ alt, detail }: { alt?: string; detail?: string }) {
   return (
     <span className="md-media-unavailable">
       <TriangleAlertIcon aria-hidden className="md-media-unavailable-icon" />

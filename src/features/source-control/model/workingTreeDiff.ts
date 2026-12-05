@@ -1,12 +1,12 @@
 import type { GitChangedFile, GitFileDiffKind } from "../../../platform/tauri/fs";
 
-export type WorkingTreeDiffEntry = {
+type WorkingTreeDiffEntry = {
   id: string;
   kind: GitFileDiffKind;
   file: GitChangedFile;
 };
 
-export function workingTreeDiffEntryId(
+function workingTreeDiffEntryId(
   kind: GitFileDiffKind,
   relative: string,
 ): string {
@@ -55,14 +55,3 @@ export function workingTreeDiffFocusId(
   )?.id;
 }
 
-export function prioritizeWorkingTreeDiffEntries(
-  entries: readonly WorkingTreeDiffEntry[],
-  focusPath: string | undefined,
-  focusKind?: GitFileDiffKind,
-): WorkingTreeDiffEntry[] {
-  const focusId = workingTreeDiffFocusId(entries, focusPath, focusKind);
-  if (!focusId) return [...entries];
-  const focused = entries.find((entry) => entry.id === focusId);
-  if (!focused) return [...entries];
-  return [focused, ...entries.filter((entry) => entry !== focused)];
-}

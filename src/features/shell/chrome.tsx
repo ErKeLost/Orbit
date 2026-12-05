@@ -36,29 +36,12 @@ export function projectColor(project: string): string {
 }
 
 /** The Pi harness mark from Orbit's HarnessIcon, drawn in currentColor. */
-export function PiMark({ className = "size-3.5" }: { className?: string }) {
-  return (
-    <svg viewBox="-4 -4 37 37" fill="currentColor" aria-hidden className={`block ${className}`}>
-      <path fillRule="evenodd" d="M1 1H22V14.4997H14.9998V21.2499H8.0002V28H1V1ZM8.0002 7.75014V14.4997H14.9998V7.75014H8.0002Z" />
-      <path d="M22 15H28V28H22V15Z" />
-    </svg>
-  );
-}
 
 export function formatInteger(value: number) {
   return value.toLocaleString("en-US");
 }
 
 /** `+12 -3` in the diff palette, as on Orbit's project cards. */
-export function DiffStat({ additions, deletions, className = "" }: { additions: number; deletions: number; className?: string }) {
-  if (additions <= 0 && deletions <= 0) return null;
-  return (
-    <span className={`flex shrink-0 items-center gap-1 font-sans text-2xs font-semibold tabular-nums ${className}`}>
-      {additions > 0 ? <span className="text-diff-add-fg">+{formatInteger(additions)}</span> : null}
-      {deletions > 0 ? <span className="text-diff-del-fg">-{formatInteger(deletions)}</span> : null}
-    </span>
-  );
-}
 
 export function TitleIconButton({
   label,

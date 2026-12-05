@@ -24,7 +24,7 @@
  * 控制台也可以用 `__orbitPerf.report()` / `__orbitPerf.reset()`。
  */
 
-export type PerfSpanRecord = {
+type PerfSpanRecord = {
   name: string;
   detail?: string;
   /** 墙钟耗时（含主线程阻塞与等待）。 */
@@ -38,7 +38,7 @@ export type PerfSpanRecord = {
   at: number;
 };
 
-export type PerfStall = {
+type PerfStall = {
   at: number;
   gapMs: number;
   kind: "jank" | "stall" | "freeze";
@@ -72,7 +72,7 @@ export type PerfSnapshot = {
   uptimeMs: number;
 };
 
-export type PerfSpan = { end: (detail?: string) => void };
+type PerfSpan = { end: (detail?: string) => void };
 
 const FRAME_RING = 240; // ~4s @60Hz
 const FPS_HISTORY = 120; // 2Hz 采样，约一分钟
@@ -454,14 +454,6 @@ export function perfSpan(name: string, detail?: string): PerfSpan {
 }
 
 /** 给一次操作计时：同步或异步都行。 */
-export async function timePerf<T>(name: string, run: () => Promise<T> | T, detail?: string): Promise<T> {
-  const span = perfSpan(name, detail);
-  try {
-    return await run();
-  } finally {
-    span.end();
-  }
-}
 
 export function perfMark(name: string, detail?: string): void {
   if (typeof performance === "undefined") return;

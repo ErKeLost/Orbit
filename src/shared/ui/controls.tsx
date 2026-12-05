@@ -283,7 +283,7 @@ export function Slider({
   );
 }
 
-export type SelectOption = { value: string; label: ReactNode; icon?: ReactNode; description?: string; disabled?: boolean };
+type SelectOption = { value: string; label: ReactNode; icon?: ReactNode; description?: string; disabled?: boolean };
 
 /** Orbit Settings `Select`: a trigger plus a Popover listbox. */
 export function Select({

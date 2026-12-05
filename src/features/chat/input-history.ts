@@ -6,7 +6,7 @@
  * arrow key means "history" rather than "move the caret".
  */
 
-export type HistoryStep = {
+type HistoryStep = {
   /** Index into the history, oldest first. `null` means "not browsing". */
   index: number | null;
   /** Put the reader's own draft back instead of a history entry. */

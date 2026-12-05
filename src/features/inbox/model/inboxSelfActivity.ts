@@ -9,7 +9,7 @@
  * revision it sees and treats it as already acknowledged.
  */
 
-export type InboxSelfActivityTarget = {
+type InboxSelfActivityTarget = {
   provider: "github" | "gitlab";
   kind?: "issue" | "pr";
   repo?: string;

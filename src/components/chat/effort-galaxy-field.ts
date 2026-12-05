@@ -88,7 +88,7 @@ function paletteFor(accent: string): GalaxyPalette {
   };
 }
 
-export type GalaxyField = {
+type GalaxyField = {
   enter: () => void;
   leave: () => void;
   destroy: () => void;

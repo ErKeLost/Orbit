@@ -65,9 +65,6 @@ export function browserViewClose(tab: string): Promise<void> {
  * startup with the tabs that do exist, which is the only moment the frontend
  * knows the whole truth.
  */
-export function browserViewReconcile(tabs: string[]): Promise<number> {
-  return invoke<number>("browser_view_reconcile", { tabs })
-}
 
 /**
  * The page's own words, plus whether it is still loading.

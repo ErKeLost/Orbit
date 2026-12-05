@@ -1,7 +1,7 @@
 /** `/(^|\s)\/name(?=\s|$)` — mirror of Orbit's `SKILL_TOKEN_RE`. */
 const SKILL_TOKEN_RE = /(^|\s)\/([a-z0-9]+(?:-[a-z0-9]+)*(?::[a-z0-9]+(?:-[a-z0-9]+)*)?)(?=\s|$)/g;
 
-export type SkillTextPart = { text: string; skill: boolean };
+type SkillTextPart = { text: string; skill: boolean };
 
 /**
  * Split draft text at `/skill-name` tokens, so only commands the harness

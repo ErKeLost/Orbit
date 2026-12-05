@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { douyinBindingSession, douyinContext, douyinInbox, douyinInboxUpdate, douyinSend, douyinStatus, douyinPollNow, subscribeDouyinChanged, subscribeDouyinMessage, DOUYIN_INBOX_KEY, DOUYIN_STATUS_KEY, type DouyinConfig } from "../../lib/douyin";
+import { douyinBindingSession, douyinContext, douyinInbox, douyinInboxUpdate, douyinSend, douyinStatus,  subscribeDouyinChanged, subscribeDouyinMessage, DOUYIN_INBOX_KEY, DOUYIN_STATUS_KEY, type DouyinConfig } from "../../lib/douyin";
 import { useWorkspace } from "../../lib/store";
 import { ChannelRuntime, useChannelBridge, type ChannelAdapter } from "../channels/channelRuntime";
 import { autoSendBlocker, bindingOf, buildCommentPrompt } from "./model/draft";
@@ -65,4 +65,3 @@ export function useDouyinChannel() {
   useChannelBridge(runtime, adapter, subscribe);
 }
 
-export const douyinChannel = { pollNow: douyinPollNow };

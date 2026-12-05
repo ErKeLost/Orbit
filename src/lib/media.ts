@@ -16,10 +16,10 @@ export function mediaKind(path: string): MediaKind | null {
   return EXT_KIND[ext] ?? null;
 }
 
-export const mediaMeta = (path: string) => invoke<MediaMeta | null>("media_meta", { path });
+const mediaMeta = (path: string) => invoke<MediaMeta | null>("media_meta", { path });
 
 /** The bytes themselves, as base64, for a screen that cannot reach the disk. */
-export type MediaBytes = { mime: string; data: string };
+type MediaBytes = { mime: string; data: string };
 
 /**
  * `media_meta`'s counterpart when the file is on another machine.

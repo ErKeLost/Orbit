@@ -27,7 +27,7 @@ const FAILURE_LIMIT = 2;
 /** 单个 token 对象的粗略开销（`{text, color, darkColor}` + 两个指针）。 */
 const TOKEN_OVERHEAD_BYTES = 40;
 
-export type HighlightTransport = (
+type HighlightTransport = (
   kind: HighlightKind,
   code: string,
   lang: string,

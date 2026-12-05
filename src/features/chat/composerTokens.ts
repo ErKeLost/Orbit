@@ -4,14 +4,14 @@ import { useWorkspace } from "../../lib/store";
 import { listProjectFiles, request } from "../../lib/rpc";
 import { buildMentionIndex, projectMentionFiles, type MentionIndex, type MentionFile } from "./fileMentions";
 
-export type ComposerCommand = {
+type ComposerCommand = {
   name: string;
   description?: string;
   source: string;
   sourceInfo?: { path?: string; origin?: string };
 };
 
-export type ComposerTokens = {
+type ComposerTokens = {
   /** Every project file, ready to be highlighted, ranked, or labelled. */
   files: MentionFile[];
   /** `@label` ⇄ file, so a picked mention resolves back to a path on send. */

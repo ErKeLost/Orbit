@@ -16,7 +16,7 @@ import { voiceCall } from "./call"
 import { gateBody, gateOpen } from "./route"
 import type { CallTurn } from "./turns"
 
-export type Handoff = "sent" | "no" | "no-project" | "failed" | "spoken"
+type Handoff = "sent" | "no" | "no-project" | "failed" | "spoken"
 
 const WAIT_MS = 70_000
 const claimed = new Set<string>()

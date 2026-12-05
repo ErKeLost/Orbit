@@ -1,4 +1,4 @@
-export type ComposerKeyEvent = {
+type ComposerKeyEvent = {
   key: string
   shiftKey: boolean
   isComposing: boolean
@@ -17,7 +17,7 @@ export function shouldSubmitComposer(event: ComposerKeyEvent, composing: boolean
  * pull the caret out of whatever the reader is already typing into, and a modal
  * asking for input owns the keyboard until it is answered.
  */
-export type ComposerFocusInput = {
+type ComposerFocusInput = {
   /** This composer's pane is the active one. */
   activePane: boolean
   /** A modal is waiting for input (approval, extension form, lightbox, screen). */

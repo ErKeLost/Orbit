@@ -15,7 +15,7 @@ import type { RemoteEvent } from "./remote-protocol";
  * so running this there is a no-op rather than a double delivery.
  */
 
-export type PtyLocalEvent =
+type PtyLocalEvent =
   | { name: "pty-data"; payload: { id: string; data: string } }
   | { name: "pty-exit"; payload: { id: string; code: number | null } };
 

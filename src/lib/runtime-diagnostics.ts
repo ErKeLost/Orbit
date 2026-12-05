@@ -34,7 +34,7 @@ export type RuntimeProbe = {
   reason: string | null;
 };
 
-export type RuntimeHealth = {
+type RuntimeHealth = {
   platform: string;
   arch: string;
   home: string | null;

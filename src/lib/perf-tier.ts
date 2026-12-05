@@ -1,7 +1,7 @@
 // 设备性能档位：低配和手机自动降级流式渲染的花活，桌面高配保持原效果。
 // 判定只用同步可得的信号，不做耗时探测。
 // 用户可用 localStorage 'pi-gui.perfTier' = 'low' | 'high' 强制覆盖。
-export type PerfTier = "low" | "high";
+type PerfTier = "low" | "high";
 
 export function decidePerfTier(input: {
   forced?: string | null;

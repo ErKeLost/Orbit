@@ -5,7 +5,7 @@ import { ProviderMark } from "../../components/ProviderLogo";
 import type { Preset } from "./presets";
 
 /** One search field for both panes: same control, same clear affordance. */
-export function ProviderSearch({ value, onChange, placeholder, className = "", ariaLabel }: { value: string; onChange: (value: string) => void; placeholder: string; className?: string; ariaLabel: string }) {
+function ProviderSearch({ value, onChange, placeholder, className = "", ariaLabel }: { value: string; onChange: (value: string) => void; placeholder: string; className?: string; ariaLabel: string }) {
   return (
     <label className={`provider-search ${className}`.trim()}>
       <Icon name="search" />

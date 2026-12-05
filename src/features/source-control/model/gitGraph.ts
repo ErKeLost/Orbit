@@ -35,14 +35,14 @@ export type GraphRef = {
   color?: string;
 };
 
-export type GraphCommit = {
+type GraphCommit = {
   sha: string;
   parents: string[];
   head?: boolean;
   refs?: readonly { name: string; kind: string }[];
 };
 
-export type Swimlane = {
+type Swimlane = {
   id: string;
   color: string;
 };
@@ -56,13 +56,13 @@ export type HistoryItemViewModel = {
   refs: GraphRef[];
 };
 
-export type GraphPath = {
+type GraphPath = {
   d: string;
   color: string;
   strokeWidth: number;
 };
 
-export type GraphCircle = {
+type GraphCircle = {
   cx: number;
   cy: number;
   r: number;
@@ -70,7 +70,7 @@ export type GraphCircle = {
   fill?: string;
 };
 
-export type HistoryItemGraph = {
+type HistoryItemGraph = {
   width: number;
   height: number;
   paths: GraphPath[];
@@ -99,11 +99,9 @@ export const COLOR_REGISTRY = [
 /** Current branch. */
 export const HISTORY_ITEM_REF_COLOR = "#75BEFF";
 /** Upstream of the current branch. */
-export const HISTORY_ITEM_REMOTE_REF_COLOR = "#B180D7";
+const HISTORY_ITEM_REMOTE_REF_COLOR = "#B180D7";
 /** Fallback when a node has no swimlane color. */
 const HISTORY_ITEM_REF_FALLBACK = HISTORY_ITEM_REF_COLOR;
-
-export const GRAPH_LANE_COLORS = COLOR_REGISTRY;
 
 function rot(index: number, modulo: number): number {
   return ((index % modulo) + modulo) % modulo;
@@ -222,7 +220,7 @@ function findLastIndex(nodes: Swimlane[], id: string): number {
   return -1;
 }
 
-export function historyItemIndex(viewModel: HistoryItemViewModel): number {
+function historyItemIndex(viewModel: HistoryItemViewModel): number {
   const inputIndex = viewModel.inputSwimlanes.findIndex(
     (node) => node.id === viewModel.sha,
   );

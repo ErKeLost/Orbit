@@ -14,7 +14,7 @@ export const CURATE_THRESHOLD = 20;
 /** 一次最多给 agent 看多少条（和 Rust 侧 `MAX_CURATION_ENTRIES` 一致，按时间取最近的）。 */
 export const MAX_CURATE_ENTRIES = 200;
 /** agent 一次想删掉超过这个比例时不删：多半是把清单理解反了。这是安全栏，不是内容判断。 */
-export const MAX_DROP_RATIO = 0.7;
+const MAX_DROP_RATIO = 0.7;
 
 const lastCurated = new Map<string, number>();
 
@@ -72,7 +72,7 @@ export function parseCurate(output: string, entries: readonly Pick<DingtalkMemor
   return { drop, note };
 }
 
-export type CurateResult = { skipped: boolean; dropped: number; kept: number; note: string };
+type CurateResult = { skipped: boolean; dropped: number; kept: number; note: string };
 
 /**
  * 整理一个群。不够 `CURATE_THRESHOLD` 条新的（且不是手动）就跳过；agent 想删超过 `MAX_DROP_RATIO` 时这次不删。

@@ -14,9 +14,9 @@ import { useEffect, useState } from "react";
 
 const KEY = "orbit.inboxLinks";
 
-export type InboxLinkPurpose = "ask" | "review" | "agent" | "repair" | "development";
+type InboxLinkPurpose = "ask" | "review" | "agent" | "repair" | "development";
 
-export type InboxLink = {
+type InboxLink = {
   itemKey: string;
   repo: string;
   kind: string;
@@ -121,10 +121,6 @@ export function inboxLinksFor(itemKey: string): InboxLink[] {
   return load()
     .filter((entry) => entry.itemKey === itemKey)
     .sort((left, right) => right.createdAt - left.createdAt);
-}
-
-export function inboxLinksForSession(sessionFile: string): InboxLink[] {
-  return load().filter((entry) => entry.sessionFile === sessionFile);
 }
 
 /** Item key → number of linked sessions, for list cards. */

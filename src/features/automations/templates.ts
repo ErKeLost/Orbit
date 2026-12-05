@@ -11,10 +11,10 @@ export const AUTOMATION_TEMPLATE_CATEGORIES = [
   { id: "environment", label: "Environment" },
 ] as const;
 
-export type AutomationTemplateCategoryId =
+type AutomationTemplateCategoryId =
   (typeof AUTOMATION_TEMPLATE_CATEGORIES)[number]["id"];
 
-export type AutomationTemplateIcon =
+type AutomationTemplateIcon =
   | "search"
   | "alert"
   | "file"
@@ -355,11 +355,3 @@ End with a pass/fail and the exact commands you ran.`,
   },
 ];
 
-export function templatesForCategory(
-  category: AutomationTemplateCategoryId,
-): AutomationTemplate[] {
-  if (category === "popular") {
-    return AUTOMATION_TEMPLATES.filter((template) => template.popular);
-  }
-  return AUTOMATION_TEMPLATES.filter((template) => template.category === category);
-}

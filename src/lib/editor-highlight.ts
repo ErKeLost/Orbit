@@ -25,7 +25,7 @@ export type HighlightToken = {
   fontStyle?: number
 }
 
-export type HighlightSpan = { from: number; to: number; style: string }
+type HighlightSpan = { from: number; to: number; style: string }
 
 /** shiki's `FontStyle` flags. */
 const ITALIC = 1

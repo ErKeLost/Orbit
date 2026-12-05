@@ -6,7 +6,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
  * 视口矩形（供浮动菜单定位）。跨块/标题区的选择不产生菜单。
  */
 
-export const SELECTABLE_AGENT_RESPONSE_ATTR = "data-selectable-agent-response";
+const SELECTABLE_AGENT_RESPONSE_ATTR = "data-selectable-agent-response";
 
 export type TranscriptSelection = {
   text: string;

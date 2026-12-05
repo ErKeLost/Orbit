@@ -22,7 +22,7 @@ export type ScreenQuality = "max" | "balanced" | "saver"
  */
 export type ScreenFps = "panel" | 30 | 60 | 90 | 120
 
-export type ScreenPreferences = {
+type ScreenPreferences = {
   /** `app` follows the frontmost application's window: the one being operated. */
   source: ScreenSource
   /** Which display when `source` is `display`; `null` means the main display. */
@@ -143,7 +143,7 @@ export const useScreenPreferences = create<ScreenSettingsStore>((set, get) => ({
 }))
 
 /** Current preferences outside React, for callers that are not components. */
-export function screenPreferences(): ScreenPreferences {
+function screenPreferences(): ScreenPreferences {
   const { source, displayId, codec, quality, fps, showCursor } = useScreenPreferences.getState()
   return { source, displayId, codec, quality, fps, showCursor }
 }

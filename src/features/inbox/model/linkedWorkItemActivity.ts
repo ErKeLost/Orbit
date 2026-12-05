@@ -11,7 +11,7 @@ import type { LinkedSessionUpdate } from "./linkedSessionUpdates";
  * "review the new commit") whose text can go straight into the composer.
  */
 
-export type LinkedWorkItemActivityKind = "comment" | "review" | "review_comment" | "commit";
+type LinkedWorkItemActivityKind = "comment" | "review" | "review_comment" | "commit";
 
 export type LinkedWorkItemActivityEntry = {
   id: string;
@@ -22,13 +22,13 @@ export type LinkedWorkItemActivityEntry = {
   url: string;
 };
 
-export type LinkedWorkItemActivityCounts = {
+type LinkedWorkItemActivityCounts = {
   comments: number;
   reviews: number;
   commits: number;
 };
 
-export type LinkedWorkItemTerminalState = "issue_closed" | "pr_merged" | "pr_closed";
+type LinkedWorkItemTerminalState = "issue_closed" | "pr_merged" | "pr_closed";
 
 /** In-memory, one-shot context shown when an updated linked session is opened. */
 export type LinkedWorkItemUpdateCard = {

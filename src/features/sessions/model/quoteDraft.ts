@@ -1,8 +1,8 @@
-export const ADD_TO_CHAT_EVENT = "orbit:add-to-chat";
+const ADD_TO_CHAT_EVENT = "orbit:add-to-chat";
 
-export type AddToChatMode = "quote" | "plain";
+type AddToChatMode = "quote" | "plain";
 
-export type AddToChatRequest = {
+type AddToChatRequest = {
   text: string;
   mode: AddToChatMode;
 };

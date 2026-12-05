@@ -33,7 +33,7 @@ export type PopoverAnchor =
   | { x: number; y: number }
   | null;
 
-export type PopoverDismissReason = "outside" | "escape";
+type PopoverDismissReason = "outside" | "escape";
 
 type Props = Omit<ComponentPropsWithoutRef<"div">, "style"> & {
   anchor: PopoverAnchor;
