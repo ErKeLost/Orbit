@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.85
+
+- 钉钉群可以勾选数字员工技能（Agent Skills）：设置里有「默认技能」，每个群可以「跟随默认」或从用户目录和本项目的技能里多选。起草按三种来话（聊天 / 需求 / 要本人决定）的通用标准判断；判为需求后，开发会话开工前先读完整的 SKILL.md，并核对它是否真的读了（记进收件箱）。新增数字员工 Skill 规范（docs/DINGTALK_SKILLS.md），本机附带通用的 `deliver-mr` 和 IDE 组的 `ide-agent-team` 两个示例。
+- 起草和开发回合的提示分两层：回复规范、三种来话（聊天 / 需求 / 要本人决定）的判断标准、输出格式进系统提示（新扩展命令 `/gui-channel-context`），用户消息只带这一条 @ 的数据。新增「本群最近的工作」台账：开发中或刚做完的需求带分支、状态和进度，新开的会话也知道上一条在干什么，「做完了吗、在哪个分支」不再转给本人。
+- 垃圾由 agent 判断而不是词表：起草可以把一条 @ 判为 `ignore`（只是确认、致谢、只有图片），每条问答给出「记不记」的判断；账本由 agent 整理（设置页「整理记忆」，账本每多 20 条也自动整理一次）。出站过滤把 Markdown 拉平成钉钉纯文本、去掉开头重复的 @；agent 漏写 REPLY_ACTION 但其余表头齐全时按 answer 处理并记一笔。
+- 收件箱显示开发会话所在的分支；只读守卫拦下的次数记进 notes。新增起草提示的消融评估脚本（`scripts/eval-dingtalk-draft.mjs`，真实 Pi 会话、预注册规则、自动打分与泄漏审计）：规范层比「只有输出契约」高 5 分留下，技能三节没证明自己值那 2000 字、默认不进起草。
+
 ## v1.0.84
 
 - 钉钉群里的开发需求会直接交给绑定项目的普通 Pi 会话。agent 收到消息原文和引用，可以在主目录和所有附加目录之间读代码、修改和验证。历史工作树会话和已关联的 GitLab MR 仍可打开。

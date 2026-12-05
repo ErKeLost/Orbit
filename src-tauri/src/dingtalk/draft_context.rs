@@ -111,3 +111,109 @@ pub(crate) fn relevant_recent(query: &str, messages: Vec<ContextMessage>) -> Vec
     matched.sort_by_key(|(_, index, _)| *index);
     matched.into_iter().map(|(_, _, message)| message).collect()
 }
+
+/* ------------------------------------------------------------ 本群的工作 */
+
+const MAX_WORK_ITEMS: usize = 5;
+
+/// 同一群、同一项目里最近做过或正在做的需求。起草会话是新的，得知道「上一条在干什么」，
+/// 别人问「做完了吗、在哪个分支」时答案就在这里，而不是转给本人。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkItem {
+    pub id: String,
+    /// 对方当时 @ 过来的原话。
+    pub ask: String,
+    pub sender: String,
+    /// 开发中 / 等确认 / 需要本人 / 已回复。
+    pub state: String,
+    /// 开发会话开工、收工时项目的分支；正在开发时由调用方换成当前分支。
+    pub branch: String,
+    /// 开发会话的文件名，给界面定位用。
+    pub session: String,
+    /// 开发会话文件的全路径，只在 Rust 里读进度用，不出到界面。
+    #[serde(skip)]
+    pub session_path: String,
+    /// 开发会话最后一条回复（开发中时就是当前进度）。
+    pub progress: String,
+    /// 已发出或待确认的回复。
+    pub reply: String,
+    pub received_at: i64,
+    pub started_at: Option<i64>,
+}
+
+fn chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+pub(crate) fn work(record: &Record, inbox: &[Record]) -> Vec<WorkItem> {
+    let scope = Scope::from(record);
+    let mut items: Vec<WorkItem> = inbox
+        .iter()
+        .filter(|other| other.id != record.id && other.has_development() && scope.matches(&other.owner_profile, &other.cwd, &other.conversation_id))
+        .filter_map(|other| {
+            let state = match other.status.as_str() {
+                status::RUNNING => "开发中",
+                status::DRAFTED => "等确认",
+                status::NEEDS_YOU => "需要本人",
+                status::SENT => "已回复",
+                _ => return None,
+            };
+            let session_path = other.task_session.as_ref().map(|s| s.session_path.clone()).unwrap_or_default();
+            let session = session_path.rsplit('/').next().unwrap_or("").to_string();
+            Some(WorkItem {
+                id: other.id.clone(),
+                ask: chars(other.text.trim(), 160),
+                sender: chars(&other.sender, 80),
+                state: state.into(),
+                branch: other.task_branch.clone(),
+                session,
+                session_path,
+                progress: String::new(),
+                reply: chars(if other.status == status::SENT { other.reply.trim() } else { other.draft.trim() }, 200),
+                received_at: other.received_at,
+                started_at: other.task_started_at,
+            })
+        })
+        .collect();
+    items.sort_by_key(|item| std::cmp::Reverse(item.received_at));
+    items.truncate(MAX_WORK_ITEMS);
+    items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev_record(id: &str, status_name: &str, at: i64) -> Record {
+        let mut record = Record::default();
+        record.id = id.into();
+        record.owner_profile = "org:me".into();
+        record.cwd = "/project".into();
+        record.conversation_id = "cid".into();
+        record.status = status_name.into();
+        record.received_at = at;
+        record.task_session = Some(crate::dingtalk::development::ProjectSession { cwd: "/project".into(), session_path: "/sessions/orbit-abc.jsonl".into() });
+        record
+    }
+
+    #[test]
+    fn the_work_ledger_lists_recent_development_in_the_same_group_and_project_only() {
+        let current = dev_record("now", status::RUNNING, 100);
+        let mut other_group = dev_record("g", status::SENT, 90);
+        other_group.conversation_id = "other".into();
+        let inbox = vec![
+            dev_record("old", status::SENT, 10),
+            dev_record("running", status::RUNNING, 60),
+            dev_record("failed", status::FAILED, 70),
+            other_group,
+            dev_record("now", status::RUNNING, 100),
+        ];
+        let items = work(&current, &inbox);
+        assert_eq!(items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["running", "old"], "newest first, failures and other groups excluded, the current message excluded");
+        assert_eq!(items[0].state, "开发中");
+        assert_eq!(items[0].session, "orbit-abc.jsonl");
+        let plain = Record::default();
+        assert!(work(&plain, &inbox).is_empty(), "a message without an account, project or group has no scope");
+    }
+}

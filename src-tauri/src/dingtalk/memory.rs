@@ -110,19 +110,21 @@ impl Scope<'_> {
     }
 }
 
-/// 群聊原文仍保留。召回只接受有检索信息的正文，不让 @ 名字和寒暄构成查询。
-pub(crate) fn searchable(text: &str) -> Option<String> {
+fn strip_mentions(text: &str) -> String {
     static MENTION: OnceLock<regex::Regex> = OnceLock::new();
     let mention = MENTION.get_or_init(|| regex::Regex::new(r"<@[^<>\r\n]+>|(?:^|\s)@[^\s@]+(?:\s|$)").unwrap());
-    let body = mention.replace_all(text, " ");
-    let key: String = body.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
-    if matches!(key.as_str(), "" | "hi" | "hey" | "hello" | "ok" | "okay" | "thanks" | "thankyou"
-        | "你好" | "你好你好" | "您好" | "在吗" | "在不在" | "早" | "早上好" | "收到" | "明白" | "好的" | "好" | "嗯" | "嗯嗯"
-        | "谢谢" | "谢谢你" | "收到谢谢" | "好的谢谢" | "不客气" | "继续" | "不行" | "可以了" | "这个" | "这个呢" | "那个呢"
-        | "现在呢" | "这个怎么改" | "这个也一样" | "图片" | "图片消息" | "文件" | "文件消息" | "代码略") {
+    mention.replace_all(text, " ").into_owned()
+}
+
+/// 去掉 @ 之后的正文；只剩空白或标点的（没有字母数字）返回 None。这是「有没有东西可以检索」，
+/// 不是「值不值得记」——值不值得由起草会话的 agent 判断（`REPLY_ACTION` / 记忆行），不靠词表。
+pub(crate) fn searchable(text: &str) -> Option<String> {
+    let body = strip_mentions(text);
+    let body = body.trim();
+    if body.is_empty() {
         return None;
     }
-    Some(body.trim().to_string())
+    body.chars().any(|c| c.is_alphanumeric()).then(|| body.to_string())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -152,6 +154,8 @@ pub struct Fact {
 pub struct Recall {
     pub replies: Vec<Hit>,
     pub facts: Vec<Fact>,
+    /// 本群、本项目里最近做过或正在做的需求（分支、状态、进度）。
+    pub work: Vec<super::draft_context::WorkItem>,
     pub(crate) thread: Vec<Turn>,
     pub(crate) context: Vec<ContextMessage>,
     pub(crate) personal: Vec<String>,
@@ -512,19 +516,21 @@ mod tests {
     }
 
     #[test]
-    fn only_substantive_approved_replies_are_reusable_knowledge() {
+    fn only_approved_replies_with_content_are_reusable_knowledge() {
         let issue = "HBuilderX 工具栏在暗色主题看不清";
         let good = entry("manual", issue, "检查暗色主题调色板");
         let entries = [
             good.clone(),
             Entry { id: "auto".into(), auto: true, ..good.clone() },
-            entry("ack", issue, "收到，谢谢！"),
-            entry("greeting", "<@user> 你好👋", "检查暗色主题调色板"),
+            Entry { id: "empty".into(), answer: "👍".into(), ..good.clone() },
         ];
         let hits = recall(issue, "/p", &entries, 5, "cidA");
         assert_eq!(hits.iter().map(|hit| hit.entry.id.as_str()).collect::<Vec<_>>(), ["manual"]);
-        assert!(recall("@张三 你好", "/p", &entries, 5, "cidA").is_empty());
-        assert!(searchable("@张三 你好，分包失败了").is_some());
+        assert!(recall("@张三 👍👍", "/p", &entries, 5, "cidA").is_empty(), "a message with nothing but mentions and emojis has nothing to search with");
+        assert!(searchable("@张三 你好，分包失败了").is_some(), "whether a greeting is worth remembering is the agent's call, not a word list");
+        assert_eq!(searchable("<@user> 在吗").as_deref(), Some("在吗"));
+        assert_eq!(searchable("@我 。。！"), None);
+        assert_eq!(searchable(""), None);
     }
 
     #[test]

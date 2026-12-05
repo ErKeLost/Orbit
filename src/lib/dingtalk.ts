@@ -30,8 +30,44 @@ export type DingtalkBinding = {
   hindsight?: boolean;
   taskInstructions?: string;
   includeGitlab?: boolean;
+  /** 这个群勾选的数字员工技能（Agent Skills 的 name）。不写 = 跟随全局默认；[] = 不用技能。 */
+  skills?: string[];
   /** 这个群上一次起草用的会话文件；Orbit 运行时记的，界面不要写。 */
   sessionPath: string;
+};
+
+/** 群绑定能勾选的一个数字员工技能：和 Pi 同一套目录规则找出来的 Agent Skill。 */
+export type DingtalkSkill = {
+  name: string;
+  description: string;
+  /** `SKILL.md` 的绝对路径，开发会话开工前先读它。 */
+  path: string;
+  /** 技能目录：正文里引用的 references/、assets/ 都相对它。 */
+  dir: string;
+  /** `project` 随项目仓库走；`user` 装在这台机器的用户目录里。 */
+  scope: "project" | "user";
+  /** 技能正文里给起草会话的三节（## 角色、## 判断…、## 回复格式），放进起草会话的系统提示。 */
+  draft?: string;
+};
+
+/** 本群、本项目里最近做过或正在做的需求：新开的起草会话靠它知道「上一条在干什么」。 */
+export type DingtalkWorkItem = {
+  id: string;
+  /** 对方当时 @ 过来的原话。 */
+  ask: string;
+  sender: string;
+  /** 开发中 / 等确认 / 需要本人 / 已回复。 */
+  state: string;
+  /** 开发会话所在的项目分支；正在开发时是项目当前的分支。 */
+  branch?: string;
+  /** 开发会话的文件名。 */
+  session?: string;
+  /** 开发中时开发会话最后一条回复。 */
+  progress?: string;
+  /** 已发出或待确认的回复。 */
+  reply?: string;
+  receivedAt: number;
+  startedAt?: number;
 };
 
 export type DingtalkConfig = {
@@ -59,6 +95,10 @@ export type DingtalkConfig = {
   hindsightPersonal?: boolean;
   /** Learn source-backed methods only during DingTalk draft turns. */
   learnFromDrafts?: boolean;
+  /** 没有单独勾选技能的群用这一份（只能选用户目录里的技能）。 */
+  defaultSkills?: string[];
+  /** 来话只是确认、致谢、只有图片或标点时不开会话（默认开）。 */
+  junkFilter?: boolean;
   bindings: DingtalkBinding[];
 };
 
@@ -100,6 +140,11 @@ export type DingtalkRecord = {
   draftRun?: string;
   devTask?: DingtalkDevTask;
   taskSession?: DingtalkProjectSession;
+  /** 开发会话开工、收工时项目所在的分支。 */
+  taskBranch?: string;
+  taskStartedAt?: number;
+  /** 起草会话的 agent 对「这条问答值不值得记进项目记忆」的判断；没写就是没判断。 */
+  memoryWorth?: boolean;
   orbitOnly?: boolean;
   learnedMethod?: boolean;
   createdAt: number;
@@ -132,6 +177,21 @@ export type DingtalkRecordPatch = {
   sessionPath?: string;
   error?: string;
   notes?: string[];
+  /** agent 对「值不值得记」的判断，随草稿一起写回。 */
+  memoryWorth?: boolean;
+};
+
+/** 账本里的一条已发问答，给 agent 整理记忆用。 */
+export type DingtalkMemoryEntry = {
+  id: string;
+  question: string;
+  answer: string;
+  quoted?: string;
+  threadSubject?: string;
+  sender: string;
+  edited: boolean;
+  auto: boolean;
+  sentAt: number;
 };
 
 export type DingtalkContextMessage = { sender: string; text: string; at: number | null };
@@ -171,6 +231,7 @@ export type DingtalkMemoryRecall = {
   thread: DingtalkThreadTurn[];
   context: DingtalkContextMessage[];
   personal: string[];
+  work?: DingtalkWorkItem[];
 };
 
 export type DingtalkListener = { state: "stopped" | "starting" | "online" | "error"; since: number; lastEventAt: number | null; error: string; retryIn: number | null; pid: number | null };
@@ -210,6 +271,9 @@ export const dingtalkSend = (id: string, text: string, auto = false) => invoke<D
 /** 我加入的群（`dws chat +my-groups`）：绑定群时不用手抄 openConversationId。 */
 export type DingtalkGroup = { conversationId: string; title: string };
 export const dingtalkGroups = (owner?: string) => invoke<DingtalkGroup[]>("dingtalk_groups", { owner });
+/** 这台电脑上能勾选的技能：传群绑定的项目（和附加 root）时连项目里的技能一起列；不传只列用户目录里的。 */
+export const dingtalkSkills = (cwd?: string, roots: string[] = []) =>
+  invoke<DingtalkSkill[]>("dingtalk_skills", { cwd: cwd || null, roots });
 export const dingtalkContext = (conversationId: string, limit = 8, excludeMessageId = "") =>
   invoke<DingtalkContextMessage[]>("dingtalk_context", { conversationId, limit, excludeMessageId });
 /** 由收件箱记录确定群和项目，取该范围的起草参考。 */
@@ -220,11 +284,15 @@ export const dingtalkLearnedMethod = (id: string, withdraw = false) => invoke<st
 export const dingtalkPersonalMemory = (id: string, note?: string) => invoke<string>("dingtalk_personal_memory", { id, note });
 /** 清空钉钉记忆，返回删掉的本地记录数。 */
 export const dingtalkMemoryClear = () => invoke<number>("dingtalk_memory_clear");
+/** 一个群（当前账号 + 绑定项目 + 群）在账本里的已发问答。 */
+export const dingtalkMemoryEntries = (bindingId: string) => invoke<DingtalkMemoryEntry[]>("dingtalk_memory_entries", { bindingId });
+/** 按 agent 的判断删掉这个群账本里的问答；返回删了几条。 */
+export const dingtalkMemoryForget = (bindingId: string, ids: string[]) => invoke<number>("dingtalk_memory_forget", { bindingId, ids });
 export const dingtalkTaskGitlab = (cwd: string) => invoke<string>("dingtalk_task_gitlab", { cwd });
 export const dingtalkTaskPrepare = (id: string, expectedDraftRun?: string) =>
   invoke<DingtalkProjectSession>("dingtalk_task_prepare", { id, ...(expectedDraftRun && { expectedDraftRun }) });
-export const dingtalkTaskFinish = (id: string, expectedDraftRun: string, sessionPath: string, reply: string, confidence: number, basis: string | null) =>
-  invoke<DingtalkRecord>("dingtalk_task_finish", { id, expectedDraftRun, sessionPath, reply, confidence, basis });
+export const dingtalkTaskFinish = (id: string, expectedDraftRun: string, sessionPath: string, reply: string, confidence: number, basis: string | null, notes: string[] = []) =>
+  invoke<DingtalkRecord>("dingtalk_task_finish", { id, expectedDraftRun, sessionPath, reply, confidence, basis, notes });
 export const dingtalkTaskPublish = (id: string, title: string, description: string) => invoke<DingtalkDevTask>("dingtalk_task_publish", { id, title, description });
 export const dingtalkLogin = () => invoke<void>("dingtalk_login");
 export const dingtalkLogout = (owner?: string) => invoke<void>("dingtalk_logout", { owner });

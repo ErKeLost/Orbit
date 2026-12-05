@@ -334,6 +334,44 @@ struct ContentOnly {
     content: Option<Value>,
 }
 
+#[derive(Deserialize)]
+struct MessageText {
+    message: Option<RoleAndContent>,
+}
+
+#[derive(Deserialize)]
+struct RoleAndContent {
+    role: Option<String>,
+    content: Option<Value>,
+}
+
+/// 会话里最后一条带文本的 assistant 消息。钉钉起草用来说「那项需求现在做到哪了」：
+/// 开发会话在只读围栏之外，起草会话读不了它，所以由 Rust 先读出来。
+pub(crate) fn last_assistant_text(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(1 << 20, file);
+    let mut raw: Vec<u8> = Vec::with_capacity(8192);
+    let mut last: Option<String> = None;
+    loop {
+        raw.clear();
+        if reader.read_until(b'\n', &mut raw).ok()? == 0 {
+            break;
+        }
+        let line = trim_line(&raw);
+        if line.is_empty() || line_kind(line).as_deref() != Some("message") {
+            continue;
+        }
+        let Ok(full) = serde_json::from_slice::<MessageText>(line) else { continue };
+        let message = full.message.filter(|message| message.role.as_deref() == Some("assistant"));
+        if let Some(text) = message.and_then(|message| message.content).as_ref().and_then(text_of_content) {
+            if !text.trim().is_empty() {
+                last = Some(text);
+            }
+        }
+    }
+    last
+}
+
 /// 提取行首 `{"type":"..."` 的 kind。pi 用 `JSON.stringify` 追加，type 恒为首键；
 /// 其他布局回退到让 serde 跳过其余字段的小解析。
 fn line_kind(line: &[u8]) -> Option<String> {
@@ -896,6 +934,25 @@ mod tests {
 
     // 2025-03-01T10:00:00Z
     const T_10: u64 = 1_740_823_200_000;
+
+    #[test]
+    fn reads_the_last_assistant_text_for_the_dingtalk_work_ledger() {
+        let dir = temp_dir("last-assistant");
+        let path = dir.join("orbit-task.jsonl");
+        write_session(
+            &path,
+            &[
+                header_json("s1", "/project", "2027-01-15T08:00:00Z"),
+                message_json("user", "处理这条钉钉任务", "2027-01-15T08:00:01Z", T_10),
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"先看 ChatHeader.vue 的布局。"},{"type":"toolCall","name":"read"}]}}"#.to_string(),
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolResult","text":"ignored"}]}}"#.to_string(),
+                r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"改完了，"},{"type":"text","text":"正在跑单测。"}]}}"#.to_string(),
+            ],
+        );
+        assert_eq!(last_assistant_text(&path).as_deref(), Some("改完了， 正在跑单测。"));
+        assert_eq!(last_assistant_text(&dir.join("missing.jsonl")), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn encodes_session_dir_like_sdk() {

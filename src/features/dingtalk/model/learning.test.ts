@@ -1,6 +1,6 @@
 import { expect, test } from "vitest";
 import { DraftReads } from "./learning";
-import { buildDraftPrompt, parseDraft } from "./draft";
+import { buildDraftMessage, buildDraftSystemPrompt, parseDraft } from "./draft";
 
 const refs = "uni-agent/src/events.ts:8、plugin/guide.md:2 | 面板转圈时核对 idle";
 
@@ -30,10 +30,11 @@ test("citations must match complete successful reads in this turn, including att
 test("an optional method stays in the internal basis line, and cross-group results carry only local evidence", () => {
   const text = `CONFIDENCE: 0.95\nNEEDS_ME: false\n依据：${refs}\n\n请提供插件构建号。`;
   expect(parseDraft(text)).toMatchObject({ basis: refs, body: "请提供插件构建号。" });
-  const input = { title: "项目组", sender: "QA", text: "面板转圈", quoted: "", context: [], readonly: true, maxChars: 260 };
-  expect(buildDraftPrompt(input)).not.toContain("适用条件和排查步骤");
-  const prompt = buildDraftPrompt({ ...input, learn: true, lessons: [{ sources: ["uni-agent/src/events.ts:8 · return idle"] }] });
-  expect(prompt).toContain("适用条件和排查步骤");
-  expect(prompt).toContain("[L1] uni-agent/src/events.ts:8 · return idle");
-  expect(prompt).not.toContain("undefined");
+  const input = { group: "项目组", readonly: true, maxChars: 260, ignore: false, skills: [] };
+  expect(buildDraftSystemPrompt({ ...input, learn: false })).not.toContain("适用条件和排查步骤");
+  expect(buildDraftSystemPrompt({ ...input, learn: true })).toContain("适用条件和排查步骤");
+  const message = buildDraftMessage({ sender: "QA", text: "面板转圈", quoted: "", context: [], lessons: [{ sources: ["uni-agent/src/events.ts:8 · return idle"] }] });
+  expect(message).toContain("【排查线索】");
+  expect(message).toContain("[L1] uni-agent/src/events.ts:8 · return idle");
+  expect(message).not.toContain("undefined");
 });

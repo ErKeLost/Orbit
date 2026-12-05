@@ -17,7 +17,9 @@ import {
 import { ChannelRuntime, extraRootsOf, useChannelBridge, type ChannelAdapter, type DraftCapture } from "../channels/channelRuntime";
 import { developRequest } from "./model/autoDevelopment";
 import { DraftReads } from "./model/learning";
-import { autoSendBlocker, bindingOf, buildDraftPrompt } from "./model/draft";
+import { autoSendBlocker, bindingOf, buildDraftMessage, buildDraftSystemPrompt } from "./model/draft";
+import { bindingSkills } from "./model/taskWorkspace";
+import { curateBindingMemory } from "./model/curateMemory";
 
 async function loadConfig(): Promise<DingtalkConfig> {
   return (await dingtalkStatus()).config;
@@ -51,8 +53,12 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       },
     };
     const readonly = binding.permission !== "full";
-    const prompt = buildDraftPrompt({
-      title: record.title,
+    // 勾选的技能：起草的系统提示带名字、说明和给起草看的三节；完整内容由开发会话按路径读。
+    const { names: skillNames, skills } = await bindingSkills(binding, config, roots, record.cwd);
+    const work = memory?.work ?? [];
+    // 规范进系统提示；用户消息只有这一条 @ 的数据。
+    const systemPrompt = buildDraftSystemPrompt({ group: record.title, readonly, maxChars: config.maxReplyChars, learn, ignore: config.junkFilter !== false, skills });
+    const prompt = buildDraftMessage({
       sender: record.sender,
       text: record.text,
       quoted: record.quoted,
@@ -60,18 +66,21 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       thread: memory?.thread,
       personal: memory?.personal,
       lessons: memory?.lessons,
-      learn,
       memories: memory?.replies,
       facts: memory?.facts,
-      readonly,
-      maxChars: config.maxReplyChars,
+      work,
     });
+    const missing = skillNames.filter((name) => !skills.some((skill) => skill.name === name));
     return {
-      // 每条 @ 开一个起草会话。引用过的需求和长期记忆由 Rust 按作用域选取。
+      // 每条 @ 开一个起草会话。它要知道上一条在干什么：本群最近的工作由 Rust 按作用域选取。
       target: { cwd: record.cwd, sessionPath: "", readonly, bindingId: binding.id },
+      systemPrompt,
       prompt,
       capture,
       notes: [
+        ...(skills.length ? [`按技能 ${skills.map((skill) => skill.name).join("、")} 处理`] : []),
+        ...(missing.length ? [`技能 ${missing.join("、")} 在这台电脑的技能目录里找不到，已跳过`] : []),
+        ...(work.length ? [`带入本群最近 ${work.length} 项工作（分支、状态、进度）`] : []),
         ...(memory?.lessons?.length ? [`参考了 ${memory.lessons.length} 条当前项目文件支持的排查线索`] : []),
         ...(memory?.thread?.length ? [`续接同一需求的 ${memory.thread.length} 条消息`] : []),
         ...(memory?.personal?.length ? [`带入 ${memory.personal.length} 条个人经验`] : []),
@@ -84,6 +93,12 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   async autoSendBlocker(record) {
     const config = await loadConfig();
     return autoSendBlocker(config, bindingOf(config, record), record);
+  },
+  // 发完顺手看一眼：这个群的账本比上次整理时多了 20 条，就让 agent 过一遍。
+  async afterSend(record, run) {
+    const config = await loadConfig().catch(() => null);
+    const binding = config && config.memory ? bindingOf(config, record) : undefined;
+    if (binding) await curateBindingMemory(binding, run, {});
   },
   openPanel: () => useWorkspace.getState().set({ panel: "dingtalk" }),
   placeOf: (record) => record.title || "钉钉群",

@@ -104,7 +104,7 @@ fn non_git_project_accepts_only_its_agent_result_and_retains_its_confidence() {
     assert!(!f.project.join(".git").exists());
     assert!(f.core.send(&id, "需要处理", false).is_err());
     let reply = "插件卡片已使用主题色，组件测试通过。";
-    let finish = |file: &str, confidence| f.core.finish_automatic_task(&id, run, file, reply, confidence, Some("组件测试"));
+    let finish = |file: &str, confidence| f.core.finish_automatic_task(&id, run, file, reply, confidence, Some("组件测试"), Vec::new());
     assert!(finish("wrong-session", 1.0).is_err());
     assert!(finish(&task.session_path, f64::NAN).is_err());
     let ready = finish(&task.session_path, 0.64).unwrap();

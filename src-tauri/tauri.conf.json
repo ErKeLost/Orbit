@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Orbit",
-  "version": "1.0.84",
+  "version": "1.0.85",
   "identifier": "ai.pi.gui",
   "build": {
     "frontendDist": "../dist",
@@ -89,6 +89,7 @@
       "resources/question.ts",
       "resources/workspace.ts",
       "resources/session-guard.ts",
+      "resources/channel-context.ts",
       "resources/subagents",
       "resources/browser-use",
       "resources/computer-use",

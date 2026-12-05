@@ -630,6 +630,10 @@ fn required_resources(
             "Session guard helper",
         ),
         (
+            resources_dir.join("channel-context.ts"),
+            "Channel context helper",
+        ),
+        (
             resources_dir.join("subagents/index.ts"),
             "Subagent extension",
         ),

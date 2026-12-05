@@ -52,6 +52,15 @@ pub struct Record {
     /// Ordinary Pi session in the bound project, independent of historical worktree sessions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) task_session: Option<crate::dingtalk::development::ProjectSession>,
+    /// 开发会话开工、收工时绑定项目的当前分支：群里问「在哪个分支做的」，答案在这里。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) task_branch: String,
+    /// 开发会话开始的时间（毫秒）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) task_started_at: Option<i64>,
+    /// 起草会话的 agent 对「这条问答值不值得记进项目记忆」的判断；没说就当值得。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) memory_worth: Option<bool>,
     /// Identifies the currently claimed DingTalk turn, including before Pi creates its file.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub draft_run: String,
@@ -122,6 +131,9 @@ impl Default for Record {
             session_path: String::new(),
             dev_task: None,
             task_session: None,
+            task_branch: String::new(),
+            task_started_at: None,
+            memory_worth: None,
             draft_run: String::new(),
             draft: String::new(),
             confidence: None,
@@ -156,6 +168,8 @@ pub struct RecordPatch {
     pub session_path: Option<String>,
     pub error: Option<String>,
     pub notes: Option<Vec<String>>,
+    /// 起草会话的 agent 对「值不值得记」的判断，随草稿一起写回。
+    pub memory_worth: Option<bool>,
 }
 
 impl Record {
@@ -191,6 +205,9 @@ impl Record {
         }
         if let Some(notes) = patch.notes {
             self.notes = notes;
+        }
+        if let Some(worth) = patch.memory_worth {
+            self.memory_worth = Some(worth);
         }
         Ok(())
     }

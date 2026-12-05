@@ -7,7 +7,15 @@ import { dingtalkDraftAdapter } from "../dingtalk/useDingtalkBridge";
 import * as dingtalk from "../../lib/dingtalk";
 
 const mocks = vi.hoisted(() => ({
-  request: vi.fn(async () => ({ text: "CONFIDENCE: 1\nNEEDS_ME: false\n\n上一轮正文" })),
+  // `/gui-channel-context` 把规范装进系统提示：收到它就把会话状态置为「已装上」，和真扩展一样。
+  request: vi.fn(async (command: { type?: string; message?: string }, _timeout?: number, id?: string) => {
+    if (command.message?.startsWith("/gui-channel-context") && id) {
+      const core = await import("../../lib/rpc-core");
+      const snapshot = core.snapshots.get(id);
+      if (snapshot) core.snapshots.set(id, { ...snapshot, statuses: { ...snapshot.statuses, "gui-channel-context": JSON.stringify({ armed: true }) } });
+    }
+    return { text: "CONFIDENCE: 1\nNEEDS_ME: false\n\n上一轮正文" };
+  }),
   sendPrompt: vi.fn(async () => ({ disposition: "started" })),
 }));
 
@@ -112,6 +120,11 @@ test("the production DingTalk adapter observes only its own draft and sends only
   expect(recall).not.toHaveBeenCalled();
   const run = await start("dingtalk", { auto: true, realDingtalk: true });
   expect(recall).toHaveBeenCalledExactlyOnceWith("record-1", []);
+  // 规范走系统提示（/gui-channel-context），用户消息只有这一条 @ 的数据。
+  const context = mocks.request.mock.calls.find(([command]) => command.message?.startsWith("/gui-channel-context"))?.[0];
+  expect(JSON.parse(context.message.replace("/gui-channel-context ", "")).text).toContain("# 钉钉数字员工 · 起草规范");
+  expect(mocks.sendPrompt.mock.calls[0][0].message).toContain("【本条消息】\n同事：现在进度如何？");
+  expect(mocks.sendPrompt.mock.calls[0][0].message).not.toContain("CONFIDENCE");
   tool(emit, "Read the idle event");
   tool(userEvent, "ordinary session in the same project");
   assistant("stop", "CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：guide.md:2 | 核对 idle 事件\n\n结束事件会关闭加载提示。");
@@ -120,6 +133,25 @@ test("the production DingTalk adapter observes only its own draft and sends only
   expect(commit).toHaveBeenCalledExactlyOnceWith("record-1", expect.objectContaining({ draft: "结束事件会关闭加载提示。", sessionPath: sessionFile, expectedDraftRun: "claimed-run" }),
     { method: "核对 idle 事件", sources: [{ root: "/project", path: "guide.md", line: 2, text: "Read the idle event" }] }, []);
   expect(run.send).toHaveBeenCalledExactlyOnceWith("record-1", "结束事件会关闭加载提示。", true);
+});
+
+test("an @ the agent judges not worth answering is recorded as ignored with its reason, nothing is sent, and it is marked not worth remembering", async () => {
+  const run = await start("dingtalk", { auto: true });
+  const { id } = run.record();
+  assistant("stop", "CONFIDENCE: 0.95\nREPLY_ACTION: ignore\n依据：无\n记忆：skip\n\n只是确认，没有问题");
+  emit({ type: "agent_settled", aborted: false });
+  await flush();
+  expect(run.record()).toMatchObject({ status: "ignored", draft: "", needsHuman: false, memoryWorth: false, notes: expect.arrayContaining([expect.stringContaining("agent 判断不用回复：只是确认，没有问题")]) });
+  expect(run.send).not.toHaveBeenCalledWith(id, expect.anything(), true);
+  expect(run.autoSendBlocker).not.toHaveBeenCalled();
+});
+
+test("the agent's memory judgment travels with an answer's draft", async () => {
+  const run = await start("dingtalk", { auto: false });
+  assistant("stop", "CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：无\n记忆：keep\n\n在 dev 分支上");
+  emit({ type: "agent_settled", aborted: false });
+  await flush();
+  expect(run.record()).toMatchObject({ status: "drafted", memoryWorth: true, draft: "在 dev 分支上" });
 });
 
 test.each([

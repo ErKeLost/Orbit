@@ -1,7 +1,7 @@
 import { configuredExtraRoots } from "../../../lib/projects";
-import { dingtalkTaskGitlab, type DingtalkBinding, type DingtalkRecord } from "../../../lib/dingtalk";
+import { dingtalkSkills, dingtalkTaskGitlab, type DingtalkBinding, type DingtalkConfig, type DingtalkRecord } from "../../../lib/dingtalk";
 import { connectionSnapshot, setSessionRoots } from "../../../lib/rpc";
-import { buildDevelopmentPrompt } from "./draft";
+import { buildDevelopmentMessage, buildDevelopmentSystemPrompt, effectiveSkills, resolveSkills } from "./draft";
 
 export const taskRoots = (record: DingtalkRecord) => configuredExtraRoots(record.cwd);
 
@@ -21,7 +21,16 @@ export async function attachTaskRoots(connection: string, roots: string[]): Prom
   if (!rootsAttached(connection, roots)) throw new Error("开发会话未加载群绑定项目的目录");
 }
 
-export async function taskMessage(record: DingtalkRecord, binding: DingtalkBinding, roots: string[]): Promise<string> {
+/** 群启用的技能：全局默认或群自己勾的，按这台电脑上的技能目录解析成路径；目录里没有的跳过。 */
+export async function bindingSkills(binding: DingtalkBinding, config: Pick<DingtalkConfig, "defaultSkills">, roots: string[], cwd = binding.cwd) {
+  const names = effectiveSkills(config, binding);
+  if (!names.length) return { names, skills: [] as ReturnType<typeof resolveSkills> };
+  const catalog = await dingtalkSkills(cwd, roots).catch(() => []);
+  return { names, skills: resolveSkills(names, catalog) };
+}
+
+/** 开发回合的两层：规范（技能清单、开工顺序、输出格式）进系统提示；用户消息只有需求和补充说明。 */
+export async function taskParts(record: DingtalkRecord, binding: DingtalkBinding, config: Pick<DingtalkConfig, "defaultSkills">, roots: string[]): Promise<{ systemPrompt: string; message: string; skillPaths: string[] }> {
   const projects: string[] = [];
   if (binding.includeGitlab) {
     // Supplementary metadata only. A non-Git root or an offline instance still has its local files.
@@ -29,5 +38,6 @@ export async function taskMessage(record: DingtalkRecord, binding: DingtalkBindi
     const repos = await Promise.all(directories.map(cwd => dingtalkTaskGitlab(cwd).catch(() => undefined)));
     repos.forEach((repo, index) => { if (repo) projects.push(`${directories[index]} → ${repo}`); });
   }
-  return buildDevelopmentPrompt(record, binding.taskInstructions, projects);
+  const { skills } = await bindingSkills(binding, config, roots);
+  return { systemPrompt: buildDevelopmentSystemPrompt(skills), message: buildDevelopmentMessage(record, binding.taskInstructions, projects), skillPaths: skills.map((skill) => skill.path) };
 }

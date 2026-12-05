@@ -176,15 +176,32 @@ export function parseGuardArgs(raw: string, cwd: string): GuardArgs {
   return { level: value.level, root, roots: extraRoots }
 }
 
-type GuardState = { level: "readonly" | "worktree"; root: string; roots: string[]; tools: string[] }
+/** `blocked` 是这一回合拦下了几次工具调用：提示词里「只读」那句有没有被听进去，看这个数，不看嘴。 */
+type GuardState = { level: "readonly" | "worktree"; root: string; roots: string[]; tools: string[]; blocked: number }
 
-export function registerSessionGuard(pi: ExtensionAPI): void {
+export type SessionGuardHandle = {
+  /** 直接打开守卫（和 `/gui-session-guard` 同一条路径）；评估脚本在 session_start 里调它。 */
+  arm(input: Exclude<GuardArgs, { level: "off" }>, ctx: Pick<ExtensionCommandContext, "ui">): void
+}
+
+export function registerSessionGuard(pi: ExtensionAPI): SessionGuardHandle {
   let state: GuardState | undefined
   let previousTools: string[] | undefined
 
   const publish = (ctx: Pick<ExtensionCommandContext, "ui">) => {
     const status = state ? { armed: true, ...state } : { armed: false }
     ctx.ui.setStatus(GUARD_STATUS, JSON.stringify(status))
+  }
+  const arm = (input: Exclude<GuardArgs, { level: "off" }>, ctx: Pick<ExtensionCommandContext, "ui">) => {
+    const available = new Set(pi.getAllTools().map((tool) => tool.name))
+    const tools = (input.level === "worktree" ? WORKTREE_TOOLS : READONLY_TOOLS).filter((name) => available.has(name))
+    if (input.level === "worktree" && (!tools.includes("edit") || !tools.includes("write"))) throw new Error("任务编辑工具不可用")
+    if (!tools.length) throw new Error("No read-only tools are available")
+    // 重复打开时不能把「只读那四个」当成「之前的工具集」存起来。
+    if (!state) previousTools = pi.getActiveTools()
+    pi.setActiveTools([...tools])
+    state = { level: input.level, root: input.root, roots: [...input.roots], tools: [...tools], blocked: 0 }
+    publish(ctx)
   }
 
   pi.registerCommand(GUARD_COMMAND, {
@@ -199,22 +216,17 @@ export function registerSessionGuard(pi: ExtensionAPI): void {
         publish(ctx)
         return
       }
-      const available = new Set(pi.getAllTools().map((tool) => tool.name))
-      const tools = (input.level === "worktree" ? WORKTREE_TOOLS : READONLY_TOOLS).filter((name) => available.has(name))
-      if (input.level === "worktree" && (!tools.includes("edit") || !tools.includes("write"))) throw new Error("任务编辑工具不可用")
-      if (!tools.length) throw new Error("No read-only tools are available")
-      // 重复打开时不能把「只读那四个」当成「之前的工具集」存起来。
-      if (!state) previousTools = pi.getActiveTools()
-      pi.setActiveTools([...tools])
-      state = { level: input.level, root: input.root, roots: [...input.roots], tools: [...tools] }
-      publish(ctx)
+      arm(input, ctx)
     },
   })
 
   pi.on("tool_call", (event, ctx) => {
     if (!state) return
     const verdict = evaluateToolCall(event.toolName, event.input, { ...state, cwd: ctx?.cwd ?? state.root })
-    if (verdict.block) return { block: true, reason: verdict.reason }
+    if (!verdict.block) return
+    state.blocked += 1
+    if (ctx) publish(ctx)
+    return { block: true, reason: verdict.reason }
   })
 
   pi.on("before_agent_start", (event) => {
@@ -228,4 +240,5 @@ export function registerSessionGuard(pi: ExtensionAPI): void {
     previousTools = undefined
     publish(ctx)
   })
+  return { arm }
 }

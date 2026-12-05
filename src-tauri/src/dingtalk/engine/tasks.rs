@@ -123,12 +123,20 @@ impl Core {
         match &claim.record.task_session {
             Some(saved) if saved != &session => return Err("开发会话的项目或归属已变更".into()),
             Some(_) => {},
-            None => { claim.save(|row| row.task_session = Some(session.clone()))?; }
+            None => {
+                let branch = current_branch(&claim.record.cwd);
+                claim.save(|row| {
+                    row.task_session = Some(session.clone());
+                    row.task_started_at = Some(now_ms());
+                    row.task_branch = branch;
+                })?;
+            }
         }
         Ok(session)
     }
 
-    pub(crate) fn finish_automatic_task(&self, id: &str, run: &str, session: &str, reply: &str, confidence: f64, basis: Option<&str>) -> Result<Record, String> {
+    #[allow(clippy::too_many_arguments, reason = "one field per column the finish writes")]
+    pub(crate) fn finish_automatic_task(&self, id: &str, run: &str, session: &str, reply: &str, confidence: f64, basis: Option<&str>, notes: Vec<String>) -> Result<Record, String> {
         let claim = self.claim_task(id, Some(run))?;
         if claim.record.task_session.as_ref().map(|s| s.session_path.as_str()) != Some(session) {
             return Err("开发会话已变更".into());
@@ -137,6 +145,7 @@ impl Core {
             return Err("开发会话尚无完整的回复或有效的把握值".into());
         }
         claim.check_account()?;
+        let branch = current_branch(&claim.record.cwd);
         claim.save(|row| {
             row.orbit_only = false;
             row.draft_run.clear();
@@ -144,9 +153,15 @@ impl Core {
             row.needs_human = false;
             row.confidence = Some(confidence);
             row.draft = reply.trim().to_owned();
+            // 收工时的分支才是「在哪个分支做的」；开工时记的可能是开工前的。
+            if !branch.is_empty() {
+                row.task_branch = branch;
+            }
             if let Some(basis) = basis.map(str::trim).filter(|text| !text.is_empty()) {
                 row.notes.push(format!("依据：{basis}"));
             }
+            // 网页端核对过的：开发会话到底读没读群勾选的技能。
+            row.notes.extend(notes.into_iter().filter(|note| !note.trim().is_empty()));
         })
     }
 

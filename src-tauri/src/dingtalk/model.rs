@@ -45,6 +45,10 @@ pub struct Binding {
     pub task_instructions: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub include_gitlab: bool,
+    /// 这个群勾选的数字员工技能（Agent Skills 的 name）。没有 = 跟随全局默认技能；
+    /// 空列表 = 这个群不用技能。起草和开发会话开工前都会先读它们。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<String>>,
     /// 这个群最近一次起草的会话文件，供界面定位。
     pub session_path: String,
 }
@@ -64,6 +68,7 @@ impl Default for Binding {
             hindsight: false,
             task_instructions: String::new(),
             include_gitlab: false,
+            skills: None,
             session_path: String::new(),
         }
     }
@@ -107,6 +112,11 @@ pub struct Config {
     pub hindsight_personal: bool,
     /// Capture cited methods only from DingTalk draft turns while project memory is enabled.
     pub learn_from_drafts: bool,
+    /// 没有单独勾选技能的群用这一份。只能选用户目录里的技能：默认技能不知道会落在哪个项目。
+    pub default_skills: Vec<String>,
+    /// 开着时，起草会话可以判定一条 @ 不值得回（只是确认、致谢、只有图片），记为已忽略。
+    /// 判断由 agent 做，不靠词表；关掉就什么都答。
+    pub junk_filter: bool,
     pub bindings: Vec<Binding>,
 }
 
@@ -131,6 +141,8 @@ impl Default for Config {
             memory: true,
             hindsight_personal: false,
             learn_from_drafts: true,
+            default_skills: Vec::new(),
+            junk_filter: true,
             bindings: Vec::new(),
         }
     }
@@ -203,6 +215,7 @@ impl Config {
         if self.bindings.len() > MAX_BINDINGS {
             return Err(format!("最多绑定 {MAX_BINDINGS} 个群"));
         }
+        self.default_skills = clean_skills(std::mem::take(&mut self.default_skills), "默认技能")?;
 
         let mut seen_conversations = HashSet::new();
         let mut seen_ids = HashSet::new();
@@ -236,6 +249,9 @@ impl Config {
             if binding.task_instructions.chars().count() > 4000 {
                 return Err("任务补充说明最多 4000 字".into());
             }
+            if let Some(skills) = binding.skills.as_mut() {
+                *skills = clean_skills(std::mem::take(skills), "群勾选的技能")?;
+            }
             let mut senders = HashSet::new();
             binding.allowed_senders = binding
                 .allowed_senders
@@ -264,6 +280,20 @@ pub(crate) fn display_title(binding: &Binding) -> String {
         binding.conversation_id.clone()
     } else {
         binding.title.clone()
+    }
+}
+
+/// 技能名去空白、去重；名字要像 Agent Skills 的 name，数量有上限。不检查存不存在：
+/// 项目里的技能随检出变化，保存设置时不在场是正常的。
+fn clean_skills(skills: Vec<String>, label: &str) -> Result<Vec<String>, String> {
+    let mut seen = HashSet::new();
+    let skills: Vec<String> = skills.into_iter().map(|name| name.trim().to_string()).filter(|name| !name.is_empty() && seen.insert(name.clone())).collect();
+    if skills.len() > super::skills::MAX_SKILLS_PER_BINDING {
+        return Err(format!("{label}最多选 {} 个", super::skills::MAX_SKILLS_PER_BINDING));
+    }
+    match skills.iter().find(|name| !super::skills::valid_name(name)) {
+        Some(name) => Err(format!("{label}里有无效的技能名：{name}")),
+        None => Ok(skills),
     }
 }
 
@@ -299,6 +329,7 @@ mod tests {
         let partial: Config = serde_json::from_str(r#"{"enabled":true,"bindings":[{"conversationId":"cidA","cwd":"/x"}]}"#).unwrap();
         assert!(partial.enabled);
         assert!(!partial.hindsight_personal);
+        assert!(partial.junk_filter, "the draft agent may ignore content-free @s unless the user turns the filter off");
         assert_eq!(partial.mode, MODE_AUTO);
         assert_eq!(partial.bindings[0].permission, PERMISSION_READONLY);
         assert!(partial.bindings[0].enabled);
@@ -398,5 +429,46 @@ mod tests {
         config.bindings = vec![b];
         let config = config.normalized(&Config::default()).unwrap();
         assert_eq!(config.bindings[0].allowed_senders, vec!["u1", "u2"]);
+    }
+    #[test]
+    fn a_group_keeps_its_own_skill_choice_apart_from_the_default() {
+        // 生效规则（群没勾过 = 跟随默认；勾过哪怕是空 = 用群的）在网页端 `effectiveSkills`。
+        let mut config = Config::default();
+        config.default_skills = vec!["deliver-mr".into()];
+        let mut inherits = binding("cidA");
+        inherits.id = "b1".into();
+        let mut own = binding("cidB");
+        own.id = "b2".into();
+        own.skills = Some(vec![" ide-agent-team ".into(), "ide-agent-team".into(), "".into()]);
+        let mut none = binding("cidC");
+        none.id = "b3".into();
+        none.skills = Some(Vec::new());
+        config.bindings = vec![inherits, own, none];
+        let config = config.normalized(&Config::default()).unwrap();
+        assert_eq!(config.bindings[0].skills, None);
+        assert_eq!(config.bindings[1].skills, Some(vec!["ide-agent-team".to_string()]));
+        assert_eq!(config.bindings[2].skills, Some(Vec::new()), "an explicit empty list means no skills");
+        let text = serde_json::to_string(&config).unwrap();
+        assert!(!text.contains("\"skills\":[\"deliver-mr\"]}"), "a binding without its own choice is stored without a skills key: {text}");
+        assert!(text.contains("\"skills\":[]"), "an explicit empty list survives the round trip");
+        let restored: Config = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored, config);
+    }
+    #[test]
+    fn skill_names_are_validated_like_agent_skills() {
+        let mut config = Config::default();
+        config.default_skills = vec!["Bad_Name".into()];
+        assert!(config.normalized(&Config::default()).unwrap_err().contains("无效的技能名"));
+        let mut config = Config::default();
+        let mut b = binding("cidA");
+        b.skills = Some((1..=super::super::skills::MAX_SKILLS_PER_BINDING as u8 + 1).map(|i| format!("s{i}")).collect());
+        config.bindings = vec![b];
+        assert!(config.normalized(&Config::default()).unwrap_err().contains("最多选"));
+        let partial: Config = serde_json::from_str(&format!(r#"{{"defaultSkills":["a","a"],"bindings":[{{"conversationId":"cidA","cwd":"{}","skills":["b"]}}]}}"#, dir())).unwrap();
+        let normalized = partial.normalized(&Config::default()).unwrap();
+        assert_eq!(normalized.default_skills, ["a"]);
+        assert_eq!(normalized.bindings[0].skills, Some(vec!["b".to_string()]));
+        let partial: Config = serde_json::from_str(&format!(r#"{{"bindings":[{{"conversationId":"cidA","cwd":"{}"}}]}}"#, dir())).unwrap();
+        assert!(partial.bindings[0].skills.is_none(), "bindings saved before skills existed inherit the default");
     }
 }

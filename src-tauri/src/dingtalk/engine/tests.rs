@@ -728,7 +728,7 @@ fn unacknowledged_personal_writes_remain_removable_after_restart() {
 
 #[cfg(unix)]
 #[test]
-fn standalone_messages_fetch_only_relevant_group_context_and_greetings_skip_lookups() {
+fn standalone_messages_fetch_only_relevant_group_context_and_contentless_messages_skip_lookups() {
     let f = Fixture::new("recent-context");
     f.core.save_config(Config { enabled: false, ..f.config() }).unwrap();
     std::fs::write(f.dir.join("history.json"), json!({"messages": [
@@ -737,10 +737,11 @@ fn standalone_messages_fetch_only_relevant_group_context_and_greetings_skip_look
         {"messageId": "ack", "content": "好的谢谢"},
         {"messageId": "login", "content": "登录接口返回 500，安卓可复现"},
     ]}).to_string()).unwrap();
-    let mut greeting = incoming("greeting", "cidBound");
-    greeting.text = "<@test-user> 你好！".into();
-    let greeting = claim(&f.core, greeting);
-    assert!(f.core.recall_for_draft(&greeting.id).context.is_empty());
+    // 没有文字的来话（只有表情 / 标点）不查任何东西；寒暄查不查由后面 agent 判断值不值得记，这里不靠词表拦。
+    let mut bare = incoming("bare", "cidBound");
+    bare.text = "<@test-user> 👍👍".into();
+    let bare = claim(&f.core, bare);
+    assert!(f.core.recall_for_draft(&bare.id).context.is_empty());
     assert!(!f.calls().contains("+chat-messages"));
 
     let new_request = claim(&f.core, incoming("current", "cidBound"));
@@ -1166,6 +1167,46 @@ fn a_zero_exit_with_success_false_is_still_a_failure() {
     assert!(stdout_reports_failure(r#"{"success":false,"error":{"message":"x"}}"#));
     assert!(!stdout_reports_failure(r#"{"success":true}"#));
     assert!(!stdout_reports_failure("ok"));
+}
+
+#[test]
+fn the_agent_decides_what_is_worth_answering_and_remembering() {
+    let f = Fixture::new("agent-judged");
+    f.core.save_config(f.config()).unwrap();
+    f.core.status(true);
+    // 来话不再靠词表拦：一句「收到」也进队列，由起草会话判断；agent 判为 ignore 就记为已忽略、不发。
+    let mut ack = incoming("j1", "cidBound");
+    ack.text = "@我 收到".into();
+    f.core.intake(ack);
+    assert_eq!(f.core.inbox()[0].status, status::QUEUED);
+    let id = f.core.inbox()[0].id.clone();
+    let ignored = f.core.update_record(&id, RecordPatch { status: Some(status::IGNORED.into()), memory_worth: Some(false), notes: Some(vec!["agent 判断不用回复：只是确认".into()]), ..Default::default() }).unwrap();
+    assert_eq!(ignored.status, status::IGNORED);
+    assert_eq!(ignored.memory_worth, Some(false));
+    assert!(f.core.send(&id, "不客气", true).unwrap_err().contains("已忽略"));
+
+    // agent 说值得记（或没说）的照常进账本；说不记的不进。
+    let mut q = incoming("m1", "cidBound");
+    q.text = "登录接口 500 了怎么回事".into();
+    f.core.intake(q);
+    let m1 = f.core.inbox().iter().find(|r| r.message_id == "m1").unwrap().id.clone();
+    f.core.update_record(&m1, RecordPatch { status: Some(status::DRAFTED.into()), draft: Some("是校验写反了".into()), confidence: Some(0.9), memory_worth: Some(true), ..Default::default() }).unwrap();
+    f.core.send(&m1, "是校验写反了", false).unwrap();
+    assert!(f.core.lock().memory.iter().any(|e| e.id == m1), "worth keeping: in the ledger");
+    let mut g = incoming("m2", "cidBound");
+    g.text = "你好".into();
+    f.core.intake(g);
+    let m2 = f.core.inbox().iter().find(|r| r.message_id == "m2").unwrap().id.clone();
+    f.core.update_record(&m2, RecordPatch { status: Some(status::DRAFTED.into()), draft: Some("你好，有什么可以帮你".into()), confidence: Some(0.9), memory_worth: Some(false), ..Default::default() }).unwrap();
+    f.core.send(&m2, "你好，有什么可以帮你", false).unwrap();
+    assert!(!f.core.lock().memory.iter().any(|e| e.id == m2), "the agent said skip: not in the ledger");
+
+    // 整理：agent 列出要删的 id，账本按范围删，别的群 / 账号的不动。
+    let binding_id = f.core.lock().config.bindings[0].id.clone();
+    let entries = f.core.memory_entries(&binding_id).unwrap();
+    assert_eq!(entries.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [m1.as_str()]);
+    assert_eq!(f.core.forget_memory(&binding_id, &[m1.clone(), "not-here".into()]).unwrap(), 1);
+    assert!(f.core.memory_entries(&binding_id).unwrap().is_empty());
 }
 
 #[cfg(unix)]

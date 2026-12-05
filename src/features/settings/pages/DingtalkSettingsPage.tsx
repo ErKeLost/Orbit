@@ -4,6 +4,7 @@ import { Button, Disclosure, Group, Input, Row, Segmented, Select, Slider, TextA
 import { useWorkspace } from "../../../lib/store";
 import { useProjects, activeProjects, projectRoots } from "../../../lib/projects";
 import { ProjectPicker } from "../../channels/ProjectPicker";
+import { SkillPicker } from "../../dingtalk/SkillPicker";
 import { toast } from "../../../shared/ui/toast";
 import { Plus, Trash } from "../../../shared/ui/icons";
 import {
@@ -17,11 +18,14 @@ import {
   dingtalkLogout,
   dingtalkMemoryClear,
   dingtalkSaveConfig,
+  dingtalkSkills,
   dingtalkStatus,
   type DingtalkBinding,
   type DingtalkConfig,
 } from "../../../lib/dingtalk";
-import { STATUS_LABEL, MODE_LABEL, effectiveMode, listenerText } from "../../dingtalk/model/draft";
+import { STATUS_LABEL, MODE_LABEL, effectiveMode, effectiveSkills, listenerText } from "../../dingtalk/model/draft";
+import { curateAllMemory } from "../../dingtalk/model/curateMemory";
+import { isolatedTurn } from "../../channels/channelRuntime";
 
 /**
  * 钉钉桥接的设置页。核心是最后那一组：**每个群对应一个项目**——@ 你的消息在那个项目里
@@ -47,6 +51,34 @@ function RootsNote({ cwd, roots }: { cwd: string; roots: ReturnType<typeof proje
 
 function newBinding(cwd: string, conversationId = "", title = ""): DingtalkBinding {
   return { id: "", conversationId, title, cwd, enabled: true, mode: "", permission: "readonly", allowedSenders: [], allowCode: false, sessionPath: "" };
+}
+
+/** 用户目录里的技能：默认技能只能从这里选，它不知道会落在哪个项目。 */
+const userSkills = () => dingtalkSkills().catch(() => []);
+
+/** 一个群的技能：跟随全局默认，或者从用户目录 + 这个项目的技能里挑。 */
+function BindingSkills({ binding, draft, roots, onChange }: { binding: DingtalkBinding; draft: DingtalkConfig; roots: string[]; onChange: (next: Partial<DingtalkBinding>) => void }) {
+  const desktop = useWorkspace((state) => state.runtimeTarget === "desktop");
+  const catalog = useQuery({ queryKey: ["dingtalk", "skills", binding.cwd, roots], queryFn: () => dingtalkSkills(binding.cwd, roots), enabled: desktop, staleTime: 5 * 60_000 });
+  const own = binding.skills !== undefined;
+  const effective = effectiveSkills(draft, binding);
+  const name = binding.title || "这个群";
+  return (
+    <div className="mt-3 flex flex-wrap items-start gap-3 text-xs">
+      <span className="mt-2 text-ink-3">技能</span>
+      <Segmented
+        label={`${name}的技能`}
+        value={own ? "own" : ""}
+        options={[{ value: "", label: "跟随默认" }, { value: "own", label: "本群指定" }]}
+        onChange={(value) => onChange(value === "own" ? { skills: effective } : { skills: undefined })}
+      />
+      {own ? (
+        <SkillPicker skills={catalog.data ?? []} selected={binding.skills ?? []} onChange={(skills) => onChange({ skills })} label={`${name}的技能`} />
+      ) : (
+        <span className="mt-2 text-ink-3">→ {effective.length ? effective.join("、") : "不用技能"}</span>
+      )}
+    </div>
+  );
 }
 
 // Apply only the fields changed in the form. Runtime session paths and changes from
@@ -85,6 +117,7 @@ export function DingtalkSettingsPage() {
     enabled: desktop && Boolean(status.data?.dws.installed && owner),
     staleTime: 10 * 60_000,
   });
+  const skills = useQuery({ queryKey: ["dingtalk", "skills", "user"], queryFn: userSkills, enabled: desktop, staleTime: 5 * 60_000 });
   const [draft, setDraft] = useState<DingtalkConfig | null>(null);
   const [busy, setBusy] = useState("");
 
@@ -142,6 +175,21 @@ export function DingtalkSettingsPage() {
     } finally {
       setBusy("");
     }
+  };
+
+  const curate = () => {
+    if (!draft) return;
+    setBusy("memory-curate");
+    void curateAllMemory(draft.bindings, isolatedTurn)
+      .then((result) => {
+        refresh();
+        const description = result.groups
+          ? `${result.groups} 个群，agent 清掉 ${result.dropped} 条${result.notes.length ? `；${result.notes.join("；")}` : ""}`
+          : "账本里还没有可整理的问答";
+        toast.success("记忆整理完了", { description, showTimestamp: false });
+      })
+      .catch((error) => toast.error("整理记忆没完成", { description: error instanceof Error ? error.message : String(error) }))
+      .finally(() => setBusy(""));
   };
 
   const act = (name: string, task: () => Promise<unknown>, done: string) => {
@@ -212,14 +260,22 @@ export function DingtalkSettingsPage() {
         <Row label="@ 提问的人">
           <Toggle label="@ 提问的人" on={draft.atSender} onChange={(atSender) => patch({ atSender })} />
         </Row>
+        <Row
+          label="默认技能"
+          anchorId="dingtalk-default-skills"
+          description="数字员工的行为规范（Agent Skills，SKILL.md）。没单独指定的群用这一份：起草时按技能的「判断」标准区分聊天、需求和要本人决定的事；需要开发时，开发会话开工前先读完整规范，按它的流程实现、验证、提 MR。这里只能选用户目录里的技能；项目仓库里的技能在群绑定里选。"
+        >
+          <SkillPicker skills={skills.data ?? []} selected={draft.defaultSkills ?? []} onChange={(defaultSkills) => patch({ defaultSkills })} label="默认技能" />
+        </Row>
         <Row label="钉钉的 AI 角标" description="钉钉会给由 AI 生成的消息打角标。">
           <Select label="AI 角标" value={draft.aiTag} options={AI_TAG_OPTIONS} onChange={(aiTag) => patch({ aiTag: aiTag as DingtalkConfig["aiTag"] })} />
         </Row>
         <Row label="群聊上下文检索范围" description="起草前从最近的消息中最多选三条相关片段。已有明确引用时直接使用引用，0 表示关闭此检索。">
           <Slider label="群聊上下文" value={draft.contextMessages} display={`${draft.contextMessages} 条`} min={0} max={30} onChange={(contextMessages) => patch({ contextMessages })} />
         </Row>
-        <Row label="项目记忆" description="按钉钉账号保留已发送的问答。起草时参考同群同项目的人工确认问答，以及你保存的可跨群个人经验。">
+        <Row label="项目记忆" description="按钉钉账号保留已发送的问答。起草时参考同群同项目的人工确认问答，以及你保存的可跨群个人经验。记不记由起草会话的 agent 判断；「整理记忆」让 agent 过一遍账本，清掉寒暄、致谢和过时的条目（账本每多 20 条也会自动整理一次）。">
           <Toggle label="项目记忆" on={draft.memory} onChange={(memory) => patch({ memory })} />
+          <Button variant="outline" disabled={busy !== "" || !draft.memory} onClick={curate}>{busy === "memory-curate" ? "整理中…" : "整理记忆"}</Button>
           <Button variant="outline" disabled={busy !== ""} onClick={() => act("memory-clear", dingtalkMemoryClear, "记忆已清空")}>清空记忆</Button>
           {memoryStatus ? <span className="text-xs text-ink-3">本机 {memoryStatus.local} 条 · 排查方法 {memoryStatus.learned ?? 0} 条 · 已索引 {memoryStatus.indexed} 条</span> : null}
           {memoryStatus?.error && draft.memory && (draft.hindsightPersonal || draft.bindings.some((binding) => binding.hindsight)) ? <span className="text-xs text-ink-3">{memoryStatus.error}</span> : null}
@@ -232,6 +288,9 @@ export function DingtalkSettingsPage() {
         </Row>
         <Row label="回复长度上限" description="超过会截断。钉钉纯文本消息放不下长文。">
           <Slider label="回复长度上限" value={draft.maxReplyChars} display={`${draft.maxReplyChars} 字`} min={200} max={4000} step={100} onChange={(maxReplyChars) => patch({ maxReplyChars })} />
+        </Row>
+        <Row label="过滤没有内容的 @" anchorId="dingtalk-junk-filter" description="开着时，起草会话的 agent 可以判定一条 @ 不值得回——只是确认、致谢、只有一张图——记为已忽略，不回也不进记忆（要回就点「重新起草」）。判断靠理解，不靠词表。">
+          <Toggle label="过滤没有内容的 @" on={draft.junkFilter !== false} onChange={(junkFilter) => patch({ junkFilter })} />
         </Row>
         <Row label="没绑定项目的群 @ 你" description="「进收件箱」：消息留下，等你绑定项目再处理；「忽略」：当没看见。">
           <Segmented label="未绑定群" value={draft.unbound} options={[{ value: "inbox", label: "进收件箱" }, { value: "ignore", label: "忽略" }]} onChange={(unbound) => patch({ unbound: unbound as DingtalkConfig["unbound"] })} />
@@ -330,6 +389,12 @@ export function DingtalkSettingsPage() {
                       <Toggle label={`Hindsight 语义记忆 · ${binding.title || "这个群"}`} on={Boolean(binding.hindsight)} disabled={!draft.memory} onChange={(hindsight) => patchBinding(index, { hindsight })} />
                     </label>
                   </div>
+                  <BindingSkills
+                    binding={binding}
+                    draft={draft}
+                    roots={projectRoots(activeProjects(projects).find((item) => item.path === binding.cwd) ?? { path: binding.cwd, name: "" })}
+                    onChange={(next) => patchBinding(index, next)}
+                  />
                   <Disclosure title="任务参考（可选）" className="mt-3">
                     <div className="grid max-w-lg gap-2 pl-5 text-xs text-ink-2">
                       <label>补充说明

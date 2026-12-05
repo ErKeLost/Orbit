@@ -146,6 +146,56 @@ fn mask_internal_addresses(text: &str) -> (String, usize) {
     (pattern.replace_all(text, INTERNAL_ADDRESS).into_owned(), found)
 }
 
+/// 钉钉纯文本放不下的 Markdown：标题井号、加粗 / 斜体星号、行内反引号、列表符、表格竖线、引用尖括号，
+/// 都改成人能读的纯文本。提示词里不用说「别用 Markdown」——用了也会在这里变平。
+fn flatten_markdown(text: &str) -> (String, usize) {
+    static HEADING: OnceLock<Regex> = OnceLock::new();
+    static BOLD: OnceLock<Regex> = OnceLock::new();
+    static ITALIC: OnceLock<Regex> = OnceLock::new();
+    static UNDERSCORE: OnceLock<Regex> = OnceLock::new();
+    static INLINE_CODE: OnceLock<Regex> = OnceLock::new();
+    static BULLET: OnceLock<Regex> = OnceLock::new();
+    static TABLE_RULE: OnceLock<Regex> = OnceLock::new();
+    static TABLE_CELL: OnceLock<Regex> = OnceLock::new();
+    static QUOTE: OnceLock<Regex> = OnceLock::new();
+    static RULE: OnceLock<Regex> = OnceLock::new();
+    let mut found = 0;
+    let mut count_of = |pattern: &Regex, text: &str| {
+        found += count(pattern, text);
+        text.to_string()
+    };
+    let mut text = count_of(compiled(&HEADING, r"(?m)^\s{0,3}#{1,6}\s+"), text);
+    text = compiled(&HEADING, r"(?m)^(\s{0,3})#{1,6}\s+").replace_all(&text, "$1").into_owned();
+    text = count_of(compiled(&BOLD, r"\*\*|__"), &text);
+    text = compiled(&BOLD, r"\*\*|__").replace_all(&text, "").into_owned();
+    text = count_of(compiled(&ITALIC, r"(^|[^\w*])\*([^*\n]+)\*($|[^\w*])"), &text);
+    text = compiled(&ITALIC, r"(^|[^\w*])\*([^*\n]+)\*($|[^\w*])").replace_all(&text, "$1$2$3").into_owned();
+    text = count_of(compiled(&UNDERSCORE, r"(^|[^\w_])_([^_\n]+)_($|[^\w_])"), &text);
+    text = compiled(&UNDERSCORE, r"(^|[^\w_])_([^_\n]+)_($|[^\w_])").replace_all(&text, "$1$2$3").into_owned();
+    text = count_of(compiled(&INLINE_CODE, r"`{1,3}([^`\n]+)`{1,3}"), &text);
+    text = compiled(&INLINE_CODE, r"`{1,3}([^`\n]+)`{1,3}").replace_all(&text, "$1").into_owned();
+    text = count_of(compiled(&RULE, r"(?m)^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$"), &text);
+    text = compiled(&RULE, r"(?m)^\s{0,3}(?:-{3,}|\*{3,}|_{3,})\s*$").replace_all(&text, "").into_owned();
+    text = count_of(compiled(&TABLE_RULE, r"(?m)^\s*\|?\s*:?-{2,}[-:\s|]*\|?\s*$"), &text);
+    text = compiled(&TABLE_RULE, r"(?m)^\s*\|?\s*:?-{2,}[-:\s|]*\|?\s*$").replace_all(&text, "").into_owned();
+    text = count_of(compiled(&BULLET, r"(?m)^\s*[-*+]\s+"), &text);
+    text = compiled(&BULLET, r"(?m)^\s*[-*+]\s+").replace_all(&text, "· ").into_owned();
+    text = count_of(compiled(&QUOTE, r"(?m)^\s*>\s?"), &text);
+    text = compiled(&QUOTE, r"(?m)^\s*>\s?").replace_all(&text, "").into_owned();
+    text = count_of(compiled(&TABLE_CELL, r"[ \t]*\|[ \t]*"), &text);
+    text = compiled(&TABLE_CELL, r"[ \t]*\|[ \t]*").replace_all(&text, "  ").into_owned();
+    (text, found)
+}
+
+/// 开头的 @（`<@id>` 或 `@名字`）去掉：真正 的 @ 由 dws 的 `--at-open-dingtalk-ids` 加，正文里再来一遍
+/// 会显示成两个。只看开头，正文中间提到某人不算。
+fn strip_leading_mentions(text: &str) -> (String, usize) {
+    static LEAD: OnceLock<Regex> = OnceLock::new();
+    let pattern = compiled(&LEAD, r"^(?:\s*(?:<@[^<>\r\n]{1,80}>|@[^\s@<]{1,40}))+\s*");
+    let found = count(pattern, text);
+    (pattern.replace_all(text.trim_start(), "").into_owned(), found)
+}
+
 fn truncate(text: String, max_chars: usize) -> (String, bool) {
     if text.chars().count() <= max_chars {
         return (text, false);
@@ -167,6 +217,16 @@ pub(crate) fn sanitize(text: &str, options: &GuardOptions) -> Sanitized {
         }
         text = without;
     }
+    let (next, mentions) = strip_leading_mentions(&text);
+    if mentions > 0 {
+        notes.push("去掉了开头的 @（系统会 @ 对方）".into());
+    }
+    text = next;
+    let (next, flattened) = flatten_markdown(&text);
+    if flattened > 0 {
+        notes.push(format!("把 {flattened} 处 Markdown 改成了纯文本"));
+    }
+    text = next;
     let (next, secrets) = redact_secrets(&text);
     if secrets > 0 {
         notes.push(format!("隐藏了 {secrets} 处疑似密钥"));
@@ -206,6 +266,18 @@ mod tests {
         let result = clean("登录接口在 src/auth/login.ts，token 过期时间是 2 小时。");
         assert_eq!(result.text, "登录接口在 src/auth/login.ts，token 过期时间是 2 小时。");
         assert!(result.notes.is_empty());
+    }
+
+    #[test]
+    fn markdown_is_flattened_for_dingtalk_and_leading_mentions_are_dropped() {
+        let result = clean("## 结论\n\n**已修复**，改了 `src/auth.ts`：\n- 校验写反\n- 加了单测\n\n| 文件 | 改动 |\n|---|---|\n| a | b |\n\n> 引用\n\n见 _注意_ 和 snake_case_name。");
+        assert_eq!(result.text, "结论\n\n已修复，改了 src/auth.ts：\n· 校验写反\n· 加了单测\n\n  文件  改动  \n\n  a  b  \n引用\n\n见 注意 和 snake_case_name。");
+        assert!(result.notes.iter().any(|note| note.ends_with("处 Markdown 改成了纯文本")), "{:?}", result.notes);
+        let mentioned = clean("<@DkA9> 已经改好了，在 feat/x 分支。");
+        assert_eq!(mentioned.text, "已经改好了，在 feat/x 分支。");
+        assert_eq!(mentioned.notes, vec!["去掉了开头的 @（系统会 @ 对方）"]);
+        // 只看开头：正文中间提到人不算。
+        assert_eq!(clean("让 @张三 看一下。").text, "让 @张三 看一下。");
     }
 
     #[test]

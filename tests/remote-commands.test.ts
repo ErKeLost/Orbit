@@ -171,9 +171,14 @@ const EXCLUDED: Record<string, string> = {
   dingtalk_finish_draft: "attests read results observed in a DingTalk turn on this desktop",
   dingtalk_learned_method: "inspects or withdraws the current desktop account's source-backed method",
   dingtalk_personal_memory: "edits reusable knowledge for the desktop's currently authenticated DingTalk account",
+  dingtalk_memory_entries: "lists the desktop's local reply ledger for one bound group so a desktop session can judge what to keep",
+  dingtalk_memory_forget: "removes ledger entries the desktop's curation session judged worthless; local file on this machine",
   dingtalk_task_prepare: "reserves a project session for the desktop's authenticated group binding",
   dingtalk_task_finish: "accepts the result of the attributed development turn on the desktop",
   dingtalk_task_gitlab: "resolves the configured desktop project's fetch remote to an existing GitLab project",
+  // 技能目录在这台电脑上（用户目录 + 群绑定项目的检出），起草和开发会话也都在这里跑；
+  // 设置页只在桌面端打开，手机不需要这份清单。
+  dingtalk_skills: "lists the Agent Skills installed on this desktop and in its project checkouts; the settings page and the sessions that load them are desktop-only",
   dingtalk_task_publish: "publishes the desktop task branch using its Git and GitLab credentials",
   dingtalk_memory_clear: "clears this desktop's DingTalk memory and local Hindsight index",
   // 抖音频道的同一半：扫码登录要在这台电脑上弹二维码，安装会下载官方发行包，设置里有

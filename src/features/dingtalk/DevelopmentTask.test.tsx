@@ -11,13 +11,15 @@ import { openDevelopmentSession } from "./model/development";
 import { InboxView } from "../inbox/InboxView";
 import { inboxLinksFor, resetInboxLinksCache } from "../inbox/model/inboxLinks";
 
-const api = vi.hoisted(() => ({ invoke: vi.fn(), open: vi.fn(), state: vi.fn(), send: vi.fn(), cwd: vi.fn(), roots: vi.fn() }));
+const api = vi.hoisted(() => ({ invoke: vi.fn(), open: vi.fn(), state: vi.fn(), send: vi.fn(), cwd: vi.fn(), roots: vi.fn(), contextArmed: false }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => true, invoke: api.invoke }));
 vi.mock("../shell/chrome", () => ({ TrafficLightSpacer: () => null }));
 vi.mock("../shell/use-workspace-tabs", () => ({ useWorkspaceTabs: () => ({ openSession: api.open }) }));
 vi.mock("../../lib/rpc", async (actual) => ({ ...await actual<typeof import("../../lib/rpc")>(),
-  connectionOwningSession: () => "dev-connection", connectionCwd: api.cwd, request: api.state,
-  connectionSnapshot: () => ({state: {sessionFile: projectSession.sessionPath}, statuses: {"gui-workspace": JSON.stringify({roots: ["/plugin"]})}}), sendPrompt: api.send, setSessionRoots: api.roots,
+  connectionOwningSession: () => "dev-connection", connectionCwd: api.cwd,
+  // 规范走 /gui-channel-context 装进系统提示：收到它就把状态置为已装上。
+  request: async (cmd: { message?: string }) => { if (cmd.message?.startsWith("/gui-channel-context")) { api.contextArmed = true; return {}; } return api.state(cmd); },
+  connectionSnapshot: () => ({state: {sessionFile: projectSession.sessionPath}, statuses: {"gui-workspace": JSON.stringify({roots: ["/plugin"]}), ...(api.contextArmed ? {"gui-channel-context": JSON.stringify({armed: true})} : {})}}), sendPrompt: api.send, setSessionRoots: api.roots,
 }));
 vi.mock("../chat/ChatPane", () => ({ ChatPane: () => null }));
 
@@ -43,7 +45,7 @@ async function click(label: string) {
   await act(async () => button(label)!.click());
 }
 
-afterEach(() => { vi.resetAllMocks(); vi.unstubAllGlobals(); localStorage.clear(); resetInboxLinksCache(); });
+afterEach(() => { vi.resetAllMocks(); api.contextArmed = false; vi.unstubAllGlobals(); localStorage.clear(); resetInboxLinksCache(); });
 
 test("a sent @ opens in its multi-root project while its earlier worktree and exact MR remain accessible", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

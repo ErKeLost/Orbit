@@ -19,6 +19,7 @@ pub(crate) mod learning;
 mod memory;
 mod model;
 mod rates;
+pub(crate) mod skills;
 
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
@@ -83,6 +84,13 @@ pub fn attach(app: &AppHandle) {
 #[tauri::command(async)]
 pub fn dingtalk_status(host: State<'_, DingtalkHost>, refresh: Option<bool>) -> Result<Value, String> {
     Ok(host.core()?.status(refresh.unwrap_or(false)))
+}
+
+/// 群绑定能勾选的数字员工技能：按 Pi 的目录规则扫本机的 Agent Skills，读出 name / description。
+/// `cwd` 是群绑定的项目（附加 root 一起传）；不传就只列用户目录里的。
+#[tauri::command(async)]
+pub fn dingtalk_skills(cwd: Option<String>, roots: Option<Vec<String>>) -> Result<Vec<skills::Skill>, String> {
+    Ok(skills::discover(cwd.as_deref(), &roots.unwrap_or_default()))
 }
 
 #[tauri::command(async)]
@@ -189,8 +197,9 @@ pub fn dingtalk_task_prepare(host: State<'_, DingtalkHost>, id: String, expected
 }
 
 #[tauri::command(async)]
-pub fn dingtalk_task_finish(host: State<'_, DingtalkHost>, id: String, expected_draft_run: String, session_path: String, reply: String, confidence: f64, basis: Option<String>) -> Result<Record, String> {
-    host.core()?.finish_automatic_task(&id, &expected_draft_run, &session_path, &reply, confidence, basis.as_deref()).map(reply_record)
+#[allow(clippy::too_many_arguments, reason = "the Tauri command mirrors the finish_draft arguments")]
+pub fn dingtalk_task_finish(host: State<'_, DingtalkHost>, id: String, expected_draft_run: String, session_path: String, reply: String, confidence: f64, basis: Option<String>, notes: Option<Vec<String>>) -> Result<Record, String> {
+    host.core()?.finish_automatic_task(&id, &expected_draft_run, &session_path, &reply, confidence, basis.as_deref(), notes.unwrap_or_default()).map(reply_record)
 }
 
 #[tauri::command(async)]
@@ -202,6 +211,20 @@ pub fn dingtalk_task_gitlab(app: AppHandle, cwd: String) -> Result<String, Strin
 #[tauri::command(async)]
 pub fn dingtalk_task_publish(app: AppHandle, host: State<'_, DingtalkHost>, id: String, title: String, description: Option<String>) -> Result<development::Task, String> {
     host.core()?.publish_task(&id, &title, description.as_deref().unwrap_or_default(), || crate::gitlab::require_config(&app))
+}
+
+/// 一个群（当前账号 + 绑定项目 + 群）在账本里的已发问答，给 agent 整理记忆用。
+#[tauri::command]
+pub async fn dingtalk_memory_entries(host: State<'_, DingtalkHost>, binding_id: String) -> Result<Vec<memory::Entry>, String> {
+    let core = host.core()?.clone();
+    tauri::async_runtime::spawn_blocking(move || core.memory_entries(&binding_id)).await.map_err(|e| e.to_string())?
+}
+
+/// 按 agent 的判断删掉这个群账本里的问答；返回删了几条。
+#[tauri::command]
+pub async fn dingtalk_memory_forget(host: State<'_, DingtalkHost>, binding_id: String, ids: Vec<String>) -> Result<usize, String> {
+    let core = host.core()?.clone();
+    tauri::async_runtime::spawn_blocking(move || core.forget_memory(&binding_id, &ids)).await.map_err(|e| e.to_string())?
 }
 
 /// 读取或保存当前账号确认可跨群复用的一条经验。

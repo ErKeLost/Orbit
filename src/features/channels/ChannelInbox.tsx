@@ -192,6 +192,7 @@ function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel:
                 {adapter.source === "dingtalk" ? "起草会话" : record.sessionPath.split(/[\\/]/).at(-1)?.slice(0, 18)}
               </button>
             ) : null}
+            {record.taskBranch ? <Pill title="开发会话所在的分支；群里问「在哪个分支做的」时起草会话据此回答">分支 {record.taskBranch}</Pill> : null}
             {record.auto ? <Pill>自动发送</Pill> : null}
             <button
               type="button"

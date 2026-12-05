@@ -1,6 +1,7 @@
 import { useWorkspace } from "../../../lib/store";
 import { connectionCwd, connectionOwningSession, connectionSnapshot, request, sendPrompt } from "../../../lib/rpc";
-import { attachTaskRoots, rootsAttached, sameRoots, taskMessage, taskRoots } from "./taskWorkspace";
+import { attachTaskRoots, rootsAttached, sameRoots, taskParts, taskRoots } from "./taskWorkspace";
+import { armContext } from "../../channels/channelContext";
 import type { RpcSessionState } from "../../../lib/protocol";
 import type { DingtalkDevTask, DingtalkProjectSession, DingtalkRecord, DingtalkStatusReport } from "../../../lib/dingtalk";
 import { linkInboxSession } from "../../inbox/model/inboxLinks";
@@ -49,9 +50,12 @@ export function openDevelopmentSession(record: DingtalkRecord, task: DingtalkPro
     const roots = taskRoots(record);
     await attachTaskRoots(id, roots);
     if (state.messageCount !== 0) return;
-    const binding = getStatus()?.config.bindings.find(item => item.id === record.bindingId);
-    if (!binding || !inScope()) throw new Error("群绑定已变更");
-    const message = await taskMessage(record, binding, roots);
+    const config = getStatus()?.config;
+    const binding = config?.bindings.find(item => item.id === record.bindingId);
+    if (!binding || !config || !inScope()) throw new Error("群绑定已变更");
+    const { systemPrompt, message } = await taskParts(record, binding, config, roots);
+    // 规范进系统提示，用户消息只有需求；装不上就不开工。
+    if (!(await armContext(id, systemPrompt))) throw new Error("开发回合的规范没有装进系统提示，已停止这次开发");
     await sendPrompt({ type: "prompt", message }, id, false, () => {
       if (!inScope() || !owns() || !sameRoots(roots, taskRoots(record)) || !rootsAttached(id, roots)) throw new Error("任务会话或群绑定已变更");
     });

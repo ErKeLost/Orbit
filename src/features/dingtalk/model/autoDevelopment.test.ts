@@ -4,9 +4,9 @@ import type { Event } from "../../../lib/protocol";
 import { useProjects } from "../../../lib/projects";
 import { developRequest } from "./autoDevelopment";
 
-const f = vi.hoisted(() => ({ prepare: vi.fn(), finish: vi.fn(), inbox: vi.fn(), status: vi.fn(), open: vi.fn(), gitlab: vi.fn(),
+const f = vi.hoisted(() => ({ prepare: vi.fn(), finish: vi.fn(), inbox: vi.fn(), status: vi.fn(), open: vi.fn(), gitlab: vi.fn(), skills: vi.fn(),
   cwd: vi.fn(), owner: vi.fn(), snapshot: vi.fn(), request: vi.fn(), events: vi.fn(), prompt: vi.fn(), roots: vi.fn() }));
-vi.mock("../../../lib/dingtalk", () => ({ dingtalkTaskPrepare: f.prepare, dingtalkTaskFinish: f.finish, dingtalkInbox: f.inbox, dingtalkStatus: f.status, dingtalkTaskGitlab: f.gitlab }));
+vi.mock("../../../lib/dingtalk", () => ({ dingtalkTaskPrepare: f.prepare, dingtalkTaskFinish: f.finish, dingtalkInbox: f.inbox, dingtalkStatus: f.status, dingtalkTaskGitlab: f.gitlab, dingtalkSkills: f.skills }));
 vi.mock("../../../lib/rpc", () => ({ connectionCwd: f.cwd, connectionOwningSession: f.owner, connectionSnapshot: f.snapshot, request: f.request, subscribeSessionEvents: f.events, setSessionRoots: f.roots }));
 vi.mock("../../../lib/rpc-session", () => ({ sendPrompt: f.prompt }));
 vi.mock("../../shell/use-workspace-tabs", () => ({ workspaceTabs: { openBackground: f.open } }));
@@ -28,10 +28,15 @@ beforeEach(() => {
   f.prepare.mockResolvedValue(task);
   f.open.mockImplementation(async () => { owner = "project-connection"; return owner; });
   f.cwd.mockReturnValue(record.cwd);
-  f.request.mockImplementation(async () => state);
+  // 规范走 /gui-channel-context 装进系统提示：request 收到它就把状态置为已装上。
+  let contextArmed = false;
+  f.request.mockImplementation(async (cmd: { type?: string; message?: string }) => {
+    if (cmd.message?.startsWith("/gui-channel-context")) { contextArmed = true; return {}; }
+    return state;
+  });
   let attached: string[] = [];
   f.roots.mockImplementation(async (roots: string[]) => { attached = [...roots]; });
-  f.snapshot.mockImplementation(() => ({ state, statuses: { "gui-workspace": JSON.stringify({ roots: attached }) } }));
+  f.snapshot.mockImplementation(() => ({ state, statuses: { "gui-workspace": JSON.stringify({ roots: attached }), ...(contextArmed ? { "gui-channel-context": JSON.stringify({ armed: true }) } : {}) } }));
   f.status.mockResolvedValue(status);
   f.inbox.mockResolvedValue([{ ...record, status: "running", orbitOnly: true, taskSession: task }]);
   f.events.mockImplementation((_id, listener) => { emit = event => listener({ sessionFile: task.sessionPath, event }); return vi.fn(); });
@@ -49,14 +54,37 @@ test("a group task runs once in its ordinary project session with all configured
   expect(f.prepare).toHaveBeenCalledExactlyOnceWith(record.id, record.draftRun);
   expect(f.open).toHaveBeenCalledExactlyOnceWith(record.cwd, { sessionPath: task.sessionPath });
   expect(f.roots).toHaveBeenCalledExactlyOnceWith(["/plugin", "/design"], "project-connection");
-  expect(f.request.mock.calls.map(([cmd]) => cmd.type)).toEqual(["get_state"]);
+  expect(f.request.mock.calls.map(([cmd]) => cmd.message ?? cmd.type)).toEqual(["get_state", expect.stringContaining("/gui-channel-context")]);
   expect(f.prompt).toHaveBeenCalledOnce();
   const message = f.prompt.mock.calls[0][0].message;
   expect(message).toContain(record.text);
   expect(message).toContain(record.quoted);
-  expect(message).not.toMatch(/TASK_RESULT|工作树|MR|验收目标|GitLab|\/other/);
+  expect(message).not.toMatch(/TASK_RESULT|工作树|MR|验收目标|GitLab|\/other|CONFIDENCE/);
+  // 规范在系统提示里：先读本群技能（没勾选时按 AGENTS.md）、不是需求就不建分支、结束时的输出格式。
+  const context = JSON.parse(f.request.mock.calls[1][0].message.replace("/gui-channel-context ", "")).text as string;
+  expect(context).toContain("这个群没有勾选技能");
+  expect(context).toContain("不建分支");
+  expect(context).toContain("第一行写 CONFIDENCE: 0 到 1 的把握值");
   expect(f.gitlab).not.toHaveBeenCalled();
-  expect(f.finish).toHaveBeenCalledExactlyOnceWith(record.id, record.draftRun, task.sessionPath, "插件卡片已使用项目主题色。", 0.81, null);
+  expect(f.finish).toHaveBeenCalledExactlyOnceWith(record.id, record.draftRun, task.sessionPath, "插件卡片已使用项目主题色。", 0.81, null, []);
+});
+
+test("whether the development session actually read the listed skills is checked from its read events, not from the prompt", async () => {
+  f.status.mockResolvedValue({ ...status, config: { enabled: true, defaultSkills: ["deliver-mr", "ide-agent-team"], bindings: [binding] } });
+  f.skills.mockResolvedValue([
+    { name: "deliver-mr", description: "需求交付", path: "/Users/me/.agents/skills/deliver-mr/SKILL.md", dir: "/Users/me/.agents/skills/deliver-mr", scope: "user" },
+    { name: "ide-agent-team", description: "IDE 组规范", path: "/project/.agents/skills/ide-agent-team/SKILL.md", dir: "/project/.agents/skills/ide-agent-team", scope: "project" },
+  ]);
+  f.prompt.mockImplementation(async (_cmd, _id, _running, beforeSend) => {
+    beforeSend();
+    emit({ type: "tool_execution_start", toolName: "read", toolCallId: "r1", args: { path: "/Users/me/.agents/skills/deliver-mr/SKILL.md" } });
+    emit({ type: "tool_execution_start", toolName: "read", toolCallId: "r2", args: { path: "src/App.vue" } });
+    emit({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: reply } });
+    emit({ type: "agent_settled" });
+    return { disposition: "started" };
+  });
+  await developRequest(record, 30);
+  expect(f.finish.mock.calls[0].slice(6)).toEqual([["开发会话没有读取技能：ide-agent-team"]]);
 });
 
 test("only selected group context is included and an offline repo does not block the task", async () => {
@@ -64,13 +92,28 @@ test("only selected group context is included and an offline repo does not block
   f.gitlab.mockImplementation(async root => { if (root === "/plugin") return "https://git.example/tools/plugin"; throw Error("offline"); });
   await developRequest(record, 30);
   expect(f.gitlab.mock.calls.map(([cwd]) => cwd)).toEqual([record.cwd, "/plugin", "/design"]);
-  expect(f.prompt.mock.calls[0][0].message).toContain("/plugin → https://git.example/tools/plugin");
-  expect(f.prompt.mock.calls[0][0].message).toContain("沿用 qa 分支的主题");
+  expect(f.prompt.mock.calls[0][0].message).toContain("【项目目录对应的 GitLab 仓库】\n/plugin → https://git.example/tools/plugin");
+  expect(f.prompt.mock.calls[0][0].message).toContain("【群绑定的补充说明】\n沿用 qa 分支的主题");
 });
 
-test.each(["fallback", "detached", "attachment-failure", "stale-claim", "other-account", "already-active"])('%s cannot receive the group prompt', async failure => {
+test("the group's skills are resolved in the project's catalog and listed by path ahead of the task", async () => {
+  f.status.mockResolvedValue({ ...status, config: { enabled: true, defaultSkills: ["deliver-mr", "gone"], bindings: [{ ...binding, skills: ["ide-agent-team"] }] } });
+  f.skills.mockResolvedValue([
+    { name: "deliver-mr", description: "需求交付", path: "/Users/me/.agents/skills/deliver-mr/SKILL.md", dir: "/Users/me/.agents/skills/deliver-mr", scope: "user" },
+    { name: "ide-agent-team", description: "IDE 组规范", path: "/project/.agents/skills/ide-agent-team/SKILL.md", dir: "/project/.agents/skills/ide-agent-team", scope: "project", triage: "- 要改代码的算需求。" },
+  ]);
+  await developRequest(record, 30);
+  expect(f.skills).toHaveBeenCalledExactlyOnceWith(record.cwd, ["/plugin", "/design"]);
+  const context = JSON.parse(f.request.mock.calls[1][0].message.replace("/gui-channel-context ", "")).text as string;
+  expect(context).toContain("/project/.agents/skills/ide-agent-team/SKILL.md");
+  expect(context).not.toContain("deliver-mr", "the group's own choice replaces the default");
+  expect(f.prompt.mock.calls[0][0].message).not.toContain("SKILL.md", "the user message is only the task; the skill list is in the system prompt");
+});
+
+test.each(["fallback", "detached", "attachment-failure", "stale-claim", "other-account", "already-active", "context-failure"])('%s cannot receive the group prompt', async failure => {
   if (failure === "fallback") state.sessionFile = "/another/session";
   if (failure === "already-active") state.messageCount = 3;
+  if (failure === "context-failure") f.request.mockImplementation(async () => state);
   if (failure === "detached") f.roots.mockResolvedValue(undefined);
   if (failure === "attachment-failure") f.roots.mockRejectedValue(new Error("挂载失败"));
   if (failure === "stale-claim") f.inbox.mockResolvedValue([{ ...record, taskSession: task, status: "running", orbitOnly: true, draftRun: "obsolete" }]);

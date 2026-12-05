@@ -5,10 +5,8 @@ import { sendPrompt } from "../../../lib/rpc-session";
 import { workspaceTabs } from "../../shell/use-workspace-tabs";
 import { taskInScope } from "./development";
 import { parseDraft } from "./draft";
-import { attachTaskRoots, rootsAttached, sameRoots, taskMessage, taskRoots } from "./taskWorkspace";
-
-/** The two headers describe delivery only. Pi uses the project's ordinary tools for the task itself. */
-const deliveryInstructions = "结束时，第一行写 CONFIDENCE: 0 到 1 的把握值，第二行写 REPLY_ACTION: answer 或 owner_review。空一行后，answer 写给群友的实际结果，owner_review 写给我的受阻原因。只报告你实际核实的范围。";
+import { attachTaskRoots, rootsAttached, sameRoots, taskParts, taskRoots } from "./taskWorkspace";
+import { armContext } from "../../channels/channelContext";
 
 export async function developRequest(record: DingtalkRecord, timeoutSecs: number): Promise<DingtalkRecord> {
   const run = record.draftRun;
@@ -31,18 +29,23 @@ export async function developRequest(record: DingtalkRecord, timeoutSecs: number
     if (!ready() || !status.config.enabled || !live || !binding || live.status !== "running" || !live.orbitOnly || live.draftRun !== run || live.taskSession?.sessionPath !== file ||
         live.ownerProfile !== record.ownerProfile || live.bindingId !== record.bindingId || live.cwd !== record.cwd || !taskInScope(live, status) ||
         (binding.allowedSenders?.length && !binding.allowedSenders.includes(live.senderId))) throw new Error("开发会话或群绑定已变更");
-    return binding;
+    return { binding, config: status.config };
   };
-  const binding = await liveBinding();
-  const message = `${await taskMessage(record, binding, roots)}\n\n${deliveryInstructions}`;
+  const { binding, config } = await liveBinding();
+  const { systemPrompt, message, skillPaths } = await taskParts(record, binding, config, roots);
   if (binding.includeGitlab) await liveBinding(); // Optional repo lookup may take time, especially off the intranet.
+  // 规范进系统提示，用户消息只有需求；装不上就不开工。
+  if (!(await armContext(id, systemPrompt))) throw new Error("开发回合的规范没有装进系统提示，已停止这次开发");
   let unsubscribe = () => {};
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const reads = new Set<string>();
   try {
     const output = await new Promise<string>((resolve, reject) => {
       let last: PiMessage | undefined;
       unsubscribe = subscribeSessionEvents(id, ({ sessionFile, event }) => {
         if (sessionFile !== file) return;
+        // 开工前读没读群勾选的技能：看它实际 read 了哪些文件，不看提示词里写了什么。
+        if (event.type === "tool_execution_start" && event.toolName === "read" && typeof event.args?.path === "string") reads.add(event.args.path.replace(/^@/, "").replace(/^\.\//, ""));
         if (event.type === "message_end" && event.message?.role === "assistant") last = event.message;
         if (event.type === "agent_settled") {
           if (event.aborted || last?.stopReason !== "stop") reject(new Error(last?.errorMessage || "本轮开发未完成，请查看开发会话"));
@@ -61,7 +64,11 @@ export async function developRequest(record: DingtalkRecord, timeoutSecs: number
     if (result.action !== "answer" || result.warnings.length || !result.body || result.confidence == null) {
       throw new Error([result.body, ...result.warnings].filter(Boolean).join("\n") || "请在开发会话中查看处理结果");
     }
-    return await dingtalkTaskFinish(record.id, run, file, result.body, result.confidence, result.basis);
+    const unread = skillPaths.filter((path) => !reads.has(path));
+    const skillNotes = skillPaths.length
+      ? [unread.length ? `开发会话没有读取技能：${unread.map((path) => path.split("/").at(-2) ?? path).join("、")}` : `开发会话读取了全部 ${skillPaths.length} 个技能`]
+      : [];
+    return await dingtalkTaskFinish(record.id, run, file, result.body, result.confidence, result.basis, skillNotes);
   } finally {
     unsubscribe();
     clearTimeout(timer);

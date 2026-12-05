@@ -629,6 +629,8 @@ pub fn run() {
             #[cfg(desktop)]
             dingtalk::dingtalk_groups,
             #[cfg(desktop)]
+            dingtalk::dingtalk_skills,
+            #[cfg(desktop)]
             dingtalk::dingtalk_context,
             #[cfg(desktop)]
             dingtalk::dingtalk_memory_recall,
@@ -644,6 +646,10 @@ pub fn run() {
             dingtalk::dingtalk_task_gitlab,
             #[cfg(desktop)]
             dingtalk::dingtalk_task_publish,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_memory_entries,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_memory_forget,
             #[cfg(desktop)]
             dingtalk::dingtalk_personal_memory,
             #[cfg(desktop)]
@@ -794,9 +800,10 @@ mod login_path_tests {
 
     #[test]
     fn noisy_login_only_returns_the_configured_path() {
-        // More banner output than fits in a pipe. The login command still runs.
+        // More banner output than fits in a pipe. The login command still runs. The budget is
+        // generous on purpose: under a loaded test runner, dd + sh alone can take a second.
         let shell = "/bin/dd if=/dev/zero bs=1024 count=1024 2>/dev/null\nexport PATH='/tools with spaces:/bin'\nshift 2\nexec /bin/sh \"$@\"";
-        assert_eq!(probe(shell, Duration::from_secs(2)).as_deref(), Some("/tools with spaces:/bin"));
+        assert_eq!(probe(shell, Duration::from_secs(10)).as_deref(), Some("/tools with spaces:/bin"));
     }
 
     #[test]

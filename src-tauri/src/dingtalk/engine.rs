@@ -39,6 +39,8 @@ const AUTH_FAIL_TTL: Duration = Duration::from_secs(30);
 const AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(25);
 const RATES_FILE: &str = "dingtalk-rates.json";
 const MEMORY_FILE: &str = "dingtalk-memory.json";
+/// 一次整理最多给 agent 看多少条已发问答（按时间取最近的）。
+const MAX_CURATION_ENTRIES: usize = 200;
 const HINDSIGHT_INDEX_FILE: &str = "dingtalk-hindsight.json";
 
 /// 向界面发消息。Tauri 一侧用 `AppHandle::emit` 实现，测试里是一个记录器。
@@ -184,6 +186,16 @@ fn stdout_reports_failure(stdout: &str) -> bool {
         && serde_json::from_str::<Value>(&stdout[start..=end])
             .ok()
             .is_some_and(|value| value.get("success").and_then(Value::as_bool) == Some(false))
+}
+
+/// 项目检出现在所在的分支（游离 HEAD 返回空）。开发会话就在绑定项目的检出里干活，
+/// 所以正在开发的需求「在哪个分支做」= 这个值。
+fn current_branch(cwd: &str) -> String {
+    if cwd.is_empty() {
+        return String::new();
+    }
+    let root = crate::git::expand_home(cwd);
+    crate::git::git_stdout(&root, &["rev-parse", "--abbrev-ref", "HEAD"]).map(|b| b.trim().to_string()).filter(|b| b != "HEAD").unwrap_or_default()
 }
 
 impl Core {
@@ -525,6 +537,7 @@ impl Core {
             let recall_personal = inner.config.memory && inner.config.hindsight_personal && has_index(&personal_bank);
             (record.clone(), thread, project_bank, personal_bank, recall_project, recall_personal, inner.config.context_messages)
         };
+        let work = self.work_ledger(&record);
         let query = draft_context::query(&record, &thread);
         let (project_hits, personal_hits) = if !query.is_empty() {
             self.schedule_hindsight_sync(&record.owner_profile);
@@ -558,7 +571,7 @@ impl Core {
             return memory::Recall::default();
         };
         let thread = draft_context::turns(current, &inner.inbox, inner.ledger_for_thread(current));
-        let mut result = memory::Recall { thread, context, ..memory::Recall::default() };
+        let mut result = memory::Recall { thread, context, work, ..memory::Recall::default() };
         if !inner.config.memory || current.owner_profile.is_empty() || query.is_empty() {
             return result;
         }
@@ -588,6 +601,31 @@ impl Core {
             result.replies = local;
         }
         result
+    }
+
+    /// 本群最近的工作，正在开发的那几条补上当前分支和开发会话的最新进度。读文件、跑 git
+    /// 都在锁外：开发会话的文件可能不小。
+    fn work_ledger(&self, record: &Record) -> Vec<draft_context::WorkItem> {
+        let items = draft_context::work(record, &self.lock().inbox);
+        let running = items.iter().any(|item| item.state == "开发中");
+        let branch = if running { current_branch(&record.cwd) } else { String::new() };
+        items
+            .into_iter()
+            .map(|mut item| {
+                if item.state == "开发中" {
+                    if item.branch.is_empty() {
+                        item.branch = branch.clone();
+                    }
+                    if !item.session_path.is_empty() {
+                        if let Some(text) = crate::sessions::last_assistant_text(Path::new(&item.session_path)) {
+                            let flat: String = text.trim().chars().take(400).collect();
+                            item.progress = flat.replace('\n', " ");
+                        }
+                    }
+                }
+                item
+            })
+            .collect()
     }
 
     fn recall_hindsight(
@@ -893,6 +931,38 @@ impl Core {
         Ok(count)
     }
 
+    /// 一个群（当前账号 + 绑定的项目 + 群）在账本里的已发问答，给 agent 整理记忆用。
+    pub(crate) fn memory_entries(self: &Arc<Self>, binding_id: &str) -> Result<Vec<memory::Entry>, String> {
+        let (inner, owner) = self.verified_owner()?;
+        let binding = inner.config.binding(binding_id).ok_or("找不到群绑定")?;
+        let scope = memory::Scope { owner: &owner, cwd: &binding.cwd, group: &binding.conversation_id };
+        let mut entries: Vec<_> = inner.memory.iter().filter(|entry| scope.contains(entry) && entry.personal_note.is_empty()).cloned().collect();
+        entries.sort_by_key(|entry| entry.sent_at);
+        entries.truncate(MAX_CURATION_ENTRIES);
+        Ok(entries)
+    }
+
+    /// 按 agent 的判断删掉账本里的问答（只动这个绑定范围内的）；Hindsight 里的对应文档由下一次同步清掉。
+    pub(crate) fn forget_memory(self: &Arc<Self>, binding_id: &str, ids: &[String]) -> Result<usize, String> {
+        let (mut inner, owner) = self.verified_owner()?;
+        let binding = inner.config.binding(binding_id).ok_or("找不到群绑定")?;
+        let scope = memory::Scope { owner: &owner, cwd: &binding.cwd, group: &binding.conversation_id };
+        let (kept, removed): (Vec<_>, Vec<_>) = inner.memory.iter().cloned().partition(|entry| {
+            !(ids.contains(&entry.id) && scope.contains(entry) && entry.personal_note.is_empty() && entry.lesson.is_none())
+        });
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        let saved = kept;
+        write_json(&self.dir.join(MEMORY_FILE), &saved)?;
+        let count = removed.len();
+        inner.memory = saved;
+        drop(inner);
+        self.schedule_hindsight_sync(&owner);
+        self.sink.changed();
+        Ok(count)
+    }
+
     /* -------------------------------------------------------- 收消息 */
 
     /// 一条 @ 消息进来：去重 → 过年龄 → 找群的绑定 → 过发送人和频率 → 记下并通知界面。
@@ -1127,6 +1197,10 @@ impl Core {
         stored.attempts = attempt;
         stored.delivery_uncertain = uncertain;
         stored.draft_run.clear();
+        // 手动确认开发结果时没有「收工」那一步：发出时记下项目当前的分支。
+        if stored.has_development() && stored.task_branch.is_empty() {
+            stored.task_branch = current_branch(&stored.cwd);
+        }
         if to_myself {
             stored.notes.push("这条是你自己发的，回复没有 @ 回去".into());
         }
@@ -1150,7 +1224,9 @@ impl Core {
                 stored.learned_method = lesson.is_some();
                 stored.pending_lesson = lesson;
                 stored.draft = text.to_string();
-                if memory_enabled {
+                // 记不记进账本由起草会话的 agent 判断（输出里的「记忆」行）；没说就记。ignore 的回复
+                // 被标成不记，寒暄、致谢因此不会占账本名额，也不靠词表。
+                if memory_enabled && stored.memory_worth != Some(false) {
                     let mut entry = memory::Entry::from_sent(stored, edited, thread_subject);
                     entry.cwd = cwd.clone();
                     remembered = Some(entry);
