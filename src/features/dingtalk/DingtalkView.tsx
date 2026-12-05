@@ -1,6 +1,7 @@
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
 import type { IconComponent } from "../../shared/ui/icons";
-import { Toggle } from "../../shared/ui/controls";
+import { Disclosure, SecondaryButton, TextArea, Toggle } from "../../shared/ui/controls";
 import { useWorkspace } from "../../lib/store";
 import { report } from "../../lib/rpc";
 import {
@@ -13,6 +14,8 @@ import {
   dingtalkInboxUpdate,
   dingtalkInstall,
   dingtalkLogin,
+  dingtalkLearnedMethod,
+  dingtalkPersonalMemory,
   dingtalkSaveConfig,
   dingtalkSend,
   dingtalkStatus,
@@ -25,13 +28,9 @@ import {
 import { DingTalkMark } from "../../shared/ui/DingTalkMark";
 import { toast } from "../../shared/ui/toast";
 import { BindProject, ChannelInbox, type ChannelStatusLike, type InboxAdapter } from "../channels/ChannelInbox";
-import { useChannelWaiting } from "../channels/useChannelWaiting";
+import { DevelopmentTask } from "./DevelopmentTask";
+import { subscribeRecordSelection, taskInScope } from "./model/development";
 import { confidencePercent, effectiveMode, listenerActivity, listenerText } from "./model/draft";
-
-/** 等你处理的钉钉条数：侧栏徽标用。和面板共用同一份查询缓存。 */
-export function useDingtalkWaiting(): number {
-  return useChannelWaiting(DINGTALK_STATUS_KEY, () => dingtalkStatus() as Promise<ChannelStatusLike>);
-}
 
 /** 没绑定项目的群：选一个项目即绑定，这条消息接着处理。 */
 async function bindGroup(config: DingtalkConfig, record: DingtalkRecord, cwd: string) {
@@ -72,12 +71,73 @@ function GroupReplyMode({ binding, config }: { binding: DingtalkBinding; config:
       <div>
         <p className="text-xs font-medium text-ink-2">本群直接发送</p>
         <p className="mt-0.5 text-2xs text-ink-3">
-          {direct ? `把握达到 ${confidencePercent(config.minConfidence)} 且无需你处理时自动发出。` : "本群的草稿由你确认后发出。"}
+          {direct ? `把握达到 ${confidencePercent(config.minConfidence)} 时，可直接发送答复和已核实的结果。待处理事项仅在 Orbit 中显示。` : "本群的草稿由你确认后发出。"}
         </p>
       </div>
       <Toggle label="本群直接发送" on={direct} disabled={save.isPending} onChange={(on) => save.mutate(on ? "auto" : "draft")} />
     </div>
   );
+}
+
+function PersonalMemoryEditor({ id }: { id: string }) {
+  const queryClient = useQueryClient();
+  const queryKey = ["dingtalk", "personal-memory", id] as const;
+  const existing = useQuery({ queryKey, queryFn: () => dingtalkPersonalMemory(id), retry: false, gcTime: 0 });
+  const [edited, setEdited] = useState<string | null>(null);
+  const save = useMutation({
+    mutationFn: (text: string) => dingtalkPersonalMemory(id, text),
+    onSuccess: (text) => {
+      queryClient.setQueryData(queryKey, text);
+      setEdited(null);
+      toast.success(text ? "已保存个人经验" : "已移除个人经验");
+    },
+    onError: (error) => toast.error("个人经验保存失败", { description: error instanceof Error ? error.message : String(error) }),
+  });
+  if (existing.isFetching) return <p className="text-xs text-ink-3">正在读取个人经验…</p>;
+  if (existing.isError) return <p role="alert" className="text-xs text-negative">{String(existing.error)}</p>;
+  const text = edited ?? existing.data ?? "";
+  return (
+    <div className="flex flex-col items-start gap-2">
+      <TextArea
+        aria-label="可跨群复用的个人经验"
+        placeholder="写下适用场景、已经验证的做法和验证方式。保存后可在其他群起草时参考。"
+        maxLength={1000}
+        rows={3}
+        value={text}
+        disabled={save.isPending}
+        onChange={(event) => setEdited(event.target.value)}
+      />
+      <SecondaryButton disabled={save.isPending || text.trim() === (existing.data ?? "")} onClick={() => save.mutate(text)}>
+        保存个人经验
+      </SecondaryButton>
+    </div>
+  );
+}
+
+function LearnedMethod({ id }: { id: string }) {
+  const client = useQueryClient();
+  const key = ["dingtalk", "learned-method", id] as const;
+  const method = useQuery({ queryKey: key, queryFn: () => dingtalkLearnedMethod(id), gcTime: 0, retry: false });
+  const withdraw = useMutation({
+    mutationFn: () => dingtalkLearnedMethod(id, true),
+    onSuccess: () => { client.setQueryData(key, null); void client.invalidateQueries({ queryKey: DINGTALK_STATUS_KEY }); },
+    onError: (error) => toast.error("撤回失败", { description: String(error) }),
+  });
+  if (method.isError) return <p role="alert" className="text-xs text-negative">{String(method.error)}</p>;
+  if (!method.data) return <p className="text-xs text-ink-3">{method.isPending ? "正在读取…" : "这条方法已撤回或已被后续纠正。"}</p>;
+  return <div className="grid justify-items-start gap-2">
+    <p className="whitespace-pre-wrap text-xs text-ink-2">{method.data}</p>
+    <SecondaryButton disabled={withdraw.isPending} onClick={() => withdraw.mutate()}>撤回排查方法</SecondaryButton>
+  </div>;
+}
+
+function PersonalMemory({ id, learned }: { id: string; learned: boolean }) {
+  const target = useWorkspace((state) => state.runtimeTarget);
+  if (target !== "desktop") return null;
+  return <>
+    {learned ? <Disclosure title="本轮自动学习的排查方法"><LearnedMethod id={id} /></Disclosure> : null}
+    <Disclosure title="个人经验 · 可跨群复用"><PersonalMemoryEditor id={id} /></Disclosure>
+  </>;
 }
 
 const adapter: InboxAdapter = {
@@ -114,6 +174,12 @@ const adapter: InboxAdapter = {
     const running = install.state === "running" ? install.message : login.state === "running" ? login.message : "";
     const failed = install.state === "failed" ? install.message : login.state === "failed" ? login.message : "";
     const base = { running, failed };
+    const desktop = useWorkspace.getState().runtimeTarget === "desktop";
+    if (!desktop && (!dws.installed || !auth.authenticated || !config.bindings.length || !config.enabled)) {
+      const text = !dws.installed ? "请在电脑端安装 dws" : !auth.authenticated ? "请在电脑端确认钉钉登录状态"
+        : !config.bindings.length ? "请在电脑端绑定群和项目" : "电脑端监听已关闭";
+      return { ...base, text };
+    }
     if (!dws.installed) {
       return {
         ...base,
@@ -141,8 +207,14 @@ const adapter: InboxAdapter = {
     }
   },
   where: (record) => <>在 {record.title || "群"} @ 你</>,
-  unbound: (record, rawConfig, refresh) => (
-    <BindProject
+  unbound: (record, rawConfig, refresh) => {
+    const config = rawConfig as DingtalkConfig;
+    const bound = config.bindings.find((item) => item.conversationId === record.conversationId);
+    if (bound) return <SecondaryButton disabled={!bound.enabled} onClick={() => {
+      void dingtalkInboxUpdate(record.id, { status: "queued" }).then(refresh).catch(report);
+    }}>{bound.enabled ? "用已绑定项目起草" : "这个群的绑定已停用"}</SecondaryButton>;
+    if (useWorkspace.getState().runtimeTarget !== "desktop") return <p className="text-xs text-ink-3">请在电脑端为这个群选择项目。</p>;
+    return <BindProject
       label="还没有绑定项目"
       placeholder={
         <>
@@ -150,15 +222,24 @@ const adapter: InboxAdapter = {
         </>
       }
       onPick={async (cwd) => {
-        await bindGroup(rawConfig as DingtalkConfig, record, cwd);
+        await bindGroup(config, record, cwd);
         refresh();
       }}
-    />
-  ),
-  replySettings: (record, rawConfig) => {
-    const config = rawConfig as DingtalkConfig;
+    />;
+  },
+  subscribeSelection: subscribeRecordSelection,
+  taskLabel: (record, channel) => (record.taskSession || record.devTask) && taskInScope(record, channel as DingtalkStatusReport)
+    ? (record.devTask?.mr ? `MR !${record.devTask.mr.number}` : record.status === "running" ? "开发中" : record.orbitOnly && record.status === "needs_you" ? "待处理" : "开发会话") : undefined,
+  development: (record, channel) => taskInScope(record, channel as DingtalkStatusReport) ? <DevelopmentTask key={record.id} record={record} /> : null,
+  replySettings: (record, channel) => {
+    const { config, auth } = channel as DingtalkStatusReport;
     const binding = config.bindings.find((item) => item.conversationId === record.conversationId);
-    return binding ? <GroupReplyMode key={binding.id} binding={binding} config={config} /> : null;
+    return (
+      <>
+        {binding ? <GroupReplyMode key={binding.id} binding={binding} config={config} /> : null}
+        {config.memory && record.status === "sent" && record.ownerProfile && auth.authenticated && auth.ownerProfile === record.ownerProfile ? <PersonalMemory key={record.id} id={record.id} learned={Boolean(record.learnedMethod)} /> : null}
+      </>
+    );
   },
   filterNote: (record, config) => `发送前会过滤${config.bindings.find((binding) => binding.id === record.bindingId)?.allowCode ? "" : "代码块、"}路径和密钥`,
 };

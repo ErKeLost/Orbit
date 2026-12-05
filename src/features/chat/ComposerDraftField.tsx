@@ -2,7 +2,8 @@ import { forwardRef, memo, useCallback, useEffect, useImperativeHandle, useLayou
 import { useWorkspace } from "../../lib/store";
 import { ComposerHighlight } from "./ComposerHighlight";
 import { paletteRequest, type PaletteRequest } from "./ComposerPalette";
-import { draftKeyIntent, recallDraft, rememberDraft } from "./composerModel";
+import { updateComposerDraft, useComposerDraft } from "./composerDrafts";
+import { draftKeyIntent } from "./composerModel";
 import { resizeComposer } from "./composerResize";
 import type { MentionFile } from "./fileMentions";
 import {
@@ -17,7 +18,6 @@ import {
 
 
 export type DraftHandle = {
-  clear: () => void;
   restore: (text: string) => void;
   focus: () => void;
   /** The textarea itself, so a focus decision can compare it with `document.activeElement`. */
@@ -51,7 +51,6 @@ export const DraftField = memo(
     /** Increments when a turn settles; 0 means "no turn finished in this view". */
     nextStepSeq: number;
     onKeyDown: (event: KeyboardEvent<HTMLTextAreaElement>) => void;
-    onHasValue: (has: boolean) => void;
     onPalette: (request: PaletteRequest | null) => void;
     onSuggest: (draft: string, turn: string) => void;
 
@@ -63,10 +62,13 @@ export const DraftField = memo(
      */
     onHistory: (direction: "up" | "down", caret: { start: number; end: number; length: number }) => boolean;
   }>(function DraftField(
-    { composerKey, placeholder, disabled, paletteOpen, skillNames, mentionLabels, suggestEnabled, turnKey, nextStepSeq, onKeyDown, onHasValue, onPalette, onSuggest, onHistory },
+    { composerKey, placeholder, disabled, paletteOpen, skillNames, mentionLabels, suggestEnabled, turnKey, nextStepSeq, onKeyDown, onPalette, onSuggest, onHistory },
     ref,
   ) {
-      const [draft, setDraft] = useState(() => useWorkspace.getState().draft || recallDraft(composerKey) || "");
+      const draft = useComposerDraft(composerKey, (entry) => entry.text);
+      const setDraft = useCallback((text: string) => {
+        updateComposerDraft(composerKey, (current) => ({ ...current, text }));
+      }, [composerKey]);
       const field = useRef<HTMLTextAreaElement>(null);
       const highlight = useRef<HTMLDivElement>(null);
       const caret = useRef(0);
@@ -124,8 +126,7 @@ export const DraftField = memo(
       useImperativeHandle(
         ref,
         () => ({
-          clear: () => setDraft(""),
-          restore: (text) => setDraft((current) => (current ? `${text}${current}` : text)),
+          restore: (text) => updateComposerDraft(composerKey, (current) => ({ ...current, text: text + current.text })),
           focus: () => field.current?.focus(),
           element: () => field.current,
           value: () => field.current?.value ?? "",
@@ -143,17 +144,13 @@ export const DraftField = memo(
             });
           },
         }),
-        [onPalette],
+        [composerKey, onPalette, setDraft],
       );
       // Before paint. Measuring after paint lets the collapsed field clamp the
       // transcript for a frame, which is the chat shake while typing.
       useLayoutEffect(() => {
         resize(field.current);
       }, [draft, resize]);
-      useEffect(() => {
-        rememberDraft(composerKey, draft);
-        onHasValue(Boolean(draft.trim()));
-      }, [composerKey, draft, onHasValue]);
       // 回合结束、输入框空着：猜「你下一句想说什么」。**一轮只问一次** ——
       // 重渲染、切光标、开合面板、把草稿删回空白都不会再花一次调用。
       // 打字过程本身永远不调模型：联想只在 agent 每次 run 结束时产生一次。
@@ -172,7 +169,7 @@ export const DraftField = memo(
       const external = useWorkspace((state) => state.draft);
       useEffect(() => {
         if (external) setDraft(external);
-      }, [external]);
+      }, [external, setDraft]);
       const syncCaret = (el: HTMLTextAreaElement) => {
         caret.current = el.selectionStart ?? el.value.length;
         setAtEnd(caret.current >= el.value.length);

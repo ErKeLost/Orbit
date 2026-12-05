@@ -19,11 +19,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use super::dws::{self, ContextMessage, SendRequest};
 use crate::channels::cli_process::{describe_failure, run, terminate};
-use crate::channels::record::{auto_sent_since, runs_since};
+use super::rates;
 use super::event::{self, Incoming, Line};
-use super::{hindsight, memory};
+use super::{draft_context, hindsight, learning, memory};
 use crate::channels::guard::{self, GuardOptions};
 use super::model::{self, status, Config, Record, RecordPatch, MODE_AUTO};
+
+mod tasks;
 
 const READY_MARKER: &str = "[event] ready";
 const HEALTH_EVERY: Duration = Duration::from_secs(300);
@@ -35,7 +37,7 @@ const AUTH_TTL: Duration = Duration::from_secs(60);
 const AUTH_FAIL_TTL: Duration = Duration::from_secs(30);
 /// dws 第一次跑会往 ~/.dws 铺一遍 skills，慢；之后就是一两秒的事。
 const AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(25);
-const HOUR_MS: i64 = 3_600_000;
+const RATES_FILE: &str = "dingtalk-rates.json";
 const MEMORY_FILE: &str = "dingtalk-memory.json";
 const HINDSIGHT_INDEX_FILE: &str = "dingtalk-hindsight.json";
 
@@ -84,6 +86,7 @@ impl Default for Progress {
 
 struct AuthSnapshot {
     authenticated: bool,
+    owner_profile: String,
     message: String,
     who: String,
     /// 登录人自己的名字：自己 @ 自己的测试消息，回复时不 @ 回去，否则会再来一个事件。
@@ -104,8 +107,12 @@ struct Inner {
     child: Option<Arc<Mutex<Child>>>,
     seen: HashMap<String, Instant>,
     /// Orbit 自己发出去的消息 id：这些消息触发的 @ 事件不处理（自己 @ 自己的测试会绕一圈回来）。
-    self_sent: HashSet<String>,
-    sending: HashSet<String>,
+    self_sent: HashMap<String, Instant>,
+    /// Record ID → reserved binding ID for automatic sends, or None for manual sends.
+    sending: HashMap<String, Option<String>>,
+    /// Short-lived reservations; Git and GitLab run outside the inbox lock.
+    task_busy: HashSet<String>,
+    rates: rates::Window,
     login: Progress,
     install: Progress,
     auth: Option<(Instant, AuthSnapshot)>,
@@ -114,16 +121,20 @@ struct Inner {
     memory: Vec<memory::Entry>,
     hindsight_index: hindsight::Index,
     hindsight_error: Option<String>,
+    hindsight_pending: HashSet<String>,
+    hindsight_syncing: bool,
 }
 
 impl Inner {
     fn draft_scope(&self, id: &str) -> Option<(&Record, &model::Binding)> {
-        if !self.config.memory {
-            return None;
-        }
-        let record = self.inbox.iter().find(|record| record.id == id && record.status == status::RUNNING)?;
+        let record = self.inbox.iter().find(|record| record.id == id && record.status == status::RUNNING
+            && record.source == crate::channels::record::SOURCE_DINGTALK)?;
         let binding = self.config.binding_for(&record.conversation_id)?;
         (binding.enabled && record.binding_id == binding.id && record.cwd == binding.cwd).then_some((record, binding))
+    }
+
+    fn ledger_for_thread(&self, record: &Record) -> &[memory::Entry] {
+        if self.config.memory && !record.owner_profile.is_empty() { &self.memory } else { &[] }
     }
 }
 
@@ -190,15 +201,42 @@ impl Core {
         let max_age = config.max_message_age_secs as i64 * 1000;
         for record in &mut inbox {
             if record.status == status::RUNNING {
-                record.status = status::FAILED.into();
+                record.status = if record.orbit_only { status::NEEDS_YOU } else { status::FAILED }.into();
+                record.draft_run.clear();
                 record.error = "Orbit 在处理这条消息的中途退出了".into();
             } else if record.status == status::QUEUED && now - record.created_at > max_age {
                 record.status = status::IGNORED.into();
                 record.notes.push("Orbit 重启时已经过了处理时限".into());
             }
         }
-        let inner = Inner { config, inbox, memory, hindsight_index, ..Inner::default() };
-        Arc::new(Core { dir, sink, inner: Mutex::new(inner), hindsight, hindsight_io: Mutex::new(()) })
+        let mut rates: rates::Window = read_json(&dir.join(RATES_FILE));
+        rates.expire(now);
+        for record in &inbox { rates.observe(record, now); }
+        let mut inner = Inner { config, inbox, memory, hindsight_index, rates, ..Inner::default() };
+        // A successful platform delivery can precede the ledger rename. Recover only
+        // receipts explicitly marked at send time. Never re-import cleared or legacy chat.
+        let recoverable: Vec<_> = inner.inbox.iter().filter(|r| r.status == status::SENT && r.learned_method
+            && r.source == crate::channels::record::SOURCE_DINGTALK && !r.owner_profile.is_empty()
+            && r.pending_lesson.as_ref().is_some_and(|l| l.matches_reply(&r.reply)))
+            .filter(|r| !inner.memory.iter().any(|e| e.id == r.id)).cloned().collect();
+        for r in recoverable {
+            let mut entry = memory::Entry::from_sent(&r, false, String::new());
+            if inner.memory.iter().any(|e| memory::Scope::from(&r).contains(e) && e.thread_root() == entry.thread_root()
+                && e.sent_at > entry.sent_at && (e.edited || e.lesson.is_some() || e.lesson_retired)) {
+                entry.lesson = None;
+                entry.lesson_retired = true;
+            }
+            memory::record(entry, &mut inner.memory);
+        }
+        let core = Arc::new(Core { dir, sink, inner: Mutex::new(inner), hindsight, hindsight_io: Mutex::new(()) });
+        {
+            let mut inner = core.lock();
+            if !inner.inbox.is_empty() { core.persist_rates(&inner); }
+            if inner.inbox.iter().any(|r| r.status == status::SENT && r.pending_lesson.is_some()) {
+                core.persist_memory(&mut inner);
+            }
+        }
+        core
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -212,16 +250,29 @@ impl Core {
     }
 
     fn persist_inbox(&self, inner: &mut Inner) {
-        model::trim_inbox(&mut inner.inbox);
+        let Inner { sending, task_busy, inbox, .. } = inner;
+        model::trim_inbox_keeping(inbox, |r| r.has_development() || task_busy.contains(&r.id) || sending.contains_key(&r.id) || (r.status == status::SENT && r.pending_lesson.is_some()));
         if let Err(error) = write_json(&self.dir.join("dingtalk-inbox.json"), &inner.inbox) {
             log::warn!("dingtalk: could not save inbox: {error}");
         }
     }
 
-    fn persist_memory(&self, inner: &Inner) {
+    fn persist_rates(&self, inner: &Inner) {
+        if let Err(error) = write_json(&self.dir.join(RATES_FILE), &inner.rates) {
+            log::warn!("dingtalk: could not save hourly limits: {error}");
+        }
+    }
+
+    fn persist_memory(&self, inner: &mut Inner) {
         if let Err(error) = write_json(&self.dir.join(MEMORY_FILE), &inner.memory) {
             log::warn!("dingtalk: could not save memory: {error}");
+            return;
         }
+        let mut acknowledged = false;
+        for record in inner.inbox.iter_mut().filter(|r| r.status == status::SENT) {
+            acknowledged |= record.pending_lesson.take().is_some();
+        }
+        if acknowledged { self.persist_inbox(inner); }
     }
 
     pub(crate) fn config(&self) -> Config {
@@ -245,18 +296,22 @@ impl Core {
     pub(crate) fn save_config(self: &Arc<Self>, config: Config) -> Result<Config, String> {
         let (saved, restart) = {
             let mut inner = self.lock();
-            let previous = inner.config.clone();
-            let saved = config.normalized(&previous)?;
+            let previous = &inner.config;
+            let saved = config.normalized(previous)?;
             let restart = saved.profile != previous.profile || saved.dws_path != previous.dws_path;
+            write_json(&self.dir.join("dingtalk.json"), &saved)?;
+            if restart {
+                inner.auth = None;
+            }
             inner.config = saved.clone();
-            self.persist_config(&inner);
             (saved, restart)
         };
         if restart {
             self.stop();
         }
         self.reconcile();
-        self.schedule_hindsight_sync();
+        let owner = self.lock().auth.as_ref().map(|(_, auth)| auth.owner_profile.clone()).unwrap_or_default();
+        self.schedule_hindsight_sync(&owner);
         self.sink.changed();
         Ok(saved)
     }
@@ -307,10 +362,45 @@ impl Core {
     /* -------------------------------------------------------- 收件箱 */
 
     pub(crate) fn update_record(&self, id: &str, patch: RecordPatch) -> Result<Record, String> {
+        self.apply_record(id, patch, None)
+    }
+
+    pub(crate) fn finish_draft(&self, id: &str, patch: RecordPatch, candidate: learning::Candidate, roots: &[String]) -> Result<Record, String> {
+        let (origin, enabled) = {
+            let inner = self.lock();
+            let (record, _) = inner.draft_scope(id).ok_or("钉钉起草记录或绑定已变更")?;
+            if record.session_path.is_empty() || patch.session_path.as_deref() != Some(record.session_path.as_str())
+                || patch.status.as_deref() != Some(status::DRAFTED) {
+                return Err("钉钉起草会话已变更".into());
+            }
+            (record.clone(), inner.config.memory && inner.config.learn_from_drafts && !record.owner_profile.is_empty()
+                && (memory::searchable(&record.text).is_some() || !record.thread_id.is_empty()))
+        };
+        let lesson = enabled.then(|| learning::Lesson::capture(candidate, patch.draft.as_deref().unwrap_or_default(), &origin.cwd, roots)).flatten();
+        self.apply_record(id, patch, Some((&origin, lesson)))
+    }
+
+    fn apply_record(&self, id: &str, patch: RecordPatch, completed: Option<(&Record, Option<learning::Lesson>)>) -> Result<Record, String> {
         let record = {
             let mut inner = self.lock();
             let index = inner.inbox.iter().position(|record| record.id == id).ok_or("找不到这条消息")?;
             let unbound = &inner.inbox[index];
+            if inner.sending.contains_key(id) { return Err("正在发送，请稍候".into()); }
+            if let Some(run) = &patch.expected_draft_run {
+                let failing = patch.status.as_deref() == Some(status::FAILED);
+                let local_stop = patch.orbit_only == Some(true) && patch.status.as_deref() == Some(status::NEEDS_YOU);
+                if run.is_empty() || run != &unbound.draft_run || unbound.status != status::RUNNING
+                    || (!failing && !local_stop && inner.draft_scope(id).is_none()) {
+                    return Err("这轮钉钉起草已结束或绑定已变更".into());
+                }
+            }
+            if unbound.status == status::IGNORED && patch.status.as_deref() != Some(status::QUEUED) {
+                return Err("这条消息已忽略".into());
+            }
+            if patch.status.as_deref() == Some(status::RUNNING) && unbound.status != status::QUEUED {
+                return Err("这条消息已经由其他会话认领".into());
+            }
+            if patch.status.as_deref() == Some(status::SENT) { return Err("已发送状态由钉钉发送回执更新".into()); }
             let new_scope = if unbound.status == status::UNBOUND && patch.status.as_deref() == Some(status::QUEUED) {
                 let binding = inner.config.binding_for(&unbound.conversation_id).filter(|b| b.enabled)
                     .ok_or("请先为这个群选择项目")?;
@@ -318,13 +408,54 @@ impl Core {
             } else {
                 None
             };
-            let record = &mut inner.inbox[index];
+            let mut record = inner.inbox[index].clone();
+            if let Some((origin, lesson)) = completed {
+                if inner.draft_scope(id).is_none() || origin.session_path != record.session_path || origin.owner_profile != record.owner_profile
+                    || origin.cwd != record.cwd || origin.conversation_id != record.conversation_id || origin.binding_id != record.binding_id {
+                    return Err("钉钉起草会话或绑定已变更".into());
+                }
+                record.pending_lesson = lesson.filter(|_| inner.config.memory && inner.config.learn_from_drafts);
+            } else if patch.session_path.as_ref().is_some_and(|path| path != &record.session_path)
+                || patch.draft.as_ref().is_some_and(|text| text != &record.draft)
+                || patch.status.as_deref().is_some_and(|next| next != record.status) {
+                record.pending_lesson = None;
+            }
+            let starting = patch.status.as_deref() == Some(status::RUNNING);
+            let attaching = patch.expected_draft_run.is_some() && patch.session_path.is_some() && patch.status.is_none();
+            if patch.orbit_only == Some(true) {
+                record.orbit_only = true;
+            } else if patch.status.as_deref() == Some(status::DRAFTED) && patch.expected_draft_run.is_some()
+                && patch.needs_human == Some(false) && patch.draft.as_ref().is_some_and(|s| !s.trim().is_empty()) && !record.has_development() {
+                record.orbit_only = false;
+            }
+            if record.orbit_only && patch.status.as_deref() == Some(status::DRAFTED) {
+                return Err("该记录只在 Orbit 中处理".into());
+            }
             record.apply(patch)?;
+            if starting {
+                record.draft_run = uuid::Uuid::new_v4().to_string();
+                record.session_path.clear();
+            } else if record.status != status::RUNNING {
+                record.draft_run.clear();
+            }
+            if attaching {
+                if let Some(binding) = inner.config.bindings.iter_mut().find(|b| b.id == record.binding_id) {
+                    binding.session_path.clone_from(&record.session_path);
+                    self.persist_config(&inner);
+                }
+            }
             if let Some((id, cwd)) = new_scope {
                 record.binding_id = id;
                 record.cwd = cwd;
+                let now = now_ms();
+                inner.rates.expire(now);
+                inner.rates.observe(&record, now);
+                self.persist_rates(&inner);
             }
-            let record = record.clone();
+            if record.status == status::RUNNING {
+                record.thread_id = draft_context::linked_root(&record, &inner.inbox, inner.ledger_for_thread(&record));
+            }
+            inner.inbox[index] = record.clone();
             self.persist_inbox(&mut inner);
             record
         };
@@ -337,7 +468,9 @@ impl Core {
         let removed = {
             let mut inner = self.lock();
             let before = inner.inbox.len();
-            inner.inbox.retain(|record| !all && status::is_open(&record.status));
+            let Inner { inbox, sending, task_busy, .. } = &mut *inner;
+            inbox.retain(|record| sending.contains_key(&record.id) || task_busy.contains(&record.id)
+                || (!all && (record.has_development() || status::is_open(&record.status))));
             self.persist_inbox(&mut inner);
             before - inner.inbox.len()
         };
@@ -349,6 +482,8 @@ impl Core {
     pub(crate) fn remove_record(&self, id: &str) -> Result<(), String> {
         {
             let mut inner = self.lock();
+            if inner.sending.contains_key(id) { return Err("正在发送，请稍候".into()); }
+            if inner.task_busy.contains(id) { return Err("开发任务正在操作，请稍候".into()); }
             let before = inner.inbox.len();
             inner.inbox.retain(|record| record.id != id);
             if inner.inbox.len() == before {
@@ -368,117 +503,370 @@ impl Core {
         if !inner.config.memory {
             return Vec::new();
         }
-        memory::recall(query, cwd, &inner.memory, limit, conversation_id)
+        memory::recall(query, memory::Scope { owner: tests::OWNER, cwd, group: conversation_id }, &inner.memory, limit, "", "")
     }
 
-    pub(crate) fn recall_for_draft(self: &Arc<Self>, id: &str) -> memory::Recall {
-        let (cwd, conversation_id, query, use_hindsight, bank, can_recall) = {
+    #[cfg(test)]
+    fn recall_for_draft(self: &Arc<Self>, id: &str) -> memory::Recall {
+        self.recall_for_draft_with_roots(id, &[])
+    }
+
+    pub(crate) fn recall_for_draft_with_roots(self: &Arc<Self>, id: &str, roots: &[String]) -> memory::Recall {
+        let (record, thread, project_bank, personal_bank, recall_project, recall_personal, context_limit) = {
             let inner = self.lock();
-            let Some((record, binding)) = inner.draft_scope(id) else {
+            let Some((record, binding)) = inner.draft_scope(id).filter(|(record, _)| !record.owner_profile.is_empty()) else {
                 return memory::Recall::default();
             };
-            let bank = hindsight::bank_id(&binding.cwd, &binding.conversation_id);
-            let can_recall = inner.hindsight_index.get(&bank).is_some_and(|ids| !ids.is_empty());
-            (binding.cwd.clone(), binding.conversation_id.clone(), record.text.clone(), binding.hindsight, bank, can_recall)
+            let thread = draft_context::turns(record, &inner.inbox, inner.ledger_for_thread(record));
+            let project_bank = hindsight::bank_id(&record.owner_profile, &record.cwd, &record.conversation_id);
+            let personal_bank = hindsight::personal_bank_id(&record.owner_profile);
+            let has_index = |bank| inner.hindsight_index.get(bank).is_some_and(|state| state.indexed_count() > 0);
+            let recall_project = inner.config.memory && binding.hindsight && has_index(&project_bank);
+            let recall_personal = inner.config.memory && inner.config.hindsight_personal && has_index(&personal_bank);
+            (record.clone(), thread, project_bank, personal_bank, recall_project, recall_personal, inner.config.context_messages)
         };
-        let mut hits = Vec::new();
-        if use_hindsight {
-            self.schedule_hindsight_sync();
-            let query = hindsight::clean(&query, &cwd, 1600);
-            if can_recall && !query.trim().is_empty() {
-                match self.hindsight.recall(&bank, &query) {
-                    Ok(recalled) => hits = recalled,
-                    Err(error) => log::debug!("dingtalk: using local recall: {error}"),
-                }
-            }
-        }
-        // Read the source again after HTTP. Clearing memory or changing a binding can race a recall.
+        let query = draft_context::query(&record, &thread);
+        let (project_hits, personal_hits) = if !query.is_empty() {
+            self.schedule_hindsight_sync(&record.owner_profile);
+            self.recall_hindsight(
+                &query, &record.cwd, recall_project.then_some(project_bank.as_str()), recall_personal.then_some(personal_bank.as_str()),
+            )
+        } else {
+            Default::default()
+        };
+        let context = if !query.is_empty() && thread.is_empty() && record.quoted_message_id.is_empty() && record.quoted.is_empty() {
+            let recent = self.context_as(&record.conversation_id, context_limit, &record.message_id, &record.owner_profile).unwrap_or_default();
+            draft_context::relevant_recent(&query, recent)
+        } else {
+            Vec::new()
+        };
+
+        let candidates = {
+            let inner = self.lock();
+            if inner.config.memory && inner.config.learn_from_drafts && !query.is_empty() {
+                let ids = project_hits.lesson_ids(inner.hindsight_index.get(&project_bank));
+                learning::candidates(&query, memory::Scope::from(&record), draft_context::root(&record), &inner.memory, &ids)
+            } else { Vec::new() }
+        };
+        let lessons = learning::resolve(candidates, &record.cwd, roots);
+
+        // Clearing memory or changing a binding can race external calls.
         let inner = self.lock();
-        let Some((record, binding)) = inner.draft_scope(id).filter(|(_, binding)| {
-            binding.cwd == cwd && binding.conversation_id == conversation_id
+        let Some((current, binding)) = inner.draft_scope(id).filter(|(current, _)| {
+            memory::Scope::from(&record).matches(&current.owner_profile, &current.cwd, &current.conversation_id)
         }) else {
             return memory::Recall::default();
         };
-        if binding.hindsight {
-            let mut seen = HashSet::new();
-            let facts: Vec<_> = hits.into_iter().filter_map(|hit| {
-                let id = hit.source_id()?;
-                if !inner.hindsight_index.get(&bank).is_some_and(|ids| ids.contains(id)) {
-                    return None;
-                }
-                let source = inner.memory.iter().find(|entry| !entry.auto && entry.id == id
-                    && entry.belongs_to(&cwd, &conversation_id))?;
-                let text = hindsight::clean(&hit.text, &cwd, 400);
-                (!text.trim().is_empty() && seen.insert(text.clone())).then(|| memory::Fact {
-                    text, source_id: source.id.clone(), sent_at: source.sent_at, edited: source.edited,
-                })
-            }).take(memory::DEFAULT_HITS).collect();
-            if !facts.is_empty() {
-                return memory::Recall { facts, ..memory::Recall::default() };
+        let thread = draft_context::turns(current, &inner.inbox, inner.ledger_for_thread(current));
+        let mut result = memory::Recall { thread, context, ..memory::Recall::default() };
+        if !inner.config.memory || current.owner_profile.is_empty() || query.is_empty() {
+            return result;
+        }
+        let scope = memory::Scope::from(current);
+        let root = draft_context::root(current);
+        if inner.config.learn_from_drafts {
+            result.lessons = lessons.into_iter().filter_map(|(candidate, hit)| {
+                if candidate.semantic_only && !binding.hindsight { return None; }
+                inner.memory.iter().any(|e| e.id == candidate.id && e.owner_profile == scope.owner
+                    && e.lesson.as_ref() == Some(&candidate.lesson)).then_some(hit)
+            }).collect();
+        }
+        if inner.config.hindsight_personal {
+            result.personal = personal_hits.personal_notes(scope.owner, &inner.memory, inner.hindsight_index.get(&personal_bank));
+        }
+        if result.personal.len() < memory::PERSONAL_HITS {
+            for note in memory::recall_personal(&query, scope.owner, &inner.memory) {
+                if !result.personal.contains(&note) { result.personal.push(note); }
+                if result.personal.len() == memory::PERSONAL_HITS { break; }
             }
         }
-        let query = format!("{}\n{}", record.text, record.quoted);
-        memory::Recall {
-            replies: memory::recall(&query, &cwd, &inner.memory, memory::DEFAULT_HITS, &conversation_id),
-            ..memory::Recall::default()
+        let local = memory::recall(&query, scope, &inner.memory, memory::DEFAULT_HITS, root, &current.sender_id);
+        if binding.hindsight {
+            result.facts = project_hits.project_facts(scope, &inner.memory, inner.hindsight_index.get(&project_bank), &local, root);
+        }
+        if result.facts.is_empty() {
+            result.replies = local;
+        }
+        result
+    }
+
+    fn recall_hindsight(
+        &self, query: &str, cwd: &str, project: Option<&str>, personal: Option<&str>,
+    ) -> (hindsight::RecallResponse, hindsight::RecallResponse) {
+        if project.is_none() && personal.is_none() {
+            return Default::default();
+        }
+        let query = hindsight::clean(query, cwd, 1600);
+        if memory::searchable(&query).is_none() {
+            return Default::default();
+        }
+        let recall = |bank, kind| match self.hindsight.recall(bank, kind, &query) {
+            Ok(hits) => hits,
+            Err(error) => {
+                log::debug!("dingtalk: using local recall: {error}");
+                hindsight::RecallResponse::default()
+            }
+        };
+        match (project, personal) {
+            (Some(project), Some(personal)) => thread::scope(|scope| {
+                let personal = scope.spawn(|| recall(personal, hindsight::BankKind::Personal));
+                (recall(project, hindsight::BankKind::Project), personal.join().unwrap_or_default())
+            }),
+            (Some(project), None) => (recall(project, hindsight::BankKind::Project), Default::default()),
+            (None, Some(personal)) => (Default::default(), recall(personal, hindsight::BankKind::Personal)),
+            (None, None) => Default::default(),
         }
     }
 
-    /// 本地账本是写入队列。最多一次同步一个小批次，失败时留到下次起草或发送再试。
-    pub(crate) fn schedule_hindsight_sync(self: &Arc<Self>) {
-        let pending = {
-            let inner = self.lock();
-            inner.config.memory && inner.config.bindings.iter().any(|b| b.enabled && b.hindsight)
-        };
-        if !pending { return; }
+    /// 合并进行中的写入请求。即使用户在索引途中改了经验，也会再读一次本地账本。
+    pub(crate) fn schedule_hindsight_sync(self: &Arc<Self>, owner: &str) {
+        if owner.is_empty() { return; }
+        {
+            let mut inner = self.lock();
+            let personal_bank = hindsight::personal_bank_id(owner);
+            let enabled = inner.config.memory && (inner.config.hindsight_personal
+                || inner.config.bindings.iter().any(|binding| binding.enabled && binding.hindsight));
+            if !enabled && !inner.hindsight_index.contains_key(&personal_bank)
+                && !inner.hindsight_index.values().any(|state| matches!(state, hindsight::BankIndex::Project(_))) { return; }
+            inner.hindsight_pending.insert(owner.into());
+            if inner.hindsight_syncing { return; }
+            inner.hindsight_syncing = true;
+        }
         let core = self.clone();
-        thread::spawn(move || {
-            let Ok(_sync) = core.hindsight_io.try_lock() else { return; };
-            if let Err(error) = core.sync_hindsight_batch() {
+        thread::spawn(move || loop {
+            let owner = {
+                let mut inner = core.lock();
+                let Some(owner) = inner.hindsight_pending.iter().next().cloned() else {
+                    inner.hindsight_syncing = false;
+                    break;
+                };
+                inner.hindsight_pending.remove(&owner);
+                owner
+            };
+            let _sync = core.hindsight_io.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let personal = core.sync_hindsight_personal(&owner);
+            let project = core.sync_hindsight_batch(&owner);
+            let indexed_batch = matches!(project, Ok(true));
+            let error = personal.and(project).err();
+            if let Some(error) = &error {
                 log::warn!("dingtalk: memory sync failed: {error}");
-                core.lock().hindsight_error = Some(error);
+            }
+            let mut inner = core.lock();
+            if indexed_batch {
+                inner.hindsight_pending.insert(owner);
+            }
+            if inner.hindsight_error != error {
+                inner.hindsight_error = error;
+                drop(inner);
                 core.sink.changed();
             }
         });
     }
 
-    fn sync_hindsight_batch(&self) -> Result<(), String> {
+    /// Whether a batch was indexed. The worker rechecks the ledger between batches.
+    fn purge_project_batch(&self, owner: &str) -> Result<bool, String> {
+        let removals = {
+            let inner = self.lock();
+            let live: HashMap<_, _> = inner.memory.iter().map(|e| (e.id.as_str(), e)).collect();
+            let mut batch = Vec::new();
+            for (bank, state) in &inner.hindsight_index {
+                let hindsight::BankIndex::Project(state) = state else { continue };
+                for id in state.indexed.union(&state.pending) {
+                    let obsolete = match live.get(id.as_str()) {
+                        None => true,
+                        Some(entry) => entry.owner_profile == owner && entry.lesson_retired,
+                    };
+                    if obsolete { batch.push((bank.clone(), id.clone())); }
+                    if batch.len() == hindsight::SYNC_BATCH { break; }
+                }
+                if batch.len() == hindsight::SYNC_BATCH { break; }
+            }
+            batch
+        };
+        if removals.is_empty() { return Ok(false); }
+        for (bank, id) in &removals { self.hindsight.delete_document(bank, id)?; }
+        let mut inner = self.lock();
+        let mut index = inner.hindsight_index.clone();
+        for (bank, id) in removals {
+            if let Some(hindsight::BankIndex::Project(state)) = index.get_mut(&bank) {
+                state.pending.remove(&id);
+                state.indexed.remove(&id);
+            }
+        }
+        self.save_hindsight_index(&mut inner, index)?;
+        Ok(true)
+    }
+
+    fn sync_hindsight_batch(&self, owner: &str) -> Result<bool, String> {
+        if owner.is_empty() { return Ok(false); }
+        if self.purge_project_batch(owner)? { return Ok(true); }
         let (bank, entries) = {
             let mut inner = self.lock();
-            if !inner.config.memory { return Ok(()); }
+            if !inner.config.memory || owner.is_empty() { return Ok(false); }
             let pending = inner.config.bindings.iter().filter(|b| b.enabled && b.hindsight).find_map(|binding| {
-                let bank = hindsight::bank_id(&binding.cwd, &binding.conversation_id);
-                let uploaded = inner.hindsight_index.get(&bank);
+                let scope = memory::Scope { owner, cwd: &binding.cwd, group: &binding.conversation_id };
+                let bank = hindsight::bank_id(owner, scope.cwd, scope.group);
+                let uploaded = match inner.hindsight_index.get(&bank) {
+                    Some(hindsight::BankIndex::Project(state)) => Some(&state.indexed),
+                    _ => None,
+                };
                 let mut entries: Vec<_> = inner.memory.iter().filter(|entry| {
-                    !entry.auto && !entry.question.trim().is_empty() && !entry.answer.trim().is_empty()
-                        && entry.belongs_to(&binding.cwd, &binding.conversation_id)
+                    (entry.reusable() || (inner.config.learn_from_drafts && entry.lesson.is_some())) && scope.contains(entry)
                         && uploaded.is_none_or(|ids| !ids.contains(&entry.id))
                 }).collect();
                 entries.sort_by_key(|entry| std::cmp::Reverse(entry.sent_at));
                 entries.truncate(hindsight::SYNC_BATCH);
                 (!entries.is_empty()).then(|| (bank, entries.into_iter().cloned().collect::<Vec<_>>()))
             });
-            let Some((bank, entries)) = pending else { return Ok(()); };
+            let Some((bank, entries)) = pending else { return Ok(false); };
             // Register the bank before I/O so a timed-out retain can still be cleared later.
-            inner.hindsight_index.entry(bank.clone()).or_default();
-            write_json(&self.dir.join(HINDSIGHT_INDEX_FILE), &inner.hindsight_index)?;
+            let mut index = inner.hindsight_index.clone();
+            let state = index.entry(bank.clone()).or_insert_with(|| hindsight::BankIndex::Project(Default::default()));
+            let hindsight::BankIndex::Project(state) = state else { return Err("钉钉项目索引记录无效".into()); };
+            state.pending.extend(entries.iter().map(|e| e.id.clone()));
+            self.save_hindsight_index(&mut inner, index)?;
             (bank, entries)
         };
         self.hindsight.retain(&bank, &entries)?;
         {
             let mut inner = self.lock();
             let mut index = inner.hindsight_index.clone();
-            index.entry(bank).or_default().extend(entries.into_iter().map(|entry| entry.id));
-            let live: HashSet<&str> = inner.memory.iter().map(|entry| entry.id.as_str()).collect();
-            for ids in index.values_mut() {
-                ids.retain(|id| live.contains(id.as_str()));
+            let Some(hindsight::BankIndex::Project(ids)) = index.get_mut(&bank) else {
+                return Err("钉钉项目索引记录已变更".into());
+            };
+            for entry in entries {
+                ids.pending.remove(&entry.id);
+                ids.indexed.insert(entry.id);
             }
-            write_json(&self.dir.join(HINDSIGHT_INDEX_FILE), &index)?;
-            inner.hindsight_index = index;
-            inner.hindsight_error = None;
+            self.save_hindsight_index(&mut inner, index)?;
         }
         self.sink.changed();
+        Ok(true)
+    }
+
+    fn save_hindsight_index(&self, inner: &mut Inner, index: hindsight::Index) -> Result<(), String> {
+        write_json(&self.dir.join(HINDSIGHT_INDEX_FILE), &index)?;
+        inner.hindsight_index = index;
         Ok(())
+    }
+
+    fn sync_hindsight_personal(&self, owner: &str) -> Result<(), String> {
+        if owner.is_empty() { return Ok(()); }
+        let bank = hindsight::personal_bank_id(owner);
+        loop {
+            let (removed, updates) = {
+                let mut inner = self.lock();
+                let enabled = inner.config.memory && inner.config.hindsight_personal;
+                if !enabled && !inner.hindsight_index.contains_key(&bank) { return Ok(()); }
+                let mut index = inner.hindsight_index.clone();
+                let state = index.entry(bank.clone()).or_insert_with(|| hindsight::BankIndex::Personal(HashMap::new()));
+                let hindsight::BankIndex::Personal(revisions) = state else {
+                    return Err("钉钉个人经验索引记录无效".into());
+                };
+                let notes: HashMap<_, _> = inner.memory.iter()
+                    .filter(|entry| entry.owner_profile == owner && !entry.personal_note.is_empty())
+                    .map(|entry| (entry.id.as_str(), entry.personal_note.as_str())).collect();
+                let removed: Vec<_> = revisions.iter().filter_map(|(id, saved_revision)| {
+                    let Some(note) = notes.get(id.as_str()) else { return Some(id.clone()); };
+                    let obsolete = !enabled && saved_revision.as_deref() != Some(hindsight::personal_revision(note).as_str());
+                    obsolete.then(|| id.clone())
+                }).take(hindsight::SYNC_BATCH).collect();
+                let mut updates = Vec::new();
+                if enabled {
+                    for (id, note) in notes {
+                        let revision = hindsight::personal_revision(note);
+                        if revisions.get(id).and_then(Option::as_deref) != Some(revision.as_str()) {
+                            updates.push((id.to_string(), note.to_string(), revision));
+                            if updates.len() == hindsight::SYNC_BATCH { break; }
+                        }
+                    }
+                }
+                if removed.is_empty() && updates.is_empty() { return Ok(()); }
+                // A lost acknowledgement also makes the previous version uncertain.
+                // Persist that state before either a replacement or a deletion.
+                for id in removed.iter().chain(updates.iter().map(|(id, _, _)| id)) {
+                    revisions.insert(id.clone(), None);
+                }
+                self.save_hindsight_index(&mut inner, index)?;
+                (removed, updates)
+            };
+            for id in &removed { self.hindsight.delete_document(&bank, id)?; }
+            if !updates.is_empty() {
+                let payload: Vec<_> = updates.iter().map(|(id, note, rev)| (id.as_str(), note.as_str(), rev.as_str())).collect();
+                self.hindsight.retain_personal(&bank, &payload)?;
+            }
+            {
+                let mut inner = self.lock();
+                let mut index = inner.hindsight_index.clone();
+                let Some(hindsight::BankIndex::Personal(revisions)) = index.get_mut(&bank) else {
+                    return Err("钉钉个人经验索引记录已变更".into());
+                };
+                for id in removed { revisions.remove(&id); }
+                revisions.extend(updates.into_iter().map(|(id, _, version)| (id, Some(version))));
+                self.save_hindsight_index(&mut inner, index)?;
+            }
+            self.sink.changed();
+        }
+    }
+
+    fn verified_owner(&self) -> Result<(MutexGuard<'_, Inner>, String), String> {
+        let config = self.config();
+        let dws = dws::resolve(&config.dws_path, &self.dir)?;
+        let owner = authenticated_owner(&dws.path, &config.profile);
+        if owner.is_empty() {
+            return Err("请先登录钉钉，确认当前账号".into());
+        }
+        let inner = self.lock();
+        if inner.config.profile != config.profile || inner.config.dws_path != config.dws_path {
+            return Err("钉钉账号设置已变更".into());
+        }
+        Ok((inner, owner))
+    }
+
+    fn memory_owner(&self) -> Result<(MutexGuard<'_, Inner>, String), String> {
+        let (inner, owner) = self.verified_owner()?;
+        if !inner.config.memory { return Err("请在当前钉钉账号下开启项目记忆".into()); }
+        Ok((inner, owner))
+    }
+
+    pub(crate) fn learned_method(self: &Arc<Self>, id: &str, withdraw: bool) -> Result<Option<String>, String> {
+        let (mut inner, owner) = self.memory_owner()?;
+        let index = inner.memory.iter().position(|e| e.id == id && e.owner_profile == owner).ok_or("当前钉钉账号下找不到这条已发问答")?;
+        let Some(lesson) = &inner.memory[index].lesson else { return Ok(None) };
+        if !withdraw { return Ok(Some(format!("{}\n{}", lesson.method, lesson.references().join("、")))); }
+        let mut saved = inner.memory.clone();
+        saved[index].lesson = None;
+        saved[index].lesson_retired = true;
+        write_json(&self.dir.join(MEMORY_FILE), &saved)?;
+        inner.memory = saved;
+        drop(inner);
+        self.schedule_hindsight_sync(&owner);
+        self.sink.changed();
+        Ok(None)
+    }
+
+    pub(crate) fn personal_note(self: &Arc<Self>, id: &str, note: Option<String>) -> Result<String, String> {
+        let (mut inner, owner) = self.memory_owner()?;
+        let index = inner.memory.iter().position(|entry| entry.id == id && entry.owner_profile == owner)
+            .ok_or("当前钉钉账号下找不到这条已发问答")?;
+        let entry = &inner.memory[index];
+        let Some(note) = note else { return Ok(entry.personal_note.clone()); };
+        let note = note.trim();
+        if note.chars().count() > 1000 {
+            return Err("个人经验最多 1000 字".into());
+        }
+        let cleaned = hindsight::clean(note, &entry.cwd, 1000);
+        if !note.is_empty() && memory::searchable(&cleaned).is_none() {
+            return Err("请写下以后可复用的具体结论".into());
+        }
+        let mut saved = inner.memory.clone();
+        saved[index].personal_note = cleaned.clone();
+        write_json(&self.dir.join(MEMORY_FILE), &saved)?;
+        inner.memory = saved;
+        drop(inner);
+        self.schedule_hindsight_sync(&owner);
+        self.sink.changed();
+        Ok(cleaned)
     }
 
     pub(crate) fn clear_memory(&self) -> Result<usize, String> {
@@ -489,6 +877,10 @@ impl Core {
         }
         let count = {
             let mut inner = self.lock();
+            let mut inbox = inner.inbox.clone();
+            for r in &mut inbox { r.pending_lesson = None; r.learned_method = false; }
+            write_json(&self.dir.join("dingtalk-inbox.json"), &inbox)?;
+            inner.inbox = inbox;
             write_json(&self.dir.join(MEMORY_FILE), &Vec::<memory::Entry>::new())?;
             let count = inner.memory.len();
             inner.memory.clear();
@@ -504,24 +896,40 @@ impl Core {
     /* -------------------------------------------------------- 收消息 */
 
     /// 一条 @ 消息进来：去重 → 过年龄 → 找群的绑定 → 过发送人和频率 → 记下并通知界面。
-    pub(crate) fn intake(&self, incoming: Incoming) {
+    #[cfg(test)]
+    fn intake(&self, incoming: Incoming) { self.intake_from(incoming, None); }
+
+    fn intake_from(&self, incoming: Incoming, listener: Option<(u64, u64)>) {
         let now = now_ms();
         let mut announce: Option<Record> = None;
         {
             let mut inner = self.lock();
+            if let Some((generation, token)) = listener {
+                if (inner.generation, inner.token) != (generation, token) { return; }
+                inner.listener.last_event_at = Some(now);
+            }
+            inner.rates.expire(now);
             inner.seen.retain(|_, at| at.elapsed() < SEEN_TTL);
             if inner.seen.len() > SEEN_MAX {
                 inner.seen.clear();
             }
             let key = incoming.key();
-            if inner.self_sent.contains(&incoming.message_id) {
+            let seen_key = format!("{}\0{}\0{key}", incoming.owner_profile, incoming.conversation_id);
+            let echo_key = format!("{}\0{}\0{}", incoming.owner_profile, incoming.conversation_id, incoming.message_id);
+            inner.self_sent.retain(|_, at| at.elapsed() < SEEN_TTL);
+            let from_group = |owner: &str, group: &str| owner == incoming.owner_profile && group == incoming.conversation_id;
+            let is_reply = |id: &str| !incoming.message_id.is_empty() && incoming.message_id == id;
+            if inner.self_sent.contains_key(&echo_key) || inner.inbox.iter().any(|r| from_group(&r.owner_profile, &r.conversation_id) && is_reply(&r.reply_message_id))
+                || inner.memory.iter().any(|e| from_group(&e.owner_profile, &e.conversation_id) && is_reply(&e.reply_message_id)) {
                 log::info!("dingtalk: skipped the echo of our own reply ({})", incoming.message_id);
                 return;
             }
-            if inner.seen.contains_key(&key) || inner.inbox.iter().any(|record| record.event_key == key) {
+            if inner.seen.contains_key(&seen_key) || inner.inbox.iter().any(|record| {
+                record.event_key == key && from_group(&record.owner_profile, &record.conversation_id)
+            }) || inner.memory.iter().any(|e| from_group(&e.owner_profile, &e.conversation_id) && is_reply(&e.message_id)) {
                 return;
             }
-            inner.seen.insert(key.clone(), Instant::now());
+            inner.seen.insert(seen_key, Instant::now());
 
             let config = inner.config.clone();
             if now - incoming.created_at > config.max_message_age_secs as i64 * 1000 {
@@ -538,6 +946,8 @@ impl Core {
                 sender_id: incoming.sender_id.clone(),
                 text: incoming.text.clone(),
                 quoted: incoming.quoted.clone(),
+                quoted_message_id: incoming.quoted_message_id.clone(),
+                owner_profile: incoming.owner_profile.clone(),
                 created_at: incoming.created_at,
                 received_at: now,
                 ..Record::default()
@@ -553,14 +963,13 @@ impl Core {
                 Some(binding) => {
                     record.binding_id = binding.id.clone();
                     record.cwd = binding.cwd.clone();
-                    record.session_path = binding.session_path.clone();
                     if record.title.is_empty() {
                         record.title = model::display_title(binding);
                     }
                     if !binding.allowed_senders.is_empty() && !binding.allowed_senders.contains(&record.sender_id) {
                         record.status = status::IGNORED.into();
                         record.notes.push("发送人不在这个群的允许名单里，没有处理".into());
-                    } else if runs_since(&inner.inbox, &binding.id, now - HOUR_MS) >= config.max_runs_per_hour as usize {
+                    } else if inner.rates.runs(&binding.id, now) >= config.max_runs_per_hour as usize {
                         record.status = status::IGNORED.into();
                         record.notes.push(format!("这个群一小时内触发超过 {} 次，已跳过", config.max_runs_per_hour));
                     } else if incoming.at_all {
@@ -570,6 +979,7 @@ impl Core {
                         record.notes.push("这条 @ 了所有人，没有自动起草；要回复就点「重新起草」".into());
                     } else {
                         record.status = status::QUEUED.into();
+                        record.thread_id = draft_context::linked_root(&record, &inner.inbox, inner.ledger_for_thread(&record));
                         announce = Some(record.clone());
                     }
                     // 群名只用来展示；事件带了群名就顺手更新，免得列表里一排 cid。
@@ -581,6 +991,10 @@ impl Core {
                         }
                     }
                 }
+            }
+            if !record.binding_id.is_empty() && record.status != status::IGNORED {
+                inner.rates.observe(&record, now);
+                self.persist_rates(&inner);
             }
             inner.inbox.push(record);
             self.persist_inbox(&mut inner);
@@ -601,10 +1015,12 @@ impl Core {
             if record.status == status::SENT {
                 return Err("这条回复已经发出".into());
             }
+            if record.orbit_only { return Err("这条任务的处理说明仅在 Orbit 中显示".into()); }
+            if record.status == status::IGNORED { return Err("这条消息已忽略".into()); }
             if record.status == status::UNBOUND {
                 return Err("这个群还没有绑定项目".into());
             }
-            if inner.sending.contains(id) {
+            if inner.sending.contains_key(id) {
                 return Err("正在发送，请稍候".into());
             }
             let config = inner.config.clone();
@@ -612,6 +1028,9 @@ impl Core {
             if auto {
                 // 自动发送的最后一道闸在这里，而不在界面：界面算错了也发不出去。
                 let binding = binding.ok_or("这个群的绑定已经删除，不能自动发送")?;
+                if !binding.enabled || binding.cwd != record.cwd || binding.conversation_id != record.conversation_id {
+                    return Err("这个群的项目绑定已变更，不能自动发送".into());
+                }
                 if config.effective_mode(binding) != MODE_AUTO {
                     return Err("这个群没有开启自动回复".into());
                 }
@@ -621,18 +1040,24 @@ impl Core {
                 if record.confidence.is_none_or(|confidence| confidence < config.min_confidence) {
                     return Err("agent 的把握不足，不会自动发送".into());
                 }
-                if auto_sent_since(&inner.inbox, &binding.id, now - HOUR_MS) >= config.max_replies_per_hour as usize {
+                if record.delivery_uncertain { return Err("上次投递结果待核对，请先查看原群消息".into()); }
+                if record.status != status::DRAFTED || text.trim() != record.draft.trim() {
+                    return Err("自动发送只适用于当前已完成的原草稿".into());
+                }
+                if record.owner_profile.is_empty() { return Err("这条消息缺少钉钉账号归属，请人工确认".into()); }
+                let reserved = inner.sending.iter().filter(|(id, group)| group.as_deref() == Some(&binding.id) && !inner.rates.delivered(id)).count();
+                if inner.rates.sent(&binding.id, now) + reserved >= config.max_replies_per_hour as usize {
                     return Err(format!("这个群一小时内已自动回复 {} 条，到上限了", config.max_replies_per_hour));
                 }
             }
             let resolved = dws::resolve(&config.dws_path, &self.dir)?;
-            inner.sending.insert(id.to_string());
+            inner.sending.insert(id.to_string(), auto.then(|| record.binding_id.clone()));
             (record, config, resolved)
         };
         let result = self.send_now(record, &config, &resolved.path, text, auto);
         self.lock().sending.remove(id);
-        if !auto && result.is_ok() {
-            self.schedule_hindsight_sync();
+        if let Ok(sent) = &result {
+            self.schedule_hindsight_sync(&sent.owner_profile);
         }
         self.sink.changed();
         result
@@ -660,7 +1085,8 @@ impl Core {
             _ => auto,
         };
         // 自己 @ 自己（测试）：回复不再 @ 回去，否则这条回复会再触发一个事件。
-        let me = self.lock().auth.as_ref().map(|(_, snapshot)| snapshot.user_name.clone()).unwrap_or_default();
+        let me = self.lock().auth.as_ref().filter(|(_, auth)| auth.owner_profile == record.owner_profile)
+            .map(|(_, auth)| auth.user_name.clone()).unwrap_or_default();
         let to_myself = !me.is_empty() && me == record.sender;
         let args = dws::send_args(&SendRequest {
             conversation_id: &record.conversation_id,
@@ -671,37 +1097,45 @@ impl Core {
             at_sender: config.at_sender && !to_myself,
             ai_tag,
             idempotency_key: &key,
-            profile: &config.profile,
+            profile: if record.owner_profile.is_empty() { &config.profile } else { &record.owner_profile },
         });
-        let outcome = run(dws_path, &args, None, Duration::from_secs(60)).map(|output| {
-            let ok = output.success() && !stdout_reports_failure(&output.stdout);
-            let sent = if ok { dws::sent_message_id(&output.stdout) } else { None };
-            let verdict = if ok {
-                Ok(())
-            } else {
-                let detail = describe_failure(&output);
-                Err(if dws::is_duplicate_send(&detail) {
-                    format!("钉钉提示这条消息已经提交过，可能已经发出，请到群里确认后再决定要不要重发（{detail}）")
-                } else {
-                    detail
-                })
-            };
-            (sent, verdict)
+        let mut uncertain = false;
+        let outcome = run(dws_path, &args, None, Duration::from_secs(60)).and_then(|output| {
+            if output.success() && !stdout_reports_failure(&output.stdout) {
+                return dws::delivery_id(&output.stdout, &record.conversation_id, &key).ok_or_else(|| {
+                    uncertain = true;
+                    "发送请求已提交，投递回执待核对，请查看原群消息".to_string()
+                });
+            }
+            let detail = describe_failure(&output);
+            uncertain = output.timed_out || dws::is_duplicate_send(&detail) || detail.contains("回执") || detail.contains("投递")
+                || output.stdout.contains("delivery_unknown") || output.stderr.contains("delivery_unknown");
+            Err(if uncertain { format!("消息可能已经发出，请到原群核对（{detail}）") } else { detail })
         });
         let mut inner = self.lock();
         let memory_enabled = inner.config.memory;
-        let Some(stored) = inner.inbox.iter_mut().find(|r| r.id == record.id) else {
-            return outcome.map(|_| record);
+        let learn = memory_enabled && inner.config.learn_from_drafts && !record.owner_profile.is_empty()
+            && record.source == crate::channels::record::SOURCE_DINGTALK && matches!(record.status.as_str(), status::DRAFTED | status::FAILED) && !record.needs_human
+            && inner.config.binding(&record.binding_id).is_some_and(|b| b.enabled && b.cwd == record.cwd && b.conversation_id == record.conversation_id);
+        let thread_subject = if memory_enabled {
+            draft_context::turns(&record, &inner.inbox, inner.ledger_for_thread(&record)).into_iter()
+                .find_map(|turn| memory::searchable(&turn.text)).unwrap_or_default()
+        } else {
+            String::new()
         };
+        let stored = inner.inbox.iter_mut().find(|r| r.id == record.id).ok_or("发送记录已变更，请到原群核对投递结果")?;
         stored.attempts = attempt;
+        stored.delivery_uncertain = uncertain;
+        stored.draft_run.clear();
         if to_myself {
             stored.notes.push("这条是你自己发的，回复没有 @ 回去".into());
         }
         let mut remembered: Option<memory::Entry> = None;
         let mut sent_id: Option<String> = None;
         let result = match outcome {
-            Ok((sent, Ok(()))) => {
-                sent_id = sent;
+            Ok(sent) => {
+                stored.reply_message_id.clone_from(&sent);
+                sent_id = Some(sent);
                 stored.status = status::SENT.into();
                 stored.reply = sanitized.text;
                 stored.sent_at = Some(now_ms());
@@ -711,48 +1145,52 @@ impl Core {
                 // 记进项目记忆：问的是 @ 我的那条，答的是真正发出去的这条。`record` 是发送前的
                 // 快照，它的 draft 还是 agent 的原稿——和你发出去的不一样，就是你改过它。
                 let edited = !auto && !record.draft.trim().is_empty() && text.trim() != record.draft.trim();
+                let lesson = stored.pending_lesson.take().filter(|lesson| learn && !edited
+                    && record.pending_lesson.as_ref() == Some(lesson) && lesson.matches_reply(&stored.reply));
+                stored.learned_method = lesson.is_some();
+                stored.pending_lesson = lesson;
                 stored.draft = text.to_string();
                 if memory_enabled {
-                    remembered = Some(memory::Entry {
-                        id: stored.id.clone(),
-                        cwd: cwd.clone(),
-                        conversation_id: stored.conversation_id.clone(),
-                        title: stored.title.clone(),
-                        sender: stored.sender.clone(),
-                        question: stored.text.clone(),
-                        quoted: stored.quoted.clone(),
-                        answer: stored.reply.clone(),
-                        edited,
-                        confidence: stored.confidence,
-                        auto,
-                        sent_at: stored.sent_at.unwrap_or_default(),
-                    });
+                    let mut entry = memory::Entry::from_sent(stored, edited, thread_subject);
+                    entry.cwd = cwd.clone();
+                    remembered = Some(entry);
                 }
                 Ok(stored.clone())
             }
-            Ok((_, Err(error))) | Err(error) => {
+            Err(error) => {
                 stored.status = status::FAILED.into();
                 stored.error = error.clone();
                 Err(error)
             }
         };
+        if let Ok(sent) = &result {
+            if sent.auto {
+                inner.rates.observe(sent, now_ms());
+                self.persist_rates(&inner);
+            }
+        }
         self.persist_inbox(&mut inner);
         if let Some(id) = sent_id {
-            inner.self_sent.insert(id);
+            inner.self_sent.insert(format!("{}\0{}\0{id}", record.owner_profile, record.conversation_id), Instant::now());
         }
         if let Some(entry) = remembered {
             memory::record(entry, &mut inner.memory);
-            self.persist_memory(&inner);
+            self.persist_memory(&mut inner);
         }
         result
     }
 
     /// 我加入的群：设置页绑定群时列出来选。
-    pub(crate) fn groups(&self) -> Result<Vec<dws::Group>, String> {
+    pub(crate) fn groups(&self, expected_owner: Option<&str>) -> Result<Vec<dws::Group>, String> {
         let config = self.config();
         let resolved = dws::resolve(&config.dws_path, &self.dir)?;
-        let output = run(&resolved.path, &dws::groups_args(&config.profile), None, Duration::from_secs(60))?;
-        if !output.success() {
+        let profile = match expected_owner {
+            Some(owner) if !owner.is_empty() && authenticated_owner(&resolved.path, &config.profile) == owner => owner,
+            Some(_) => return Err("钉钉账号已变更，请刷新群列表".into()),
+            None => &config.profile,
+        };
+        let output = run(&resolved.path, &dws::groups_args(profile), None, Duration::from_secs(60))?;
+        if !output.success() || stdout_reports_failure(&output.stdout) {
             return Err(describe_failure(&output));
         }
         Ok(dws::parse_groups(&output.stdout))
@@ -760,7 +1198,12 @@ impl Core {
 
     /// 群里最近的几条消息，给 agent 当上下文。拿不到不是大事，调用方当没有。
     pub(crate) fn context(&self, conversation_id: &str, limit: u32, exclude_message_id: &str) -> Result<Vec<ContextMessage>, String> {
+        self.context_as(conversation_id, limit, exclude_message_id, "")
+    }
+
+    fn context_as(&self, conversation_id: &str, limit: u32, exclude_message_id: &str, owner: &str) -> Result<Vec<ContextMessage>, String> {
         let config = self.config();
+        let profile = if owner.is_empty() { &config.profile } else { owner };
         let limit = limit.min(30);
         if limit == 0 || conversation_id.is_empty() {
             return Ok(Vec::new());
@@ -768,11 +1211,11 @@ impl Core {
         let resolved = dws::resolve(&config.dws_path, &self.dir)?;
         let output = run(
             &resolved.path,
-            &dws::context_args(conversation_id, limit + 1, &config.profile),
+            &dws::context_args(conversation_id, limit + 1, profile),
             None,
             Duration::from_secs(20),
         )?;
-        if !output.success() {
+        if !output.success() || stdout_reports_failure(&output.stdout) {
             return Err(describe_failure(&output));
         }
         Ok(dws::parse_context(&output.stdout, exclude_message_id, limit as usize))
@@ -826,17 +1269,14 @@ impl Core {
         self.sink.changed();
     }
 
-    fn handle_line(&self, generation: u64, token: u64, line: &str) {
+    fn handle_line(&self, generation: u64, token: u64, owner: &str, line: &str) {
         if !self.is_live(generation, token) {
             return;
         }
         match event::parse_line(line, now_ms()) {
-            Line::Message(incoming) => {
-                {
-                    let mut inner = self.lock();
-                    inner.listener.last_event_at = Some(now_ms());
-                }
-                self.intake(incoming);
+            Line::Message(mut incoming) => {
+                incoming.owner_profile = owner.to_string();
+                self.intake_from(*incoming, Some((generation, token)));
             }
             Line::Failure(message) => self.note_listener_error(generation, token, &message),
             Line::Ignored => {}
@@ -917,18 +1357,21 @@ impl Core {
                 })
             };
             if !fresh {
-                let output = run(&found.path, &dws::auth_status_args(), None, AUTH_STATUS_TIMEOUT);
+                let output = run(&found.path, &dws::auth_status_args(&config.profile), None, AUTH_STATUS_TIMEOUT);
                 let snapshot = match output {
                     Ok(output) => {
                         let parsed = dws::parse_auth_status(&output);
-                        AuthSnapshot { authenticated: parsed.authenticated, message: parsed.message, who: parsed.who, user_name: parsed.user_name, failed: !output.success() && !parsed.authenticated }
+                        AuthSnapshot { authenticated: parsed.authenticated, owner_profile: parsed.owner_profile, message: parsed.message, who: parsed.who, user_name: parsed.user_name, failed: !output.success() && !parsed.authenticated }
                     }
-                    Err(error) => AuthSnapshot { authenticated: false, message: error, who: String::new(), user_name: String::new(), failed: true },
+                    Err(error) => AuthSnapshot { authenticated: false, owner_profile: String::new(), message: error, who: String::new(), user_name: String::new(), failed: true },
                 };
-                self.lock().auth = Some((Instant::now(), snapshot));
+                let mut inner = self.lock();
+                if inner.config.dws_path == config.dws_path && inner.config.profile == config.profile {
+                    inner.auth = Some((Instant::now(), snapshot));
+                }
             }
             if let Some((_, snapshot)) = &self.lock().auth {
-                auth = json!({ "authenticated": snapshot.authenticated, "message": snapshot.message, "who": snapshot.who, "failed": snapshot.failed });
+                auth = json!({ "authenticated": snapshot.authenticated, "message": snapshot.message, "who": snapshot.who, "ownerProfile": snapshot.owner_profile, "failed": snapshot.failed });
             }
         }
         let inner = self.lock();
@@ -953,7 +1396,8 @@ impl Core {
             },
             "memoryStatus": {
                 "local": inner.memory.len(),
-                "indexed": inner.hindsight_index.values().map(HashSet::len).sum::<usize>(),
+                "learned": inner.memory.iter().filter(|entry| entry.lesson.is_some()).count(),
+                "indexed": inner.hindsight_index.values().map(hindsight::BankIndex::indexed_count).sum::<usize>(),
                 "error": inner.hindsight_error,
             },
             "config": inner.config,
@@ -973,7 +1417,8 @@ impl Core {
     }
 
     pub(crate) fn start_login(self: &Arc<Self>) -> Result<(), String> {
-        let resolved = dws::resolve(&self.config().dws_path, &self.dir)?;
+        let config = self.config();
+        let resolved = dws::resolve(&config.dws_path, &self.dir)?;
         {
             let mut inner = self.lock();
             if inner.login.state == "running" {
@@ -984,9 +1429,9 @@ impl Core {
         self.sink.changed();
         let core = self.clone();
         thread::spawn(move || {
-            let output = run(&resolved.path, &dws::login_args(), None, Duration::from_secs(300));
+            let output = run(&resolved.path, &dws::login_args(&config.profile), None, Duration::from_secs(300));
             let (state, message) = match output {
-                Ok(output) if output.success() => ("ok", "已登录".to_string()),
+                Ok(output) if output.success() && !stdout_reports_failure(&output.stdout) => ("ok", "已登录".to_string()),
                 Ok(output) => ("failed", describe_failure(&output)),
                 Err(error) => ("failed", error),
             };
@@ -1005,17 +1450,23 @@ impl Core {
         Ok(())
     }
 
-    pub(crate) fn logout(self: &Arc<Self>) -> Result<(), String> {
-        let resolved = dws::resolve(&self.config().dws_path, &self.dir)?;
-        // 先停监听：退出登录后它只会反复报鉴权失败。
+    pub(crate) fn logout(self: &Arc<Self>, expected_owner: Option<&str>) -> Result<(), String> {
+        let config = self.config();
+        let resolved = dws::resolve(&config.dws_path, &self.dir)?;
+        let owner = authenticated_owner(&resolved.path, &config.profile);
+        if owner.is_empty() || expected_owner.is_some_and(|expected| owner != expected) {
+            return Err("请刷新并确认要退出的钉钉账号".into());
+        }
         self.stop();
-        let output = run(&resolved.path, &dws::logout_args(), None, Duration::from_secs(30))?;
+        let output = run(&resolved.path, &dws::logout_args(&owner), None, Duration::from_secs(30));
         self.lock().auth = None;
         self.sink.changed();
-        if output.success() {
-            Ok(())
-        } else {
-            Err(describe_failure(&output))
+        match output {
+            Ok(out) if out.success() && !stdout_reports_failure(&out.stdout) => Ok(()),
+            result => {
+                self.reconcile();
+                Err(result.map(|out| describe_failure(&out)).unwrap_or_else(|message| message))
+            }
         }
     }
 
@@ -1080,6 +1531,13 @@ impl Core {
 }
 
 /// 监听循环：起 `dws event consume`，读它的 NDJSON，退出了就退避重连，直到被叫停。
+fn authenticated_owner(program: &Path, profile: &str) -> String {
+    run(program, &dws::auth_status_args(profile), None, AUTH_STATUS_TIMEOUT).ok()
+        .filter(|output| output.success())
+        .map(|output| dws::parse_auth_status(&output).owner_profile)
+        .unwrap_or_default()
+}
+
 fn listener_loop(core: Arc<Core>, generation: u64) {
     let mut attempt: u32 = 0;
     // 可中断的等待：叫停监听时不用等满退避时间。
@@ -1106,6 +1564,19 @@ fn listener_loop(core: Arc<Core>, generation: u64) {
                 continue;
             }
         };
+        let owner = authenticated_owner(&program, &profile);
+        if !core.is_current(generation) {
+            break;
+        }
+        if owner.is_empty() {
+            attempt += 1;
+            let delay = backoff_seconds(attempt);
+            core.set_listener(generation, "error", "等待 dws 确认钉钉账号，稍后重试", Some(delay), None);
+            if !wait(&core, delay) { break; }
+            continue;
+        }
+        core.schedule_hindsight_sync(&owner);
+        let profile = owner.clone();
         core.set_listener(generation, "starting", "", None, None);
         let mut command = Command::new(&program);
         command
@@ -1152,7 +1623,7 @@ fn listener_loop(core: Arc<Core>, generation: u64) {
             let core = core.clone();
             thread::spawn(move || {
                 for line in BufReader::new(stream).lines().map_while(Result::ok) {
-                    core.handle_line(generation, token, &line);
+                    core.handle_line(generation, token, &owner, &line);
                 }
             });
         }

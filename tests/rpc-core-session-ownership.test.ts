@@ -24,11 +24,15 @@ type Script = {
   holdGetState: number
   release: (() => void) | null
   getStates: number
+  /** The active Pi branch, when the file has multiple equal-length leaves. */
+  branch?: string
+  stampVersion: number
+  onProject?: () => void
   /** 发到 pi 的命令：type，prompt 再带上正文。 */
   sent: string[]
 }
 
-const script: Script = { session: "", files: new Map(), holdGetState: 0, release: null, getStates: 0, sent: [] }
+const script: Script = { session: "", files: new Map(), holdGetState: 0, release: null, getStates: 0, stampVersion: 1, sent: [] }
 const A = "/s/a.jsonl"
 const B = "/s/b.jsonl"
 
@@ -39,7 +43,8 @@ mock.module("../src/lib/native", () => ({
       const project = args!.project as string
       script.sent.push(rpc.type === "prompt" ? `prompt ${rpc.message}` : rpc.type)
       // pi 按顺序处理命令：答案在收到命令那一刻就定了，只是可以晚一点才回来。
-      const data = rpc.type === "get_state" ? state() : undefined
+      const data = rpc.type === "get_state" ? state() : rpc.type === "get_messages"
+        ? { messages: [{ role: "user", content: script.branch, timestamp: 1 }] } : undefined
       if (rpc.type === "get_state") {
         script.getStates += 1
         if (script.holdGetState === script.getStates) await new Promise<void>((resolve) => { script.release = resolve })
@@ -48,12 +53,13 @@ mock.module("../src/lib/native", () => ({
       core.dispatch({ type: "response", id: rpc.id, success: true, command: rpc.type, data } as never, project)
       return
     }
-    if (command === "session_stamp") return { size: 1, mtimeMs: 1 }
+    if (command === "session_stamp") return { size: 1, mtimeMs: script.stampVersion }
     if (command === "session_project") {
+      script.onProject?.()
       const text = script.files.get(args!.sessionPath as string)
       if (text === undefined) return { messages: [], count: 0, exact: false }
       const message = { role: "user", content: text, timestamp: 1 }
-      return { messages: [message], count: 1, exact: true }
+      return { messages: [message], count: 1, exact: script.branch === undefined }
     }
     throw new Error(`unexpected invoke: ${command}`)
   },
@@ -86,6 +92,9 @@ beforeEach(() => {
   script.holdGetState = 0
   script.release = null
   script.getStates = 0
+  script.branch = undefined
+  script.onProject = undefined
+  script.stampVersion = 1
   script.sent = []
 })
 
@@ -171,6 +180,41 @@ describe("loadMessages：后到的装载接管，而不是被前一个吞掉", (
     expect(snapshot("c").state?.sessionFile).toBe(B)
     expect(firstText(snapshot("c").transcript)).toBe("B 的消息")
     expect(core.transcriptOwner("c")).toEqual({ sessionFile: B, pending: false })
+  })
+})
+
+describe("disk projection cache", () => {
+  test("an equal-count sibling in the same unchanged file still comes from the active worker", async () => {
+    script.branch = "first leaf"
+    await core.loadMessages("c", A)
+    expect(firstText(snapshot("c").transcript)).toBe("first leaf")
+    script.branch = "other leaf"
+    await core.loadMessages("c", A)
+    expect(firstText(snapshot("c").transcript)).toBe("other leaf")
+    expect(script.sent.filter(type => type === "get_messages")).toHaveLength(2)
+  })
+
+  test("an append during prefetch cannot certify the old bytes with the newer stamp", async () => {
+    script.onProject = () => { script.stampVersion = 2 }
+    await core.primeProjection(A)
+    script.files.set(A, "updated")
+    await core.loadMessages("c", A)
+    expect(firstText(snapshot("c").transcript)).toBe("updated")
+  })
+
+  test("forgetting a projection while it is being read prevents a late cache write", async () => {
+    script.onProject = () => core.forgetCachedTranscript(A)
+    expect(await core.primeProjection(A)).toBeUndefined()
+    expect(core.cachedTranscript(A)).toBeUndefined()
+  })
+
+  test("an unchanged linear file is read once across prefetch and load", async () => {
+    let projections = 0
+    script.onProject = () => { projections++ }
+    await Promise.all([core.primeProjection(A), core.primeProjection(A)])
+    await core.loadMessages("c", A)
+    expect(projections).toBe(1)
+    expect(script.sent).not.toContain("get_messages")
   })
 })
 

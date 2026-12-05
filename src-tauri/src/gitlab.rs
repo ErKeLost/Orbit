@@ -11,6 +11,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::{AppHandle, Manager};
 
+#[cfg(desktop)]
+pub(crate) mod task_mr;
+
 const DEFAULT_GITLAB_URL: &str = "https://gitlab.com";
 const DEFAULT_LIMIT: u32 = 40;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -25,7 +28,7 @@ pub struct GitlabStatus {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-struct GitlabConfig {
+pub(crate) struct GitlabConfig {
     url: String,
     token: String,
 }
@@ -1190,7 +1193,7 @@ fn read_config(app: &AppHandle) -> Result<Option<GitlabConfig>, String> {
     }
 }
 
-fn require_config(app: &AppHandle) -> Result<GitlabConfig, String> {
+pub(crate) fn require_config(app: &AppHandle) -> Result<GitlabConfig, String> {
     read_config(app)?.ok_or_else(|| "Connect GitLab in Settings".to_string())
 }
 

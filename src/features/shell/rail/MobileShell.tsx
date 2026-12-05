@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useWorkspace } from "../../../lib/store";
 import { changeSession, report } from "../../../lib/rpc";
@@ -8,12 +8,10 @@ import { Plus, Settings, SlidersHorizontal, X, MessageMultiple, PanelLeft, AppWi
 import { Inbox as InboxIcon } from "../../../shared/ui/icons";
 import { ChatPane } from "../../chat/ChatPane";
 import { ScopedLinkedWorkItemNotice } from "../../inbox/ui/LinkedWorkItemUpdateNotice";
-import { SettingsView } from "../../settings/SettingsView";
+import { FileView, InboxView, SettingsView, VoicePage } from "../lazySurfaces";
 import { SettingsNav } from "../../settings/SettingsNav";
 import { Panel } from "../../../components/Panels";
-import { FileView } from "../files/FileView";
 import { MobileProjectList } from "./MobileProjectList";
-import { InboxView } from "../../inbox/InboxView";
 import { useInboxUnseenCount } from "../../inbox/model/inboxSeen";
 import { SessionSidebar } from "../sessions/SessionSidebar";
 import { TitleIconButton } from "../chrome";
@@ -24,8 +22,6 @@ import { observeSystemBarInsets } from "../../../lib/system-insets";
 import { installBackGesture, registerBackHandler } from "../../../lib/back-gesture";
 import { installVoiceWake, onVoiceWake, openVoiceFromWake } from "../../../lib/voice-wake";
 import { mergeProjectSessions, useProjectSessions } from "../../../hooks/use-project-sessions";
-
-const VoicePage = lazy(() => import("../../voice/ui/VoicePage").then((module) => ({ default: module.VoicePage })));
 
 /**
  * Android / narrow layout. The same Orbit surfaces, stacked: a 44px title
@@ -183,24 +179,20 @@ export function MobileShell({ onSearch }: { onSearch: () => void }) {
             </Suspense>
           </div>
         )}
-        {panel === "settings" ? (
-          <SettingsView />
-        ) : panel === "inbox" ? (
-          <InboxView />
-        ) : showFile ? (
-          // The same editor pane the desktop shows: the phone only gives it the
-          // whole surface instead of a cell in the pane grid.
-          <FileView paneId={paneId} cwd={cwd} showGrip={false} />
-        ) : panel === "voice" ? null : panel === "chat" ? (
-          <div className="mobile-composer-dock relative flex min-h-0 flex-1 flex-col">
-            <ChatPane withTerminal />
-            <ScopedLinkedWorkItemNotice visible={panel === "chat"} />
-          </div>
-        ) : (
-          <div className="min-h-0 flex-1 overflow-y-auto">
-            <Panel />
-          </div>
-        )}
+        <Suspense fallback={<div className="min-h-0 flex-1" />}>
+          {panel === "settings" ? <SettingsView /> : panel === "inbox" ? <InboxView /> : showFile ? (
+            <FileView paneId={paneId} cwd={cwd} showGrip={false} />
+          ) : panel === "voice" ? null : panel === "chat" ? (
+            <div className="mobile-composer-dock relative flex min-h-0 flex-1 flex-col">
+              <ChatPane withTerminal />
+              <ScopedLinkedWorkItemNotice visible={panel === "chat"} />
+            </div>
+          ) : (
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <Panel />
+            </div>
+          )}
+        </Suspense>
       </main>
 
       {drawer

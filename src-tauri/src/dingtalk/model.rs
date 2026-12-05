@@ -7,10 +7,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::Path;
 
-pub(crate) use crate::channels::record::{trim_inbox, Record, RecordPatch};
+pub(crate) use crate::channels::record::{trim_inbox_keeping, Record, RecordPatch};
 pub(crate) use crate::channels::status;
 pub(crate) use crate::channels::{MODE_AUTO, MODE_DRAFT};
 
+const DEFAULT_MIN_CONFIDENCE: f64 = 0.65;
 pub(crate) const MAX_BINDINGS: usize = 100;
 
 pub(crate) const PERMISSION_READONLY: &str = "readonly";
@@ -39,7 +40,12 @@ pub struct Binding {
     pub allow_code: bool,
     /// 只为这个群、它绑定的项目启用 Hindsight 语义记忆。
     pub hindsight: bool,
-    /// 这个群专属的会话文件，由 Orbit 在首次回答后记下，之后的消息接着聊。
+    /// Optional context supplied by the owner of this group binding.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub task_instructions: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub include_gitlab: bool,
+    /// 这个群最近一次起草的会话文件，供界面定位。
     pub session_path: String,
 }
 
@@ -56,6 +62,8 @@ impl Default for Binding {
             allowed_senders: Vec::new(),
             allow_code: false,
             hindsight: false,
+            task_instructions: String::new(),
+            include_gitlab: false,
             session_path: String::new(),
         }
     }
@@ -77,7 +85,7 @@ pub struct Config {
     /// 钉钉的 AI 发送角标：`auto` 只在自动发送的回复上带（你确认过再发的不带），
     /// `always` 都带，`never` 都不带。
     pub ai_tag: String,
-    /// 回答前拉取群里最近几条消息做上下文；0 = 不拉。
+    /// 起草时从最近多少条群消息中检索相关片段；0 = 不拉。
     pub context_messages: u32,
     /// 比这更早的事件（重连重放）不处理。
     pub max_message_age_secs: u64,
@@ -95,6 +103,10 @@ pub struct Config {
     /// 项目记忆：发出去的问答记在本机，起草前把类似的几条给 agent 当参考。
     /// 只记 @ 你的那条和你发出去的那条，不记群聊上下文。关掉就既不记也不查。
     pub memory: bool,
+    /// 只把账号本人明确保存的可跨群经验交给 Hindsight 索引。
+    pub hindsight_personal: bool,
+    /// Capture cited methods only from DingTalk draft turns while project memory is enabled.
+    pub learn_from_drafts: bool,
     pub bindings: Vec<Binding>,
 }
 
@@ -112,11 +124,13 @@ impl Default for Config {
             max_message_age_secs: 600,
             max_runs_per_hour: 20,
             max_replies_per_hour: 12,
-            min_confidence: 0.7,
+            min_confidence: DEFAULT_MIN_CONFIDENCE,
             max_reply_chars: 1200,
             turn_timeout_secs: 600,
             unbound: "inbox".into(),
             memory: true,
+            hindsight_personal: false,
+            learn_from_drafts: true,
             bindings: Vec::new(),
         }
     }
@@ -182,7 +196,7 @@ impl Config {
         self.min_confidence = if self.min_confidence.is_finite() {
             clamp(self.min_confidence, 0.0, 1.0)
         } else {
-            0.7
+            DEFAULT_MIN_CONFIDENCE
         };
         self.max_reply_chars = clamp(self.max_reply_chars, 100, 4000);
         self.turn_timeout_secs = clamp(self.turn_timeout_secs, 30, 3600);
@@ -217,6 +231,10 @@ impl Config {
             if binding.id.is_empty() || !seen_ids.insert(binding.id.clone()) {
                 binding.id = uuid::Uuid::new_v4().to_string();
                 seen_ids.insert(binding.id.clone());
+            }
+            binding.task_instructions = binding.task_instructions.trim().to_string();
+            if binding.task_instructions.chars().count() > 4000 {
+                return Err("任务补充说明最多 4000 字".into());
             }
             let mut senders = HashSet::new();
             binding.allowed_senders = binding
@@ -280,6 +298,7 @@ mod tests {
         // 旧版本写下的文件缺字段：补默认，不是整份丢掉。
         let partial: Config = serde_json::from_str(r#"{"enabled":true,"bindings":[{"conversationId":"cidA","cwd":"/x"}]}"#).unwrap();
         assert!(partial.enabled);
+        assert!(!partial.hindsight_personal);
         assert_eq!(partial.mode, MODE_AUTO);
         assert_eq!(partial.bindings[0].permission, PERMISSION_READONLY);
         assert!(partial.bindings[0].enabled);
@@ -344,7 +363,7 @@ mod tests {
         let config = config.normalized(&Config::default()).unwrap();
         assert_eq!(config.context_messages, 30);
         assert_eq!(config.max_runs_per_hour, 1);
-        assert_eq!(config.min_confidence, 0.7);
+        assert_eq!(config.min_confidence, 0.65);
         assert_eq!(config.max_reply_chars, 100);
         assert!(!config.bindings[0].id.is_empty());
         assert_ne!(config.bindings[0].id, config.bindings[1].id);

@@ -1,4 +1,4 @@
-import { beforeEach, expect, test, vi } from "vitest";
+import { beforeEach, expect, onTestFinished, test, vi } from "vitest";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -109,6 +109,11 @@ async function openPr() {
   document.body.append(host);
   const root = createRoot(host);
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  onTestFinished(async () => {
+    await act(async () => root.unmount());
+    client.clear();
+    host.remove();
+  });
   await act(async () => {
     root.render(
       <QueryClientProvider client={client}>
@@ -116,9 +121,12 @@ async function openPr() {
       </QueryClientProvider>,
     );
   });
-  await settle();
-  const row = [...host.querySelectorAll("button")].find((button) => button.textContent?.includes("修复 CI 失败")) as HTMLElement;
-  expect(row, "PR row rendered").toBeTruthy();
+  const row = await vi.waitFor(async () => {
+    await act(async () => {});
+    const button = [...host.querySelectorAll("button")].find(button => button.textContent?.includes(pr.title));
+    if (!button) throw new Error("Waiting for the fixture PR to render");
+    return button;
+  });
   await act(async () => {
     row.dispatchEvent(new MouseEvent("click", { bubbles: true }));
   });

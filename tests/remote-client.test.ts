@@ -143,15 +143,20 @@ describe("remote client reconnect", () => {
   test("reconnects after an unexpected close and stops after an explicit close", async () => {
     globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket
     const states: string[] = []
-    const client = new OrbitRemoteClient({ onState: state => states.push(state) }, { reconnectBaseMs: 5, reconnectMaxMs: 10, heartbeatMs: 0 })
+    let onOnline: (() => void) | undefined
+    const client = new OrbitRemoteClient({ onState: state => {
+      states.push(state)
+      if (state === "online") onOnline?.()
+    } }, { reconnectBaseMs: 5, reconnectMaxMs: 10, heartbeatMs: 0 })
     clients.push(client)
 
     await client.connect(endpoint)
     expect(client.connectionState).toBe("online")
     expect(FakeWebSocket.instances).toHaveLength(1)
 
+    const reconnected = new Promise<void>(resolve => { onOnline = resolve })
     FakeWebSocket.instances[0].serverClose()
-    await Bun.sleep(20)
+    await reconnected
     expect(FakeWebSocket.instances).toHaveLength(2)
     expect(client.connectionState).toBe("online")
     expect(states).toContain("connecting")

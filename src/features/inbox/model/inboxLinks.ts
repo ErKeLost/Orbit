@@ -14,7 +14,7 @@ import { useEffect, useState } from "react";
 
 const KEY = "orbit.inboxLinks";
 
-export type InboxLinkPurpose = "ask" | "review" | "agent" | "repair";
+export type InboxLinkPurpose = "ask" | "review" | "agent" | "repair" | "development";
 
 export type InboxLink = {
   itemKey: string;
@@ -22,6 +22,8 @@ export type InboxLink = {
   kind: string;
   number: number;
   sessionFile: string;
+  /** The linked session can live in a task worktree rather than the selected Inbox project. */
+  cwd?: string;
   /** Title at link time; the session may be renamed afterwards. */
   title: string;
   purpose: InboxLinkPurpose;
@@ -65,7 +67,7 @@ function validLink(value: unknown): value is InboxLink {
     link.sessionFile.length > 0 &&
     typeof link.repo === "string" &&
     typeof link.number === "number" &&
-    (link.purpose === "ask" || link.purpose === "review" || link.purpose === "agent" || link.purpose === "repair")
+    (link.purpose === "ask" || link.purpose === "review" || link.purpose === "agent" || link.purpose === "repair" || link.purpose === "development")
   );
 }
 

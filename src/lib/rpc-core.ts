@@ -39,7 +39,7 @@ export const queryClient=new QueryClient({defaultOptions:{queries:{retry:false,r
 export type Snapshot=Pick<Workspace,'transcript'|'telemetry'|'state'|'connection'|'error'|'draft'|'dialogs'|'notices'|'statuses'|'widgets'|'agents'>
 type Pending={project:string;resolve:(value:unknown)=>void;reject:(error:Error)=>void;timeout:ReturnType<typeof setTimeout>}
 const SESSION_FILES_KEY='pi-gui.sessionFiles.v1',LEGACY_SESSION_FILES_KEY=['pi-gui','sessionFiles'].join('.')
-const pending=new Map<string,Pending>(),snapshots=new Map<string,Snapshot>(),connections=new Map<string,{token:symbol;cwd:string}>(),projectActive=new Map<string,string>(),sessionOwners=new Map<string,string>(),eventQueues=new Map<string,Event[]>(),flushTimers=new Map<string,ReturnType<typeof setTimeout>>()
+const pending=new Map<string,Pending>(),snapshots=new Map<string,Snapshot>(),connections=new Map<string,{token:symbol;cwd:string}>(),projectActive=new Map<string,string>(),sessionOwners=new Map<string,string>(),eventQueues=new Map<string,Event[]>()
 const sessionMetadataPending=new Set<string>()
 const reconnectingProjects=new Map<string,Promise<void>>()
 /** 正在拉历史消息的连接（计数：被取代的旧装载和新装载会短暂同时在飞）。切回这种连接时不能把骨架屏收掉，否则会先闪一下空首页。 */
@@ -297,17 +297,8 @@ function patch(id:string,value:Partial<Snapshot>){
  // 只有这份 transcript 确实属于 cachedPath 这个会话时才跟着它走：切换前先画上的新会话
  // 缓存（状态还在旧会话上）、刚被作废的孤儿，都不能写进另一个会话的条目。
  if(cachedEntry&&!orphaned&&transcriptMatchesSession(id,cachedPath)&&resolved.transcript&&resolved.transcript!==cachedEntry.transcript&&resolved.transcript!==previous.transcript){cachedEntry.transcript=resolved.transcript;cachedEntry.dirty=true}
- // 一轮结束（pi 已把消息写进 JSONL）时重新取一次文件戳，缓存重新变成可复用：
- // 否则“跑完一轮再切回来”就永远命中不了，白等一次整段历史。
- if(cachedEntry&&cachedPath&&previous.transcript.running&&!next.transcript.running){
-  const pendingStamp=!orphaned&&transcriptMatchesSession(id,cachedPath)?sessionStamp(cachedPath):undefined
-  if(pendingStamp)void pendingStamp.then(stamp=>{if(stamp){
-   cachedEntry.stamp=fileStamp(stamp)
-   // 每个原始消息要么在 messages 里，要么在 tools 里（toolResult 被移进 tools）。
-   cachedEntry.count=next.transcript.messages.length+Object.keys(next.transcript.tools).length
-   cachedEntry.dirty=false
-  }}).catch(()=>undefined)
- }
+ // Live updates can be previewed, but only a fresh disk projection can certify them
+ // for reuse across workers. A settle can finalize a different leaf of equal length.
  const activityChanged=previous.transcript.running!==next.transcript.running||previous.transcript.compacting!==next.transcript.compacting||previous.state?.sessionFile!==next.state?.sessionFile||previous.state?.sessionName!==next.state?.sessionName||previous.dialogs.length!==next.dialogs.length||firstUserTitle(previous.transcript)!==firstUserTitle(next.transcript)
  if(activityChanged)syncLiveSessions()
  // 会话级生命周期事件：每条连接各自发，后台会话和前台会话一视同仁（通知、自动化回写、检查点都挂在这上面）。
@@ -404,7 +395,6 @@ function scheduleFlush(project:string){
 }
 function flushEvents(project:string){
  cancelFlush(project)
- const timer=flushTimers.get(project);if(timer)clearTimeout(timer);flushTimers.delete(project)
  const queue=eventQueues.get(project);if(!queue?.length)return;eventQueues.delete(project)
  // Keep one store commit per frame. Consecutive text deltas also share one copy of the transcript.
  const s=current(project)
@@ -412,7 +402,7 @@ function flushEvents(project:string){
  const telemetry=queue.reduce((current,event)=>observe(current,event),s.telemetry)
  if(transcript!==s.transcript||telemetry!==s.telemetry)patch(project,{transcript,telemetry})
 }
-function clearEvents(project:string){cancelFlush(project);const timer=flushTimers.get(project);if(timer)clearTimeout(timer);flushTimers.delete(project);eventQueues.delete(project)}
+function clearEvents(project:string){cancelFlush(project);eventQueues.delete(project)}
 function dispatch(event:Event,project:string){
  const listeners=sessionEventListeners.get(project)
  if(listeners?.size){
@@ -496,7 +486,7 @@ export async function refresh(target=activeTarget()){
  // sessionId 变了，新查询自己会拉；再作废一次就是切个标签拉两遍 get_session_stats。
  if(previous?.sessionId===state.sessionId)await queryClient.invalidateQueries({queryKey:['pi','live-stats',id]})
  return state}
-type CachedTranscript = { transcript: Transcript; /** `${size}:${mtimeMs}` when the snapshot was taken. */ stamp?: string; /** pi 在快照那一刻的 messageCount；对不上就不能直接用（叶路径/运行时消息）。 */ count?: number; /** 快照之后又收到过事件：文件戳不再代表缓存。 */ dirty: boolean }
+type CachedTranscript = { transcript: Transcript; /** `${size}:${mtimeMs}` when the snapshot was taken. */ stamp?: string; /** pi 在快照那一刻的 messageCount；对不上就不能直接用（叶路径/运行时消息）。 */ count: number; /** 快照之后又收到过事件：文件戳不再代表缓存。 */ dirty: boolean }
 const transcriptCache = new Map<string, CachedTranscript>()
 // 画像已经不带宽带了（图片是引用），多留几条才对得上“多会话并行”。
 // 6 条太窄：开着十几个会话时，来回切一次就把上一次的缓存挤掉，于是每次切都
@@ -532,23 +522,23 @@ export function primeProjection(sessionPath: string): Promise<PrimedProjection |
  if (!sessionPath || mobileRuntime()) return Promise.resolve(undefined)
  const running = projectionsInFlight.get(sessionPath)
  if (running) return running
- const task = readProjection(sessionPath).finally(() => {
+ const task: Promise<PrimedProjection | undefined> = readProjection(sessionPath, () => projectionsInFlight.get(sessionPath) !== task).finally(() => {
   if (projectionsInFlight.get(sessionPath) === task) projectionsInFlight.delete(sessionPath)
  })
  projectionsInFlight.set(sessionPath, task)
  return task
 }
-async function readProjection(sessionPath: string): Promise<PrimedProjection | undefined> {
+async function readProjection(sessionPath: string, cancelled: () => boolean): Promise<PrimedProjection | undefined> {
  const existing = transcriptCache.get(sessionPath)
  if (existing?.dirty) return undefined
-  // 和装载一样：有缓存条目时先 stat 一次做校验，没命中就读文件，读完用同一份戳记录。
-  let stamp = existing ? await sessionStamp(sessionPath).catch(() => undefined) : undefined
-  if (existing && stamp && existing.stamp === fileStamp(stamp)) return { transcript: existing.transcript, count: existing.count ?? 0 }
+ const stale = () => cancelled() || transcriptCache.get(sessionPath) !== existing || existing?.dirty
+ // Stamp before reading. A concurrent append must invalidate these bytes on the next load.
+ const stamp = await sessionStamp(sessionPath).catch(() => undefined)
+ if (stale()) return undefined
+ if (existing && stamp && existing.stamp === fileStamp(stamp)) return { transcript: existing.transcript, count: existing.count }
  const projection = await sessionProject(sessionPath).catch(() => undefined)
-  stamp ??= await sessionStamp(sessionPath).catch(() => undefined)
- if (!projection?.exact || projection.messages.length === 0) return undefined
+ if (stale() || !projection?.exact || projection.messages.length === 0) return undefined
  const transcript = hydrate(projection.messages)
- if (transcriptCache.get(sessionPath)?.dirty) return undefined
  rememberTranscript(sessionPath, transcript, stamp ? fileStamp(stamp) : undefined, projection.count)
  return { transcript, count: projection.count }
 }
@@ -605,8 +595,7 @@ async function drainPrefetch() {
     prefetching = false
   }
 }
-function rememberTranscript(sessionPath: string | undefined, transcript: Transcript, stamp?: string, count?: number) {
- if (!sessionPath) return
+function rememberTranscript(sessionPath: string, transcript: Transcript, stamp: string | undefined, count: number) {
  transcriptCache.delete(sessionPath)
  transcriptCache.set(sessionPath, { transcript, stamp, count, dirty: false })
  if (transcriptCache.size > TRANSCRIPT_CACHE_LIMIT) {
@@ -615,7 +604,10 @@ function rememberTranscript(sessionPath: string | undefined, transcript: Transcr
  }
 }
 export function cachedTranscript(sessionPath: string): Transcript | undefined { return transcriptCache.get(sessionPath)?.transcript }
-export function forgetCachedTranscript(sessionPath: string) { transcriptCache.delete(sessionPath) }
+export function forgetCachedTranscript(sessionPath: string) {
+ transcriptCache.delete(sessionPath)
+ projectionsInFlight.delete(sessionPath)
+}
 
 /**
  * 用 Rust 的 JSONL 投影替换 pi 的 `get_messages`，条数与 pi 核对一致才采用。
@@ -703,22 +695,20 @@ async function runLoadMessages(id:string,hintSessionPath:string|undefined,genera
   if(stale())return
   const sessionFile=state.sessionFile
   const readAuthoritative=async()=>{
+   // Pi may be on either of two equal-length leaves. Its answer belongs to this
+   // worker, not to every future opener of the same (unchanged) JSONL file.
+   if(sessionFile)forgetCachedTranscript(sessionFile)
    const data=await request<{messages:PiMessage[]}>({type:'get_messages'},60000,id)
    if(stale())return
    const transcript=hydrate(data.messages)
    ownTranscript(id,sessionFile)
    patch(id,{transcript})
-   if(!sessionFile)return
-   const refreshed=await sessionStamp(sessionFile).catch(()=>undefined)
-   if(!stale())rememberTranscript(sessionFile,transcript,refreshed?fileStamp(refreshed):undefined,data.messages.length)
   }
-  const cached=sessionFile?transcriptCache.get(sessionFile):undefined
   // 一次装载只 stat 一次：缓存校验和随后的记录共用同一份文件戳。
   const stamp=sessionFile?await sessionStamp(sessionFile).catch(()=>undefined):undefined
   if(stale())return
-  const fresh=!cached?.dirty
-  const countMatches=!cached||cached.count===undefined||cached.count===state.messageCount
-  if(cached&&fresh&&stamp&&cached.stamp&&fileStamp(stamp)===cached.stamp&&countMatches){
+  const cached=sessionFile?transcriptCache.get(sessionFile):undefined
+  if(cached&&!cached.dirty&&stamp&&fileStamp(stamp)===cached.stamp&&cached.count===state.messageCount){
    // 文件没动过、条数也对得上：这份 transcript 就是 pi 会返回的东西。
    ownTranscript(id,sessionFile)
    patch(id,{transcript:cached.transcript})
@@ -729,7 +719,7 @@ async function runLoadMessages(id:string,hintSessionPath:string|undefined,genera
   if(stale())return
   const currentTranscript=current(id).transcript
   if(state.isStreaming||state.isCompacting){
-   const running={...currentTranscript,running:state.isStreaming,compacting:state.isCompacting,phase:state.isCompacting?'正在压缩上下文':'正在运行',active:[...currentTranscript.messages].map((item,index)=>item.message.role==='assistant'?index:-1).findLast(index=>index>=0)??-1}
+   const running={...currentTranscript,running:state.isStreaming,compacting:state.isCompacting,phase:state.isCompacting?'正在压缩上下文':'正在运行',active:currentTranscript.messages.findLastIndex(item=>item.message.role==='assistant')}
    patch(id,{transcript:running})
   }
  }catch(error){
@@ -756,7 +746,6 @@ export {
   projectActive,
   sessionOwners,
   eventQueues,
-  flushTimers,
   sessionMetadataPending,
   reconnectingProjects,
   pendingModels,

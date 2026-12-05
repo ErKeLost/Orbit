@@ -86,6 +86,13 @@ export function projectExtraRoots(project: Project): string[] {
   return projectRoots(project).slice(1)
 }
 
+/** Resolve a binding from the same multi-root registry the project sidebar edits. */
+export function configuredExtraRoots(cwd: string): string[] {
+  const wanted = normalizeProjectPath(cwd)
+  const project = useProjects.getState().projects.find(item => normalizeProjectPath(item.path) === wanted)
+  return project ? projectExtraRoots(project) : []
+}
+
 function normalizeProject(project: Project): Project {
   const path = normalizeProjectPath(project.path)
   const roots = projectRoots({ ...project, path })

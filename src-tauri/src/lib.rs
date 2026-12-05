@@ -123,43 +123,48 @@ const WINDOWS_BACKGROUND_CREATION_FLAGS: u32 = 0x0800_0000; // CREATE_NO_WINDOW
 /// spawns. User dirs come first; the app-inherited PATH fills the gaps.
 #[cfg(unix)]
 fn probe_login_shell_path() -> Option<String> {
+    let shell = std::env::var_os("SHELL")?;
+    if std::path::Path::new(&shell).file_name()? == "fish" {
+        return None;
+    }
+    login_path_from_shell(&shell, std::time::Duration::from_secs(4))
+}
+
+#[cfg(unix)]
+fn login_path_from_shell(shell: &std::ffi::OsStr, timeout: std::time::Duration) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
-    let shell = std::env::var("SHELL").ok()?;
-    if shell.ends_with("/fish") {
-        return None;
-    }
-    const MARKER: &str = "__PIGUI_PATH__";
-    let mut child = Command::new(&shell)
-        .args(["-l", "-i", "-c", &format!("printf '{MARKER}%s' \"$PATH\"")])
+    // Give the result its own private file. Startup banners and background jobs
+    // inheriting stdout can otherwise fill a pipe or keep its reader waiting for EOF.
+    let mut result = tempfile::NamedTempFile::new().ok()?;
+    let mut child = Command::new(shell)
+        .args(["-l", "-i", "-c", "printf '%s' \"$PATH\" > \"$1\"", "orbit-login-path"])
+        .arg(result.path())
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let start = Instant::now();
+    let deadline = Instant::now() + timeout;
+    let mut delay = Duration::from_millis(1);
     loop {
-        if child
-            .try_wait()
-            .map(|status| status.is_some())
-            .unwrap_or(false)
-        {
-            break;
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(delay.min(deadline.saturating_duration_since(Instant::now())));
+                delay = (delay * 2).min(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
-        if start.elapsed() > Duration::from_secs(4) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(25));
     }
-    let mut stdout = Vec::new();
-    child.stdout.take()?.read_to_end(&mut stdout).ok()?;
-    let text = String::from_utf8_lossy(&stdout);
-    let line = text.lines().find(|line| line.starts_with(MARKER))?;
-    let path = &line[MARKER.len()..];
-    (!path.is_empty()).then(|| path.to_string())
+    let mut path = String::new();
+    result.read_to_string(&mut path).ok()?;
+    (!path.is_empty()).then_some(path)
 }
 
 #[cfg(unix)]
@@ -628,6 +633,20 @@ pub fn run() {
             #[cfg(desktop)]
             dingtalk::dingtalk_memory_recall,
             #[cfg(desktop)]
+            dingtalk::dingtalk_finish_draft,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_learned_method,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_task_prepare,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_task_finish,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_task_gitlab,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_task_publish,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_personal_memory,
+            #[cfg(desktop)]
             dingtalk::dingtalk_memory_clear,
             #[cfg(desktop)]
             dingtalk::dingtalk_login,
@@ -757,5 +776,32 @@ fn reopen_main_window(app: &tauri::AppHandle, event: tauri::RunEvent) {
             let _ = window.show();
             let _ = window.set_focus();
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod login_path_tests {
+    use super::login_path_from_shell;
+    use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+    fn probe(script: &str, timeout: Duration) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("login shell");
+        fs::write(&shell, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&shell, fs::Permissions::from_mode(0o700)).unwrap();
+        login_path_from_shell(shell.as_os_str(), timeout)
+    }
+
+    #[test]
+    fn noisy_login_only_returns_the_configured_path() {
+        // More banner output than fits in a pipe. The login command still runs.
+        let shell = "/bin/dd if=/dev/zero bs=1024 count=1024 2>/dev/null\nexport PATH='/tools with spaces:/bin'\nshift 2\nexec /bin/sh \"$@\"";
+        assert_eq!(probe(shell, Duration::from_secs(2)).as_deref(), Some("/tools with spaces:/bin"));
+    }
+
+    #[test]
+    fn stalled_or_failed_login_keeps_the_inherited_path() {
+        assert!(probe("exec /bin/sleep 5", Duration::from_millis(35)).is_none());
+        assert!(probe("exit 1", Duration::from_secs(2)).is_none());
     }
 }

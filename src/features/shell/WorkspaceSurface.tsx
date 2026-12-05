@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, type PointerEvent as ReactPointerEvent } from "react";
+import { Suspense, useEffect, useMemo, useRef, type PointerEvent as ReactPointerEvent } from "react";
 import { useWorkspace } from "../../lib/store";
 import { CHAT_PANE_ID, isHomeWorkspace, useShell, type WorkspaceTab } from "./shellStore";
 import { layoutLeaves, layoutSashes, leafIds, removePane, type LayoutNode, type LayoutSash, type PaneEdge } from "./paneLayout";
@@ -7,7 +7,7 @@ import type { PaneDrop } from "./paneDrop";
 import { SessionScope } from "./session-scope";
 import { ChatPane } from "../chat/ChatPane";
 import { ScopedLinkedWorkItemNotice } from "../inbox/ui/LinkedWorkItemUpdateNotice";
-import { FileView } from "./files/FileView";
+import { FileView } from "./lazySurfaces";
 import { ErrorBoundary } from "../../shared/ui/ErrorBoundary";
 import { useWorkspaceTabs } from "./use-workspace-tabs";
 
@@ -167,12 +167,14 @@ function SurfaceInner({
                 ) : panes[entry.id] ? (
                   // File editors are not kept alive across tabs (one CodeMirror each): they mount on activation as before.
                   active ? (
-                    <FileView
-                      paneId={entry.id}
-                      cwd={cwd || globalCwd}
-                      showGrip={split}
-                      onPaneDragStart={onPaneDragStart(entry.id)}
-                    />
+                    <Suspense fallback={<div className="min-h-0 flex-1" />}>
+                      <FileView
+                        paneId={entry.id}
+                        cwd={cwd || globalCwd}
+                        showGrip={split}
+                        onPaneDragStart={onPaneDragStart(entry.id)}
+                      />
+                    </Suspense>
                   ) : null
                 ) : null}
                 {hint ? <PaneDropHint edge={hint} /> : null}

@@ -1,7 +1,8 @@
 import { useEffect } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { useWorkspaceStore, useWorkspace } from "../../../lib/store";
-import { recallDraft } from "../../chat/composerModel";
+import { useWorkspace } from "../../../lib/store";
+import { updateComposerDraft } from "../../chat/composerDrafts";
+import { sessionComposerKey } from "../../chat/composerModel";
 import { report } from "../../../lib/rpc";
 import { formatRelativeTime } from "../../../lib/inbox";
 import { GlassBackdrop } from "../../../shared/ui/GlassBackdrop";
@@ -74,7 +75,6 @@ export function LinkedWorkItemUpdateNotice({
   card?: LinkedWorkItemUpdateCard;
   visible?: boolean;
 }) {
-  const store = useWorkspaceStore();
   if (!visible || !card || card.status === "loading") return null;
 
   const KindIcon = card.kind === "pr" ? GitPullRequest : CircleDot;
@@ -101,9 +101,9 @@ export function LinkedWorkItemUpdateNotice({
   const dismiss = () => acknowledgeLinkedSessionUpdate(sessionId);
   const addToChat = (text: string) => {
     acknowledgeLinkedSessionUpdate(sessionId);
-    const { connectionId, cwd } = store.getState();
-    const draft = recallDraft(connectionId || cwd);
-    store.setState({ draft: draft.trim() ? `${draft}\n\n${text}` : text });
+    const key = sessionComposerKey(sessionId);
+    if (!key) return;
+    updateComposerDraft(key, (draft) => ({ ...draft, text: draft.text.trim() ? `${draft.text}\n\n${text}` : text }));
     toast.info("已加入输入框", { description: "可以直接发送，或先改一下再发" });
   };
 

@@ -52,7 +52,7 @@ fn git_status_ok(status: &std::process::ExitStatus, args: &[&str]) -> bool {
         || (status.code() == Some(1) && matches!(args.first().copied(), Some("diff" | "grep")))
 }
 
-fn git_run(root: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git_run(root: &Path, args: &[&str]) -> Option<String> {
     let output = git_cmd()
         .arg("--no-pager")
         .arg("-C")
@@ -65,13 +65,13 @@ fn git_run(root: &Path, args: &[&str]) -> Option<String> {
     git_status_ok(&output.status, args).then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
+pub(crate) fn git_stdout(root: &Path, args: &[&str]) -> Option<String> {
     git_run(root, args)
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
 }
 
-fn git_checked(root: &Path, args: &[&str]) -> Result<(), String> {
+pub(crate) fn git_checked(root: &Path, args: &[&str]) -> Result<(), String> {
     let output = git_cmd()
         .arg("--no-pager")
         .arg("-C")
@@ -132,7 +132,7 @@ fn git_ref_exists(root: &Path, name: &str) -> bool {
     git_run(root, &["show-ref", "--verify", "--quiet", name]).is_some()
 }
 
-fn git_remote_name(root: &Path) -> Option<String> {
+pub(crate) fn git_remote_name(root: &Path) -> Option<String> {
     let remotes = git_stdout(root, &["remote"])?;
     let names: Vec<&str> = remotes.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
     names
@@ -920,7 +920,7 @@ fn index_files(root: &Path) -> IndexFiles {
     IndexFiles { files, status }
 }
 
-fn default_branch(root: &Path, remote: &str) -> Option<String> {
+pub(crate) fn default_branch(root: &Path, remote: &str) -> Option<String> {
     if let Some(name) = git_stdout(root, &["symbolic-ref", "--short", &format!("refs/remotes/{remote}/HEAD")]) {
         return name.strip_prefix(&format!("{remote}/")).map(str::to_string);
     }

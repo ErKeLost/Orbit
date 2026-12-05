@@ -1,6 +1,6 @@
 [package]
 name = "orbit"
-version = "1.0.83"
+version = "1.0.84"
 default-run = "orbit"
 description = "A local desktop workspace for Orbit"
 authors = ["you"]
@@ -29,6 +29,7 @@ required-features = ["ax-control"]
 tauri-build = { version = "=2.6.3", features = [] }
 
 [dependencies]
+tempfile = "3"
 portable-pty = { version = "0.9", path = "../vendor/portable-pty" }
 computer-use-core = { path = "../crates/computer-use-core" }
 base64 = "=0.22.1"
@@ -81,8 +82,11 @@ cef = { version = "=151.8.1", default-features = false }
 tauri-runtime-cef = { git = "https://github.com/tauri-apps/tauri", rev = "9d1a5b176e337c8395362a4e7c99bac99b36a1d1", features = ["unstable", "macos-private-api", "devtools"] }
 
 aes-gcm = "=0.10.3"
-# DingTalk bridge: event parsing and the outbound guard (already in the tree via tauri).
+# Keep task worktree paths usable by both Git and Pi on Windows.
+dunce = "=1.0.5"
+# DingTalk bridge: event parsing, the outbound guard and Hindsight timestamps.
 regex = "=1.13.1"
+time = { version = "=0.3.55", features = ["formatting"] }
 # Douyin channel: download the official CLI release, verify its SHA256 and unpack the binary
 # (both already in the tree via tauri's updater).
 sha2 = "=0.10.9"

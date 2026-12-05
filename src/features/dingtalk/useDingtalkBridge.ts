@@ -4,7 +4,7 @@ import {
   DINGTALK_INBOX_KEY,
   DINGTALK_STATUS_KEY,
   dingtalkBindingSession,
-  dingtalkContext,
+  dingtalkFinishDraft,
   dingtalkInbox,
   dingtalkInboxUpdate,
   dingtalkMemoryRecall,
@@ -14,28 +14,23 @@ import {
   subscribeDingtalkMessage,
   type DingtalkConfig,
 } from "../../lib/dingtalk";
-import { ChannelRuntime, useChannelBridge, type ChannelAdapter } from "../channels/channelRuntime";
+import { ChannelRuntime, extraRootsOf, useChannelBridge, type ChannelAdapter, type DraftCapture } from "../channels/channelRuntime";
+import { developRequest } from "./model/autoDevelopment";
+import { DraftReads } from "./model/learning";
 import { autoSendBlocker, bindingOf, buildDraftPrompt } from "./model/draft";
 
-let latestConfig: DingtalkConfig | null = null;
-
 async function loadConfig(): Promise<DingtalkConfig> {
-  try {
-    latestConfig = (await dingtalkStatus()).config;
-    return latestConfig;
-  } catch (error) {
-    if (latestConfig) return latestConfig;
-    throw error;
-  }
+  return (await dingtalkStatus()).config;
 }
 
-const adapter: ChannelAdapter = {
+export const dingtalkDraftAdapter: ChannelAdapter = {
   source: "dingtalk",
   statusKey: DINGTALK_STATUS_KEY,
   inboxKey: DINGTALK_INBOX_KEY,
   inbox: dingtalkInbox,
   update: dingtalkInboxUpdate,
   send: dingtalkSend,
+  develop: developRequest,
   bindingSession: dingtalkBindingSession,
   async prepare(record) {
     const config = await loadConfig();
@@ -44,29 +39,45 @@ const adapter: ChannelAdapter = {
       throw new Error("这条消息的群或项目绑定已变更");
     }
 
-    const [context, memory] = await Promise.all([
-      dingtalkContext(record.conversationId, config.contextMessages, record.messageId).catch(() => []),
-      config.memory ? dingtalkMemoryRecall(record.id).catch(() => null) : null,
-    ]);
+    const roots = extraRootsOf(record.cwd);
+    const memory = await dingtalkMemoryRecall(record.id, roots).catch(() => null);
+    const learn = config.memory && config.learnFromDrafts !== false && Boolean(record.ownerProfile);
+    const reads = learn ? new DraftReads(record.cwd, roots) : undefined;
+    const capture: DraftCapture | undefined = reads && {
+      observe: (event) => reads.observe(event),
+      complete: (id, patch, basis) => {
+        const candidate = reads.candidate(basis);
+        return candidate && patch.sessionPath ? dingtalkFinishDraft(id, patch, candidate, roots) : dingtalkInboxUpdate(id, patch);
+      },
+    };
     const readonly = binding.permission !== "full";
     const prompt = buildDraftPrompt({
       title: record.title,
       sender: record.sender,
       text: record.text,
       quoted: record.quoted,
-      context,
+      context: memory?.context ?? [],
+      thread: memory?.thread,
+      personal: memory?.personal,
+      lessons: memory?.lessons,
+      learn,
       memories: memory?.replies,
       facts: memory?.facts,
       readonly,
       maxChars: config.maxReplyChars,
     });
     return {
-      // 每条 @ 都开一个新会话，过去的问答通过项目记忆带进来。
+      // 每条 @ 开一个起草会话。引用过的需求和长期记忆由 Rust 按作用域选取。
       target: { cwd: record.cwd, sessionPath: "", readonly, bindingId: binding.id },
       prompt,
-      notes: memory?.facts.length
-        ? [`找到 ${memory.facts.length} 条 Hindsight 记忆`]
-        : memory?.replies.length ? [`找到 ${memory.replies.length} 条本群的历史问答`] : [],
+      capture,
+      notes: [
+        ...(memory?.lessons?.length ? [`参考了 ${memory.lessons.length} 条当前项目文件支持的排查线索`] : []),
+        ...(memory?.thread?.length ? [`续接同一需求的 ${memory.thread.length} 条消息`] : []),
+        ...(memory?.personal?.length ? [`带入 ${memory.personal.length} 条个人经验`] : []),
+        ...(memory?.facts.length ? [`找到 ${memory.facts.length} 条 Hindsight 记忆`]
+          : memory?.replies.length ? [`找到 ${memory.replies.length} 条本群的历史问答`] : []),
+      ],
       timeoutSecs: config.turnTimeoutSecs,
     };
   },
@@ -87,6 +98,6 @@ async function subscribe(onChange: () => void, onMessage: () => void) {
 }
 
 export function useDingtalkBridge() {
-  const runtime = useMemo(() => new ChannelRuntime(adapter), []);
-  useChannelBridge(runtime, adapter, subscribe);
+  const runtime = useMemo(() => new ChannelRuntime(dingtalkDraftAdapter), []);
+  useChannelBridge(runtime, dingtalkDraftAdapter, subscribe);
 }

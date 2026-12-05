@@ -1,4 +1,4 @@
-import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useWorkspace, useWorkspaceStore } from "../../lib/store";
 import { getSessionTurnDurations, persistedSessionFile, report } from "../../lib/rpc";
@@ -20,6 +20,8 @@ import { CHAT_PANE_ID, useShell } from "../shell/shellStore";
 import { useAppearance } from "../../lib/appearance";
 import { ErrorRow, InitialWorking, TranscriptGroupView, TranscriptSkeleton, type TranscriptGroup } from "./Transcript";
 import { Composer } from "./Composer";
+import { DevelopmentSessionBar } from "../dingtalk/DevelopmentSessionBar";
+import { isDevelopmentSession } from "../dingtalk/model/development";
 import { PromptOutline } from "./PromptOutline";
 
 /**
@@ -125,7 +127,7 @@ function extensionStatusRows(line: string): [string, string][] {
 }
 
 /** Orbit's `EmptySession`: the galaxy backdrop with the composer centered on it. */
-function EmptySession({ cwd, onSubmitted }: { cwd: string; onSubmitted: () => void }) {
+function EmptySession({ cwd, onSubmitted, paneId, visible }: { cwd: string; onSubmitted: () => void; paneId: string; visible: boolean }) {
   const lockOverscroll = useLockOverscroll<HTMLDivElement>();
   const projects = useProjects((state) => state.projects);
   const homeDir = useWorkspace((state) => state.homeDir);
@@ -143,7 +145,7 @@ function EmptySession({ cwd, onSubmitted }: { cwd: string; onSubmitted: () => vo
           <h1 className="truncate text-lg text-ink-1" title={project ? cwd : undefined}>{title}</h1>
         </div>
         <div className="pointer-events-auto w-full">
-          <Composer onSubmitted={onSubmitted} centered />
+          <Composer onSubmitted={onSubmitted} centered paneId={paneId} visible={visible} />
         </div>
       </div>
     </div>
@@ -212,7 +214,8 @@ export function ChatPane({
   useSelectionHighlight(ref);
   // 选中回答文字后弹出浮动复制条（Orbit 同款交互）。
   const { selection: textSelection, dismissSelection: dismissTextSelection } = useTranscriptSelection(scrollerEl, true);
-  const sessionFile = useWorkspace((state) => state.state?.sessionFile) ?? persistedSessionFile(project);
+  const liveSessionFile = useWorkspace((state) => state.state?.sessionFile);
+  const sessionFile = liveSessionFile ?? persistedSessionFile(project);
   const dockPosition = useShell((state) => state.terminalPosition);
   const dockOpen = useShell((state) => state.terminalOpen);
   // 桌面端的终端挂在 `WorkArea`（工作区）而不是会话面板上：关掉会话面板不该带走
@@ -370,10 +373,22 @@ export function ChatPane({
   const dock = terminalAvailable ? <TerminalDock cwd={project} open={dockOpen} /> : null;
   // 统一外框：空首页、骨架屏、正文共用同一个位置，这样「首页 → 第一条消息」时
   // xterm 不会被卸载重挂，PTY 不重启、不闪。
+  // Let CEF dispatch file drops to the native bridge instead of navigating to the file.
+  const allowFileDrop = (event: DragEvent<HTMLDivElement>) => {
+    if (runtimeTarget === "desktop" && event.dataTransfer.types.includes("Files")) event.preventDefault();
+  };
   const sheet = (content: ReactNode) => (
-    <div className={`relative flex min-h-0 min-w-0 flex-1 ${dockVertical ? "flex-col" : "flex-row"}`}>
+    <div
+      data-chat-pane
+      onDragOver={allowFileDrop}
+      onDrop={allowFileDrop}
+      className={`relative flex min-h-0 min-w-0 flex-1 ${dockVertical ? "flex-col" : "flex-row"}`}
+    >
       {dockPosition === "top" || dockPosition === "left" ? dock : null}
-      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">{content}</div>
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        {visible && isDevelopmentSession(liveSessionFile) ? <DevelopmentSessionBar sessionFile={liveSessionFile} /> : null}
+        {content}
+      </div>
       {dockPosition === "bottom" || dockPosition === "right" ? dock : null}
     </div>
   );
@@ -391,7 +406,7 @@ export function ChatPane({
   }
 
   if (groups.length === 0 && !waiting) {
-    return sheet(<EmptySession cwd={project} onSubmitted={onSubmitted ?? noop} />);
+    return sheet(<EmptySession cwd={project} onSubmitted={onSubmitted ?? noop} paneId={paneId} visible={visible} />);
   }
 
   const renderGroup = (group: (typeof groups)[number], index: number) => (
@@ -463,7 +478,7 @@ export function ChatPane({
       </div>
       {extensionStatusRows(extensionStatuses).map(([key, value]) => <div key={key} className="extension-status">{key}: {value}</div>)}
       {/* Sending anchors the turn to the top instead of pinning to the bottom. */}
-      <Composer onSubmitted={onSubmitted ?? noop} paneId={paneId} />
+      <Composer onSubmitted={onSubmitted ?? noop} paneId={paneId} visible={visible} />
     </>,
   );
 }

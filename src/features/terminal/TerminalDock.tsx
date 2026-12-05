@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, lazy, Suspense, useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { invoke } from "../../lib/native";
 import { useLockOverscroll } from "../../shared/hooks/useLockOverscroll";
 import { MenuItem, PointMenu } from "../../shared/ui/controls";
@@ -71,7 +71,7 @@ function dockSizeFromDrag(side: DockPosition, startSize: number, startPoint: num
   const signed = side === "bottom" || side === "right" ? -delta : delta;
   return clampDockSize(side, startSize + signed);
 }
-import { TerminalView } from "./TerminalView";
+const TerminalView = lazy(() => import("./TerminalView").then((module) => ({ default: module.TerminalView })));
 import { piStatusLabel, type PiProgramStatus } from "./pi-program-status";
 import { loadPiResume } from "./pi-program-resume";
 
@@ -381,7 +381,9 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
       <div ref={lockOverscroll} className="relative min-h-0 min-w-0 flex-1">
         {tabs.map((tab) => (
           <div key={tab.id} aria-hidden={tab.id !== activeId} className={tab.id === activeId ? "absolute inset-0 h-full" : "hidden"}>
-            <TerminalView id={tab.id} cwd={tab.cwd} active={open && tab.id === activeId} launch={tab.pi} onStatus={updateStatus} onCheckpoint={refreshCheckpoint} />
+            <Suspense fallback={null}>
+              <TerminalView id={tab.id} cwd={tab.cwd} active={open && tab.id === activeId} launch={tab.pi} onStatus={updateStatus} onCheckpoint={refreshCheckpoint} />
+            </Suspense>
           </div>
         ))}
       </div>

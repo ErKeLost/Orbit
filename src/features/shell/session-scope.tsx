@@ -3,6 +3,7 @@ import { SessionScopeContext, workspaceStore, type Workspace, type WorkspaceStor
 import {
   connectionCwd,
   connectionSnapshot,
+  fresh,
   patchConnectionSnapshot,
   primeConnectionSnapshot,
   subscribeSnapshot,
@@ -19,11 +20,12 @@ import {
 const PROJECTION_KEYS = ["telemetry", "transcript", "state", "connection", "error", "draft", "dialogs", "notices", "statuses", "widgets", "agents"] as const;
 
 const facades = new Map<string, WorkspaceStore>();
+const emptyProjection = fresh();
 
 function merge(connectionId: string): Workspace {
   const global = workspaceStore.getState();
-  const snapshot = connectionSnapshot(connectionId);
-  if (!snapshot) return global;
+  // An unbound or retired pane has no session. Keep the app settings but never borrow its active draft or transcript.
+  const snapshot = connectionSnapshot(connectionId) ?? emptyProjection;
   return {
     ...global,
     ...snapshot,

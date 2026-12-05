@@ -6,12 +6,14 @@ import type { DingtalkBinding, DingtalkMode, DingtalkRecord } from "../../lib/di
 import { useWorkspace } from "../../lib/store";
 import { DingtalkView } from "./DingtalkView";
 
-const api = vi.hoisted(() => ({ status: vi.fn(), inbox: vi.fn(), bindingMode: vi.fn() }));
+const api = vi.hoisted(() => ({ status: vi.fn(), inbox: vi.fn(), bindingMode: vi.fn(), learnedMethod: vi.fn(), personalMemory: vi.fn() }));
 vi.mock("../../lib/dingtalk", async (original) => ({
   ...await original<typeof import("../../lib/dingtalk")>(),
   dingtalkStatus: api.status,
   dingtalkInbox: api.inbox,
   dingtalkBindingMode: api.bindingMode,
+  dingtalkLearnedMethod: api.learnedMethod,
+  dingtalkPersonalMemory: api.personalMemory,
 }));
 vi.mock("../shell/chrome", () => ({ TrafficLightSpacer: () => null }));
 vi.mock("../shell/use-workspace-tabs", () => ({ useWorkspaceTabs: () => ({ openSession: vi.fn() }) }));
@@ -23,29 +25,31 @@ const binding: DingtalkBinding = {
 
 const sent: DingtalkRecord = {
   id: "sent-1", eventKey: "message-1", messageId: "message-1", conversationId: binding.conversationId,
-  title: binding.title, sender: "访客", senderId: "user-a", text: "看看进度", quoted: "",
+  title: binding.title, sender: "访客", senderId: "user-a", text: "看看进度", quoted: "", ownerProfile: "org:owner",
   createdAt: Date.now(), receivedAt: Date.now(), status: "sent", bindingId: binding.id, cwd: binding.cwd,
   sessionPath: "", draft: "已更新。", confidence: 0.9, needsHuman: false, reply: "已更新。", sentAt: Date.now(),
   auto: false, attempts: 1, notes: [], error: "",
 };
 
-test("an already-sent DingTalk message exposes the group's reply switch and saves both choices", async () => {
+test("a sent message allows changing its group's mode and saving reusable personal knowledge", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const { panel, runtimeTarget } = useWorkspace.getState();
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   let saved = binding;
-  api.inbox.mockResolvedValue([sent]);
+  api.inbox.mockResolvedValue([{ ...sent, learnedMethod: true }]);
+  api.learnedMethod.mockImplementation(async (_id, withdraw) => withdraw ? null : "同一会话核对 idle\nplugin/events.ts:8");
   api.status.mockImplementation(async () => ({
-    dws: { installed: true }, auth: { authenticated: true }, listener: { state: "online" },
+    dws: { installed: true }, auth: { authenticated: true, ownerProfile: sent.ownerProfile }, listener: { state: "online" },
     login: { state: "idle" }, install: { state: "idle" }, counts: { waiting: 0 },
-    config: { enabled: true, mode: "draft", minConfidence: 0.7, bindings: [saved] },
+    config: { enabled: true, memory: true, mode: "draft", minConfidence: 0.7, bindings: [saved] },
   }));
   api.bindingMode.mockImplementation(async (_conversationId: string, mode: DingtalkMode) => {
     saved = { ...saved, mode };
     return saved;
   });
+  api.personalMemory.mockImplementation(async (_id: string, note?: string) => note ?? "");
   const replySwitch = () => host.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="本群直接发送"]');
   try {
     useWorkspace.getState().set({ panel: "dingtalk", runtimeTarget: "desktop" });
@@ -73,6 +77,38 @@ test("an already-sent DingTalk message exposes the group's reply switch and save
     await vi.waitFor(() => expect(replySwitch()?.getAttribute("aria-checked")).toBe("false"));
     expect(api.bindingMode).toHaveBeenNthCalledWith(2, binding.conversationId, "draft");
     expect(host.textContent).toContain("本群的草稿由你确认后发出");
+
+    const learned = [...host.querySelectorAll("button")].find((button) => button.textContent === "本轮自动学习的排查方法");
+    await act(async () => learned!.click());
+    await vi.waitFor(() => expect(host.textContent).toContain("plugin/events.ts:8"));
+    const withdraw = [...host.querySelectorAll("button")].find((button) => button.textContent === "撤回排查方法");
+    await act(async () => withdraw!.click());
+    await vi.waitFor(() => expect(api.learnedMethod).toHaveBeenLastCalledWith(sent.id, true));
+    await vi.waitFor(() => expect(host.textContent).not.toContain("plugin/events.ts:8"));
+
+    const memoryToggle = [...host.querySelectorAll("button")].find((button) => button.textContent === "个人经验 · 可跨群复用");
+    expect(memoryToggle).toBeDefined();
+    expect(api.personalMemory).not.toHaveBeenCalled();
+    await act(async () => memoryToggle?.click());
+    const editor = () => host.querySelector<HTMLTextAreaElement>('textarea[aria-label="可跨群复用的个人经验"]');
+    await vi.waitFor(() => expect(editor()).toBeInstanceOf(HTMLTextAreaElement));
+    const note = "验证登录修复前先对齐客户端版本";
+    await act(async () => {
+      const input = editor()!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(input, note);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const saveMemory = [...host.querySelectorAll("button")].find((button) => button.textContent === "保存个人经验");
+    expect(saveMemory?.disabled).toBe(false);
+    await act(async () => saveMemory?.click());
+    await vi.waitFor(() => expect(api.personalMemory).toHaveBeenLastCalledWith(sent.id, note));
+    await act(async () => {
+      queryClient.setQueryData(["dingtalk", "status"], (current: Record<string, unknown> | undefined) => ({
+        ...current, auth: { authenticated: true, ownerProfile: "another:account" },
+      }));
+    });
+    await vi.waitFor(() => expect(editor()).toBeNull());
+    expect(host.textContent).not.toContain("个人经验 · 可跨群复用");
   } finally {
     await act(async () => root.unmount());
     queryClient.clear();

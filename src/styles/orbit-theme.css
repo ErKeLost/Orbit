@@ -1,4 +1,9 @@
-@import "tailwindcss";
+@import "tailwindcss" source(none);
+/* Both app entry points live in src. Reference projects, bundled runtimes and
+   the separate website have their own stylesheets. */
+@source "../";
+@source "../../index.html";
+@source "../../quick-composer.html";
 
 @custom-variant dark (&:where(html:not(.theme-light), html:not(.theme-light) *));
 

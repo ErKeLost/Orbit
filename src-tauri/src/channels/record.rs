@@ -30,6 +30,15 @@ pub struct Record {
     pub sender_id: String,
     pub text: String,
     pub quoted: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub quoted_message_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reply_message_id: String,
+    /// 根消息的收件箱记录 ID。空表示这条消息发起独立的需求。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub thread_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub owner_profile: String,
     /// 消息时间（毫秒）。
     pub created_at: i64,
     pub received_at: i64,
@@ -37,9 +46,21 @@ pub struct Record {
     pub binding_id: String,
     pub cwd: String,
     pub session_path: String,
+    /// The user-started development session has its own worktree and lifecycle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) dev_task: Option<crate::dingtalk::development::Task>,
+    /// Ordinary Pi session in the bound project, independent of historical worktree sessions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) task_session: Option<crate::dingtalk::development::ProjectSession>,
+    /// Identifies the currently claimed DingTalk turn, including before Pi creates its file.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub draft_run: String,
     pub draft: String,
     pub confidence: Option<f64>,
     pub needs_human: bool,
+    /// Internal development notes and blockers have no outbound message.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub orbit_only: bool,
     /// 真正发出去的内容（过了出站过滤之后）。
     pub reply: String,
     pub sent_at: Option<i64>,
@@ -47,7 +68,16 @@ pub struct Record {
     pub auto: bool,
     /// 发送尝试次数：钉钉的幂等键不能重复用，重发要换新键。
     pub attempts: u32,
+    /// A timeout, duplicate key or incomplete delivery receipt requires a human check before retry.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub delivery_uncertain: bool,
     pub notes: Vec<String>,
+    /// Desktop-captured evidence awaiting a successful DingTalk send. Read-only in RecordPatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_lesson: Option<crate::dingtalk::learning::Lesson>,
+    /// Enables inspection on the sent record. The ledger decides whether it is still current.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) learned_method: bool,
     pub error: String,
     /// 哪个频道：`dingtalk` / `douyin`。旧文件里没有，按钉钉算。
     #[serde(default = "default_source")]
@@ -80,20 +110,31 @@ impl Default for Record {
             sender_id: String::new(),
             text: String::new(),
             quoted: String::new(),
+            quoted_message_id: String::new(),
+            reply_message_id: String::new(),
+            thread_id: String::new(),
+            owner_profile: String::new(),
             created_at: 0,
             received_at: 0,
             status: status::QUEUED.into(),
             binding_id: String::new(),
             cwd: String::new(),
             session_path: String::new(),
+            dev_task: None,
+            task_session: None,
+            draft_run: String::new(),
             draft: String::new(),
             confidence: None,
             needs_human: false,
+            orbit_only: false,
             reply: String::new(),
             sent_at: None,
             auto: false,
             attempts: 0,
+            delivery_uncertain: false,
             notes: Vec::new(),
+            pending_lesson: None,
+            learned_method: false,
             error: String::new(),
             source: SOURCE_DINGTALK.into(),
         }
@@ -104,6 +145,10 @@ impl Default for Record {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct RecordPatch {
+    /// Compare-and-set for writes from a DingTalk worker. Manual inbox actions omit it.
+    pub expected_draft_run: Option<String>,
+    /// A worker can withhold a reply. Only a verified task result can release it.
+    pub orbit_only: Option<bool>,
     pub status: Option<String>,
     pub draft: Option<String>,
     pub confidence: Option<f64>,
@@ -114,6 +159,10 @@ pub struct RecordPatch {
 }
 
 impl Record {
+    pub(crate) fn has_development(&self) -> bool {
+        self.task_session.is_some() || self.dev_task.is_some()
+    }
+
     pub(crate) fn apply(&mut self, patch: RecordPatch) -> Result<(), String> {
         if let Some(next) = patch.status {
             if !status::is_known(&next) {
@@ -175,6 +224,10 @@ pub(crate) fn auto_sent_since(records: &[Record], binding_id: &str, since_ms: i6
 
 /// 收件箱按「最近收到」排序并截到上限；没处理完的记录优先保留。
 pub(crate) fn trim_inbox(records: &mut Vec<Record>) {
+    trim_inbox_keeping(records, |_| false);
+}
+
+pub(crate) fn trim_inbox_keeping(records: &mut Vec<Record>, keep: impl Fn(&Record) -> bool) {
     if records.len() <= MAX_INBOX {
         return;
     }
@@ -182,7 +235,7 @@ pub(crate) fn trim_inbox(records: &mut Vec<Record>) {
     let mut kept: Vec<Record> = Vec::with_capacity(MAX_INBOX);
     let mut finished: Vec<Record> = Vec::new();
     for record in records.drain(..) {
-        if status::is_open(&record.status) {
+        if status::is_open(&record.status) || keep(&record) {
             kept.push(record);
         } else {
             finished.push(record);

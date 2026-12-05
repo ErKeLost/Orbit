@@ -32,8 +32,6 @@ import { toast } from "../../../shared/ui/toast";
 import { useInboxUnseenCount } from "../../inbox/model/inboxSeen";
 import { useDingtalkWaiting } from "../../dingtalk/useDingtalkWaiting";
 import { DingTalkMark } from "../../../shared/ui/DingTalkMark";
-import { DouyinMark } from "../../../shared/ui/DouyinMark";
-import { useDouyinWaiting } from "../../douyin/DouyinView";
 import { useLinkedSessionActivity } from "../../inbox/model/linkedSessionActivity";
 import {
   Archive,
@@ -305,8 +303,8 @@ export const NAV: { id: Panel; label: string; icon: IconComponent; brand?: boole
   { id: "automations", label: "自动化", icon: Zap },
   // 钉钉桥接：群里 @ 你 → 在群绑定的项目里起草回复 → 这里确认。
   { id: "dingtalk", label: "钉钉", icon: DingTalkMark, brand: true },
-  // 抖音频道：作品下的评论 → 在绑定的项目里起草回复 → 这里确认。
-  { id: "douyin", label: "抖音", icon: DouyinMark, brand: true },
+  // 抖音入口暂时从项目栏隐藏。
+  // { id: "douyin", label: "抖音", icon: DouyinMark, brand: true },
   // 「技能与命令」和「常用工具」从侧栏撤下；面板保留，仍可从设置里进。
   { id: "mobile-access", label: "移动端", icon: SmartPhone },
 ];
@@ -348,7 +346,6 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
   const runtimeTarget = useWorkspace((state) => state.runtimeTarget);
   const inboxUnseen = useInboxUnseenCount();
   const dingtalkWaiting = useDingtalkWaiting();
-  const douyinWaiting = useDouyinWaiting();
   const { updates: linkedUpdates } = useLinkedSessionActivity();
   const [menu, setMenu] = useState<{ project: Project; x: number; y: number } | null>(null);
   const [editing, setEditing] = useState<Project | null>(null);
@@ -577,7 +574,7 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
                   key={item.id}
                   label={item.label}
                   icon={item.icon}
-                  badge={(item.id === "inbox" && inboxUnseen > 0) || (item.id === "dingtalk" && dingtalkWaiting > 0) || (item.id === "douyin" && douyinWaiting > 0)}
+                  badge={(item.id === "inbox" && inboxUnseen > 0) || (item.id === "dingtalk" && dingtalkWaiting > 0)}
                   active={panel === item.id}
                   onClick={() => useWorkspace.getState().set({ panel: panel === item.id ? "chat" : item.id })}
                 />

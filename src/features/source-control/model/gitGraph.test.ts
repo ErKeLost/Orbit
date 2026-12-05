@@ -87,6 +87,22 @@ describe("layoutGitGraph", () => {
     );
   });
 
+  it("ending one independent history keeps the other branch's lane and color", () => {
+    const rows = layoutGitGraph([
+      { sha: "merge", parents: ["root-a", "on-b"] },
+      { sha: "root-a", parents: [], refs: [{ name: "v1", kind: "tag" }] },
+      { sha: "on-b", parents: ["root-b"] },
+      { sha: "root-b", parents: [] },
+    ]);
+    const root = rows[1]!;
+    expect(root.outputSwimlanes).toEqual([{ id: "on-b", color: COLOR_REGISTRY[1] }]);
+    expect(root.refs[0]?.color).toBe(COLOR_REGISTRY[0]);
+    const drawing = historyItemGraph(root);
+    expect(drawing.circleColor).toBe(COLOR_REGISTRY[0]);
+    expect(drawing.paths.some(path => path.color === COLOR_REGISTRY[1])).toBe(true);
+    expect(rows[2]?.outputSwimlanes).toEqual([{ id: "root-b", color: COLOR_REGISTRY[1] }]);
+  });
+
   it("colors the current branch with the history-item ref color", () => {
     const rows = layoutGitGraph([
       {

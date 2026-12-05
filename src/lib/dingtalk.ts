@@ -28,6 +28,8 @@ export type DingtalkBinding = {
   allowCode: boolean;
   /** 为这个群及其项目启用 Hindsight 语义记忆。 */
   hindsight?: boolean;
+  taskInstructions?: string;
+  includeGitlab?: boolean;
   /** 这个群上一次起草用的会话文件；Orbit 运行时记的，界面不要写。 */
   sessionPath: string;
 };
@@ -53,6 +55,10 @@ export type DingtalkConfig = {
   unbound: "inbox" | "ignore";
   /** 项目记忆：发出去的问答记在本机，起草前把类似的几条给 agent 当参考。关掉就既不记也不查。 */
   memory: boolean;
+  /** 用本机 Hindsight 检索账号本人确认过的跨群经验。 */
+  hindsightPersonal?: boolean;
+  /** Learn source-backed methods only during DingTalk draft turns. */
+  learnFromDrafts?: boolean;
   bindings: DingtalkBinding[];
 };
 
@@ -66,6 +72,19 @@ export type DingtalkStatus =
   | "failed"
   | "ignored";
 
+export type DingtalkDevTask = {
+  baseBranch: string;
+  baseSha: string;
+  branch: string;
+  remote: string;
+  worktree: string;
+  sessionPath: string;
+  publicationDraft?: { title: string; description: string };
+  mr: { repo: string; number: number; url: string } | null;
+};
+
+export type DingtalkProjectSession = { cwd: string; sessionPath: string };
+
 export type DingtalkRecord = {
   id: string;
   eventKey: string;
@@ -76,6 +95,13 @@ export type DingtalkRecord = {
   senderId: string;
   text: string;
   quoted: string;
+  /** 钉钉授权识别的账号，与该次收发绑定。 */
+  ownerProfile?: string;
+  draftRun?: string;
+  devTask?: DingtalkDevTask;
+  taskSession?: DingtalkProjectSession;
+  orbitOnly?: boolean;
+  learnedMethod?: boolean;
   createdAt: number;
   receivedAt: number;
   status: DingtalkStatus;
@@ -91,11 +117,14 @@ export type DingtalkRecord = {
   sentAt: number | null;
   auto: boolean;
   attempts: number;
+  deliveryUncertain?: boolean;
   notes: string[];
   error: string;
 };
 
 export type DingtalkRecordPatch = {
+  expectedDraftRun?: string;
+  orbitOnly?: true;
   status?: DingtalkStatus;
   draft?: string;
   confidence?: number | null;
@@ -119,6 +148,7 @@ export type DingtalkMemoryHit = {
   sender: string;
   /** 当时 @ 我的那条。 */
   question: string;
+  threadSubject?: string;
   quoted: string;
   /** 当时真正发出去的（过了出站过滤）。 */
   answer: string;
@@ -129,8 +159,19 @@ export type DingtalkMemoryHit = {
   sentAt: number;
 };
 
-export type DingtalkMemoryFact = { text: string; sourceId: string; sentAt: number; edited: boolean };
-export type DingtalkMemoryRecall = { replies: DingtalkMemoryHit[]; facts: DingtalkMemoryFact[] };
+export type DingtalkMemoryFact = { text: string; sourceId: string; supportingIds?: string[]; sentAt: number; edited: boolean };
+export type DingtalkThreadTurn = { sender: string; text: string; reply: string; auto: boolean };
+export type DingtalkReadWitness = { root: string; path: string; line: number; text: string };
+export type DingtalkLessonCandidate = { method: string; sources: DingtalkReadWitness[] };
+export type DingtalkLearnedHit = { method?: string; sources: string[] };
+export type DingtalkMemoryRecall = {
+  lessons?: DingtalkLearnedHit[];
+  replies: DingtalkMemoryHit[];
+  facts: DingtalkMemoryFact[];
+  thread: DingtalkThreadTurn[];
+  context: DingtalkContextMessage[];
+  personal: string[];
+};
 
 export type DingtalkListener = { state: "stopped" | "starting" | "online" | "error"; since: number; lastEventAt: number | null; error: string; retryIn: number | null; pid: number | null };
 export type DingtalkProgress = { state: "idle" | "running" | "ok" | "failed"; message: string };
@@ -138,12 +179,12 @@ export type DingtalkProgress = { state: "idle" | "running" | "ok" | "failed"; me
 export type DingtalkStatusReport = {
   supported: boolean;
   dws: { installed: boolean; path: string; managed: boolean; version: string | null; error: string };
-  auth: { authenticated: boolean; message: string; who: string; failed: boolean };
+  auth: { authenticated: boolean; ownerProfile?: string; message: string; who: string; failed: boolean };
   login: DingtalkProgress;
   install: DingtalkProgress;
   listener: DingtalkListener;
   counts: { waiting: number; working: number; unbound: number };
-  memoryStatus?: { local: number; indexed: number; error: string | null };
+  memoryStatus?: { local: number; learned?: number; indexed: number; error: string | null };
   config: DingtalkConfig;
 };
 
@@ -168,15 +209,25 @@ export const dingtalkInboxRemove = (id: string) => invoke<void>("dingtalk_inbox_
 export const dingtalkSend = (id: string, text: string, auto = false) => invoke<DingtalkRecord>("dingtalk_send", { id, text, auto });
 /** 我加入的群（`dws chat +my-groups`）：绑定群时不用手抄 openConversationId。 */
 export type DingtalkGroup = { conversationId: string; title: string };
-export const dingtalkGroups = () => invoke<DingtalkGroup[]>("dingtalk_groups");
+export const dingtalkGroups = (owner?: string) => invoke<DingtalkGroup[]>("dingtalk_groups", { owner });
 export const dingtalkContext = (conversationId: string, limit = 8, excludeMessageId = "") =>
   invoke<DingtalkContextMessage[]>("dingtalk_context", { conversationId, limit, excludeMessageId });
 /** 由收件箱记录确定群和项目，取该范围的起草参考。 */
-export const dingtalkMemoryRecall = (id: string) => invoke<DingtalkMemoryRecall>("dingtalk_memory_recall", { id });
+export const dingtalkMemoryRecall = (id: string, roots: string[] = []) => invoke<DingtalkMemoryRecall>("dingtalk_memory_recall", { id, roots });
+export const dingtalkFinishDraft = (id: string, patch: DingtalkRecordPatch, candidate: DingtalkLessonCandidate, roots: string[]) =>
+  invoke<DingtalkRecord>("dingtalk_finish_draft", { id, patch, candidate, roots });
+export const dingtalkLearnedMethod = (id: string, withdraw = false) => invoke<string | null>("dingtalk_learned_method", { id, withdraw });
+export const dingtalkPersonalMemory = (id: string, note?: string) => invoke<string>("dingtalk_personal_memory", { id, note });
 /** 清空钉钉记忆，返回删掉的本地记录数。 */
 export const dingtalkMemoryClear = () => invoke<number>("dingtalk_memory_clear");
+export const dingtalkTaskGitlab = (cwd: string) => invoke<string>("dingtalk_task_gitlab", { cwd });
+export const dingtalkTaskPrepare = (id: string, expectedDraftRun?: string) =>
+  invoke<DingtalkProjectSession>("dingtalk_task_prepare", { id, ...(expectedDraftRun && { expectedDraftRun }) });
+export const dingtalkTaskFinish = (id: string, expectedDraftRun: string, sessionPath: string, reply: string, confidence: number, basis: string | null) =>
+  invoke<DingtalkRecord>("dingtalk_task_finish", { id, expectedDraftRun, sessionPath, reply, confidence, basis });
+export const dingtalkTaskPublish = (id: string, title: string, description: string) => invoke<DingtalkDevTask>("dingtalk_task_publish", { id, title, description });
 export const dingtalkLogin = () => invoke<void>("dingtalk_login");
-export const dingtalkLogout = () => invoke<void>("dingtalk_logout");
+export const dingtalkLogout = (owner?: string) => invoke<void>("dingtalk_logout", { owner });
 export const dingtalkInstall = () => invoke<void>("dingtalk_install");
 
 /** 配置、收件箱或监听状态变了。只在桌面窗口里收到；手机靠轮询。 */

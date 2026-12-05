@@ -84,14 +84,16 @@ export function buildChangeTree(files: GitChangedFile[]): ChangeDir {
     files: [],
     status: null,
   };
+  const dirsByPath = new Map<string, ChangeDir>();
   for (const file of files) {
     const segments = file.relative.split("/");
     let node = root;
     for (const segment of segments.slice(0, -1)) {
       const path = node.path ? `${node.path}/${segment}` : segment;
-      let next = node.dirs.find((dir) => dir.path === path);
+      let next = dirsByPath.get(path);
       if (!next) {
         next = { name: segment, path, dirs: [], files: [], status: null };
+        dirsByPath.set(path, next);
         node.dirs.push(next);
       }
       node = next;

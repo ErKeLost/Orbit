@@ -1,0 +1,204 @@
+use super::*;
+use crate::dingtalk::development::{ProjectSession, PublicationDraft, Task};
+use crate::gitlab::{task_mr::Repository, GitlabConfig};
+
+fn scoped_record<'a>(inner: &'a Inner, id: &str, owner: &str) -> Result<&'a Record, String> {
+    let record = inner
+        .inbox
+        .iter()
+        .find(|r| r.id == id && r.owner_profile == owner && r.source == crate::channels::record::SOURCE_DINGTALK)
+        .ok_or("当前钉钉账号下找不到这条消息")?;
+    if !inner.config.binding_for(&record.conversation_id).is_some_and(|binding| {
+        binding.enabled && binding.id == record.binding_id && binding.cwd == record.cwd && !record.cwd.is_empty()
+    }) {
+        return Err("这条消息的群或项目绑定已变更".into());
+    }
+    Ok(record)
+}
+
+struct Claim<'a> {
+    core: &'a Core,
+    record: Record,
+    profile: String,
+    dws_path: String,
+    run: Option<String>,
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.core.lock().task_busy.remove(&self.record.id);
+    }
+}
+
+impl Claim<'_> {
+    fn check(&self, inner: &Inner) -> Result<(), String> {
+        if inner.config.profile != self.profile || inner.config.dws_path != self.dws_path {
+            return Err("钉钉账号设置已变更".into());
+        }
+        let record = scoped_record(inner, &self.record.id, &self.record.owner_profile)?;
+        if self.record.cwd != record.cwd
+            || self.record.binding_id != record.binding_id
+            || self.record.conversation_id != record.conversation_id
+        {
+            return Err("群绑定已变更".into());
+        }
+        if let Some(run) = &self.run {
+            let binding = inner.config.binding(&record.binding_id).ok_or("找不到群绑定")?;
+            if !inner.config.enabled || (!binding.allowed_senders.is_empty() && !binding.allowed_senders.contains(&record.sender_id)) {
+                return Err("钉钉监听已关闭，或发送人已移出本群名单".into());
+            }
+            if run.is_empty() || record.draft_run != *run || record.status != status::RUNNING || !record.orbit_only {
+                return Err("这轮开发任务已经结束".into());
+            }
+        }
+        Ok(())
+    }
+
+    fn check_account(&self) -> Result<(), String> {
+        let (inner, owner) = self.core.verified_owner()?;
+        if owner != self.record.owner_profile {
+            return Err("当前钉钉账号已变更".into());
+        }
+        self.check(&inner)
+    }
+
+    fn save(&self, update: impl FnOnce(&mut Record)) -> Result<Record, String> {
+        let mut inner = self.core.lock();
+        self.check(&inner)?;
+        // Preserve concurrent reply/receipt changes. Only publish the in-memory
+        // value after the rename succeeds so a disk failure remains retryable.
+        let mut inbox = inner.inbox.clone();
+        let row = inbox.iter_mut().find(|r| r.id == self.record.id).ok_or("消息已删除")?;
+        update(row);
+        let result = row.clone();
+        write_json(&self.core.dir.join("dingtalk-inbox.json"), &inbox)?;
+        inner.inbox = inbox;
+        drop(inner);
+        self.core.sink.changed();
+        Ok(result)
+    }
+}
+
+impl Core {
+    pub(crate) fn visible_inbox(self: &Arc<Self>) -> Vec<Record> {
+        let mut records = self.inbox();
+        if records.iter().any(Record::has_development) {
+            // Share the status view's account cache on the regular inbox sweep.
+            // Each operation that starts work or transmits code checks dws afresh.
+            let report = self.status(false);
+            let reported = report["auth"]["ownerProfile"].as_str().unwrap_or_default();
+            let inner = self.lock();
+            let owner = inner
+                .auth
+                .as_ref()
+                .filter(|(_, a)| a.authenticated && !a.failed && a.owner_profile == reported)
+                .map(|(_, a)| a.owner_profile.as_str())
+                .unwrap_or_default();
+            for record in &mut records {
+                if record.has_development() && (owner.is_empty() || scoped_record(&inner, &record.id, owner).is_err()) {
+                    record.dev_task = None;
+                    record.task_session = None;
+                }
+            }
+        }
+        records
+    }
+
+    fn claim_task(&self, id: &str, run: Option<&str>) -> Result<Claim<'_>, String> {
+        let (mut inner, owner) = self.verified_owner()?;
+        let record = scoped_record(&inner, id, &owner)?.clone();
+        if !inner.task_busy.insert(id.into()) {
+            return Err("这条消息的开发任务正在操作，请稍候".into());
+        }
+        let claim = Claim { core: self, record, profile: inner.config.profile.clone(), dws_path: inner.config.dws_path.clone(), run: run.map(str::to_owned) };
+        drop(inner);
+        claim.check(&self.lock())?;
+        Ok(claim)
+    }
+
+    pub(crate) fn prepare_project_session(&self, id: &str, run: Option<&str>) -> Result<ProjectSession, String> {
+        let claim = self.claim_task(id, run)?;
+        let session = ProjectSession::reserve(&claim.record.cwd, id)?;
+        claim.check_account()?;
+        match &claim.record.task_session {
+            Some(saved) if saved != &session => return Err("开发会话的项目或归属已变更".into()),
+            Some(_) => {},
+            None => { claim.save(|row| row.task_session = Some(session.clone()))?; }
+        }
+        Ok(session)
+    }
+
+    pub(crate) fn finish_automatic_task(&self, id: &str, run: &str, session: &str, reply: &str, confidence: f64, basis: Option<&str>) -> Result<Record, String> {
+        let claim = self.claim_task(id, Some(run))?;
+        if claim.record.task_session.as_ref().map(|s| s.session_path.as_str()) != Some(session) {
+            return Err("开发会话已变更".into());
+        }
+        if reply.trim().is_empty() || !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
+            return Err("开发会话尚无完整的回复或有效的把握值".into());
+        }
+        claim.check_account()?;
+        claim.save(|row| {
+            row.orbit_only = false;
+            row.draft_run.clear();
+            row.status = status::DRAFTED.into();
+            row.needs_human = false;
+            row.confidence = Some(confidence);
+            row.draft = reply.trim().to_owned();
+            if let Some(basis) = basis.map(str::trim).filter(|text| !text.is_empty()) {
+                row.notes.push(format!("依据：{basis}"));
+            }
+        })
+    }
+
+    pub(crate) fn publish_task(
+        &self,
+        id: &str,
+        title: &str,
+        description: &str,
+        get_config: impl FnOnce() -> Result<GitlabConfig, String>,
+    ) -> Result<Task, String> {
+        let claim = self.claim_task(id, None)?;
+        let mut task = claim.record.dev_task.clone().ok_or("未关联历史工作树")?;
+        let save = |task: &Task| claim.save(|row| row.dev_task = Some(task.clone()));
+        if task.mr.is_some() {
+            return Ok(task);
+        }
+        let title = title.trim();
+        if title.is_empty() || title.chars().count() > 200 || title.chars().any(char::is_control) {
+            return Err("请填写 1 至 200 字的单行 MR 标题".into());
+        }
+        let description = description.trim();
+        if description.chars().count() > 4000 {
+            return Err("MR 说明最多 4000 字".into());
+        }
+        let draft = PublicationDraft { title: title.into(), description: description.into() };
+        if task.publication_draft.as_ref() != Some(&draft) {
+            task.publication_draft = Some(draft);
+            save(&task)?;
+        }
+        let config = get_config()?;
+        let (fetch, push) = task.remote_urls()?;
+        let repo = Repository::resolve(&config, &fetch, &push)?;
+        if task.publish_project.as_ref().is_some_and(|url| url != &repo.url) {
+            return Err("该任务先前发布到另一个 GitLab 项目，请核对远端".into());
+        }
+        let receipt = if let Some(existing) = repo.find(&config, &task.branch, &task.base_branch)? {
+            existing
+        } else {
+            let head = task.publish_head(&claim.record.cwd)?;
+            repo.check_target(&config, &task.base_branch)?;
+            if task.publish_project.is_none() {
+                task.publish_project = Some(repo.url.clone());
+                save(&task)?;
+            }
+            claim.check_account()?;
+            task.push(&head, &push)?;
+            claim.check_account()?;
+            repo.create(&config, &task.branch, &task.base_branch, title, description, &task.base_sha)?
+        };
+        task.publication_draft = None;
+        task.mr = Some(receipt);
+        save(&task)?;
+        Ok(task)
+    }
+}

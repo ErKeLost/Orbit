@@ -1,5 +1,5 @@
 import { emptyTranscript } from './types'
-import type { DisplayMessage, Event, Part, PendingModel, PiMessage, Tool, ToolUsage, Transcript } from './types'
+import type { DisplayMessage, Event, Part, PendingModel, PiMessage, Tool, Transcript } from './types'
 import { toolImageInfo, toolResultImages, toolResultText } from './images'
 import { isQueuedPreview, visibleTurnStart } from './grouping'
 import { isStaleExtensionContextError } from '../extension-errors'
@@ -117,12 +117,29 @@ const queuedStillPending = (item: DisplayMessage, queue: Transcript['queue']) =>
   const text = messagePlainText(item.message)
   return queue.steering.includes(text) || queue.followUp.includes(text)
 }
+// Removing a queued row can move the assistant that still owns incoming deltas.
+function keepMessages(state: Transcript, keep: (item: DisplayMessage, index: number) => boolean): Transcript {
+  const messages = state.messages.filter(keep)
+  if (messages.length === state.messages.length) return state
+  const active = state.active < 0 ? -1 : messages.indexOf(state.messages[state.active])
+  return { ...state, messages, active }
+}
+
+function toolFromMessage(message: PiMessage, previous?: Tool): Tool {
+  const name = message.toolName ?? previous?.name ?? 'tool'
+  return {
+    ...previous, name, running: false, isError: message.isError, usage: message.usage,
+    result: toolResultText(message.content), details: toolCodeDetails(name, message.details) ?? previous?.details,
+    images: toolResultImages(message.content), image: toolImageInfo(name, message),
+  }
+}
+
 export function hydrate(messages: PiMessage[]): Transcript {
   const state = emptyTranscript()
   for (const raw of messages) {
     if(raw.role==='custom' && raw.display===false)continue
     const message=normalizeMessage(raw)
-    if (message.role === 'toolResult' && message.toolCallId) state.tools[message.toolCallId] = {name: message.toolName ?? 'tool', result: toolResultText(message.content), details:toolCodeDetails(message.toolName??'tool',message.details), images:toolResultImages(message.content), image:toolImageInfo(message.toolName??'tool',message), running: false, isError: message.isError, usage: message.usage as ToolUsage|undefined}
+    if (message.role === 'toolResult' && message.toolCallId) state.tools[message.toolCallId] = toolFromMessage(message)
     else state.messages.push({ id: `history-${state.messages.length}-${message.timestamp ?? 0}`, message, settled: message.role === 'assistant' })
   }
   return state
@@ -131,29 +148,64 @@ type MessageDelta = NonNullable<Event['assistantMessageEvent']>
 
 function applyMessageDelta(content: Part[], delta: MessageDelta) {
   const index = delta.contentIndex
+  // Lifecycle notifications have no content index. A missed start must not create
+  // holes that later renderers treat as Parts. message_end supplies the full snapshot.
+  if (!Number.isInteger(index) || index < 0 || index > content.length) return
   let part = { ...content[index] }
   switch(delta.type) {
     case 'text_start': part = {type:'text', text:''}; break
     case 'text_delta': part = { ...part, type:'text', text:(part.text ?? '')+(delta.delta ?? '') }; break
-    case 'text_end': if (delta.content !== undefined) part = {...part, type:'text', text:delta.content}; break
+    case 'text_end': if (delta.content === undefined) return; part = {...part, type:'text', text:delta.content}; break
     case 'thinking_start': part = {type:'thinking', thinking:''}; break
     case 'thinking_delta': part = { ...part, type:'thinking', thinking:(part.thinking ?? '')+(delta.delta ?? '') }; break
     case 'thinking_end': part = {...part,type:'thinking',thinking:delta.content ?? part.thinking,thinkingComplete:true}; break
     case 'toolcall_start': part = {type:'toolCall', id:delta.id, name:delta.toolName,argsText:''}; break
-    case 'toolcall_delta': part = {...part,argsText:(part.argsText ?? '')+(delta.delta ?? '')}; break
-    case 'toolcall_end': if(delta.toolCall) part = delta.toolCall; break
+    case 'toolcall_delta': part = {...part,type:'toolCall',argsText:(part.argsText ?? '')+(delta.delta ?? '')}; break
+    case 'toolcall_end': if (!delta.toolCall) return; part = delta.toolCall; break
+    default: return
   }
   content[index] = part
 }
 
-/** Fold consecutive deltas into one privately owned draft for this render frame. */
+function copyTools(tools: Transcript['tools']): Transcript['tools'] {
+  return Object.assign(Object.create(null), tools)
+}
+
+/** `tools` is owned by this call or its batch. Each updated Tool is a new object. */
+function applyToolExecution(state: Transcript, event: Event, id: string, tools: Transcript['tools']): Transcript {
+  const tool = tools[id]
+  const name = event.toolName ?? tool?.name ?? 'tool'
+  const ended = event.type === 'tool_execution_end'
+  const result = event.result !== undefined ? toolResultText(event.result)
+    : event.partialResult !== undefined ? toolResultText(event.partialResult) : tool?.result
+  tools[id] = {
+    ...tool, name, args: event.args ?? tool?.args, result,
+    details: event.result !== undefined ? toolCodeDetails(name, event.result) ?? tool?.details : tool?.details,
+    images: event.result !== undefined ? toolResultImages(event.result) : tool?.images,
+    image: event.result !== undefined ? toolImageInfo(name, event.result) : tool?.image,
+    durationMs: ended && typeof event.durationMs === 'number' ? event.durationMs : tool?.durationMs,
+    running: !ended, isError: event.isError,
+  }
+  return { ...state, phase: ended ? '正在运行' : `执行 ${name}`, tools }
+}
+
+/** Fold streaming updates into privately owned message and tool drafts for this frame. */
 export function reduceEventBatch(previous: Transcript, events: readonly Event[]): Transcript {
   if (events.length === 1) return reduceEvent(previous, events[0])
   let state = previous
   let content: Part[] | undefined
+  let tools: Transcript['tools'] | undefined
   for (const event of events) {
+    if (event.type === 'tool_execution_update') {
+      if (event.toolCallId) {
+        tools ??= copyTools(state.tools)
+        state = applyToolExecution(state, event, event.toolCallId, tools)
+      }
+      continue
+    }
     if (event.type !== 'message_update') {
       content = undefined
+      tools = undefined
       state = reduceEvent(state, event)
       continue
     }
@@ -172,8 +224,7 @@ export function reduceEventBatch(previous: Transcript, events: readonly Event[])
 }
 
 // Pi 0.85.1 RPC intentionally has delta-only updates. The end snapshot is authoritative.
-export function reduceEvent(previous: Transcript, event: Event): Transcript {
-  const state = { ...previous }
+export function reduceEvent(state: Transcript, event: Event): Transcript {
   switch (event.type) {
     case 'prompt_submitted': {
       // 空闲提交才占等待位：流式中提交（steer）本来就有「正在处理」的面板，
@@ -201,8 +252,9 @@ export function reduceEvent(previous: Transcript, event: Event): Transcript {
       // 最后一个回答。
       const owner = visibleTurnStart(state.messages)
       const elapsedMs = owner?.startedAt == null ? undefined : Math.max(0, Date.now() - owner.startedAt)
+      const pruned = keepMessages(state, item => queuedStillPending(item, state.queue))
       return {
-        ...state,
+        ...pruned,
         running: false,
         submitted: false,
         // Pi 1.1.0 起 agent_settled 带 aborted：这是「这一轮是被中止的」唯一权威信号。
@@ -211,7 +263,7 @@ export function reduceEvent(previous: Transcript, event: Event): Transcript {
         phase: '就绪',
         bash: state.bash ? { ...state.bash, running: false } : null,
         turnStartedAt: null,
-        messages: (elapsedMs == null ? state.messages : state.messages.map(item => (item === owner ? { ...item, elapsedMs } : item))).filter(item => queuedStillPending(item, state.queue)),
+        messages: elapsedMs === undefined ? pruned.messages : pruned.messages.map(item => item === owner ? { ...item, elapsedMs } : item),
       }
     }
     case 'agent_end': return state
@@ -236,9 +288,9 @@ export function reduceEvent(previous: Transcript, event: Event): Transcript {
     }
     case 'queued_preview_revert': {
       const id = typeof event.id === 'string' ? event.id : ''
-      return id ? { ...state, messages: state.messages.filter(item => item.id !== id) } : state
+      return id ? keepMessages(state, item => item.id !== id) : state
     }
-    case 'queued_preview_clear': return { ...state, messages: state.messages.filter(item => !isQueuedPreview(item)) }
+    case 'queued_preview_clear': return keepMessages(state, item => !isQueuedPreview(item))
     case 'message_start': {
       if (!event.message || event.message.role === 'toolResult' || (event.message.role==='custom'&&event.message.display===false)) return state
       const message = normalizeMessage(event.message)
@@ -250,11 +302,9 @@ export function reduceEvent(previous: Transcript, event: Event): Transcript {
       // 投递时把预览移到末尾：预览可能早于后续 assistant 的 message_start 插入，
       // 原位替换会让用户消息不在末尾，随后的 message_end（写最后一条）就会覆盖掉 assistant 回复。
       const preview = message.role === 'user' ? state.messages.findIndex(isQueuedPreview) : -1
-      const base = preview >= 0 ? state.messages.filter((_, index) => index !== preview) : state.messages
-      if (preview >= 0 && state.active > preview) state.active -= 1
-      state.messages = [...base, entry]
-      if (message.role === 'assistant') state.active = state.messages.length - 1
-      return state
+      const base = preview >= 0 ? keepMessages(state, (_, index) => index !== preview) : state
+      const messages = [...base.messages, entry]
+      return { ...base, messages, active: message.role === 'assistant' ? messages.length - 1 : base.active }
     }
     case 'message_update': {
       const delta = event.assistantMessageEvent
@@ -262,9 +312,9 @@ export function reduceEvent(previous: Transcript, event: Event): Transcript {
       if (!delta || !original || original.message.role !== 'assistant') return state
       const content = Array.isArray(original.message.content) ? [...original.message.content] : []
       applyMessageDelta(content, delta)
-      state.messages = [...state.messages]
-      state.messages[state.active] = {...original,message:{...original.message,content}}
-      return state
+      const messages = [...state.messages]
+      messages[state.active] = { ...original, message: { ...original.message, content } }
+      return { ...state, messages }
     }
     case 'message_end': {
       if (!event.message || (event.message.role==='custom'&&event.message.display===false)) return state
@@ -272,7 +322,11 @@ export function reduceEvent(previous: Transcript, event: Event): Transcript {
       if (message.role === 'assistant' && Array.isArray(message.content)) {
         message.content = message.content.map(part => part.type === 'thinking' ? {...part,thinkingComplete:true} : part)
       }
-      if (message.role === 'toolResult' && message.toolCallId) return { ...state, tools: {...state.tools,[message.toolCallId]:{...state.tools[message.toolCallId],name:message.toolName ?? 'tool',running:false,result:toolResultText(message.content),details:toolCodeDetails(message.toolName??'tool',message.details)??state.tools[message.toolCallId]?.details,images:toolResultImages(message.content),image:toolImageInfo(message.toolName??'tool',message),isError:message.isError,usage:message.usage as ToolUsage|undefined}} }
+      if (message.role === 'toolResult' && message.toolCallId) {
+        const tools = copyTools(state.tools)
+        tools[message.toolCallId] = toolFromMessage(message, tools[message.toolCallId])
+        return { ...state, tools }
+      }
       let index = message.role === 'assistant' ? state.active : -1
       if (message.role !== 'assistant') {
         for (let i = state.messages.length - 1; i >= 0; i--) {
@@ -280,31 +334,20 @@ export function reduceEvent(previous: Transcript, event: Event): Transcript {
           if (candidate.role === message.role && !isQueuedPreview(state.messages[i]) && (candidate.timestamp === undefined || message.timestamp === undefined || candidate.timestamp === message.timestamp)) { index = i; break }
         }
       }
-      if(index >= 0) {
-        state.messages = [...state.messages]
+      let messages = state.messages
+      if (index >= 0 && index < messages.length) {
+        messages = [...messages]
         // settled = 这条消息已经收到 message_end。流式中的 tail 是否是最终总结只能
         // 在消息结束后判定（toolcall 紧跟最后一个 text token，间隔毫秒级），
         // 提前提升会让正文先全尺寸渲染、工具调用一到又掉回折叠区 —— 就是那个闪烁。
-        state.messages[index] = {...state.messages[index],message,settled: state.messages[index].settled || message.role === 'assistant'}
+        messages[index] = { ...messages[index], message, settled: messages[index].settled || message.role === 'assistant' }
       }
-      if(message.errorMessage) state.error=message.errorMessage
-      return state
+      return { ...state, messages, error: message.errorMessage || state.error }
     }
     case 'tool_execution_start':
     case 'tool_execution_update':
-    case 'tool_execution_end': {
-      if (!event.toolCallId) return state
-      const tool = state.tools[event.toolCallId]
-      const name=event.toolName ?? tool?.name ?? 'tool'
-      const result = event.result !== undefined ? toolResultText(event.result) : event.partialResult !== undefined ? toolResultText(event.partialResult) : tool?.result
-      const details=event.result!==undefined?toolCodeDetails(name,event.result)??tool?.details:tool?.details
-      const images=event.result!==undefined?toolResultImages(event.result):tool?.images
-      const image=event.result!==undefined?toolImageInfo(name,event.result):tool?.image
-      // Pi 1.1.0 起 tool_execution_end 带 durationMs（execute() 的单调时钟耗时）。只有实时
-      // 事件有它：历史会话 hydrate 出来的 toolResult 不带这个字段，所以必须容忍 undefined。
-      const durationMs = event.type === 'tool_execution_end' && typeof event.durationMs === 'number' ? event.durationMs : tool?.durationMs
-      return { ...state, phase: event.type === 'tool_execution_end' ? '正在运行' : `执行 ${event.toolName}`, tools: {...state.tools,[event.toolCallId]:{...tool,name,args:event.args ?? tool?.args,result,details,images,image,durationMs,running:event.type !== 'tool_execution_end',isError:event.isError}} }
-    }
+    case 'tool_execution_end':
+      return event.toolCallId ? applyToolExecution(state, event, event.toolCallId, copyTools(state.tools)) : state
     default: return state
   }
 }

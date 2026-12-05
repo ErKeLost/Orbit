@@ -167,7 +167,14 @@ const EXCLUDED: Record<string, string> = {
   dingtalk_install: "runs npm on this machine and writes its app_data",
   dingtalk_config_save: "names the executable this desktop spawns as its dws; local settings",
   // 项目记忆是这台电脑上的一个本地文件，起草只在这台机器上跑；手机既不需要也不该改它。
-  dingtalk_memory_recall: "selects scoped recall for a draft that runs on the desktop",
+  dingtalk_memory_recall: "selects scoped context and recall for a draft that runs on the desktop",
+  dingtalk_finish_draft: "attests read results observed in a DingTalk turn on this desktop",
+  dingtalk_learned_method: "inspects or withdraws the current desktop account's source-backed method",
+  dingtalk_personal_memory: "edits reusable knowledge for the desktop's currently authenticated DingTalk account",
+  dingtalk_task_prepare: "reserves a project session for the desktop's authenticated group binding",
+  dingtalk_task_finish: "accepts the result of the attributed development turn on the desktop",
+  dingtalk_task_gitlab: "resolves the configured desktop project's fetch remote to an existing GitLab project",
+  dingtalk_task_publish: "publishes the desktop task branch using its Git and GitLab credentials",
   dingtalk_memory_clear: "clears this desktop's DingTalk memory and local Hindsight index",
   // 抖音频道的同一半：扫码登录要在这台电脑上弹二维码，安装会下载官方发行包，设置里有
   // douyin-open-cli 的路径。

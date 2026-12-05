@@ -352,9 +352,9 @@ export function InboxView() {
     }
   };
 
-  const openLinkedSession = (sessionFile: string) => {
+  const openLinkedSession = (sessionFile: string, sessionCwd?: string) => {
     useWorkspace.getState().set({ panel: "chat" });
-    void shellTabs.openSession({ path: sessionFile, cwd: project || workspaceCwd }).catch(report);
+    void shellTabs.openSession({ path: sessionFile, cwd: sessionCwd || project || workspaceCwd }).catch(report);
   };
 
   const needProject = source === "github" && connected && !project;
@@ -386,8 +386,12 @@ export function InboxView() {
       const item = provider === "github"
         ? await githubWorkItem(projectDir, repo, kind, number, { force: true })
         : await gitlabWorkItem(repo, kind, number, { force: true });
-      if (provider === "gitlab" && url && new URL(url).host !== new URL(item.url).host) {
-        throw new Error("关联条目属于另一个 GitLab 实例。");
+      if (provider === "gitlab" && url) {
+        const linked = new URL(url);
+        const fetched = new URL(item.url);
+        if (linked.origin !== fetched.origin || linked.pathname.replace(/\/$/, "") !== fetched.pathname.replace(/\/$/, "")) {
+          throw new Error("关联链接与当前 GitLab 条目不匹配。");
+        }
       }
       return { ...item, key: inboxRowKey(item) };
     },

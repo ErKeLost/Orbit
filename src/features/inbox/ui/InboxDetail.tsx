@@ -41,6 +41,8 @@ import { Avatar, InboxLabelChip, inboxStatusMark, kindLabel, SourceMark } from "
 import { gitlabAttentionLabel } from "../model/inboxAttention";
 import { InboxDescriptionSummary, InboxPrChangesGlance } from "./InboxPrOverview";
 import { useInboxLinks } from "../model/inboxLinks";
+import { useDevelopmentOrigin } from "../../dingtalk/useDevelopmentOrigin";
+import { openDingtalkRecord } from "../../dingtalk/model/development";
 import { recordInboxSelfActivity } from "../model/inboxSelfActivity";
 import { InboxComments } from "./InboxComments";
 import { InboxPrChecks, PrChecksTab } from "./InboxChecks";
@@ -77,7 +79,7 @@ export function DetailPane({
   onReview?: () => void;
   /** Hand the item to an agent in a new session (monocase's "Send to agent"). */
   onStart?: (description: string) => void;
-  onOpenSession?: (sessionFile: string) => void;
+  onOpenSession?: (sessionFile: string, sessionCwd?: string) => void;
   /** CI repair entry points for a GitHub PR (monocode's `CheckRepair`). */
   repair?: CheckRepair;
   onBack: () => void;
@@ -169,7 +171,9 @@ export function DetailPane({
     [isPr, provider],
   );
   const statusMark = inboxStatusMark(item);
-  const relatedLinks = useInboxLinks(item.key);
+  const origin = useDevelopmentOrigin(provider === "gitlab" && isPr ? item.url : null);
+  const relatedLinks = useInboxLinks(item.key).filter(link => link.purpose !== "development" ||
+    (link.url === item.url && link.sessionFile === origin?.devTask?.sessionPath));
   const attention = provider === "gitlab" ? gitlabAttentionLabel(item.attentionReason ?? "") : "";
   const openInProvider =
     provider === "gitlab"
@@ -230,6 +234,7 @@ export function DetailPane({
                 <InboxLabelChip key={label.name} label={label} />
               ))}
             </div>
+            {origin ? <button type="button" onClick={() => openDingtalkRecord(origin.id)} className="mt-2 rounded text-xs text-ink-2 hover:text-ink-1 hover:underline">查看钉钉原消息</button> : null}
             {relatedLinks.length > 0 ? (
               <div className="mt-2 flex min-w-0 flex-wrap items-center gap-1.5">
                 <span className="inline-flex shrink-0 items-center gap-1 text-2xs text-ink-3">
@@ -242,7 +247,7 @@ export function DetailPane({
                     type="button"
                     title={`打开会话：${link.sessionFile}`}
                     disabled={!onOpenSession}
-                    onClick={() => onOpenSession?.(link.sessionFile)}
+                    onClick={() => onOpenSession?.(link.sessionFile, link.cwd)}
                     className="inline-flex min-w-0 max-w-64 items-center gap-1 rounded-md bg-fill-strong px-2 py-1 text-2xs text-ink-2 hover:bg-fill hover:text-ink-1 disabled:cursor-default"
                   >
                     <span className="min-w-0 truncate">{purposeLabel(link.purpose)} · {link.title || link.sessionFile.split(/[\\/]/).at(-1)}</span>
@@ -426,6 +431,7 @@ export function DetailPane({
 function purposeLabel(purpose: string): string {
   if (purpose === "ask") return "Ask";
   if (purpose === "review") return "Review";
+  if (purpose === "development") return "开发会话";
   if (purpose === "agent") return "Agent";
   return "CI 修复";
 }

@@ -9,11 +9,12 @@ export const isQueuedPreview = (item: DisplayMessage) => item.id.startsWith('que
  */
 export function reuseGroups<G extends DisplayMessageGroup>(previous: readonly G[], next: G[]): G[] {
   if (previous.length === 0) return next
-  const byId = new Map(previous.map(group => [group.id, group] as const))
-  return next.map(group => {
-    const old = byId.get(group.id)
-    if (!old || old.items.length !== group.items.length) return group
-    for (let i = 0; i < group.items.length; i++) if (old.items[i] !== group.items[i]) return group
+  return next.map((group, index) => {
+    const old = previous[index];
+    if (!old || old.id !== group.id || old.items.length !== group.items.length) return group;
+    for (let i = 0; i < group.items.length; i++) {
+      if (old.items[i] !== group.items[i] || old.indexes[i] !== group.indexes[i]) return group
+    }
     return old
   })
 }

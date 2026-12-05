@@ -1,17 +1,14 @@
-import { beforeEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import type { PalettePick } from "../src/features/chat/ComposerPalette";
 import {
   appendDraftText,
-  attachmentCache,
   attachmentNameFromPath,
   buildPromptMessage,
   canSubmitPrompt,
   clipboardImageName,
   contextMeterUsage,
   couldBeFileReference,
-  draftCache,
   draftKeyIntent,
-  forgetDraft,
   hasCommand,
   historyArrowMode,
   imageAttachment,
@@ -20,7 +17,6 @@ import {
   isImagePath,
   isLargePaste,
   LARGE_PASTE_THRESHOLD,
-  lruCache,
   pasteIntent,
   pastedTextAttachment,
   pastedTextPreview,
@@ -28,10 +24,6 @@ import {
   MAX_PASTE_CHARS,
   prepareImageFiles,
   previewUserMessage,
-  recallAttachments,
-  recallDraft,
-  rememberAttachments,
-  rememberDraft,
   sendBehavior,
   showsOptimisticPreview,
   splitAttachments,
@@ -44,6 +36,7 @@ import {
   type PastedTextAttachment,
 } from "../src/features/chat/composerModel";
 import type { PreparedImage } from "../src/lib/image-attachment";
+import { readComposerDraft, updateComposerDraft } from "../src/features/chat/composerDrafts";
 
 /**
  * The composer's decisions, without the composer.
@@ -82,11 +75,6 @@ const file = (relative: string): PalettePick["file"] => ({
   relative,
   name: relative.split("/").at(-1) ?? relative,
   isDir: false,
-});
-
-beforeEach(() => {
-  draftCache.clear();
-  attachmentCache.clear();
 });
 
 describe("send conditions", () => {
@@ -453,28 +441,22 @@ describe("context meter", () => {
   });
 });
 
-describe("draft and attachment caches", () => {
-  test("a draft survives a remount and is dropped on send", () => {
-    rememberDraft("conn-1", "unsent words");
-    expect(recallDraft("conn-1")).toBe("unsent words");
-    forgetDraft("conn-1");
-    expect(recallDraft("conn-1")).toBe("");
+describe("composer drafts", () => {
+  test("clearing a sent draft leaves other sessions' unsent content alone", () => {
+    updateComposerDraft("one", () => ({ text: "unsent words", attachments: [image()] }));
+    updateComposerDraft("two", () => ({ text: "another draft", attachments: [chip()] }));
+    expect(readComposerDraft("one")).toEqual({ text: "unsent words", attachments: [image()] });
+    updateComposerDraft("one", () => ({ text: "", attachments: [] }));
+    expect(readComposerDraft("one")).toEqual({ text: "", attachments: [] });
+    expect(readComposerDraft("two")).toEqual({ text: "another draft", attachments: [chip()] });
   });
 
-  test("attachments come back for the same session only", () => {
-    rememberAttachments("conn-1", [image()]);
-    expect(recallAttachments("conn-1").map((item) => item.id)).toEqual(["img-1"]);
-    expect(recallAttachments("conn-2")).toEqual([]);
-  });
-
-  test("only four sessions are kept, oldest evicted first", () => {
-    const cache = new Map<string, number>();
-    for (const [index, key] of ["a", "b", "c", "d"].entries()) lruCache(cache, key, index);
-    expect([...cache.keys()]).toEqual(["a", "b", "c", "d"]);
-    lruCache(cache, "a", 99);
-    lruCache(cache, "e", 4);
-    expect([...cache.keys()]).toEqual(["c", "d", "a", "e"]);
-    expect(cache.get("b")).toBeUndefined();
-    expect(cache.get("a")).toBe(99);
+  test("only four unmounted drafts are kept, oldest evicted first", () => {
+    for (const key of ["a", "b", "c", "d", "a", "e"]) {
+      updateComposerDraft(key, (draft) => ({ ...draft, text: `${draft.text}${key}` }));
+    }
+    expect(readComposerDraft("a").text).toBe("aa");
+    expect(readComposerDraft("b").text).toBe("");
+    expect(["c", "d", "e"].map((key) => readComposerDraft(key).text)).toEqual(["c", "d", "e"]);
   });
 });

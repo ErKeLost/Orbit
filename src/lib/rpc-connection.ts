@@ -173,7 +173,23 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   // PI_EVENT_BATCH_*）。逐条 dispatch，顺序与逐条 IPC 完全一致，dispatch 内部
   // 仍按帧（可见连接）/ 100ms（后台连接）合并 store 提交。
   if(event.kind==='rpc-batch'&&event.payloads){for(const payload of event.payloads)dispatch(payload,id)}
-  if(event.kind==='exit'){const cwd=connections.get(id)?.cwd,s=current(id),detail=event.message?`：${event.message}`:'';flushEvents(id);clearEvents(id);syncedModes.delete(id);connections.delete(id);transcriptOwners.delete(id);connectionHandoffs.delete(id);loadGenerations.delete(id);if(cwd&&projectActive.get(cwd)===id)projectActive.delete(cwd);for(const [file,owner] of [...sessionOwners]) if(owner===id) sessionOwners.delete(file);patch(id,{connection:'offline',error:`Pi 进程已退出（${event.code??'signal'}）${detail}`,transcript:{...s.transcript,running:false,submitted:false,compacting:false,phase:'就绪',turnStartedAt:null}});failPending(id,'Pi 进程已退出')}
+  if (event.kind === 'exit') {
+   flushEvents(id)
+   const {transcript} = current(id)
+   clearEvents(id)
+   syncedModes.delete(id)
+   connections.delete(id)
+   transcriptOwners.delete(id)
+   connectionHandoffs.delete(id)
+   loadGenerations.delete(id)
+   if (projectActive.get(cwd) === id) projectActive.delete(cwd)
+   const detail = event.message ? `：${event.message}` : ''
+   patch(id, {connection: 'offline', error: `Pi 进程已退出（${event.code ?? 'signal'}）${detail}`,
+    transcript: {...transcript, running: false, submitted: false, compacting: false, phase: '就绪', turnStartedAt: null}})
+   // patch publishes the final snapshot, including its sessionFile. Retire ownership afterwards.
+   for (const [file, owner] of sessionOwners) if (owner === id) sessionOwners.delete(file)
+   failPending(id, 'Pi 进程已退出')
+  }
   if(event.kind==='protocol_error')patch(id,{error:event.message})
  }
  try{

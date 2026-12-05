@@ -112,16 +112,17 @@ pub(crate) fn status_args(profile: &str) -> Vec<String> {
     with_profile(profile, ["event", "status"].map(String::from).to_vec())
 }
 
-pub(crate) fn auth_status_args() -> Vec<String> {
-    ["auth", "status"].map(String::from).to_vec()
+pub(crate) fn auth_status_args(profile: &str) -> Vec<String> {
+    with_profile(profile, ["auth", "status", "-f", "json"].map(String::from).to_vec())
 }
 
-pub(crate) fn login_args() -> Vec<String> {
-    ["auth", "login"].map(String::from).to_vec()
+pub(crate) fn login_args(profile: &str) -> Vec<String> {
+    with_profile(profile, ["auth", "login"].map(String::from).to_vec())
 }
 
-pub(crate) fn logout_args() -> Vec<String> {
-    ["auth", "logout", "--yes"].map(String::from).to_vec()
+/// With no selector dws logs out *all* accounts. The caller supplies the verified owner.
+pub(crate) fn logout_args(owner: &str) -> Vec<String> {
+    with_profile(owner, ["auth", "logout", "--yes"].map(String::from).to_vec())
 }
 
 pub(crate) struct SendRequest<'a> {
@@ -175,7 +176,8 @@ pub(crate) fn send_args(request: &SendRequest) -> Vec<String> {
     if !request.ai_tag {
         args.push("--ai-tag=false".into());
     }
-    // 非交互环境不带 --yes 会以 confirmation_required 失败。
+    args.extend(["--wait-delivery".into(), "-f".into(), "json".into()]);
+    // dws resolves an openTaskId by polling the original task, without submitting again.
     args.push("--yes".into());
     with_profile(request.profile, args)
 }
@@ -212,15 +214,7 @@ pub(crate) struct Group {
 
 /// `+my-groups` 的输出：`{"count":n,"groups":[{conversationId,name,…}]}`；也认 `items` / `data`。
 pub(crate) fn parse_groups(stdout: &str) -> Vec<Group> {
-    let Some(start) = stdout.find('{') else {
-        return Vec::new();
-    };
-    let tail = stdout.rfind('}').map(|end| &stdout[start..=end]).unwrap_or("");
-    let Ok(value) = serde_json::from_str::<Value>(stdout[start..].trim())
-        .or_else(|_| serde_json::from_str::<Value>(tail).map_err(|_| ()))
-    else {
-        return Vec::new();
-    };
+    let Some(value) = loose_object(stdout) else { return Vec::new(); };
     let items: &[Value] = ["groups", "items", "data", "result"]
         .iter()
         .find_map(|key| value.get(key)?.as_array())
@@ -264,9 +258,10 @@ pub(crate) fn parse_context(stdout: &str, exclude_message_id: &str, limit: usize
     let Some(start) = stdout.find(['{', '[']) else {
         return Vec::new();
     };
-    let Ok(value) = serde_json::from_str::<Value>(stdout[start..].trim()).or_else(|_| {
-        let end = stdout.rfind(['}', ']']).ok_or(())?;
-        serde_json::from_str::<Value>(&stdout[start..=end]).map_err(|_| ())
+    let tail = &stdout[start..];
+    let Ok(value) = serde_json::from_str::<Value>(tail.trim()).or_else(|_| {
+        let end = tail.rfind(['}', ']']).ok_or(())?;
+        serde_json::from_str::<Value>(&tail[..=end]).map_err(|_| ())
     }) else {
         return Vec::new();
     };
@@ -304,6 +299,8 @@ pub(crate) fn parse_context(stdout: &str, exclude_message_id: &str, limit: usize
 
 pub(crate) struct AuthStatus {
     pub authenticated: bool,
+    /// 稳定账号在所属组织中的 profile，来自鉴权回执。
+    pub owner_profile: String,
     pub message: String,
     /// 「张三 · 某公司」；dws 没给就空。
     pub who: String,
@@ -314,7 +311,7 @@ pub(crate) struct AuthStatus {
 pub(crate) fn parse_auth_status(output: &Output) -> AuthStatus {
     let value = loose_object(&output.stdout).or_else(|| loose_object(&output.stderr));
     let Some(value) = value else {
-        return AuthStatus { authenticated: false, message: describe_failure(output), who: String::new(), user_name: String::new() };
+        return AuthStatus { authenticated: false, owner_profile: String::new(), message: describe_failure(output), who: String::new(), user_name: String::new() };
     };
     let authenticated = value.get("authenticated").and_then(Value::as_bool).unwrap_or(false);
     let message = value.get("message").and_then(Value::as_str).unwrap_or_default().trim().to_string();
@@ -326,8 +323,13 @@ pub(crate) fn parse_auth_status(output: &Output) -> AuthStatus {
             .map(String::from)
     };
     let user_name = pick(&["userName", "user_name", "nick", "name"]).unwrap_or_default();
-    let who = [Some(user_name.clone()), pick(&["corpName", "corp_name", "orgName", "org"])].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-    AuthStatus { authenticated, message, who, user_name }
+    let who = [Some(user_name.clone()), pick(&["corpName", "corp_name", "orgName", "org"])].into_iter().flatten().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+    let single_id = |id: &str| !id.contains([':', ',']) && !id.chars().any(char::is_control);
+    let owner_profile = match (authenticated, pick(&["corp_id", "corpId"]), pick(&["user_id", "userId"])) {
+        (true, Some(corp), Some(user)) if single_id(&corp) && single_id(&user) => format!("{corp}:{user}"),
+        _ => String::new(),
+    };
+    AuthStatus { authenticated, owner_profile, message, who, user_name }
 }
 
 /* ------------------------------------------------------------ 停机 */
@@ -372,6 +374,18 @@ mod tests {
         assert_eq!(args.last().map(String::as_str), Some("--yes"));
         assert!(!args.iter().any(|a| a == "--ai-tag=false"), "an automatic reply keeps the AI badge");
     }
+    #[test]
+    fn only_a_delivered_receipt_for_the_current_send_counts() {
+        let mut receipt = serde_json::json!({"deliveryStatus":"delivered", "openMessageId":"out-1", "conversationId":"group", "idempotencyKey":"key"});
+        let check = |value: &Value| delivery_id(&value.to_string(), "group", "key");
+        assert_eq!(check(&serde_json::json!({"ok":true,"data":receipt})).as_deref(), Some("out-1"));
+        assert!(delivery_id(&receipt.to_string(), "other", "key").is_none());
+        assert!(delivery_id(&receipt.to_string(), "group", "prior").is_none());
+        receipt["deliveryStatus"] = serde_json::json!("unknown");
+        assert!(check(&receipt).is_none());
+        assert!(check(&serde_json::json!({"openTaskId":"task", "referencedMessage":{"messageId":"quoted"}})).is_none());
+    }
+
     #[test]
     fn a_confirmed_reply_drops_the_ai_badge() {
         let args = send_args(&SendRequest { ai_tag: false, ..request() });
@@ -517,21 +531,22 @@ mod tests {
         assert_eq!(groups[1].title, "产品群");
         assert_eq!(groups_args(""), ["chat", "+my-groups", "--page-all", "-f", "json"]);
         assert!(parse_groups("not json").is_empty());
+        assert!(parse_groups("} broken {").is_empty());
+        assert!(parse_context("] broken [", "", 4).is_empty());
     }
 }
 
-/// 发送成功后 dws 回的那条消息的 id：记下来，它要是触发了 @ 事件（比如 @ 回的人就是你自己）就跳过。
-pub(crate) fn sent_message_id(stdout: &str) -> Option<String> {
+/// `--wait-delivery` emits this payload directly or in the unified result envelope.
+/// A task ID, an unknown status or the ID of the quoted message is not a receipt.
+pub(crate) fn delivery_id(stdout: &str, conversation: &str, key: &str) -> Option<String> {
     let value = loose_object(stdout)?;
-    let keys = ["messageId", "message_id", "openMessageId", "open_message_id", "msgId", "msg_id"];
-    for source in [Some(&value), value.get("data"), value.get("result")] {
-        let Some(object) = source.and_then(Value::as_object) else { continue };
-        for key in keys {
-            match object.get(key) {
-                Some(Value::String(text)) if !text.trim().is_empty() => return Some(text.trim().to_string()),
-                Some(Value::Number(number)) => return Some(number.to_string()),
-                _ => {}
-            }
+    if value.get("success") == Some(&Value::Bool(false)) || value.get("ok") == Some(&Value::Bool(false)) { return None; }
+    let envelopes = [Some(&value), value.get("data"), value.get("result")];
+    for receipt in envelopes.into_iter().flatten() {
+        if receipt.get("deliveryStatus").and_then(Value::as_str) == Some("delivered")
+            && receipt.get("conversationId").and_then(Value::as_str) == Some(conversation)
+            && receipt.get("idempotencyKey").and_then(Value::as_str) == Some(key) {
+            return receipt.get("openMessageId")?.as_str().map(str::trim).filter(|id| !id.is_empty()).map(str::to_owned);
         }
     }
     None

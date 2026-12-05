@@ -84,11 +84,9 @@ diff 解析，`components/Icon.tsx` 引用 `features/shell/FileTypeIcon`。这�
 
 ### 模块级缓存与失效
 
-- **transcript cache**（`rpc-core.ts`）：按会话文件路径保存最多 6 份 `transcript`，
-  记 `stamp = "${size}:${mtimeMs}"`、Pi 的 `messageCount` 和 `dirty`。收到新事件即
-  `dirty=true`；一轮 settle 后重新 stat、按 `messages + tools` 重算条数并清 dirty；
-  `loadMessages` 只在文件戳与条数都对得上时直接采用；预取（`primeProjection`）绝不
-  覆盖 dirty 条目；删除会话时 `forgetCachedTranscript`。
+- **transcript cache**（`rpc-core.ts`）按文件路径保存最多 16 份投影。完整磁盘投影保存读取前的文件戳和消息数。
+  实时事件将条目标为 `dirty`，现有连接仍可直接使用实时快照。重新装载历史时，只有干净投影、文件戳和 Pi 消息数同时匹配才能复用。
+  分支切换能保持相同的消息数。无法确认叶路径时，`get_messages` 的结果只归当前连接所有。删除会话也取消在途预取的缓存回写。
 - **轮次耗时**：`lib/turn-duration.ts` 把结果按会话文件写 localStorage
   `pi-gui:turn-durations:v2:<path>`（最多 500 轮），只在该轮结束后写入，读时与 React
   Query 的 `["pi","turn-durations",sessionFile]` 合并；Rust 侧
@@ -123,8 +121,17 @@ Rust 侧 `remote_ops.rs` 是默认拒绝的安全边界：`REMOTE_COMMANDS` 列�
 会话加载的完整权衡、四条路径和实测数据在 [SESSION_LOADING.md](SESSION_LOADING.md)。
 一句话概括：`history::project` 直接读 JSONL，沿叶子的 `parentId` 链复现 Pi 的投影，
 图片只留 `{session, at, ordinal}`；调用方仅在 `exact === true` 且投影条数等于
-`get_state.messageCount` 时采用，否则退回 Pi 的 `get_messages`（权威但慢）。压缩、
-分支摘要、context edit 会让 `exact=false`，所以投影写错只损失速度，不损失消息。
+`get_state.messageCount` 时采用，否则退回 Pi 的 `get_messages`（权威但慢）。压缩、分支摘要、context edit，以及未指定叶的多分支文件，均需 Pi 确认当前内容。
+
+### 设计取舍与后续验证
+
+| 边界 | 当前取舍 | 仍需测量的成本 |
+| --- | --- | --- |
+| 会话文件与 Pi 进程 | Rust 负责文件索引、图片偏移和改名。Pi 持有当前选择的分支，发生歧义时由当前连接取回消息。 | 分支会话在桌面重新打开的首帧时间、手机端大响应接近 relay 帧上限时的恢复行为。 |
+| RPC 与 React | 同一帧里的增量共享一份私有草稿。生命周期事件先提交此前的帧，已发布的快照继续支持并发渲染。 | 用同一段长会话在 CEF 和移动 WebView 记录输入到绘制的 p95。归约微基准只覆盖其中的数据处理。 |
+| React 与原生资源 | 整页、文件视图和 xterm 按需加载。会话正文分段挂载，不可变工具调用复用解析结果。 | macOS 的新进程到首字已有分段基准。下一次用可见发布包细分原生进程启动、CEF 初始化到页面导航的耗时，并记录首字实际绘制时间。 |
+
+本地基准的输入规模、复测命令和结果见 [PERF.md](PERF.md)。
 
 ## 5. 测试约定
 

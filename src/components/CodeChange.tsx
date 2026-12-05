@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import {
   blocksFromLines,
   buildUnifiedFile,
@@ -58,7 +58,7 @@ function modelsKey(models: UnifiedDiffFileModel[]) {
  * `UnifiedDiffView`（shiki 高亮），不再依赖 @pierre/diffs。patch（可能是
  * 多文件）逐个解析成 UnifiedDiffFileModel；snippet 用前后文本现算 diff。
  */
-export function CodeChange({ change, compact = false }: { change: Change; compact?: boolean; wrap?: boolean }) {
+export const CodeChange = memo(function CodeChange({ change, compact = false }: { change: Change; compact?: boolean; wrap?: boolean }) {
   const models = useMemo(() => modelsFromChange(change), [change]);
   const label = change.label ?? false;
 
@@ -91,4 +91,4 @@ export function CodeChange({ change, compact = false }: { change: Change; compac
       </div>
     </div>
   );
-}
+});

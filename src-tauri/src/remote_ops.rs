@@ -758,7 +758,7 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
             opt::<bool>(&args, "auto")?,
         )?),
         #[cfg(desktop)]
-        "dingtalk_groups" => json(dingtalk::dingtalk_groups(app.state())?),
+        "dingtalk_groups" => json(dingtalk::dingtalk_groups(app.state(), opt::<String>(&args, "owner")?)?),
         #[cfg(desktop)]
         "dingtalk_context" => json(dingtalk::dingtalk_context(
             app.state(),

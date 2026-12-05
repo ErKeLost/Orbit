@@ -24,7 +24,7 @@
 | 场景 | 现在怎么走 | 实测（169 MB 会话） |
 |---|---|---|
 | 切回一个**还活着**的标签页 | `activateConnection`，不碰 pi、不读盘 | 即时 |
-| 切回**本进程读过、文件没变**的会话 | 文件戳 + 条数都对得上，直接用缓存 | 一次 stat |
+| 切回**本进程已验证的干净磁盘投影** | 文件戳与条数都匹配时直接用缓存 | 一次 stat |
 | 打开/切到**没读过的**会话 | Rust 读 JSONL 投影 → 画出来 → pi 的 `messageCount` 对账 | 首帧 **~110ms** |
 | 手机 | Host 的 `session.list` / `get_messages`，图片仍是 base64 | 受 48 MB 帧上限限制 |
 
@@ -52,27 +52,18 @@ WebView（JSC）JSON.parse 168.8 MB：64ms；hydrate 2ms；分组 1ms
 - 路径上出现 `compaction` / `branch_summary` / `context_edit` 时 `exact=false`
   ——这三种会改写历史，这个模块不复制它们。
 
-调用方只在 **`exact && count === get_state.messageCount`** 时采用；任何一个不成立
-就退回 `get_messages`。所以投影写错只会损失速度，不会损失消息：会话树导航后 pi 的
-leaf 只在内存里（文件末尾是废弃分支），条数对不上，自然走兜底。
+`exact` 且条数与 `get_state.messageCount` 一致时，装载器才采用投影。若文件存在两条同长度的分支，条数无法识别 Pi 当前选择的叶。未指定叶时，Rust 只把覆盖整棵树的单一路径标为精确。显式指定的叶必须存在。
 
 ### 2. 图片按行偏移引用（`session_image`）
 
-投影不复制图片：`{session, at, ordinal}` 指向会话文件里的那一行。渲染时
-`useImageSrc` 只对**屏幕上真正出现的图**调 `session_image`，拿到 base64 后缓存成
-`data:` URL（JS 侧 LRU 120 条）。169 MB 的会话里 166.5 MB 是图片，WebView 从不
-一次性持有它们；磁盘上也不再复制一份 124 MB 的缓存（旧的 `media::offload_history`
-只剩在 `get_messages` 兜底路径上使用）。
+投影用 `{session, at, ordinal}` 标记图片所在的行。桌面端的 `useImageSrc` 按需调用 `session_image_file`，由 WebView 通过 asset 协议读取生成的文件。桌面落盘失败或手机解析图片引用时，通过 `session_image` 获取单张图片。前端 URL 缓存最多 96 条、合计 24 Mi 字符，单条超过 6 Mi 字符时由当前组件持有，重新挂载时按需再取。切换引用时，组件仅显示当前会话、行偏移和序号对应的图片。
 
 ### 3. 预取与缓存
 
-- 内存缓存最多 6 份 transcript，记 `size:mtime` 文件戳和条数；正在跑（`dirty`）
-  的条目不会被任何预取覆盖。
-- 会话行 `pointerenter` 时 `primeProjection`：读文件、写缓存。点开就是缓存命中。
-- 打开会话时 `startConnection` 在 `pi_connect` **之前**就开始读文件并画出来，所以
-  首帧不依赖 pi 的加载速度。
-- 一轮结束（`agent_settled`，pi 已落盘）时重新取文件戳、按“messages + tools”
-  重算条数，缓存重新可复用。
+- 内存缓存最多保留 16 份 transcript。预取在读文件前取戳，文件随后追加会使该戳在下次校验时失效。正在运行或已被删除的条目会阻止迟到的预取回写。
+- 会话行悬停后预取磁盘投影，同时打开同一会话会共用预取任务。
+- 打开会话时 `startConnection` 在 `pi_connect` 之前开始读文件。干净投影可用于首帧预览，随后用 Pi 的状态对账。
+- 实时输出之后再次装载历史，需要重新验证磁盘投影。切回仍活跃的连接直接恢复它自己的快照。分支或压缩场景的 `get_messages` 结果只属于发起请求的连接。
 
 ## 多会话同时跑
 

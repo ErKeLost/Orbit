@@ -54,6 +54,21 @@ describe('Pi 0.87.1 JSONL event projection',()=>{
   state=reduceEvent(state,{type:'agent_settled'})
   expect(state.messages).toHaveLength(0)
  })
+ for (const removal of [
+  {type:'queued_preview_revert',id:'queued-middle'},
+  {type:'queued_preview_clear'},
+  {type:'agent_settled'},
+ ]) test(`${removal.type} keeps the active index attached to the same assistant`,()=>{
+  let state=reduceEvent(emptyTranscript(),{type:'queued_preview',id:'queued-middle',message:{role:'user',content:'pending'}})
+  state=reduceEvent(state,{type:'message_start',message:{role:'assistant',timestamp:1,content:[]}})
+  const active=state.messages[state.active].id
+  state=reduceEvent(state,removal)
+  expect(state.messages[state.active]?.id).toBe(active)
+  if(removal.type!=='agent_settled'){
+   state=reduceEvent(state,{type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:'next'}})
+   expect(state.messages[0].message.content).toEqual([{type:'text',text:'next'}])
+  }
+ })
  test('图片附件的乐观预览在回显时被 base64 真实消息替换（不会重复）',()=>{
   let state=reduceEvent(emptyTranscript(),{type:'prompt_submitted'})
   // 发送瞬间就用本地 object URL 把消息放进会话
@@ -333,6 +348,32 @@ describe('streaming delta delivery',()=>{
   expect(previous.messages[0].message.content).toEqual([{type:'text',text:'original'}])
   expect(previous.tools).toEqual({})
  })
+ test('lifecycle or out-of-order deltas cannot insert a sparse content part',()=>{
+  const start=reduceEvent(emptyTranscript(),{type:'message_start',message:{role:'assistant',content:[]}})
+  const events=[
+   {type:'message_update',assistantMessageEvent:{type:'start',contentIndex:0}},
+   {type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:2,delta:'skipped'}},
+   {type:'message_update',assistantMessageEvent:{type:'text_delta',contentIndex:0,delta:'ok'}},
+  ]
+  const batched=reduceEventBatch(start,events)
+  expect(batched.messages[0].message.content).toEqual([{type:'text',text:'ok'}])
+  expect(batched).toEqual(events.reduce(reduceEvent,start))
+ })
+ test('a tool burst shares no writable state with a previous frame, including across lifecycle events',()=>{
+  const previous=reduceEvent(emptyTranscript(),{type:'tool_execution_start',toolCallId:'a',toolName:'bash',args:{command:'pwd'}})
+  const events=[
+   {type:'tool_execution_update',toolCallId:'a',partialResult:'one'},
+   {type:'tool_execution_update',toolCallId:'b',toolName:'read',partialResult:'two'},
+   {type:'tool_execution_end',toolCallId:'a',result:'done',durationMs:20},
+   {type:'message_end',message:{role:'toolResult',toolCallId:'b',toolName:'read',content:'result'}},
+   {type:'tool_execution_update',toolCallId:'c',toolName:'write',partialResult:'three'},
+  ]
+  const batched=reduceEventBatch(previous,events)
+  expect(batched).toEqual(events.reduce(reduceEvent,previous))
+  expect(Object.keys(previous.tools)).toEqual(['a'])
+  expect(previous.tools.a.running).toBe(true)
+  expect(previous.tools.a.result).toBeUndefined()
+ })
  test('image tool results keep their media for the chat renderer',()=>{
   const result={content:[{type:'text',text:'已生成 1 张图片'},{type:'image',data:'AAAA',mimeType:'image/jpeg'}]}
   const running=reduceEvent(emptyTranscript(),{type:'tool_execution_start',toolCallId:'c1',toolName:'generate_image',args:{prompt:'一只猫'}})
@@ -360,6 +401,12 @@ describe('reuseGroups',()=>{
   expect(reused).toEqual(next)
   expect(reused[0]).toBe(first[0]);expect(reused[1]).toBe(first[1]);expect(reused[2]).toBe(first[2])
   expect(reused[3]).toBe(next[3]);expect(reused[3]).not.toBe(first[3])
+ })
+ test('removing an earlier preview shifts downstream group indexes even when the items are identical',()=>{
+  const preview=msg('queued-first','user'),reply=msg('reply','assistant')
+  const first=groupDisplayMessages([preview,reply])
+  const next=groupDisplayMessages([reply])
+  expect(reuseGroups(first,next)).toEqual(next)
  })
  test('新增消息并入末组时该组不复用',()=>{
   const a=msg('a','user'),b=msg('b','assistant'),b2=msg('b2','assistant')

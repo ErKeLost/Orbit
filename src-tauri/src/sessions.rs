@@ -201,6 +201,43 @@ fn ms_to_iso(ms: i64) -> String {
     )
 }
 
+/// Find the last complete entry with an id. Usually only the final 8 KiB page is
+/// read. A long record or a partially written final line can span several pages.
+fn append_parent(file: &mut File) -> std::io::Result<(Option<String>, bool)> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    #[derive(Deserialize)]
+    struct EntryId { id: String }
+
+    fn take_id(reversed: &mut Vec<u8>) -> Option<String> {
+        reversed.reverse();
+        let entry = serde_json::from_slice::<EntryId>(reversed).ok();
+        reversed.clear();
+        entry.map(|entry| entry.id)
+    }
+
+    let size = file.seek(SeekFrom::End(0))?;
+    let mut end = size;
+    let mut needs_newline = false;
+    let mut block = [0u8; 8192];
+    let mut line = Vec::new();
+    while end > 0 {
+        let count = end.min(block.len() as u64) as usize;
+        file.seek(SeekFrom::Start(end - count as u64))?;
+        file.read_exact(&mut block[..count])?;
+        if end == size { needs_newline = block[count - 1] != b'\n'; }
+        for &byte in block[..count].iter().rev() {
+            if byte != b'\n' {
+                line.push(byte);
+            } else if !line.is_empty() {
+                if let Some(id) = take_id(&mut line) { return Ok((Some(id), needs_newline)); }
+            }
+        }
+        end -= count as u64;
+    }
+    Ok((take_id(&mut line), needs_newline))
+}
+
 /// 给会话追加一条 `session_info` —— 这正是 pi 的 `setSessionName` 写的那条记录。
 ///
 /// 名字按「最后一条生效」覆盖，所以重命名只需要在文件末尾追加，既不改写历史，
@@ -218,19 +255,9 @@ pub fn rename_session_file(path: &Path, name: &str) -> Result<(), String> {
     }
     let clean: String = clean.chars().take(80).collect();
 
-    let content = fs::read(path).map_err(|error| format!("读取会话失败：{error}"))?;
-    let mut parent: Option<String> = None;
-    for line in content.split(|byte| *byte == b'\n') {
-        let line = trim_line(line);
-        if line.is_empty() {
-            continue;
-        }
-        if let Ok(value) = serde_json::from_slice::<Value>(line) {
-            if let Some(id) = value.get("id").and_then(Value::as_str) {
-                parent = Some(id.to_string());
-            }
-        }
-    }
+    let mut file = fs::OpenOptions::new().read(true).append(true).open(path)
+        .map_err(|error| format!("会话文件不可读写：{error}"))?;
+    let (parent, needs_newline) = append_parent(&mut file).map_err(|error| format!("读取会话失败：{error}"))?;
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -245,14 +272,10 @@ pub fn rename_session_file(path: &Path, name: &str) -> Result<(), String> {
         "name": clean,
     });
 
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .open(path)
-        .map_err(|error| format!("会话文件不可写：{error}"))?;
-    if !content.ends_with(b"\n") {
-        file.write_all(b"\n").map_err(|error| error.to_string())?;
-    }
-    writeln!(file, "{entry}").map_err(|error| format!("写入会话失败：{error}"))
+    // Append one record in one write, including the separator for a missing final newline.
+    let separator = if needs_newline { "\n" } else { "" };
+    file.write_all(format!("{separator}{entry}\n").as_bytes())
+        .map_err(|error| format!("写入会话失败：{error}"))
 }
 
 // ---------------------------------------------------------------------------
@@ -934,6 +957,49 @@ mod tests {
         assert!(last.contains("\"type\":\"session_info\""));
         assert!(last.contains("\"parentId\":\""));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_finds_the_last_id_across_a_long_record_and_an_incomplete_tail() {
+        let dir = temp_dir("rename-tail");
+        let path = dir.join("s.jsonl");
+        let long = format!(r#"{{"content":"{}","id":"long-last"}}"#, "字".repeat(40_000));
+        for suffix in ["", "\r\n", "\r\n{}\n{incomplete"] {
+            let original = format!("{{\"id\":\"header\"}}\n{long}{suffix}");
+            fs::write(&path, &original).unwrap();
+            rename_session_file(&path, "new").unwrap();
+            let renamed = fs::read_to_string(&path).unwrap();
+            assert!(renamed.starts_with(&original));
+            let entry: Value = serde_json::from_str(renamed.lines().last().unwrap()).unwrap();
+            assert_eq!(entry["parentId"], "long-last");
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "local latency benchmark on a synthetic 32 MiB JSONL file"]
+    fn bench_rename_large_session() {
+        let dir = temp_dir("rename-bench");
+        let path = dir.join("session.jsonl");
+        let mut file = File::create(&path).unwrap();
+        writeln!(file, "{}", header_json("s", "/tmp", "2025-03-01T10:00:00Z")).unwrap();
+        let body = "a".repeat(64 * 1024);
+        for i in 0..512 {
+            writeln!(file, r#"{{"id":"m{i}","type":"message","message":{{"role":"assistant","content":"{body}"}}}}"#).unwrap();
+        }
+        writeln!(file, r#"{{"id":"end","parentId":"m511","type":"message","message":{{"role":"assistant","content":"done"}}}}"#).unwrap();
+        let size = file.metadata().unwrap().len();
+        let mut samples = Vec::new();
+        for run in 0..12 {
+            file.set_len(size).unwrap();
+            let start = std::time::Instant::now();
+            rename_session_file(&path, "bench").unwrap();
+            if run != 0 { samples.push(start.elapsed()); }
+        }
+        samples.sort_unstable();
+        println!("rename {size} bytes / warm filesystem cache: p50 {:?}, p95 {:?}", samples[5], samples[10]);
+        drop(file);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

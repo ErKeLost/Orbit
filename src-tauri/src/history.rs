@@ -9,8 +9,8 @@
 //!
 //! Correctness is not assumed. The projection is used only when
 //!
-//! * the path contains no compaction / branch summary / context edit (those three
-//!   rewrite history in ways this module deliberately does not reimplement), and
+//! * the leaf is known, or the entire file is a single path (equal message counts
+//!   cannot distinguish sibling branches), and the path uses no unsupported rewrites, and
 //! * the projected message count equals `get_state`'s `messageCount`.
 //!
 //! Anything else falls back to `get_messages`, so a projection bug costs speed,
@@ -35,7 +35,7 @@ pub struct Projection {
     /// False when Pi must be asked: the file uses history rewriting this module
     /// does not reproduce.
     pub exact: bool,
-    /// Last entry id in the file (Pi's leaf after a reload).
+    /// Id of the leaf actually projected (the file tail when no leaf was supplied).
     pub leaf: Option<String>,
 }
 
@@ -79,8 +79,7 @@ fn valid_root(path: &Path) -> bool {
 ///
 /// The bodies are where the bytes are: a 169 MB session parses in one pass here
 /// because `serde` skips the unknown `message.content` field without allocating.
-fn index(path: &Path) -> Result<Vec<Line>, String> {
-    let file = File::open(path).map_err(|error| format!("会话文件不可读：{error}"))?;
+fn index(file: &mut File) -> Result<Vec<Line>, String> {
     let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut raw: Vec<u8> = Vec::with_capacity(8192);
     let mut lines: Vec<Line> = Vec::new();
@@ -161,10 +160,10 @@ fn iso_ms(text: Option<&str>) -> Option<i64> {
     text.and_then(crate::sessions::iso_to_ms)
 }
 
-fn message_of(kind: &str, line: &Value, meta: &EntryMeta) -> Vec<Value> {
+fn message_of(kind: &str, mut line: Value, meta: &EntryMeta) -> Vec<Value> {
     match kind {
         "message" => {
-            let Some(mut message) = line.get("message").cloned() else { return Vec::new() };
+            let Some(mut message) = line.get_mut("message").map(Value::take) else { return Vec::new() };
             // Pi repairs hand-edited or pre-migration records the same way:
             // known roles get an empty body instead of `null`.
             let role = message.get("role").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -183,7 +182,7 @@ fn message_of(kind: &str, line: &Value, meta: &EntryMeta) -> Vec<Value> {
                 "customType": meta.custom_type,
             });
             let map = message.as_object_mut().expect("object");
-            map.insert("content".into(), line.get("content").cloned().unwrap_or_else(|| json!([])));
+            map.insert("content".into(), line.get_mut("content").map(Value::take).unwrap_or_else(|| json!([])));
             if let Some(display) = meta.display {
                 map.insert("display".into(), json!(display));
             }
@@ -243,27 +242,29 @@ fn apply_edit(message: &mut Value, replacement: &Value) {
 }
 
 /// The path from the leaf to the root, root first.
-fn session_path<'a>(lines: &'a [Line], leaf: Option<&str>) -> Vec<&'a Line> {
-    let mut by_id: HashMap<&str, &Line> = HashMap::new();
+fn session_path<'a>(lines: &'a [Line], leaf: Option<&str>) -> Result<Vec<&'a Line>, String> {
+    let mut by_id = HashMap::with_capacity(lines.len());
     for line in lines {
         if let Some(id) = line.meta.id.as_deref() {
-            by_id.insert(id, line);
+            if by_id.insert(id, line).is_some() {
+                return Err("会话记录 ID 重复".into());
+            }
         }
     }
-    let mut current = leaf.and_then(|id| by_id.get(id).copied()).or_else(|| lines.last());
-    let mut path: Vec<&Line> = Vec::new();
-    let mut guard = 0usize;
+    let mut current = match leaf {
+        Some(id) => Some(*by_id.get(id).ok_or("未找到指定的会话分支")?),
+        None => lines.last(),
+    };
+    let mut path = Vec::new();
     while let Some(line) = current {
-        path.push(line);
-        guard += 1;
-        if guard > lines.len() + 1 {
-            // A malformed file could point in a cycle; stop instead of hanging.
-            break;
+        if path.len() == lines.len() {
+            return Err("会话记录的父级引用成环".into());
         }
+        path.push(line);
         current = line.meta.parent_id.as_deref().and_then(|id| by_id.get(id).copied());
     }
     path.reverse();
-    path
+    Ok(path)
 }
 
 /// `buildContextEntries`: keep the newest compaction, the entries it says it kept,
@@ -297,14 +298,12 @@ pub fn project(path: &Path, leaf: Option<&str>) -> Result<Projection, String> {
     if !valid_root(path) {
         return Err("只能读取 Pi 会话目录中的 JSONL 文件".into());
     }
-    let lines = index(path)?;
-    // 一个句柄读完所有叶路径条目：一千多条消息不该开一千多次文件。
     let mut file = File::open(path).map_err(|error| format!("会话文件不可读：{error}"))?;
-    let leaf_id = lines
-        .iter()
-        .rev()
-        .find_map(|line| line.meta.id.clone());
-    let path_entries = session_path(&lines, leaf);
+    // Offsets and message bodies must come from the same open file.
+    let lines = index(&mut file)?;
+    let path_entries = session_path(&lines, leaf)?;
+    let leaf_id = path_entries.last().and_then(|line| line.meta.id.clone());
+    let known_path = leaf.is_some() || path_entries.len() == lines.len();
     let (context, exact) = context_entries(path_entries);
     let session = path.to_string_lossy().into_owned();
     let mut messages: Vec<Value> = Vec::new();
@@ -328,7 +327,7 @@ pub fn project(path: &Path, leaf: Option<&str>) -> Result<Projection, String> {
             continue;
         }
         let full = read_line(&mut file, line.offset, line.length)?;
-        let mut produced = message_of(kind, &full, &line.meta);
+        let mut produced = message_of(kind, full, &line.meta);
         for message in &mut produced {
             if message.is_null() {
                 continue;
@@ -356,7 +355,7 @@ pub fn project(path: &Path, leaf: Option<&str>) -> Result<Projection, String> {
     Ok(Projection {
         messages,
         count,
-        exact,
+        exact: exact && known_path,
         leaf: leaf_id,
     })
 }
@@ -374,9 +373,9 @@ pub fn read_image(path: &Path, at: u64, ordinal: usize) -> Result<(String, Strin
     let mut reader = BufReader::with_capacity(1 << 16, file);
     reader.seek(SeekFrom::Start(at)).map_err(|error| error.to_string())?;
     let mut raw: Vec<u8> = Vec::new();
-    reader.read_until(b'\n', &mut raw).map_err(|error| error.to_string())?;
-    // A single entry can be tens of MB (a screenshot is ~1–10 MB of base64).
-    if raw.len() > 256 * 1024 * 1024 {
+    const MAX_LINE_BYTES: u64 = 256 * 1024 * 1024;
+    reader.take(MAX_LINE_BYTES + 1).read_until(b'\n', &mut raw).map_err(|error| error.to_string())?;
+    if raw.len() as u64 > MAX_LINE_BYTES {
         return Err("会话记录过大".into());
     }
     let entry: Value = serde_json::from_slice(crate::sessions::trim_line_pub(&raw))
@@ -554,6 +553,19 @@ mod tests {
         let first = project(&path, Some("a1")).unwrap();
         assert_eq!(first.count, 2);
         assert_eq!(first.messages[1]["content"], "a");
+        assert_eq!(first.leaf.as_deref(), Some("a1"));
+        assert!(first.exact);
+        assert!(!last.exact, "either leaf has two messages; only Pi knows the active one");
+        assert!(project(&path, Some("unknown")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cycle_is_not_a_transcript() {
+        let dir = temp_dir("cycle");
+        let path = dir.join("s.jsonl");
+        write(&path, &[HEADER.into(), message("loop", "loop", "user", "2025-03-01T10:00:01Z", r#""once""#)]);
+        assert!(project(&path, None).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

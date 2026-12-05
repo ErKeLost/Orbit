@@ -502,6 +502,7 @@ describe("agent addressing and lifecycle", () => {
   test("interrupts a running worker and publishes an aborted state", async () => {
     const paths = await fixture()
     useFakePi()
+    process.env.FIXTURE_HANG = "1"  // The worker must still be running when the interrupt reaches it.
     const runtime = makeRuntime(paths.parentSession)
     const started = await runtime.spawn({ name: "long", task: "never", cwd: paths.cwd })
     expect(runtime.snapshot().active).toHaveLength(1)

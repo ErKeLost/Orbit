@@ -9,12 +9,16 @@
 //! 钉钉这一侧用官方开源的 `dws` CLI 以**你本人的身份**收发：钉钉的机器人收不到「@ 你本人」
 //! 的消息，而个人事件订阅可以。
 
+pub(crate) mod development;
+mod draft_context;
 mod dws;
 mod engine;
 mod event;
 mod hindsight;
+pub(crate) mod learning;
 mod memory;
 mod model;
+mod rates;
 
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
@@ -72,7 +76,6 @@ pub fn attach(app: &AppHandle) {
     let core = engine::Core::new(dir, Arc::new(TauriSink(app.clone())));
     if app.state::<DingtalkHost>().0.set(core.clone()).is_ok() {
         core.reconcile();
-        core.schedule_hindsight_sync();
     }
 }
 
@@ -105,12 +108,12 @@ pub fn dingtalk_binding_session(host: State<'_, DingtalkHost>, binding_id: Strin
 
 #[tauri::command(async)]
 pub fn dingtalk_inbox(host: State<'_, DingtalkHost>) -> Result<Vec<Record>, String> {
-    Ok(host.core()?.inbox())
+    Ok(host.core()?.visible_inbox())
 }
 
 #[tauri::command(async)]
 pub fn dingtalk_inbox_update(host: State<'_, DingtalkHost>, id: String, patch: RecordPatch) -> Result<Record, String> {
-    host.core()?.update_record(&id, patch)
+    host.core()?.update_record(&id, patch).map(reply_record)
 }
 
 #[tauri::command(async)]
@@ -127,13 +130,13 @@ pub fn dingtalk_inbox_remove(host: State<'_, DingtalkHost>, id: String) -> Resul
 /// 把回复发进群：过出站过滤，自动发送还要过模式、把握、频率这几道闸，然后用你本人的身份发出。
 #[tauri::command(async)]
 pub fn dingtalk_send(host: State<'_, DingtalkHost>, id: String, text: String, auto: Option<bool>) -> Result<Record, String> {
-    host.core()?.send(&id, &text, auto.unwrap_or(false))
+    host.core()?.send(&id, &text, auto.unwrap_or(false)).map(reply_record)
 }
 
 /// 我加入的群：设置页绑定群时不用手抄 openConversationId。
 #[tauri::command(async)]
-pub fn dingtalk_groups(host: State<'_, DingtalkHost>) -> Result<Vec<dws::Group>, String> {
-    host.core()?.groups()
+pub fn dingtalk_groups(host: State<'_, DingtalkHost>, owner: Option<String>) -> Result<Vec<dws::Group>, String> {
+    host.core()?.groups(owner.as_deref())
 }
 
 /// 群里最近的几条消息，给 agent 当上下文。
@@ -147,15 +150,70 @@ pub fn dingtalk_context(
     host.core()?.context(&conversation_id, limit.unwrap_or(8), exclude_message_id.as_deref().unwrap_or(""))
 }
 
-/// 仅钉钉起草会话会调用。项目和群从原收件箱记录查。
+/// 仅钉钉起草会话会调用。账号、群和项目从原收件箱记录查。
 #[tauri::command]
 pub async fn dingtalk_memory_recall(
     host: State<'_, DingtalkHost>,
     id: String,
+    roots: Option<Vec<String>>,
 ) -> Result<memory::Recall, String> {
     let core = host.core()?.clone();
-    tauri::async_runtime::spawn_blocking(move || core.recall_for_draft(&id))
+    tauri::async_runtime::spawn_blocking(move || core.recall_for_draft_with_roots(&id, &roots.unwrap_or_default()))
         .await.map_err(|e| e.to_string())
+}
+
+/// Attach this desktop turn's successful read evidence atomically with its completed draft.
+#[tauri::command(async)]
+pub fn dingtalk_finish_draft(host: State<'_, DingtalkHost>, id: String, patch: RecordPatch,
+    candidate: learning::Candidate, roots: Vec<String>) -> Result<Record, String> {
+    host.core()?.finish_draft(&id, patch, candidate, &roots).map(reply_record)
+}
+
+// Reply commands also serve paired devices. Only the scoped inbox and task commands return development data.
+fn reply_record(mut record: Record) -> Record {
+    record.dev_task = None;
+    record.task_session = None;
+    record
+}
+
+/// Inspect or withdraw a learned project method under the currently authenticated account.
+#[tauri::command(async)]
+pub fn dingtalk_learned_method(host: State<'_, DingtalkHost>, id: String, withdraw: bool) -> Result<Option<String>, String> {
+    host.core()?.learned_method(&id, withdraw)
+}
+
+/// Open one ordinary Pi session per attributed task, in the existing bound project.
+#[tauri::command(async)]
+pub fn dingtalk_task_prepare(host: State<'_, DingtalkHost>, id: String, expected_draft_run: Option<String>) -> Result<development::ProjectSession, String> {
+    host.core()?.prepare_project_session(&id, expected_draft_run.as_deref())
+}
+
+#[tauri::command(async)]
+pub fn dingtalk_task_finish(host: State<'_, DingtalkHost>, id: String, expected_draft_run: String, session_path: String, reply: String, confidence: f64, basis: Option<String>) -> Result<Record, String> {
+    host.core()?.finish_automatic_task(&id, &expected_draft_run, &session_path, &reply, confidence, basis.as_deref()).map(reply_record)
+}
+
+#[tauri::command(async)]
+pub fn dingtalk_task_gitlab(app: AppHandle, cwd: String) -> Result<String, String> {
+    let config = crate::gitlab::require_config(&app)?;
+    crate::gitlab::task_mr::Repository::for_checkout(&config, &cwd).map(|repo| repo.url)
+}
+
+#[tauri::command(async)]
+pub fn dingtalk_task_publish(app: AppHandle, host: State<'_, DingtalkHost>, id: String, title: String, description: Option<String>) -> Result<development::Task, String> {
+    host.core()?.publish_task(&id, &title, description.as_deref().unwrap_or_default(), || crate::gitlab::require_config(&app))
+}
+
+/// 读取或保存当前账号确认可跨群复用的一条经验。
+#[tauri::command]
+pub async fn dingtalk_personal_memory(
+    host: State<'_, DingtalkHost>,
+    id: String,
+    note: Option<String>,
+) -> Result<String, String> {
+    let core = host.core()?.clone();
+    tauri::async_runtime::spawn_blocking(move || core.personal_note(&id, note))
+        .await.map_err(|error| error.to_string())?
 }
 
 /// 清空钉钉的本地记忆和 Hindsight 索引；返回删掉的本地记录数。
@@ -173,8 +231,8 @@ pub fn dingtalk_login(host: State<'_, DingtalkHost>) -> Result<(), String> {
 }
 
 #[tauri::command(async)]
-pub fn dingtalk_logout(host: State<'_, DingtalkHost>) -> Result<(), String> {
-    host.core()?.logout()
+pub fn dingtalk_logout(host: State<'_, DingtalkHost>, owner: Option<String>) -> Result<(), String> {
+    host.core()?.logout(owner.as_deref())
 }
 
 /// 在应用数据目录里装一份 dws。立即返回，进度通过状态里的 `install` 看。

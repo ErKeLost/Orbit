@@ -4,10 +4,10 @@ import { generateText } from "../../lib/text-gen";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readImage } from "@tauri-apps/plugin-clipboard-manager";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { useWorkspace } from "../../lib/store";
+import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useWorkspace, useWorkspaceStore } from "../../lib/store";
 import { perfMarkSend } from "../../lib/perf-log";
-import { ensureSessionModes, recallQueue, report, request, sendPrompt, setBrowserUseMode, setComputerUseMode, setMultiAgentMode, steerFollowUp, stop, transcribeAudio } from "../../lib/rpc";
+import { applyLocalEvent, ensureSessionModes, isSessionReplacing, recallQueue, report, request, sendPrompt, setBrowserUseMode, setComputerUseMode, setMultiAgentMode, steerFollowUp, stop, transcribeAudio } from "../../lib/rpc";
 import { useSessionTarget } from "../shell/use-session-target";
 import { CHAT_PANE_ID, useActiveWorkspace } from "../shell/shellStore";
 import { base64ToBlob } from "../../lib/image-bytes";
@@ -29,10 +29,10 @@ import { ComposerTasks } from "./TaskList";
 import { parsePlanKey, sessionPlanKey } from "./todos";
 import { ComposerPalette, type PalettePick, type PaletteRequest } from "./ComposerPalette";
 import { DraftField, type DraftHandle } from "./ComposerDraftField";
+import { moveComposerDraft, readComposerDraft, updateComposerDraft, useComposerDraft } from "./composerDrafts";
 import { useComposerTokens } from "./composerTokens";
 import {
   appendDraftText,
-  ATTACHMENTS_CHANGED,
   attachmentNameFromPath,
   buildPromptMessage,
   canSubmitPrompt,
@@ -40,7 +40,6 @@ import {
   copyAttachmentTo,
   couldBeFileReference,
   contextMeterUsage,
-  forgetDraft,
   hasCommand,
   historyArrowMode,
   imageAttachment,
@@ -54,10 +53,8 @@ import {
   pastedTextAttachment,
   prepareImageFiles,
   previewUserMessage,
-  recallAttachments,
-  rememberAttachments,
-  rememberDraft,
   sendBehavior,
+  sessionComposerKey,
   showsOptimisticPreview,
   splitAttachments,
   stripPastedSuffix,
@@ -95,7 +92,9 @@ async function prepareAttachments(files: Iterable<File>): Promise<Attachment[]> 
   return images.map(imageAttachment);
 }
 
-function addPrepared(setAttachments: (update: (current: Attachment[]) => Attachment[]) => void, files: Iterable<File>) {
+type UpdateAttachments = (update: (current: readonly Attachment[]) => readonly Attachment[]) => void;
+
+function addPrepared(setAttachments: UpdateAttachments, files: Iterable<File>) {
   void prepareAttachments(files).then((next) => {
     if (next.length) setAttachments((current) => [...current, ...next]);
   });
@@ -336,13 +335,37 @@ function ComposerAction({ busy, disabled, hasValue, onSend, onStop }: { busy: bo
   );
 }
 
-export const Composer = memo(function Composer({ onSubmitted, centered = false, paneId = CHAT_PANE_ID }: { onSubmitted: () => void; centered?: boolean; paneId?: string }) {
+type ComposerProps = { onSubmitted: () => void; centered?: boolean; paneId?: string; visible?: boolean };
+
+/** A pending edit may outlive its composer (system picker, clipboard read, image encoding). */
+type DraftOwner = { key: string };
+
+export const Composer = memo(function Composer(props: ComposerProps) {
+  const sessionKey = useWorkspace((state) => sessionComposerKey(state.state?.sessionFile, state.state?.sessionId));
+  const connectionId = useWorkspace((state) => state.connectionId);
+  const instanceId = useId();
+  const pendingKey = connectionId ? `pending-connection:${connectionId}` : `pending-composer:${instanceId}`;
+  const key = sessionKey ?? pendingKey;
+  const owner = useMemo<DraftOwner>(() => ({ key }), [key]);
+  const previousOwner = useRef<DraftOwner | null>(null);
+  useLayoutEffect(() => {
+    const pending = previousOwner.current;
+    if (sessionKey && pending?.key === pendingKey) {
+      pending.key = sessionKey;
+      moveComposerDraft(pendingKey, sessionKey);
+    }
+    previousOwner.current = owner;
+  }, [owner, pendingKey, sessionKey]);
+  return <SessionComposer key={key} owner={owner} {...props} />;
+});
+
+function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_PANE_ID, visible = true }: ComposerProps & { owner: DraftOwner }) {
   const quote = useQuote();
+  const workspace = useWorkspaceStore();
   const project = useWorkspace((state) => state.cwd);
   const homeDir = useWorkspace((state) => state.homeDir);
   // Sends go to this pane's pi connection, not the shell's projected one.
   const target = useSessionTarget();
-  const connectionId = useWorkspace((state) => state.connectionId);
   const running = useWorkspace((state) => state.transcript.running);
   const compacting = useWorkspace((state) => state.transcript.compacting);
   const queue = useWorkspace((state) => state.transcript.queue);
@@ -355,11 +378,17 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
   const dialog = useWorkspace((state) => state.dialogs[0]);
   // 回合结束要不要把光标抢回来，取决于这个输入框是不是当前活动 pane 的。
   const activePane = useActiveWorkspace((workspace) => workspace.activePane);
-  const composerKey = connectionId || project;
+  const notePane = useActiveWorkspace((workspace) => workspace.sessions[workspace.activePane]
+    ? workspace.activePane
+    : Object.keys(workspace.sessions)[0] ?? CHAT_PANE_ID);
+  const composerKey = owner.key;
   const tokens = useComposerTokens(project);
   const mentionLabels = tokens.index.labels;
-  const [attachments, setAttachments] = useState<Attachment[]>(() => recallAttachments(composerKey));
-  const [hasValue, setHasValue] = useState(false);
+  const attachments = useComposerDraft(composerKey, (draft) => draft.attachments);
+  const hasValue = useComposerDraft(composerKey, (draft) => Boolean(draft.text.trim()));
+  const setAttachments = useCallback<UpdateAttachments>((update) => {
+    updateComposerDraft(owner.key, (draft) => ({ ...draft, attachments: update(draft.attachments) }));
+  }, [owner]);
   const [palette, setPalette] = useState<PaletteRequest | null>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   // 提示词联想（ghost text）：只在每个 run 结束时猜一次，所以默认开着。
@@ -392,7 +421,7 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
     const field = draftRef.current?.element() ?? null;
     if (
       !shouldFocusComposer({
-        activePane: paneId === activePane,
+        activePane: visible && paneId === activePane,
         modalOpen: Boolean(dialog) || document.querySelector('[role="dialog"][aria-modal="true"]') !== null,
         editingElsewhere: editingSomewhereElse(field),
         selecting: (document.getSelection()?.isCollapsed ?? true) === false,
@@ -401,7 +430,7 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
     )
       return;
     field?.focus();
-  }, [settleSeq, paneId, activePane, dialog, runtimeTarget, draftRef]);
+  }, [settleSeq, visible, paneId, activePane, dialog, runtimeTarget]);
   // Shell-style recall of what the reader already sent. Kept in refs, and the
   // transcript is read lazily inside the handler: subscribing to it here would
   // re-render the composer on every streamed token.
@@ -412,29 +441,14 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
   const boxRef = useRef<HTMLDivElement>(null);
   const { stats } = useMetrics();
   const desktopMac = runtimeTarget === "desktop" && runtimePlatform === "macos";
-
-  useEffect(() => { rememberAttachments(composerKey, attachments); }, [attachments, composerKey]);
-  useEffect(() => {
-    const onCopied = (event: Event) => {
-      if ((event as CustomEvent<string>).detail !== composerKey) return;
-      setAttachments(recallAttachments(composerKey));
-    };
-    window.addEventListener(ATTACHMENTS_CHANGED, onCopied);
-    return () => window.removeEventListener(ATTACHMENTS_CHANGED, onCopied);
-  }, [composerKey]);
-
-  // A different session has a different history; drop any cursor into the old one.
-  useEffect(() => {
-    historyIndex.current = null;
-    historyStash.current = "";
-  }, [composerKey]);
+  const asking = dialog?.method === "select" && "title" in dialog && dialog.title === QUESTION_TITLE;
 
   const navigateHistory = useCallback(
     (direction: "up" | "down", caret: { start: number; end: number; length: number }) => {
       const browsing = historyIndex.current !== null;
       if (!historyArrowMode(direction, caret, browsing)) return false;
       const entries = inputHistoryEntries(
-        useWorkspace.getState().transcript.messages,
+        workspace.getState().transcript.messages,
         userText as (message: never) => string,
       );
       const step = stepInputHistory(entries.length, historyIndex.current, direction);
@@ -446,11 +460,12 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
       draftRef.current?.setText(text, text.length);
       return true;
     },
-    [],
+    [workspace],
   );
 
   // Notes 的「Add to chat」：把笔记正文前置进当前草稿（Orbit 同名事件）。
   useEffect(() => {
+    if (!visible || paneId !== notePane) return;
     const onAdd = (event: Event) => {
       const card = (event as CustomEvent<NoteComposerCard>).detail;
       if (!card?.id) return;
@@ -458,8 +473,7 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
     };
     window.addEventListener(ADD_NOTE_TO_CHAT_EVENT, onAdd);
     return () => window.removeEventListener(ADD_NOTE_TO_CHAT_EVENT, onAdd);
-  }, []);
-
+  }, [notePane, paneId, visible]);
 
   const addFilePaths = useCallback((paths: string[]) => {
     if (!paths.length) return;
@@ -481,91 +495,97 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
         return [...current, ...next.filter((item) => item.kind !== "file" || !taken.has(item.path))];
       }),
     ).catch(report);
-  }, []);
+  }, [setAttachments]);
 
-  useEffect(() => {
-    const onPaste = async (event: ClipboardEvent) => {
-      const target = event.target instanceof Element ? event.target : null;
-      if (!target?.closest("[data-composer-box]")) return;
-      const desktop = runtimeTarget === "desktop";
-      const files = Array.from(event.clipboardData?.files ?? []);
-      const text = files.length === 0 ? (event.clipboardData?.getData("text/plain") ?? "") : "";
-      // 只在没有文件时才读文本：有文件就是附件粘贴，文本是什么都不影响。
-      const intent = pasteIntent({ files, text, desktop });
-      if (intent.kind === "images") {
-        event.preventDefault();
-        addPrepared(setAttachments, intent.images);
-        return;
-      }
-      // 视频 / PDF / zip：DOM 给了文件但没给路径，路径得问系统剪贴板。
-      if (intent.kind === "files") {
-        event.preventDefault();
-        const paths = await invoke<string[]>("clipboard_file_paths").catch(() => [] as string[]);
-        if (paths.length) {
-          addFilePaths(paths);
-          return;
-        }
-        // 拿不到路径（远程会话、权限），至少把图片的字节留下。
-        const images = intent.files.filter((file) => file.type.startsWith("image/"));
-        if (images.length) addPrepared(setAttachments, images);
-        else toast.error("无法读取这个文件，请用 + 号从磁盘选择");
-        return;
-      }
-      if (intent.kind === "native-clipboard") {
-        event.preventDefault();
-        const paths = await invoke<string[]>("clipboard_file_paths").catch(() => [] as string[]);
-        if (paths.length) {
-          addFilePaths(paths);
-          return;
-        }
-        const image = await nativeClipboardImage();
-        if (image) setAttachments((current) => [...current, image]);
-        return;
-      }
-      // 剩下的是文本。Finder 里复制的文件在 webview 里只现成名字或路径文本，
-      // 所以先让浏览器把字插进去（保留原生撤销），再问系统剪贴板：真的是文件，
-      // 就把刚插入的那行换成一个附件卡片。
-      // 大文本（>1000 字）不插入，改成一张「粘贴的文本」卡片：这类内容进
-      // textarea / 高亮层 / markdown 渲染会把整个 WebView 拖到黑屏。
-      if (pasteTooLarge(text)) {
-        event.preventDefault();
-        toast.error("粘贴内容太大了", { description: `上限 ${MAX_PASTE_CHARS.toLocaleString()} 字，请只粘需要的部分` });
-        return;
-      }
-      if (isLargePaste(text)) {
-        event.preventDefault();
-        setAttachments((current) => [...current, pastedTextAttachment(text)]);
-        return;
-      }
-      if (!desktop || !text || !couldBeFileReference(text)) return;
+  // A paste bubbles only through the receiving composer, even with other tabs kept mounted.
+  const onPaste = async (event: ClipboardEvent<HTMLDivElement>) => {
+    if (!visible || event.defaultPrevented || event.target !== draftRef.current?.element()) return;
+    const desktop = runtimeTarget === "desktop";
+    const files = Array.from(event.clipboardData?.files ?? []);
+    const text = files.length === 0 ? (event.clipboardData?.getData("text/plain") ?? "") : "";
+    // 只在没有文件时才读文本：有文件就是附件粘贴，文本是什么都不影响。
+    const intent = pasteIntent({ files, text, desktop });
+    if (intent.kind === "images") {
+      event.preventDefault();
+      addPrepared(setAttachments, intent.images);
+      return;
+    }
+    // 视频 / PDF / zip：DOM 给了文件但没给路径，路径得问系统剪贴板。
+    if (intent.kind === "files") {
+      event.preventDefault();
       const paths = await invoke<string[]>("clipboard_file_paths").catch(() => [] as string[]);
-      if (!paths.length) return;
-      addFilePaths(paths);
-      const field = draftRef.current;
-      if (field) {
-        const current = field.value();
-        const stripped = stripPastedSuffix(current, text);
-        if (stripped !== current) field.setText(stripped, stripped.length);
+      if (paths.length) {
+        addFilePaths(paths);
+        return;
       }
-    };
-    const listener = (event: ClipboardEvent) => void onPaste(event);
-    window.addEventListener("paste", listener);
-    return () => window.removeEventListener("paste", listener);
-  }, [addFilePaths, runtimeTarget]);
+      // 拿不到路径（远程会话、权限），至少把图片的字节留下。
+      const images = intent.files.filter((file) => file.type.startsWith("image/"));
+      if (images.length) addPrepared(setAttachments, images);
+      else toast.error("无法读取这个文件，请用 + 号从磁盘选择");
+      return;
+    }
+    if (intent.kind === "native-clipboard") {
+      event.preventDefault();
+      const paths = await invoke<string[]>("clipboard_file_paths").catch(() => [] as string[]);
+      if (paths.length) {
+        addFilePaths(paths);
+        return;
+      }
+      const image = await nativeClipboardImage();
+      if (image) setAttachments((current) => [...current, image]);
+      return;
+    }
+    // 大文本（>1000 字）不进 textarea，改成一张「粘贴的文本」卡片。
+    if (pasteTooLarge(text)) {
+      event.preventDefault();
+      toast.error("粘贴内容太大了", { description: `上限 ${MAX_PASTE_CHARS.toLocaleString()} 字，请只粘需要的部分` });
+      return;
+    }
+    if (isLargePaste(text)) {
+      event.preventDefault();
+      setAttachments((current) => [...current, pastedTextAttachment(text)]);
+      return;
+    }
+    // Finder 可能只在 DOM 上给出文件名。保留原生插入，确认有路径才换成附件。
+    if (!desktop || !couldBeFileReference(text)) return;
+    const paths = await invoke<string[]>("clipboard_file_paths").catch(() => [] as string[]);
+    if (!paths.length) return;
+    addFilePaths(paths);
+    updateComposerDraft(owner.key, (draft) => ({ ...draft, text: stripPastedSuffix(draft.text, text) }));
+  };
 
   useEffect(() => {
-    if (runtimeTarget !== "desktop") return;
+    if (runtimeTarget !== "desktop" || !visible || asking) return;
+    let cancelled = false;
     let unlisten: (() => void) | undefined;
     void getCurrentWebview()
-      .onDragDropEvent((event) => {
-        if (event.payload.type === "enter" || event.payload.type === "over") setFileDrag(true);
-        else setFileDrag(false);
-        if (event.payload.type === "drop") addFilePaths(event.payload.paths);
+      .onDragDropEvent(({ payload }) => {
+        if (cancelled) return;
+        if (payload.type === "leave") {
+          setFileDrag(false);
+          return;
+        }
+        // Tauri broadcasts to the whole webview. Only the chat pane hit by the drop accepts it.
+        const pane = boxRef.current?.closest("[data-chat-pane]");
+        // CEF sends physical pixels. The Linux WebKitGTK backend sends widget coordinates.
+        const scale = runtimePlatform === "linux" ? 1 : window.devicePixelRatio || 1;
+        const { x, y } = payload.position;
+        const hit = document.elementFromPoint(x / scale, y / scale);
+        const over = Boolean(pane && hit?.closest("[data-chat-pane]") === pane);
+        setFileDrag(over && payload.type !== "drop");
+        if (over && payload.type === "drop") addFilePaths(payload.paths);
       })
-      .then((dispose) => { unlisten = dispose; })
+      .then((dispose) => {
+        if (cancelled) dispose();
+        else unlisten = dispose;
+      })
       .catch(() => undefined);
-    return () => unlisten?.();
-  }, [addFilePaths, runtimeTarget]);
+    return () => {
+      cancelled = true;
+      unlisten?.();
+      setFileDrag(false);
+    };
+  }, [addFilePaths, asking, runtimePlatform, runtimeTarget, visible]);
 
   const insertPick = useCallback(
     (pick: PalettePick) => {
@@ -579,30 +599,27 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
 
   const submit = useCallback(
     async (streamingBehavior: "steer" | "followUp") => {
-      const draftText = draftRef.current?.value() ?? "";
-      if (!canSubmitPrompt(draftText, attachments.length)) return;
+      const { text: draftText, attachments: attachmentsAtSend } = readComposerDraft(composerKey);
+      if (!canSubmitPrompt(draftText, attachmentsAtSend.length)) return;
+      const stillOwnsTarget = () => {
+        const state = workspace.getState();
+        return (state.connectionId || state.cwd) === target
+          && sessionComposerKey(state.state?.sessionFile, state.state?.sessionId) === composerKey;
+      };
+      if (!stillOwnsTarget() || isSessionReplacing(target)) return;
       // The composer shows `@name`; the harness gets a path it can resolve.
       const text = expandMentionLabels(draftText, mentionLabels);
       perfMarkSend();
-      const attachmentsAtSend = attachments;
       const { images, files: fileChips, pastes } = splitAttachments(attachmentsAtSend);
-      useWorkspace.getState().event({ type: "prompt_submitted" });
       const previewId = `queued-${crypto.randomUUID()}`;
       const message = encodeQuote(quote ?? { role: "assistant", text: "" }, buildPromptMessage(text, fileChips, pastes));
       const sentQuote = quote;
       if (sentQuote) setQuote(null);
-      const before = attachmentsAtSend;
-      setAttachments([]);
-      draftRef.current?.clear();
-      // A freshly sent message is now the newest history entry.
+      // The first prompt can remount the composer at the bottom of the transcript.
+      updateComposerDraft(composerKey, () => ({ text: "", attachments: [] }));
+      applyLocalEvent(target, { type: "prompt_submitted" });
       historyIndex.current = null;
       historyStash.current = "";
-      // 从首页（EmptySession）发出的第一条消息会把整个 composer 重挂载到会话底部。
-      // 被卸载的实例不会再 flush effect，draft/attachment 缓存里仍留着刚发出的内容，
-      // 重挂载的 composer 会按同一个 composerKey 把它们原样捞回来（发出去的消息
-      // 「回到输入框」）。这里必须同步清掉当前会话的缓存，不能只清本地状态。
-      forgetDraft(composerKey);
-      rememberAttachments(composerKey, []);
       const previewUrls: string[] = [];
       const previewContent = [
         ...(message ? [{ type: "text" as const, text: message }] : []),
@@ -614,8 +631,9 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
       ];
       // Steering goes into the running turn; only a fresh prompt or a
       // follow-up appears optimistically as a new bubble.
-      if (showsOptimisticPreview(previewContent.length, running, streamingBehavior)) {
-        useWorkspace.getState().event({
+      const showPreview = showsOptimisticPreview(previewContent.length, running, streamingBehavior);
+      if (showPreview) {
+        applyLocalEvent(target, {
           type: "queued_preview",
           id: previewId,
           message: { role: "user", content: previewUserMessage(message, previewContent), timestamp: Date.now() },
@@ -623,33 +641,36 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
         onSubmitted();
       }
       try {
-        const payload = Promise.all(images.map(async (item) => ({ type: "image" as const, data: await encodeBlobToBase64(item.blob), mimeType: item.mimeType })));
-        if (!running) await ensureSessionModes(target);
+        const payload = await Promise.all(images.map(async (item) => ({ type: "image" as const, data: await encodeBlobToBase64(item.blob), mimeType: item.mimeType })));
+        const assertTarget = () => {
+          if (!stillOwnsTarget() || isSessionReplacing(target)) throw new Error("会话已切换，请返回原会话重试");
+        };
+        if (!running) {
+          assertTarget();
+          await ensureSessionModes(target);
+        }
+        assertTarget();
         // An Ask pane's connection carries its inbox item: the model gets the item
         // as reference data and the read-only rules, while the bubble the user sees
         // stays exactly what they typed (monocode's `inboxAskPrompt`).
-        await sendPrompt({ type: "prompt", message: withInboxAsk(target, message), images: await payload, ...(running ? { streamingBehavior } : {}) }, target, running);
-        onSubmitted();
+        await sendPrompt({ type: "prompt", message: withInboxAsk(target, message), images: payload, ...(running ? { streamingBehavior } : {}) }, target, running, assertTarget);
+        if (!showPreview && stillOwnsTarget()) onSubmitted();
         window.setTimeout(() => previewUrls.forEach((url) => URL.revokeObjectURL(url)), 15000);
       } catch (error) {
         previewUrls.forEach((url) => URL.revokeObjectURL(url));
-        useWorkspace.getState().event({ type: "queued_preview_revert", id: previewId });
-        useWorkspace.getState().event({ type: "prompt_settled" });
-        if (draftRef.current) {
-          // composer 还挂着（会话内发送失败）：直接恢复，缓存由它的 effect 回写。
-          setAttachments((current) => [...before, ...current]);
-          draftRef.current.restore(draftText);
-        } else {
-          // composer 已随视图切换重挂载，ref 已被置空；把草稿写回缓存，
-          // 让重挂载（回退首页或底部新实例）的 composer 恢复内容。
-          rememberDraft(composerKey, draftText);
-          rememberAttachments(composerKey, before);
+        if (stillOwnsTarget()) {
+          applyLocalEvent(target, { type: "queued_preview_revert", id: previewId });
+          applyLocalEvent(target, { type: "prompt_settled" });
+          if (sentQuote) setQuote(sentQuote);
         }
-        if (sentQuote) setQuote(sentQuote);
+        updateComposerDraft(composerKey, (draft) => ({
+          text: draftText + draft.text,
+          attachments: [...attachmentsAtSend, ...draft.attachments],
+        }));
         report(error);
       }
     },
-    [attachments, composerKey, mentionLabels, onSubmitted, project, quote, running, target],
+    [composerKey, mentionLabels, onSubmitted, quote, running, target, workspace],
   );
 
   /** 把草稿交给 Pi 的扩展命令续写；结果由 `gui-suggest` 的 status 回来。 */
@@ -712,7 +733,6 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
   const planKey = useWorkspace((state) => sessionPlanKey(state.transcript));
   const plan = useMemo(() => parsePlanKey(planKey), [planKey]);
 
-  const asking = dialog?.method === "select" && "title" in dialog && dialog.title === QUESTION_TITLE;
   return (
     <div className={`relative mx-auto w-full max-w-4xl ${centered ? "" : "p-1.5 pt-0"}`} data-session-composer>
       {asking && dialog ? <ExtensionDialog key={dialog.id} dialog={dialog} /> : null}
@@ -726,6 +746,7 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
         <div
           ref={boxRef}
           data-composer-box
+          onPaste={(event) => void onPaste(event)}
           className={`relative z-10 rounded-lg border bg-fill-weak backdrop-blur-sm ${fileDrag ? "border-accent/60" : "border-line has-focus:border-line-strong"}`}
         >
           {fileDrag ? (
@@ -765,7 +786,6 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
           ) : null}
 
           <DraftField
-            key={composerKey}
             ref={draftRef}
             composerKey={composerKey}
             disabled={false}
@@ -778,7 +798,6 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
             onSuggest={requestSuggestion}
             placeholder={running ? "引导当前回复，⌥Enter 排队…" : "Ask, build, / for commands, @ for references..."}
             onKeyDown={onKeyDown}
-            onHasValue={setHasValue}
             onPalette={setPalette}
             onHistory={navigateHistory}
           />
@@ -963,4 +982,4 @@ export const Composer = memo(function Composer({ onSubmitted, centered = false, 
       </div>
     </div>
   );
-});
+}

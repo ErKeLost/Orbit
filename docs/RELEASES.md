@@ -6,6 +6,14 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.84
+
+- 钉钉群里的开发需求会直接交给绑定项目的普通 Pi 会话。agent 收到消息原文和引用，可以在主目录和所有附加目录之间读代码、修改和验证。历史工作树会话和已关联的 GitLab MR 仍可打开。
+- 钉钉任务按群设置发送完成结果或留待确认。需要本人决定的事项留在原消息下。已发送回复的排查方法可以按源码核对、复用和撤回，也可以手动保存同一账号跨群使用的个人经验。
+- 聊天输入框按会话保留文字和附件草稿。修复连接退出及历史分支切换时可能显示错误会话内容的问题。
+- 缩短桌面聊天首屏的加载时间，改善登录 shell 输出较多时的启动延迟。长会话重命名、流式工具更新和大目录的 Git 变更树减少了重复读取和计算。
+- 侧栏隐藏抖音入口。
+
 ## v1.0.83
 
 - 新增钉钉和抖音频道。Orbit 在绑定的项目里为钉钉 @ 消息和抖音作品评论起草回复，待处理的内容集中显示在频道收件箱。

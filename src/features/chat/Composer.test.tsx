@@ -1,0 +1,229 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, StrictMode } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import type { RpcSessionState } from "../../lib/protocol";
+import { patchConnectionSnapshot, primeConnectionSnapshot } from "../../lib/rpc";
+import { workspaceStore } from "../../lib/store";
+import { SessionScope } from "../shell/session-scope";
+import { Composer } from "./Composer";
+
+type NativeDrop = { payload: { type: "drop"; position: { x: number; y: number }; paths: string[] } };
+const bridge = vi.hoisted(() => ({
+  invoke: vi.fn(),
+  ensureSessionModes: vi.fn(),
+  sendPrompt: vi.fn(),
+  report: vi.fn(),
+  dropListeners: new Set<(event: NativeDrop) => void>(),
+}));
+vi.mock("@tauri-apps/api/webview", () => ({
+  getCurrentWebview: () => ({
+    async onDragDropEvent(listener: (event: NativeDrop) => void) {
+      bridge.dropListeners.add(listener);
+      return () => bridge.dropListeners.delete(listener);
+    },
+  }),
+}));
+vi.mock("../../lib/native", () => ({ invoke: bridge.invoke }));
+vi.mock("../../lib/rpc", async (original) => ({
+  ...await original<typeof import("../../lib/rpc")>(),
+  ensureSessionModes: bridge.ensureSessionModes,
+  listProjectFiles: async () => [],
+  request: async () => ({ commands: [] }),
+  requestWithRecovery: async () => undefined,
+  sendPrompt: bridge.sendPrompt,
+  report: bridge.report,
+}));
+vi.mock("./ModelPicker", () => ({ ModelPicker: () => null }));
+vi.mock("./ProjectPicker", () => ({ ProjectPicker: () => null }));
+vi.mock("./WorkspaceRoots", () => ({ WorkspaceRoots: () => null }));
+vi.mock("../../components/ai-elements/speech-input", () => ({ SpeechInput: () => null }));
+vi.mock("../../shared/ui/ParallaxImage", () => ({ ParallaxImage: () => null }));
+
+let host: HTMLDivElement;
+let root: Root;
+let queries: QueryClient;
+const noop = () => undefined;
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("createImageBitmap", async () => ({ width: 8, height: 8, close: noop }));
+  bridge.invoke.mockReset().mockResolvedValue(undefined);
+  bridge.ensureSessionModes.mockReset().mockResolvedValue(undefined);
+  bridge.sendPrompt.mockReset();
+  bridge.report.mockReset();
+  workspaceStore.setState({ ...workspaceStore.getInitialState(), cwd: "/repo", runtimeTarget: "desktop" });
+  host = document.body.appendChild(document.createElement("div"));
+  root = createRoot(host);
+  queries = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  queries.clear();
+  host.remove();
+  bridge.dropListeners.clear();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+function session(id: string): RpcSessionState {
+  return {
+    sessionId: id, sessionFile: `/sessions/${id}.jsonl`, thinkingLevel: "off", isStreaming: false,
+    isCompacting: false, steeringMode: "one-at-a-time", followUpMode: "one-at-a-time",
+    autoCompactionEnabled: false, messageCount: 0, pendingMessageCount: 0,
+  };
+}
+
+function bind(connection: string, id: string) {
+  patchConnectionSnapshot(connection, { state: session(id), connection: "online", draft: "" });
+}
+
+type Pane = { id: string; connection: string; visible?: boolean };
+
+async function render(...panes: Pane[]) {
+  await act(async () => root.render(
+    <StrictMode>
+      <QueryClientProvider client={queries}>
+        {panes.map(({ id, connection, visible = true }) => (
+          <section key={id} id={id} data-chat-pane aria-hidden={!visible}>
+            <SessionScope connectionId={connection}>
+              <Composer visible={visible} onSubmitted={noop} />
+            </SessionScope>
+          </section>
+        ))}
+      </QueryClientProvider>
+    </StrictMode>,
+  ));
+}
+
+const pane = (id: string) => host.querySelector<HTMLElement>(`#${id}`)!;
+const field = (id: string) => pane(id).querySelector("textarea")!;
+const chips = (id: string) => Array.from(pane(id).querySelectorAll('button[title="移除"]'), (button) => button.getAttribute("aria-label"));
+
+async function paste(id: string, value: File | string) {
+  const data = new DataTransfer();
+  if (typeof value === "string") data.setData("text/plain", value);
+  else data.items.add(value);
+  await act(async () => field(id).dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: data })));
+}
+
+const png = (name: string) => new File([new Uint8Array([137, 80, 78, 71])], name, { type: "image/png" });
+
+test("each paste attaches to the receiving composer alone with tabs and split panes kept mounted", async () => {
+  const a = { id: "first", connection: "paste-1" };
+  const b = { id: "split", connection: "paste-2" };
+  const c = { id: "other-tab", connection: "paste-3", visible: false };
+  [a, b, c].forEach(({ connection }) => bind(connection, connection));
+  await render(a, b, c);
+
+  await paste(a.id, png("one.png"));
+  await paste(a.id, "x".repeat(1200));
+  expect(chips(a.id)).toEqual(["移除 one.png", "移除 粘贴的文本"]);
+  expect(chips(b.id)).toEqual([]);
+  expect(chips(c.id)).toEqual([]);
+
+  await render({ ...a, visible: false }, { ...b, visible: false }, { ...c, visible: true });
+  await paste(c.id, png("two.png"));
+  expect(chips(c.id)).toEqual(["移除 two.png"]);
+  await render(a, b, c);
+  expect(chips(a.id)).toEqual(["移除 one.png", "移除 粘贴的文本"]);
+});
+
+test("the native drop reaches only the hit pane, and replayed mount effects release their listeners", async () => {
+  const a = { id: "left", connection: "drop-1" };
+  const b = { id: "right", connection: "drop-2" };
+  const c = { id: "behind", connection: "drop-3", visible: false };
+  [a, b, c].forEach(({ connection }) => bind(connection, connection));
+  await render(a, b, c);
+  expect(bridge.dropListeners.size).toBe(2);
+
+  vi.stubGlobal("devicePixelRatio", 2);
+  const hit = vi.spyOn(document, "elementFromPoint").mockReturnValue(field(b.id));
+  const drop = async () => {
+    await act(async () => bridge.dropListeners.forEach((listener) => {
+      listener({ payload: { type: "drop", paths: ["/repo/right.pdf"], position: { x: 700, y: 120 } } });
+    }));
+  };
+  await drop();
+  expect(hit).toHaveBeenCalledWith(350, 60);
+  expect(chips(a.id)).toEqual([]);
+  expect(chips(b.id)).toEqual(["移除 right.pdf"]);
+  expect(chips(c.id)).toEqual([]);
+
+  hit.mockReturnValue(host);
+  await drop();
+  expect(chips(a.id)).toEqual([]);
+  expect(chips(b.id)).toEqual(["移除 right.pdf"]);
+});
+
+test("switching sessions on the same connection recalls only that session's draft and late attachments", async () => {
+  const a = { id: "current", connection: "reused" };
+  bind(a.connection, "existing");
+  await render(a);
+  await paste(a.id, png("existing.png"));
+  const clipboard = Promise.withResolvers<string[]>();
+  bridge.invoke.mockImplementation((command) => command === "clipboard_file_paths" ? clipboard.promise : Promise.resolve());
+  await paste(a.id, "");
+
+  await act(async () => bind(a.connection, "new"));
+  expect(chips(a.id)).toEqual([]);
+  await act(async () => clipboard.resolve(["/repo/late.pdf"]));
+  expect(chips(a.id)).toEqual([]);
+  await paste(a.id, png("new.png"));
+
+  await act(async () => bind(a.connection, "existing"));
+  expect(chips(a.id)).toEqual(["移除 existing.png", "移除 late.pdf"]);
+  bind("reconnected", "existing");
+  await render({ ...a, connection: "reconnected" });
+  expect(chips(a.id)).toEqual(["移除 existing.png", "移除 late.pdf"]);
+  await act(async () => bind("reconnected", "new"));
+  expect(chips(a.id)).toEqual(["移除 new.png"]);
+});
+
+test("an unbound new pane starts empty and its pending attachment follows its own startup", async () => {
+  const a = { id: "old-pane", connection: "old-connection" };
+  const b = { id: "new-pane", connection: "" };
+  workspaceStore.setState({ state: session("old"), connection: "online", connectionId: a.connection, draft: "old extension draft" });
+  bind(a.connection, "old");
+  await render(a, b);
+  await paste(a.id, png("old.png"));
+  expect(chips(b.id)).toEqual([]);
+  expect(field(b.id).value).toBe("");
+
+  const starting = { ...b, connection: "starting" };
+  primeConnectionSnapshot(starting.connection);
+  await render(a, starting);
+  await act(async () => {
+    const textarea = field(b.id);
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "Unsaved during startup");
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await paste(b.id, png("while-starting.png"));
+  await act(async () => bind(starting.connection, "started"));
+  expect(field(b.id).value).toBe("Unsaved during startup");
+  expect(chips(b.id)).toEqual(["移除 while-starting.png"]);
+  expect(chips(a.id)).toEqual(["移除 old.png"]);
+});
+
+test("a send waiting on a connection switch restores the attachment to its original session", async () => {
+  const a = { id: "sending", connection: "send-connection" };
+  bind(a.connection, "sender");
+  await render(a);
+  await paste(a.id, png("send-me.png"));
+  const ready = Promise.withResolvers<void>();
+  bridge.ensureSessionModes.mockReturnValue(ready.promise);
+  await act(async () => pane(a.id).querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click());
+  expect(bridge.ensureSessionModes).toHaveBeenCalledWith(a.connection);
+  expect(chips(a.id)).toEqual([]);
+
+  await act(async () => bind(a.connection, "another-session"));
+  await paste(a.id, png("keep-me-here.png"));
+  await act(async () => ready.resolve());
+  expect(bridge.sendPrompt).not.toHaveBeenCalled();
+  expect(bridge.report).toHaveBeenCalledWith(expect.objectContaining({ message: "会话已切换，请返回原会话重试" }));
+  expect(chips(a.id)).toEqual(["移除 keep-me-here.png"]);
+
+  await act(async () => bind(a.connection, "sender"));
+  expect(chips(a.id)).toEqual(["移除 send-me.png"]);
+});

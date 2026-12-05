@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { MetricsSync } from "./lib/metrics";
 import { useWorkspace } from "./lib/store";
@@ -11,7 +11,7 @@ import { PerfHud } from "./components/PerfHud";
 import { perfSpan } from "./lib/perf-monitor";
 import { Panel } from "./components/Panels";
 
-const VoicePage = lazy(() => import("./features/voice/ui/VoicePage").then((module) => ({ default: module.VoicePage })));
+import { AutomationsView, DingtalkView, DouyinView, InboxView, SearchView, SettingsView, VoicePage } from "./features/shell/lazySurfaces";
 import { flushForegroundEvents } from "./lib/rpc";
 import { useArtifactIntake } from "./features/artifacts/useArtifactIntake";
 import { useQuickSend } from "./features/quick-composer/useQuickSend";
@@ -27,16 +27,10 @@ import { WindowWallpaper } from "./features/shell/WindowWallpaper";
 import { TerminalDock } from "./features/terminal/TerminalDock";
 import { BrowserDock } from "./features/browser/BrowserDock";
 import { BrowserPip } from "./features/browser/BrowserPip";
-import { SettingsView } from "./features/settings/SettingsView";
-import { InboxView } from "./features/inbox/InboxView";
 import { useLinkedSessionActivityPoller } from "./features/inbox/hooks/useLinkedSessionActivity";
 import { ErrorBoundary } from "./shared/ui/ErrorBoundary";
-import { SearchView } from "./features/search/SearchView";
-import { AutomationsView } from "./features/automations/AutomationsView";
 import { useAutomationScheduler } from "./features/automations/useAutomationScheduler";
-import { DingtalkView } from "./features/dingtalk/DingtalkView";
 import { useDingtalkBridge } from "./features/dingtalk/useDingtalkBridge";
-import { DouyinView } from "./features/douyin/DouyinView";
 import { useDouyinChannel } from "./features/douyin/useDouyinChannel";
 import { useSessionTitles } from "./features/chat/sessionTitle";
 import { useBrowserViews } from "./features/browser/use-browser-views";
@@ -66,6 +60,9 @@ function useMobileLayout(forced: boolean) {
 
 function WorkArea() {
   const panel = useWorkspace((state) => state.panel);
+  const voiceVisible = panel === "voice";
+  const [voiceVisited, setVoiceVisited] = useState(voiceVisible);
+  useEffect(() => { if (voiceVisible) setVoiceVisited(true); }, [voiceVisible]);
   useSessionTitles();
 
   // 把当前面板写到 <html>：性能监控在记录停顿/掉帧时要能说出「当时在哪个界面」。
@@ -277,7 +274,7 @@ function WorkArea() {
             </div>
             {panel === "chat" ? null : <Panel />}
             {/*
-              语音页常驻：它里面是 three.js 的 WebGL 画布，每次挂载都要重建 context、
+              语音页首次打开后常驻：它里面是 three.js 的 WebGL 画布，每次挂载都要重建 context、
               重编译着色器、重传纹理——在 WKWebView 上这一步就是"进去闪一下、再重画一遍"。
               所以它挂在会话面这一层，只靠 CSS 隐藏，切走切回都不重建。
             */}
@@ -294,34 +291,36 @@ function WorkArea() {
               }
               aria-hidden={panel !== "voice"}
             >
-              <Suspense fallback={<div className="min-h-0 flex-1" />}>
-                <VoicePage visible={panel === "voice"} />
-              </Suspense>
+              {(voiceVisible || voiceVisited) && (
+                <Suspense fallback={<div className="min-h-0 flex-1" />}>
+                  <VoicePage visible={voiceVisible} />
+                </Suspense>
+              )}
             </div>
           </div>
           {terminalPosition === "bottom" || terminalPosition === "right" ? terminalDock : null}
         </div>
       </section>
-      {panel === "settings" ? <SettingsView /> : null}
-      {/* Overlay surfaces are boundaries of their own: a provider returning an
-          unexpected shape must not take the workspace panes down with it. */}
-      {panel === "inbox" ? (
-        <ErrorBoundary label="收件箱">
-          <InboxView />
-        </ErrorBoundary>
-      ) : null}
-      {panel === "search" ? <SearchView /> : null}
-      {panel === "automations" ? <AutomationsView /> : null}
-      {panel === "dingtalk" ? (
-        <ErrorBoundary label="钉钉">
-          <DingtalkView />
-        </ErrorBoundary>
-      ) : null}
-      {panel === "douyin" ? (
-        <ErrorBoundary label="抖音">
-          <DouyinView />
-        </ErrorBoundary>
-      ) : null}
+      <Suspense fallback={<div className="min-h-0 min-w-0 flex-1" />}>
+        {panel === "settings" ? <SettingsView /> : null}
+        {panel === "inbox" ? (
+          <ErrorBoundary label="收件箱">
+            <InboxView />
+          </ErrorBoundary>
+        ) : null}
+        {panel === "search" ? <SearchView /> : null}
+        {panel === "automations" ? <AutomationsView /> : null}
+        {panel === "dingtalk" ? (
+          <ErrorBoundary label="钉钉">
+            <DingtalkView />
+          </ErrorBoundary>
+        ) : null}
+        {panel === "douyin" ? (
+          <ErrorBoundary label="抖音">
+            <DouyinView />
+          </ErrorBoundary>
+        ) : null}
+      </Suspense>
     </>
   );
 }

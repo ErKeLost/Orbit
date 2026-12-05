@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { encodeQuote, quoteExcerpt, splitQuote } from "../src/features/chat/quote";
 import { applyFileDrag, downloadUrl, fileUrl } from "../src/lib/file-drag";
-import { otherComposerTargets } from "../src/features/chat/composerModel";
+import { otherComposerTargets, sessionComposerKey } from "../src/features/chat/composerModel";
 import { previewKind } from "../src/features/files/preview/kind";
 
 describe("quote marker", () => {
@@ -47,13 +47,13 @@ describe("file drag payload", () => {
 });
 
 describe("copy a screenshot to another composer", () => {
-  test("skips the composer that already has the image", () => {
-    const targets = otherComposerTargets("a", [
-      { connectionId: "a", path: "/s/a", title: "当前", cwd: "/repo" },
-      { connectionId: "b", path: "/s/b", title: "另一条", cwd: "/repo" },
-      { connectionId: "b", path: "/s/b2", title: "重复", cwd: "/repo" },
+  test("lists each other session once, keyed by its file", () => {
+    const targets = otherComposerTargets(sessionComposerKey("/s/a")!, [
+      { path: "/s/a", title: "当前" },
+      { path: "/s/b", title: "另一条" },
+      { path: "/s/b", title: "重复" },
     ]);
-    expect(targets).toEqual([{ key: "b", title: "另一条" }]);
+    expect(targets).toEqual([{ key: sessionComposerKey("/s/b"), title: "另一条" }]);
   });
 });
 

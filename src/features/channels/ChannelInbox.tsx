@@ -19,7 +19,7 @@ import { STATUS_LABEL, confidencePercent, draftSummary, isOpen } from "../dingta
  */
 
 export type ChannelStatusLike = {
-  config: { enabled: boolean; bindings: { id: string; cwd: string; allowCode?: boolean }[] };
+  config: { enabled: boolean; minConfidence?: number; bindings: { id: string; cwd: string; allowCode?: boolean }[] };
   counts: { waiting: number };
 };
 
@@ -59,7 +59,10 @@ export type InboxAdapter = {
   /** 没绑定项目时的处理（钉钉有；抖音用工作目录，不需要）。 */
   unbound?: (record: DingtalkRecord, config: ChannelStatusLike["config"], refresh: () => void) => ReactNode;
   /** 频道可在来话详情内显示与此来话关联的回复设置。 */
-  replySettings?: (record: DingtalkRecord, config: ChannelStatusLike["config"]) => ReactNode;
+  replySettings?: (record: DingtalkRecord, status: ChannelStatusLike) => ReactNode;
+  development?: (record: DingtalkRecord, status: ChannelStatusLike) => ReactNode;
+  taskLabel?: (record: DingtalkRecord, status: ChannelStatusLike) => string | undefined;
+  subscribeSelection?: (select: (id: string) => void) => () => void;
   /** 发送前的过滤说明。 */
   filterNote: (record: DingtalkRecord, config: ChannelStatusLike["config"]) => string;
   /** 画在右侧上方的额外内容（抖音：登录二维码）。 */
@@ -115,13 +118,19 @@ function Initials({ name, size = 20 }: { name: string; size?: number }) {
 
 const OUTLINE = "inline-flex h-7 items-center gap-1.5 rounded-md border border-stroke px-3 text-xs";
 
+function confidenceBadge(score: number | null, source: InboxAdapter["source"], config?: ChannelStatusLike["config"]): PillTone {
+  const threshold = source === "dingtalk" ? config?.minConfidence ?? 0.65 : 0.7;
+  return score != null && score >= threshold ? "positive" : "warning";
+}
+
 function matches(record: DingtalkRecord, filter: Filter): boolean {
   if (filter === "all") return true;
   if (filter === "open") return isOpen(record.status);
   return record.status === "drafted" || record.status === "needs_you";
 }
 
-function Detail({ record, adapter, config }: { record: DingtalkRecord; config: ChannelStatusLike["config"]; adapter: InboxAdapter }) {
+function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel: ChannelStatusLike; adapter: InboxAdapter }) {
+  const { config } = channel;
   // 用户改过的回复；没改过就显示 agent 的草稿。组件按记录 id 重建，切换记录时自然清掉。
   const [edited, setEdited] = useState<string | null>(null);
   const draft = edited ?? record.draft;
@@ -148,11 +157,12 @@ function Detail({ record, adapter, config }: { record: DingtalkRecord; config: C
     useWorkspace.getState().set({ panel: "chat" });
     void tabs.openSession({ path: record.sessionPath, cwd: record.cwd }).catch(report);
   };
-  const editable = record.status === "drafted" || record.status === "needs_you" || record.status === "failed";
+  const localOnly = adapter.source === "dingtalk" && record.orbitOnly;
+  const editable = !localOnly && (record.status === "drafted" || record.status === "needs_you" || record.status === "failed");
   const ignore = () => void run("忽略", () => adapter.update(record.id, { status: "ignored" }));
   const status = STATUS[record.status];
   const project = record.cwd.split("/").filter(Boolean).at(-1) || record.cwd;
-  const confidenceTone = record.confidence != null && record.confidence >= 0.7 ? "positive" : "warning";
+  const confidenceTone = confidenceBadge(record.confidence, adapter.source, config);
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
@@ -165,7 +175,7 @@ function Detail({ record, adapter, config }: { record: DingtalkRecord; config: C
             <span className="min-w-0 truncate">{adapter.where(record)}</span>
             <span className={`inline-flex shrink-0 items-center gap-1 ${status.className}`}>
               <status.Icon className={`size-3.5 ${record.status === "running" ? "animate-spin" : ""}`} strokeWidth={1.75} />
-              {STATUS_LABEL[record.status]}
+              {localOnly && record.status === "running" ? "正在开发" : STATUS_LABEL[record.status]}
             </span>
             <span className="shrink-0 tabular-nums">{relativeFromNow(record.createdAt)}</span>
           </div>
@@ -179,7 +189,7 @@ function Detail({ record, adapter, config }: { record: DingtalkRecord; config: C
             </Pill>
             {record.sessionPath ? (
               <button type="button" onClick={openSession} title={record.sessionPath} className="inline-flex min-w-0 max-w-56 items-center gap-1 rounded px-1.5 py-px text-2xs text-ink-2 hover:bg-fill hover:text-ink-1">
-                {record.sessionPath.split(/[\\/]/).at(-1)?.slice(0, 18)}
+                {adapter.source === "dingtalk" ? "起草会话" : record.sessionPath.split(/[\\/]/).at(-1)?.slice(0, 18)}
               </button>
             ) : null}
             {record.auto ? <Pill>自动发送</Pill> : null}
@@ -197,7 +207,7 @@ function Detail({ record, adapter, config }: { record: DingtalkRecord; config: C
           </div>
         </header>
 
-        {adapter.replySettings?.(record, config)}
+        {adapter.replySettings?.(record, channel)}
 
         {record.quoted ? (
           <div className="rounded-md bg-fill-weak px-3 py-2 text-xs leading-relaxed">
@@ -217,7 +227,16 @@ function Detail({ record, adapter, config }: { record: DingtalkRecord; config: C
           </section>
         ) : null}
 
-        {record.error ? (
+        {localOnly && <section className="grid gap-1.5 text-xs">
+          <span className="font-medium text-ink-2">仅在 Orbit 中处理</span>
+          {record.error && <p className="whitespace-pre-wrap break-words leading-relaxed text-ink-2">{record.error}</p>}
+          {record.status === "needs_you" && <div className="flex gap-2">
+            {!record.devTask && !record.taskSession && <button type="button" disabled={busy} className={OUTLINE} onClick={() => void run("重新处理", () => adapter.update(record.id, { status: "queued", draft: "", error: "", needsHuman: false, notes: [] }))}>重新处理</button>}
+            <button type="button" disabled={busy} className={OUTLINE} onClick={ignore}>忽略</button>
+          </div>}
+        </section>}
+
+        {record.error && !localOnly ? (
           <p className="flex items-start gap-1.5 text-xs text-negative">
             <CircleAlert className="mt-px size-3.5 shrink-0" />
             {record.error}
@@ -251,7 +270,7 @@ function Detail({ record, adapter, config }: { record: DingtalkRecord; config: C
                 className="inline-flex h-7 items-center gap-1.5 rounded-md bg-ink-1 px-3 text-xs font-medium text-background-base hover:bg-ink-1/70 disabled:opacity-40"
               >
                 <Check className="size-3" strokeWidth={1.75} />
-                发送
+                {record.deliveryUncertain ? "已核对原群，重新发送" : "发送"}
               </button>
               <button
                 type="button"
@@ -268,11 +287,13 @@ function Detail({ record, adapter, config }: { record: DingtalkRecord; config: C
           </section>
         ) : null}
 
+        {adapter.development?.(record, channel)}
+
         {record.status === "queued" || record.status === "running" || record.status === "ignored" ? (
           <div className="flex flex-wrap items-center gap-2 text-xs text-ink-3">
             {record.status === "running" ? (
               <span className="inline-flex items-center gap-1.5">
-                <Loader className="size-3.5 animate-spin text-accent" /> Pi 正在 {project} 里起草…
+                <Loader className="size-3.5 animate-spin text-accent" /> {localOnly ? `Pi 正在处理 ${project} 的开发需求…` : `Pi 正在 ${project} 里起草…`}
               </span>
             ) : null}
             {record.status === "queued" ? <span>排队中</span> : null}
@@ -326,7 +347,9 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
   const status = useQuery({ queryKey: adapter.statusKey, queryFn: () => adapter.status(true), enabled: onComputer, refetchInterval: target === "mobile" ? 15_000 : false });
   const inbox = useQuery({ queryKey: adapter.inboxKey, queryFn: adapter.inbox, enabled: onComputer, refetchInterval: target === "mobile" ? 15_000 : false });
   const records = useMemo(() => inbox.data ?? [], [inbox.data]);
-  const visible = useMemo(() => records.filter((record) => matches(record, filter)), [records, filter]);
+  const visible = useMemo(() => records.filter((record) => matches(record, filter) ||
+    // Completed project sessions remain accessible from their message in the full inbox.
+    (filter === "open" && record.devTask && !record.devTask.mr && status.data && adapter.taskLabel?.(record, status.data))), [records, filter, status.data, adapter]);
   const selected = records.find((record) => record.id === selectedId) ?? visible[0];
   const openSettings = () => useWorkspace.getState().set({ panel: "settings", settingsPage: adapter.settingsPage });
   const refresh = () => void queryClient.invalidateQueries({ queryKey: adapter.statusKey });
@@ -336,6 +359,8 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
     void queryClient.invalidateQueries({ queryKey: adapter.statusKey });
     void queryClient.invalidateQueries({ queryKey: adapter.inboxKey });
   }, [panel, adapter, queryClient]);
+
+  useEffect(() => adapter.subscribeSelection?.(id => { setFilter("all"); setSelectedId(id); }), [adapter]);
 
   const clear = async () => {
     try {
@@ -406,10 +431,11 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
             {visible.length === 0 ? <p className="px-3 py-6 text-center text-xs text-ink-3">{adapter.emptyList(filter)}</p> : null}
             <div className="flex flex-col gap-0.5">
               {visible.map((record) => {
+                const taskLabel = status.data && adapter.taskLabel?.(record, status.data);
                 const active = selected?.id === record.id;
-                const status = STATUS[record.status];
+                const rowStatus = STATUS[record.status];
                 const summary = record.status === "drafted" || record.status === "needs_you" || record.status === "sent" ? draftSummary(record) : record.text;
-                const confidenceTone = record.confidence != null && record.confidence >= 0.7 ? "positive" : "warning";
+                const confidenceTone = confidenceBadge(record.confidence, adapter.source, status.data?.config);
                 return (
                   <button
                     key={record.id}
@@ -422,12 +448,12 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
                     <span className="flex min-w-0 items-center gap-2">
                       <Initials name={record.sender} size={16} />
                       <span className="flex min-w-0 flex-1 items-center gap-1.5 text-2xs text-ink-3">
-                        <status.Icon className={`size-3 shrink-0 ${status.className} ${record.status === "running" ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                        <rowStatus.Icon className={`size-3 shrink-0 ${rowStatus.className} ${record.status === "running" ? "animate-spin" : ""}`} strokeWidth={1.75} />
                         <span className="min-w-0 truncate">
-                          {record.title || adapter.title} · {STATUS_LABEL[record.status]}
+                          {record.title || adapter.title} · {record.orbitOnly && record.status === "running" ? "正在开发" : STATUS_LABEL[record.status]}
                         </span>
                       </span>
-                      <span className="shrink-0 tabular-nums">{relativeFromNow(record.createdAt)}</span>
+                      <span className={`shrink-0 tabular-nums${adapter.source === "dingtalk" ? " text-2xs text-ink-3" : ""}`}>{relativeFromNow(record.createdAt)}</span>
                     </span>
                     <span className="mt-1 line-clamp-1 pl-6 text-ui font-semibold leading-snug">
                       {record.sender}：{record.text}
@@ -435,7 +461,8 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
                     <span className="mt-1 flex min-w-0 items-center gap-2 pl-6">
                       <span className="min-w-0 flex-1 truncate text-2xs text-ink-3">{summary}</span>
                       {record.confidence != null && record.status !== "sent" ? <Pill tone={confidenceTone}>{confidencePercent(record.confidence)}</Pill> : null}
-                      {record.status === "running" ? <Pill tone="accent">起草中</Pill> : null}
+                      {taskLabel ? <span className="shrink-0 text-2xs text-ink-2">{taskLabel}</span> : null}
+                      {record.status === "running" && !record.orbitOnly ? <Pill tone="accent">起草中</Pill> : null}
                     </span>
                   </button>
                 );
@@ -446,7 +473,7 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {adapter.overlay?.(status.data)}
           {selected && status.data ? (
-            <Detail key={selected.id} record={selected} config={status.data.config} adapter={adapter} />
+            <Detail key={selected.id} record={selected} channel={status.data} adapter={adapter} />
           ) : selected ? null : (
             <div className="flex h-full flex-col items-center justify-center gap-3 px-6 py-16 text-center">
               <span className="grid size-12 place-items-center rounded-2xl bg-fill">

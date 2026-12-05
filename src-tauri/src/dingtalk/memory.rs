@@ -1,20 +1,26 @@
 //! 钉钉回复的本地账本与关键词召回。账本独立于收件箱，保留已发出的问答。
-//! 每条记忆的范围是「群 ID + 项目目录」。关键词召回也是 Hindsight 不可用时的回退路径。
-//! 中文按字二元组、英文按词，用加权余弦排序。
+//! 已发问答按「账号 + 群 ID + 项目目录」归档。显式保存的个人经验按账号召回。
+//! 中文按字二元组、英文按词。Hindsight 未命中时，本地仍可按相关度找回原记录。
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
-/// 最多留多少条；超了丢最旧的。
+use crate::channels::Record;
+use super::draft_context::Turn;
+use super::dws::ContextMessage;
+
+/// 最多保留的普通问答数。账号本人另存的个人经验由用户清理。
 pub(crate) const MAX_ENTRIES: usize = 2000;
 /// 起草时默认带几条。
 pub(crate) const DEFAULT_HITS: usize = 5;
+pub(crate) const PERSONAL_HITS: usize = 3;
 /// 低于这个分数的不算相关：宁可不给，也不给错的。
 pub(crate) const MIN_SCORE: f64 = 0.2;
 /// 答案那一侧只算一半：新问题提到的是过去**答案**里的词，比提到过去**问题**里的词弱一档。
 const ANSWER_WEIGHT: f64 = 0.5;
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
     /// 收件箱记录的 id，也是去重键：同一条重发只留最新的一次。
@@ -34,13 +40,89 @@ pub struct Entry {
     pub confidence: Option<f64>,
     pub auto: bool,
     pub sent_at: i64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub owner_profile: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sender_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub reply_message_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub thread_subject: String,
+    /// 账号本人确认可在别的群中使用的一条经验。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub personal_note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) lesson: Option<super::learning::Lesson>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) lesson_retired: bool,
+    #[serde(default)]
+    pub received_at: i64,
 }
 
 impl Entry {
-    pub(crate) fn belongs_to(&self, cwd: &str, conversation_id: &str) -> bool {
-        !cwd.is_empty() && !conversation_id.is_empty()
-            && self.cwd == cwd && self.conversation_id == conversation_id
+    pub(super) fn from_sent(r: &Record, edited: bool, thread_subject: String) -> Self {
+        Self {
+            id: r.id.clone(), cwd: r.cwd.clone(), conversation_id: r.conversation_id.clone(), title: r.title.clone(),
+            sender: r.sender.clone(), question: r.text.clone(), quoted: r.quoted.clone(), answer: r.reply.clone(),
+            edited, confidence: r.confidence, auto: r.auto, sent_at: r.sent_at.unwrap_or_default(),
+            owner_profile: r.owner_profile.clone(), sender_id: r.sender_id.clone(), message_id: r.message_id.clone(),
+            reply_message_id: r.reply_message_id.clone(), thread_id: r.thread_id.clone(), thread_subject,
+            received_at: r.received_at, lesson: r.pending_lesson.clone(), ..Self::default()
+        }
     }
+
+    pub(crate) fn reusable(&self) -> bool {
+        !self.auto && self.lesson.is_none() && !self.lesson_retired
+            && (searchable(&self.question).is_some() || searchable(&self.thread_subject).is_some())
+            && searchable(&self.answer).is_some()
+    }
+
+    pub(crate) fn thread_root(&self) -> &str {
+        if self.thread_id.is_empty() { &self.id } else { &self.thread_id }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Scope<'a> {
+    pub owner: &'a str,
+    pub cwd: &'a str,
+    pub group: &'a str,
+}
+
+impl<'a> From<&'a Record> for Scope<'a> {
+    fn from(record: &'a Record) -> Self {
+        Self { owner: &record.owner_profile, cwd: &record.cwd, group: &record.conversation_id }
+    }
+}
+
+impl Scope<'_> {
+    pub(crate) fn matches(self, owner: &str, cwd: &str, group: &str) -> bool {
+        !self.owner.is_empty() && !self.cwd.is_empty() && !self.group.is_empty()
+            && self.owner == owner && self.cwd == cwd && self.group == group
+    }
+
+    pub(crate) fn contains(self, entry: &Entry) -> bool {
+        self.matches(&entry.owner_profile, &entry.cwd, &entry.conversation_id)
+    }
+}
+
+/// 群聊原文仍保留。召回只接受有检索信息的正文，不让 @ 名字和寒暄构成查询。
+pub(crate) fn searchable(text: &str) -> Option<String> {
+    static MENTION: OnceLock<regex::Regex> = OnceLock::new();
+    let mention = MENTION.get_or_init(|| regex::Regex::new(r"<@[^<>\r\n]+>|(?:^|\s)@[^\s@]+(?:\s|$)").unwrap());
+    let body = mention.replace_all(text, " ");
+    let key: String = body.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    if matches!(key.as_str(), "" | "hi" | "hey" | "hello" | "ok" | "okay" | "thanks" | "thankyou"
+        | "你好" | "你好你好" | "您好" | "在吗" | "在不在" | "早" | "早上好" | "收到" | "明白" | "好的" | "好" | "嗯" | "嗯嗯"
+        | "谢谢" | "谢谢你" | "收到谢谢" | "好的谢谢" | "不客气" | "继续" | "不行" | "可以了" | "这个" | "这个呢" | "那个呢"
+        | "现在呢" | "这个怎么改" | "这个也一样" | "图片" | "图片消息" | "文件" | "文件消息" | "代码略") {
+        return None;
+    }
+    Some(body.trim().to_string())
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -58,6 +140,9 @@ pub struct Hit {
 pub struct Fact {
     pub text: String,
     pub source_id: String,
+    /// 本群多条问答归纳出的观察，保留逐一核对过的本地来源。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub supporting_ids: Vec<String>,
     pub sent_at: i64,
     pub edited: bool,
 }
@@ -67,39 +152,55 @@ pub struct Fact {
 pub struct Recall {
     pub replies: Vec<Hit>,
     pub facts: Vec<Fact>,
+    pub(crate) thread: Vec<Turn>,
+    pub(crate) context: Vec<ContextMessage>,
+    pub(crate) personal: Vec<String>,
+    pub(crate) lessons: Vec<super::learning::Hit>,
 }
 
 /// 追加一条；同 id 只留最新的；超了就丢最旧的。
 pub(crate) fn record(entry: Entry, entries: &mut Vec<Entry>) {
     entries.retain(|kept| kept.id != entry.id);
+    if !entry.thread_id.is_empty() && (entry.edited || entry.lesson.is_some()) {
+        for old in entries.iter_mut().filter(|old| old.owner_profile == entry.owner_profile && old.cwd == entry.cwd
+            && old.conversation_id == entry.conversation_id && old.thread_root() == entry.thread_id) {
+            if old.lesson.take().is_some() { old.lesson_retired = true; }
+        }
+    }
     entries.push(entry);
     if entries.len() > MAX_ENTRIES {
         entries.sort_by_key(|kept| std::cmp::Reverse(kept.sent_at));
-        entries.truncate(MAX_ENTRIES);
+        let mut ordinary = 0;
+        entries.retain(|kept| {
+            if !kept.personal_note.is_empty() {
+                return true;
+            }
+            ordinary += 1;
+            ordinary <= MAX_ENTRIES
+        });
     }
 }
 
 /// 在当前群与项目的交集里找和 `query` 最像的几条过去问答。
-pub(crate) fn recall(query: &str, cwd: &str, entries: &[Entry], limit: usize, conversation_id: &str) -> Vec<Hit> {
-    recall_with_threshold(query, cwd, entries, limit, conversation_id, MIN_SCORE)
-}
-
-pub(crate) fn recall_with_threshold(
+pub(crate) fn recall(
     query: &str,
-    cwd: &str,
+    scope: Scope<'_>,
     entries: &[Entry],
     limit: usize,
-    conversation_id: &str,
-    min_score: f64,
+    omit_thread: &str,
+    sender_id: &str,
 ) -> Vec<Hit> {
     if limit == 0 {
         return Vec::new();
     }
-    let bank: Vec<&Entry> = entries.iter().filter(|entry| entry.belongs_to(cwd, conversation_id)).collect();
+    let Some(query) = searchable(query) else { return Vec::new(); };
+    let bank: Vec<&Entry> = entries.iter().filter(|entry| {
+        scope.contains(entry) && entry.thread_root() != omit_thread && entry.reusable()
+    }).collect();
     if bank.is_empty() {
         return Vec::new();
     }
-    let query = tokens(query);
+    let query = tokens(&query);
     if query.is_empty() {
         return Vec::new();
     }
@@ -108,26 +209,55 @@ pub(crate) fn recall_with_threshold(
     let docs: Vec<(usize, Vec<String>, Vec<String>)> = bank
         .iter()
         .enumerate()
-        .map(|(index, entry)| (index, tokens(&entry.question), tokens(&entry.answer)))
+        .map(|(index, entry)| {
+            let question = format!("{}\n{}", entry.thread_subject, searchable(&entry.question).unwrap_or_default());
+            (index, tokens(&question), tokens(&entry.answer))
+        })
         .collect();
     let idf = document_frequency(&docs);
+    let query = weighted(&query, &idf);
 
     let mut hits: Vec<Hit> = docs
         .into_iter()
         .filter_map(|(index, question, answer)| {
             let score = similarity(&query, &question, &answer, &idf);
-            (score >= min_score).then(|| Hit { score: (score * 1000.0).round() / 1000.0, entry: bank[index].clone() })
+            (score >= MIN_SCORE).then(|| Hit { score: (score * 1000.0).round() / 1000.0, entry: bank[index].clone() })
         })
         .collect();
-    hits.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal).then_with(|| b.entry.sent_at.cmp(&a.entry.sent_at)));
+    let same_sender = |hit: &Hit| !sender_id.is_empty() && hit.entry.sender_id == sender_id;
+    hits.sort_by(|a, b| b.score.total_cmp(&a.score)
+        .then_with(|| same_sender(b).cmp(&same_sender(a)))
+        .then_with(|| b.entry.sent_at.cmp(&a.entry.sent_at)));
     hits.truncate(limit);
     hits
 }
 
-fn similarity(query: &[String], question: &[String], answer: &[String], idf: &HashMap<String, f64>) -> f64 {
-    let q = weighted(query, idf);
-    let by_question = cosine(&q, &weighted(question, idf));
-    let by_answer = cosine(&q, &weighted(answer, idf)) * ANSWER_WEIGHT;
+/// 个人经验只按账号取，来源群的问答和附件留在原范围。
+pub(crate) fn recall_personal(query: &str, owner: &str, entries: &[Entry]) -> Vec<String> {
+    if owner.is_empty() || query.is_empty() {
+        return Vec::new();
+    }
+    let idf = HashMap::new();
+    let query = weighted(&tokens(query), &idf);
+    let mut matches: Vec<_> = entries.iter().filter(|entry| entry.owner_profile == owner && !entry.personal_note.is_empty())
+        .filter_map(|entry| {
+            let score = cosine(&query, &weighted(&tokens(&entry.personal_note), &idf));
+            (score >= MIN_SCORE).then_some((score, entry.sent_at, entry.personal_note.clone()))
+        }).collect();
+    matches.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    let mut seen = std::collections::HashSet::new();
+    matches.into_iter().filter_map(|(_, _, text)| seen.insert(text.clone()).then_some(text)).take(PERSONAL_HITS).collect()
+}
+
+pub(super) fn relevance_to(query: &str) -> impl Fn(&str) -> f64 {
+    let idf = HashMap::new();
+    let query = weighted(&tokens(query), &idf);
+    move |text| cosine(&query, &weighted(&tokens(text), &idf))
+}
+
+fn similarity(query: &HashMap<String, f64>, question: &[String], answer: &[String], idf: &HashMap<String, f64>) -> f64 {
+    let by_question = cosine(query, &weighted(question, idf));
+    let by_answer = cosine(query, &weighted(answer, idf)) * ANSWER_WEIGHT;
     if by_question >= by_answer {
         by_question
     } else {
@@ -138,12 +268,7 @@ fn similarity(query: &[String], question: &[String], answer: &[String], idf: &Ha
 fn document_frequency(docs: &[(usize, Vec<String>, Vec<String>)]) -> HashMap<String, f64> {
     let mut df: HashMap<String, usize> = HashMap::new();
     for (_, question, answer) in docs {
-        let mut seen: Vec<&String> = Vec::new();
-        for token in question.iter().chain(answer.iter()) {
-            if !seen.contains(&token) {
-                seen.push(token);
-            }
-        }
+        let seen: HashSet<_> = question.iter().chain(answer).collect();
         for token in seen {
             *df.entry(token.clone()).or_insert(0) += 1;
         }
@@ -268,10 +393,15 @@ const STOPWORDS_CJK: &[&str] = &[
 mod tests {
     use super::*;
 
+    fn recall(query: &str, cwd: &str, entries: &[Entry], limit: usize, group: &str) -> Vec<Hit> {
+        super::recall(query, Scope { owner: "org:owner", cwd, group }, entries, limit, "", "")
+    }
+
     fn entry(id: &str, question: &str, answer: &str) -> Entry {
         Entry {
             id: id.into(),
             cwd: "/p".into(),
+            owner_profile: "org:owner".into(),
             conversation_id: "cidA".into(),
             title: "后端组".into(),
             sender: "张三".into(),
@@ -282,6 +412,7 @@ mod tests {
             confidence: Some(0.8),
             auto: false,
             sent_at: 1_000,
+            ..Entry::default()
         }
     }
 
@@ -316,6 +447,8 @@ mod tests {
         }
         assert_eq!(many.len(), MAX_ENTRIES);
         assert_eq!(many.iter().map(|e| e.sent_at).min(), Some(5), "the oldest five are dropped");
+        record(Entry { personal_note: "回归时比对发布版本".into(), sent_at: -1, ..entry("learned", "q", "a") }, &mut many);
+        assert_eq!(many.len(), MAX_ENTRIES + 1, "an explicitly saved note survives rotation");
     }
 
     #[test]
@@ -355,6 +488,8 @@ mod tests {
             entry("own", query, "本群本项目"),
             Entry { cwd: "/other".into(), ..entry("other-project", query, "本群另一个项目") },
             Entry { conversation_id: "cidB".into(), ..entry("other-group", query, "同项目另一个群") },
+            Entry { owner_profile: String::new(), ..entry("legacy", query, "旧记录无账号来源") },
+            Entry { owner_profile: "org:other".into(), ..entry("other-owner", query, "另一账号") },
         ];
         let recalled = |cwd: &str, group: &str| {
             recall(query, cwd, &entries, 5, group).into_iter().map(|hit| hit.entry.id).collect::<Vec<_>>()
@@ -374,6 +509,22 @@ mod tests {
         assert!(recall("登录", "/p", &entries, 0, "cidA").is_empty());
         assert!(recall("登录", "/p", &[], 5, "cidA").is_empty());
         assert_eq!(recall("登录接口 500", "/p", &entries, 2, "cidA").len(), 2);
+    }
+
+    #[test]
+    fn only_substantive_approved_replies_are_reusable_knowledge() {
+        let issue = "HBuilderX 工具栏在暗色主题看不清";
+        let good = entry("manual", issue, "检查暗色主题调色板");
+        let entries = [
+            good.clone(),
+            Entry { id: "auto".into(), auto: true, ..good.clone() },
+            entry("ack", issue, "收到，谢谢！"),
+            entry("greeting", "<@user> 你好👋", "检查暗色主题调色板"),
+        ];
+        let hits = recall(issue, "/p", &entries, 5, "cidA");
+        assert_eq!(hits.iter().map(|hit| hit.entry.id.as_str()).collect::<Vec<_>>(), ["manual"]);
+        assert!(recall("@张三 你好", "/p", &entries, 5, "cidA").is_empty());
+        assert!(searchable("@张三 你好，分包失败了").is_some());
     }
 
     #[test]

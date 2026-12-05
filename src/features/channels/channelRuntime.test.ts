@@ -3,6 +3,8 @@ import type { DingtalkRecord, DingtalkRecordPatch } from "../../lib/dingtalk";
 import type { Event, RpcSessionState } from "../../lib/protocol";
 import { connections, dispatchRemoteEvent, fresh, patch, queryClient, snapshots } from "../../lib/rpc-core";
 import { ChannelRuntime, type ChannelAdapter } from "./channelRuntime";
+import { dingtalkDraftAdapter } from "../dingtalk/useDingtalkBridge";
+import * as dingtalk from "../../lib/dingtalk";
 
 const mocks = vi.hoisted(() => ({
   request: vi.fn(async () => ({ text: "CONFIDENCE: 1\nNEEDS_ME: false\n\n上一轮正文" })),
@@ -16,6 +18,7 @@ vi.mock("../../lib/rpc", async () => {
     connectionSnapshot: (id: string) => core.snapshots.get(id),
     report: vi.fn(),
     request: mocks.request,
+    setSessionRoots: vi.fn(async () => {}),
     subscribeSessionEvents: core.subscribeSessionEvents,
   };
 });
@@ -40,17 +43,21 @@ const assistant = (stopReason: string, text = "", errorMessage?: string) => emit
   message: { role: "assistant", stopReason, content: text ? [{ type: "text", text }] : [], errorMessage },
 });
 
-async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = false }: { timeoutSecs?: number; auto?: boolean } = {}) {
+async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = false, realDingtalk = false, readonly = false }: { timeoutSecs?: number; auto?: boolean; realDingtalk?: boolean; readonly?: boolean } = {}) {
   let record: DingtalkRecord = {
     id: "record-1", eventKey: "message-1", messageId: "message-1", conversationId: "conversation-1",
-    title: "需求", sender: "同事", senderId: "sender-1", text: "现在进度如何？", quoted: "", createdAt: 0,
+    title: "需求", sender: "同事", senderId: "sender-1", ownerProfile: "org:me", text: "现在进度如何？", quoted: "", createdAt: 0,
     receivedAt: 0, status: "queued", bindingId: "binding-1", cwd: "/project", sessionPath: "",
     draft: "", confidence: null, needsHuman: false, reply: "", sentAt: null, auto: false, attempts: 0, notes: [], error: "",
   };
-  const update = vi.fn(async (_id: string, changes: DingtalkRecordPatch) => (record = { ...record, ...changes }));
+  const update = vi.fn(async (_id: string, changes: DingtalkRecordPatch) => (record = {
+    ...record, ...changes, ...(source === "dingtalk" && changes.status === "running" ? { draftRun: "claimed-run" } : {}),
+  }));
   const send = vi.fn(async () => record);
-  const autoSendBlocker = vi.fn(async (item: DingtalkRecord) => auto && !item.needsHuman && item.confidence != null ? null : "等你确认");
+  const autoSendBlocker = vi.fn(async (item: DingtalkRecord): Promise<string | null> => auto && !item.needsHuman && item.confidence != null ? null : "等你确认");
+  const develop = vi.fn(async (item: DingtalkRecord, _timeoutSecs: number): Promise<DingtalkRecord> => ({ ...item, status: "drafted", confidence: 1, needsHuman: false, draft: "本地改动已核对。", orbitOnly: false }));
   const runtime = new ChannelRuntime({
+    develop,
     source,
     inboxKey: [source, "inbox"],
     statusKey: [source, "status"],
@@ -58,8 +65,8 @@ async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = fal
     update,
     send,
     bindingSession: async () => undefined,
-    prepare: async () => ({
-      target: { cwd: record.cwd, sessionPath: source === "douyin" ? sessionFile : "", readonly: false, bindingId: "binding-1" },
+    prepare: realDingtalk ? dingtalkDraftAdapter.prepare : async () => ({
+      target: { cwd: record.cwd, sessionPath: source === "douyin" ? sessionFile : "", readonly, bindingId: "binding-1" },
       prompt: "起草该消息的回复",
       notes: ["起草时参考了项目资料"],
       timeoutSecs,
@@ -73,7 +80,7 @@ async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = fal
   snapshots.set(connectionId, { ...fresh(), state, connection: "online" });
   await runtime.pump();
   emit({ type: "agent_start" });
-  return { record: () => record, update, send, autoSendBlocker };
+  return { record: () => record, update, send, autoSendBlocker, develop };
 }
 
 // Socket events, projection updates, and their queued completion run on separate tasks.
@@ -86,6 +93,82 @@ afterEach(() => {
   mocks.request.mockClear();
   mocks.sendPrompt.mockClear();
   vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+test("the production DingTalk adapter observes only its own draft and sends only the reply", async () => {
+  vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({ config: {
+    memory: true, learnFromDrafts: true, maxReplyChars: 300, turnTimeoutSecs: 60,
+    bindings: [{ id: "binding-1", enabled: true, conversationId: "conversation-1", cwd: "/project", permission: "full" }],
+  } } as dingtalk.DingtalkStatusReport);
+  const recall = vi.spyOn(dingtalk, "dingtalkMemoryRecall").mockResolvedValue({ personal: [], thread: [], facts: [], replies: [], context: [] });
+  const commit = vi.spyOn(dingtalk, "dingtalkFinishDraft").mockImplementation(async (id, changes) => ({ id, ...changes, status: "drafted" }) as DingtalkRecord);
+  const userEvent = (e: Event) => dispatchRemoteEvent("ordinary-user-session", e);
+  const tool = (sink: (e: Event) => void, text: string) => {
+    sink({ type: "tool_execution_start", toolName: "read", toolCallId: "call-1", args: { path: "guide.md", offset: 2 } });
+    sink({ type: "tool_execution_end", toolName: "read", toolCallId: "call-1", result: { content: [{ type: "text", text }] } });
+  };
+  tool(userEvent, "private user work");
+  expect(recall).not.toHaveBeenCalled();
+  const run = await start("dingtalk", { auto: true, realDingtalk: true });
+  expect(recall).toHaveBeenCalledExactlyOnceWith("record-1", []);
+  tool(emit, "Read the idle event");
+  tool(userEvent, "ordinary session in the same project");
+  assistant("stop", "CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：guide.md:2 | 核对 idle 事件\n\n结束事件会关闭加载提示。");
+  emit({ type: "agent_settled", aborted: false });
+  await flush();
+  expect(commit).toHaveBeenCalledExactlyOnceWith("record-1", expect.objectContaining({ draft: "结束事件会关闭加载提示。", sessionPath: sessionFile, expectedDraftRun: "claimed-run" }),
+    { method: "核对 idle 事件", sources: [{ root: "/project", path: "guide.md", line: 2, text: "Read the idle event" }] }, []);
+  expect(run.send).toHaveBeenCalledExactlyOnceWith("record-1", "结束事件会关闭加载提示。", true);
+});
+
+test.each([
+  ["ask_sender", 0.99, "auto", "needs_you", false],
+  ["answer", 0.65, "auto", "drafted", true],
+  ["answer", 0.64, "auto", "drafted", false],
+  ["answer", 0.99, "draft", "drafted", false],
+  ["owner_review", 0.99, "auto", "needs_you", false],
+] as const)("DingTalk routes %s at %s in group mode %s", async (action, confidence, mode, status, shouldSend) => {
+  const run = await start("dingtalk");
+  const { id, bindingId, conversationId, cwd } = run.record();
+  vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({ config: {
+    mode: "draft", minConfidence: 0.65, bindings: [{ id: bindingId, conversationId, cwd, enabled: true, mode }],
+  } } as dingtalk.DingtalkStatusReport);
+  run.autoSendBlocker.mockImplementation(dingtalkDraftAdapter.autoSendBlocker);
+  const replies = {
+    ask_sender: "蓝色背景块想放在页面哪一块？可以在截图上圈一下位置和大概范围。",
+    answer: "可以用 git status 查看存在合并冲突的文件。",
+    owner_review: "两边改了同一个开关的默认值，需要确认这次应保留哪一边。",
+  };
+  const body = replies[action];
+  assistant("stop", `CONFIDENCE: ${confidence}\nREPLY_ACTION: ${action}\n依据：无\n\n${body}`);
+  emit({ type: "agent_settled", aborted: false });
+  await flush();
+  if (action === "answer") expect(run.record()).toMatchObject({ status, draft: body, needsHuman: false });
+  else expect(run.record()).toMatchObject({ status, draft: "", orbitOnly: true, error: body, needsHuman: true });
+  if (shouldSend) expect(run.send).toHaveBeenCalledExactlyOnceWith(id, body, true);
+  else expect(run.send).not.toHaveBeenCalled();
+});
+
+test.each([true, false])("clear requirements go to development before any send; completed=%s", async (completed) => {
+  const run = await start("dingtalk", { auto: true });
+  if (!completed) run.develop.mockRejectedValueOnce(new Error("项目测试未通过"));
+  assistant("stop", "CONFIDENCE: 0.95\nREPLY_ACTION: develop\n依据：无\n\n按页面现有布局添加蓝色背景块。");
+  emit({ type: "agent_settled" });
+  emit({ type: "agent_settled" });
+  await flush();
+  expect(run.develop).toHaveBeenCalledOnce();
+  if (completed) expect(run.send).toHaveBeenCalledExactlyOnceWith("record-1", "本地改动已核对。", true);
+  else {
+    expect(run.record()).toMatchObject({ status: "needs_you", orbitOnly: true, draft: "", error: "项目测试未通过" });
+    expect(run.send).not.toHaveBeenCalled();
+  }
+});
+
+test("DingTalk stops before submitting the prompt when the readonly guard did not arm", async () => {
+  const run = await start("dingtalk", { readonly: true });
+  expect(mocks.sendPrompt).not.toHaveBeenCalled();
+  expect(run.record()).toMatchObject({ status: "needs_you", orbitOnly: true, error: expect.stringContaining("只读保护") });
 });
 
 test.each(["dingtalk", "douyin"] as const)("%s waits for Pi after an idle projection during provider retry", async (source) => {
@@ -105,7 +188,8 @@ test.each(["dingtalk", "douyin"] as const)("%s waits for Pi after an idle projec
   assistant("stop", draft);
   emit({ type: "agent_settled", aborted: false });
   await flush();
-  expect(run.record()).toMatchObject({
+  if (source === "dingtalk") expect(run.record()).toMatchObject({ status: "needs_you", orbitOnly: true, draft: "", error: "主体做完了，等合并后再确认。" });
+  else expect(run.record()).toMatchObject({
     status: "needs_you", confidence: 0.72, needsHuman: true, sessionPath: sessionFile, error: "",
     draft: "主体做完了，等合并后再确认。", notes: ["起草时参考了项目资料", "依据：README.md:12"],
   });
@@ -127,7 +211,7 @@ test("settle reports the last provider error and never saves a partial response"
   assistant("error", draft, "Provider retries exhausted");
   emit({ type: "agent_settled", aborted: false });
   await flush();
-  expect(run.record()).toMatchObject({ status: "failed", error: "Provider retries exhausted", draft: "" });
+  expect(run.record()).toMatchObject({ status: "needs_you", orbitOnly: true, error: "Provider retries exhausted", draft: "" });
   expect(run.send).not.toHaveBeenCalled();
 });
 
@@ -137,7 +221,7 @@ test("a late completion after the configured deadline cannot write or send a dra
   await vi.advanceTimersByTimeAsync(74_999);
   expect(run.record().status).toBe("running");
   await vi.advanceTimersByTimeAsync(1);
-  expect(run.record()).toMatchObject({ status: "failed", error: expect.stringContaining("75 秒内没有答完") });
+  expect(run.record()).toMatchObject({ status: "needs_you", orbitOnly: true, error: expect.stringContaining("75 秒内没有答完") });
   const updates = run.update.mock.calls.length;
   assistant("stop", draft.replace("true", "false"));
   emit({ type: "agent_settled", aborted: false });
@@ -146,10 +230,24 @@ test("a late completion after the configured deadline cannot write or send a dra
   expect(run.send).not.toHaveBeenCalled();
 });
 
+test.each([
+  ["length", "CONFIDENCE: 0.9\nNEEDS_ME: false"],
+  ["stop", "CONFIDENCE: 0.9"],
+  ["stop", "CONFIDENCE: 1000\nNEEDS_ME: false"],
+  ["stop", "CONFIDENCE: 0.9\nNEEDS_ME: false\nNEEDS_ME: true"],
+])("DingTalk keeps incomplete or ambiguous replies for confirmation (%s %s)", async (reason, headers) => {
+  const run = await start("dingtalk", { auto: true });
+  assistant(reason, `${headers}\n\n请补充构建号。`);
+  emit({ type: "agent_settled", aborted: false });
+  await flush();
+  expect(run.record()).toMatchObject({ status: "needs_you", needsHuman: true, orbitOnly: true, draft: "", error: expect.stringContaining("请补充构建号。") });
+  expect(run.send).not.toHaveBeenCalled();
+});
+
 test("a config lookup failure leaves the completed draft ready for review", async () => {
   const run = await start("dingtalk", { auto: true });
   run.autoSendBlocker.mockRejectedValueOnce(new Error("Settings temporarily unavailable"));
-  assistant("stop", draft.replace("true", "false"));
+  assistant("stop", draft.replace("NEEDS_ME: true", "REPLY_ACTION: answer"));
   emit({ type: "agent_settled", aborted: false });
   await flush();
   expect(run.record()).toMatchObject({ status: "drafted", draft: "主体做完了，等合并后再确认。", error: "" });

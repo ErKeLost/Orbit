@@ -3,7 +3,13 @@
 //! （`consume-fails`、`send-fails`……），测试里改文件就能模拟掉线、发送失败。
 
 use super::*;
+#[cfg(unix)]
+mod learned_tests;
+#[cfg(unix)]
+mod task_tests;
 use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub(super) const OWNER: &str = "test-corp:test-user";
 
 #[derive(Default)]
 struct TestSink {
@@ -35,11 +41,22 @@ case "$*" in
     while true; do sleep 0.05; done ;;
   *"event status"*) echo "Subscriptions: 1" ;;
   *"chat +messages-send"*|*"chat +messages-reply"*)
+    if [ -f "$D/hold-send" ] && [ ! -f "$D/send-started" ]; then touch "$D/send-started"; while [ -f "$D/hold-send" ]; do sleep 0.03; done; fi
     if [ -f "$D/send-fails" ]; then echo '{"success":false,"error":{"message":"群不存在"}}'; exit 1; fi
     if [ -f "$D/send-duplicate" ]; then echo "sendPersonalMessageByServerPush error: Request is repeated with uuid 'x'" 1>&2; exit 1; fi
-    echo '{"success":true,"messageId":"sent-1"}' ;;
+    if [ -f "$D/send-unconfirmed" ]; then echo '{"success":true,"result":{"openTaskId":"task-only"}}'; exit 0; fi
+    while [ $# -gt 1 ]; do
+      case "$1" in --group) group="$2";; --idempotency-key) key="$2";; esac
+      shift
+    done
+    printf '{"deliveryStatus":"delivered","conversationId":"%s","idempotencyKey":"%s","openMessageId":"sent-1"}\n' "$group" "$key" ;;
   *"chat +chat-messages"*) cat "$D/history.json" ;;
-  *"auth status"*) echo '{"success":true,"authenticated":true,"userName":"我","corpName":"测试公司"}' ;;
+  *"--profile test-corp:other-user auth status"*) echo '{"success":true,"authenticated":true,"corp_id":"test-corp","user_id":"other-user","userName":"我","corpName":"测试公司"}' ;;
+  *"chat +my-groups"*) echo '{"groups":[{"conversationId":"cid","name":"group"}]}' ;;
+  *"auth status"*)
+    if [ -f "$D/auth-unknown" ]; then echo '{"authenticated":true}'; exit 0; fi
+    echo '{"success":true,"authenticated":true,"corp_id":"test-corp","user_id":"test-user","userName":"我","corpName":"测试公司"}' ;;
+  *"auth logout"*) echo '{"success":true}' ;;
   *"auth login"*) echo "login ok" ;;
   version) echo "Version:        v9.9.9" ;;
   *) echo "unexpected: $*" 1>&2; exit 9 ;;
@@ -145,6 +162,8 @@ fn incoming(message_id: &str, conversation: &str) -> Incoming {
         sender_id: "u1".into(),
         text: "登录接口 500 了".into(),
         quoted: String::new(),
+        quoted_message_id: String::new(),
+        owner_profile: OWNER.into(),
         created_at: now_ms(),
         at_all: false,
     }
@@ -279,6 +298,7 @@ fn a_confirmed_reply_is_sanitised_and_sent_as_the_user_exactly_once() {
     assert!(send.contains("--ai-tag=false"), "a reply the user confirmed carries no AI badge by default: {send}");
     assert!(send.contains(&format!("--idempotency-key orbit-dingtalk-{id}")), "{send}");
     assert!(send.contains("--at-open-dingtalk-ids u1") && send.contains("<@u1>"), "mentions the asker: {send}");
+    assert!(send.contains("--wait-delivery"));
     assert!(send.trim_end().ends_with("--yes"), "{send}");
     assert!(!send.contains("alice") && !send.contains("sk-abc"), "the guard ran before dws saw the text: {send}");
 
@@ -287,7 +307,6 @@ fn a_confirmed_reply_is_sanitised_and_sent_as_the_user_exactly_once() {
     assert_eq!(f.calls().matches("+messages-send").count(), 1);
 }
 
-#[cfg(unix)]
 #[cfg(unix)]
 #[test]
 fn a_sent_reply_joins_the_project_memory_and_remembers_whether_you_edited_it() {
@@ -392,8 +411,8 @@ fn mock_hindsight(responses: Vec<(u16, Value)>) -> (hindsight::Client, thread::J
 fn hindsight_sync_recall_and_fallback_are_scoped_to_the_group_and_project() {
     let f = Fixture::new("scoped-memory");
     let (client, requests) = mock_hindsight(vec![
-        (200, json!({"success": true})),
-        (200, json!({"success": true})),
+        (200, json!({})), (200, json!({"success": true})),
+        (200, json!({})), (200, json!({"success": true})),
         (200, json!({"results": [
             {"text": "Wrong group", "document_id": "other-group"},
             {"text": "Previous project", "context": "orbit-dingtalk:old-project"},
@@ -403,7 +422,7 @@ fn hindsight_sync_recall_and_fallback_are_scoped_to_the_group_and_project() {
         ]})),
         (503, json!({"detail": "not ready"})),
         (200, json!({"results": [{"text": "Other group's approved answer", "document_id": "other-group"}]})),
-        (200, json!({"success": true})),
+        (200, json!({})), (200, json!({"success": true})),
         (200, json!({"results": [
             {"text": "Former scope", "document_id": "own"},
             {"text": "New scope", "document_id": "old-project"}
@@ -419,9 +438,12 @@ fn hindsight_sync_recall_and_fallback_are_scoped_to_the_group_and_project() {
         id: id.into(), cwd: path.into(), conversation_id: group.into(), title: String::new(), sender: String::new(),
         question: question.into(), quoted: String::new(), answer: format!("Approved reply {id}"),
         edited: id == "own", confidence: None, auto, sent_at: now_ms(),
+        owner_profile: OWNER.into(),
+        ..memory::Entry::default()
     };
     {
         let mut inner = core.lock();
+        inner.config.context_messages = 0;
         inner.config.bindings = ["cidBound", "cidOther"].into_iter().map(|group| model::Binding {
             id: format!("binding-{group}"), conversation_id: group.into(), cwd: cwd.clone(), hindsight: true,
             ..model::Binding::default()
@@ -431,12 +453,15 @@ fn hindsight_sync_recall_and_fallback_are_scoped_to_the_group_and_project() {
             evidence("other-group", &cwd, "cidOther", false), evidence("old-project", &old_cwd, "cidBound", false),
         ];
     }
-    core.sync_hindsight_batch().unwrap();
-    core.sync_hindsight_batch().unwrap();
+    // Drive the writes explicitly, including the rebind between two reads.
+    let _sync = core.hindsight_io.lock().unwrap();
+    core.sync_hindsight_batch(OWNER).unwrap();
+    core.sync_hindsight_batch(OWNER).unwrap();
     // Even a bad response and incorrect index IDs can't bypass the local source check.
-    let own_bank = hindsight::bank_id(&cwd, "cidBound");
-    core.lock().hindsight_index.get_mut(&own_bank).unwrap()
-        .extend(["other-group", "old-project", "auto"].into_iter().map(str::to_string));
+    let own_bank = hindsight::bank_id(OWNER, &cwd, "cidBound");
+    if let hindsight::BankIndex::Project(ids) = core.lock().hindsight_index.get_mut(&own_bank).unwrap() {
+        ids.indexed.extend(["other-group", "old-project", "auto"].into_iter().map(str::to_string));
+    }
 
     let claim = |id: &str, group: &str| {
         core.intake(incoming(id, group));
@@ -453,8 +478,7 @@ fn hindsight_sync_recall_and_fallback_are_scoped_to_the_group_and_project() {
 
     let fallback = core.recall_for_draft(&id);
     assert!(fallback.facts.is_empty());
-    assert_eq!(fallback.replies.len(), 2);
-    assert!(fallback.replies.iter().all(|hit| hit.entry.belongs_to(&cwd, "cidBound")));
+    assert_eq!(fallback.replies.iter().map(|hit| hit.entry.id.as_str()).collect::<Vec<_>>(), ["own"]);
 
     let other = core.recall_for_draft(&claim("other-query", "cidOther"));
     assert_eq!(other.facts.iter().map(|f| f.source_id.as_str()).collect::<Vec<_>>(), ["other-group"]);
@@ -463,7 +487,7 @@ fn hindsight_sync_recall_and_fallback_are_scoped_to_the_group_and_project() {
     core.lock().config.bindings[0].cwd = old_cwd.clone();
     let stale = core.recall_for_draft(&id);
     assert!(stale.facts.is_empty() && stale.replies.is_empty());
-    core.sync_hindsight_batch().unwrap();
+    core.sync_hindsight_batch(OWNER).unwrap();
     let moved_id = claim("moved-query", "cidBound");
     let rebound = core.recall_for_draft(&moved_id);
     assert_eq!(rebound.facts.iter().map(|fact| fact.source_id.as_str()).collect::<Vec<_>>(), ["old-project"]);
@@ -473,22 +497,256 @@ fn hindsight_sync_recall_and_fallback_are_scoped_to_the_group_and_project() {
     assert_eq!(local_only.replies.iter().map(|hit| hit.entry.id.as_str()).collect::<Vec<_>>(), ["old-project"]);
 
     let requests = requests.join().unwrap();
-    let other_bank = hindsight::bank_id(&cwd, "cidOther");
-    let moved_bank = hindsight::bank_id(&old_cwd, "cidBound");
+    let other_bank = hindsight::bank_id(OWNER, &cwd, "cidOther");
+    let moved_bank = hindsight::bank_id(OWNER, &old_cwd, "cidBound");
     let endpoint = |bank: &str, suffix: &str| format!("POST /v1/default/banks/{bank}/memories{suffix} HTTP/1.1");
-    assert_eq!(requests[0].0, endpoint(&own_bank, ""));
-    assert_eq!(requests[1].0, endpoint(&other_bank, ""));
-    assert_eq!(requests[0].1["items"].as_array().unwrap().len(), 1);
-    assert_eq!(requests[0].1["items"][0]["document_id"], "own");
-    assert_eq!(requests[1].1["items"].as_array().unwrap().len(), 1);
-    assert_eq!(requests[1].1["items"][0]["document_id"], "other-group");
-    assert_eq!(requests[2].0, endpoint(&own_bank, "/recall"));
-    assert_eq!(requests[3].0, endpoint(&own_bank, "/recall"));
-    assert_eq!(requests[4].0, endpoint(&other_bank, "/recall"));
-    assert_eq!(requests[5].0, endpoint(&moved_bank, ""));
-    assert_eq!(requests[5].1["items"].as_array().unwrap().len(), 1);
-    assert_eq!(requests[5].1["items"][0]["document_id"], "old-project");
-    assert_eq!(requests[6].0, endpoint(&moved_bank, "/recall"));
+    for (i, bank, id) in [(0, &own_bank, "own"), (2, &other_bank, "other-group"), (7, &moved_bank, "old-project")] {
+        assert_eq!(requests[i].0, format!("PUT /v1/default/banks/{bank} HTTP/1.1"));
+        assert!(requests[i].1["retain_mission"].as_str().unwrap().contains("Preserve uncertainty"));
+        assert_eq!(requests[i + 1].0, endpoint(bank, ""));
+        assert_eq!(requests[i + 1].1["items"].as_array().unwrap().len(), 1);
+        assert_eq!(requests[i + 1].1["items"][0]["document_id"], id);
+    }
+    assert_eq!(requests[4].0, endpoint(&own_bank, "/recall"));
+    assert_eq!(requests[5].0, endpoint(&own_bank, "/recall"));
+    assert_eq!(requests[6].0, endpoint(&other_bank, "/recall"));
+    assert_eq!(requests[9].0, endpoint(&moved_bank, "/recall"));
+}
+
+fn claim(core: &Arc<Core>, message: Incoming) -> Record {
+    let (message_id, owner) = (message.message_id.clone(), message.owner_profile.clone());
+    core.intake(message);
+    let record = core.inbox().into_iter().find(|r| r.message_id == message_id && r.owner_profile == owner).unwrap();
+    core.update_record(&record.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn quotes_reconnect_original_requests_and_sibling_updates_even_after_clearing_the_inbox() {
+    let f = Fixture::new("threads");
+    f.core.save_config(Config { enabled: false, ..f.config() }).unwrap();
+    let request = claim(&f.core, incoming("original", "cidBound"));
+    let sent = f.core.send(&request.id, "登录接口由 auth.ts 校验 token", false).unwrap();
+    assert_eq!(sent.reply_message_id, "sent-1");
+    assert_eq!(f.core.clear_inbox(false), 1);
+
+    let mut update = incoming("update", "cidBound");
+    update.quoted_message_id = sent.reply_message_id;
+    update.text = "复测安卓仍返回 500".into();
+    let update = claim(&f.core, update);
+    assert_eq!(update.thread_id, request.id);
+    f.core.send(&update.id, "安卓需要检查 token 编码", false).unwrap();
+
+    let mut followup = incoming("followup", "cidBound");
+    followup.quoted_message_id = "original".into();
+    followup.text = "这个呢".into();
+    let next = claim(&f.core, followup.clone());
+    let result = f.core.recall_for_draft(&next.id);
+    assert_eq!(result.thread.iter().map(|turn| turn.text.as_str()).collect::<Vec<_>>(), ["登录接口 500 了", "复测安卓仍返回 500"]);
+    assert_eq!(result.thread[1].reply, "安卓需要检查 token 编码");
+    assert!(result.context.is_empty() && result.replies.is_empty());
+    assert!(!f.calls().contains("+chat-messages"), "explicit quotes don't need ambient history");
+
+    followup.owner_profile = "test-corp:other-user".into();
+    let different_account = claim(&f.core, followup);
+    assert!(different_account.thread_id.is_empty());
+    assert!(f.core.recall_for_draft(&different_account.id).thread.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn confirmed_personal_notes_follow_the_account_to_a_different_group_and_project() {
+    let f = Fixture::new("personal-memory");
+    let other_project = f.dir.join("other-project");
+    std::fs::create_dir(&other_project).unwrap();
+    let mut config = Config { enabled: false, context_messages: 0, ..f.config() };
+    config.bindings.push(model::Binding { cwd: other_project.to_string_lossy().into_owned(), conversation_id: "cidOther".into(), ..Default::default() });
+    f.core.save_config(config).unwrap();
+    let request = claim(&f.core, incoming("original", "cidBound"));
+    f.core.send(&request.id, "本群的具体部署口径", false).unwrap();
+    let note = "登录接口 500 时先核对客户端版本，再检查 token 校验";
+    assert_eq!(f.core.personal_note(&request.id, Some(note.into())).unwrap(), note);
+
+    let reopened = Core::new(f.dir.clone(), f.sink.clone());
+    assert_eq!(reopened.personal_note(&request.id, None).unwrap(), note);
+    let new_request = claim(&reopened, incoming("other-group", "cidOther"));
+    let result = reopened.recall_for_draft(&new_request.id);
+    assert_eq!(result.personal, [note]);
+    assert!(result.thread.is_empty() && result.replies.is_empty() && result.facts.is_empty());
+
+    let config = Config { profile: "test-corp:other-user".into(), ..reopened.config() };
+    reopened.save_config(config).unwrap();
+    let mut other = incoming("other-group", "cidOther");
+    other.owner_profile = "test-corp:other-user".into();
+    let other = claim(&reopened, other);
+    assert!(reopened.recall_for_draft(&other.id).personal.is_empty());
+    assert!(reopened.personal_note(&request.id, None).is_err());
+    assert!(reopened.personal_note(&request.id, Some("覆盖成别人的经验".into())).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn semantic_personal_memory_follows_its_owner_and_rejects_stale_or_unrelated_hits() {
+    let f = Fixture::new("personal-versions");
+    let initial = "先核对复现平台和构建号，再对照对应版本的需求文档";
+    let updated = "真机复测时同时记录编译器和运行基座版本";
+    let candidate = |note: &str, score: f64| json!({
+        "text": "server paraphrase", "document_id": "source", "type": "world",
+        "metadata": { "revision": hindsight::personal_revision(note) }, "scores": { "final": 1.0, "semantic": score }
+    });
+    let response = |hit| (200, json!({"results": [hit]}));
+    let (client, requests) = mock_hindsight(vec![
+        (200, json!({})), (200, json!({"success": true})),
+        response(candidate(initial, 0.91)), response(candidate(initial, 0.69)), response(candidate(initial, 0.99)),
+        (200, json!({})), (200, json!({"success": true})),
+        response(candidate(initial, 0.99)), response(candidate(updated, 0.95)),
+        (503, json!({})), response(candidate(updated, 0.95)), (200, json!({})),
+    ]);
+    let core = Core::with_hindsight(f.dir.clone(), f.sink.clone(), client);
+    let _sync = core.hindsight_io.lock().unwrap();
+    let config = Config { enabled: false, context_messages: 0, hindsight_personal: true, ..f.config() };
+    core.save_config(config).unwrap();
+    core.lock().memory.push(memory::Entry {
+        id: "source".into(), owner_profile: OWNER.into(), cwd: "/other-project".into(), conversation_id: "other-group".into(),
+        question: "private group question".into(), answer: "private project answer".into(), ..Default::default()
+    });
+    core.personal_note("source", Some(initial.into())).unwrap();
+    core.sync_hindsight_personal(OWNER).unwrap();
+    let mut message = incoming("different-words", "cidBound");
+    message.text = "QA 发来视频，我要先问什么？".into();
+    let question = claim(&core, message.clone());
+    assert!(memory::recall_personal(&question.text, OWNER, &core.lock().memory).is_empty());
+    let result = core.recall_for_draft(&question.id);
+    assert_eq!(result.personal, [initial]);
+    assert!(result.replies.is_empty() && result.facts.is_empty());
+    assert!(core.recall_for_draft(&question.id).personal.is_empty(), "weak first place with a perfect RRF rank");
+
+    message.owner_profile = "other:account".into();
+    let other = claim(&core, message);
+    assert!(core.recall_for_draft(&other.id).personal.is_empty());
+    core.personal_note("source", Some(updated.into())).unwrap();
+    assert!(core.recall_for_draft(&question.id).personal.is_empty(), "local edit wins before replacement is indexed");
+    core.sync_hindsight_personal(OWNER).unwrap();
+    assert!(core.recall_for_draft(&question.id).personal.is_empty(), "late response with the old revision");
+    assert_eq!(core.recall_for_draft(&question.id).personal, [updated]);
+    let mut keyword = incoming("fallback", "cidBound");
+    keyword.text = updated.into();
+    let keyword = claim(&core, keyword);
+    assert_eq!(core.recall_for_draft(&keyword.id).personal, [updated], "503 uses the current local note");
+    core.personal_note("source", Some(String::new())).unwrap();
+    assert!(core.recall_for_draft(&question.id).personal.is_empty(), "revoked locally before remote deletion");
+    core.lock().config.hindsight_personal = false;
+    core.sync_hindsight_personal(OWNER).unwrap();
+
+    let requests = requests.join().unwrap();
+    let bank = hindsight::personal_bank_id(OWNER);
+    assert!(requests.iter().all(|(url, _)| url.contains(&bank)));
+    for (i, note) in [(0, initial), (5, updated)] {
+        assert_eq!(requests[i].1["retain_extraction_mode"], "chunks");
+        let item = &requests[i + 1].1["items"][0];
+        assert_eq!(item["content"], note);
+        assert_eq!(item["document_id"], "source");
+        assert_eq!(item["metadata"]["revision"], hindsight::personal_revision(note));
+        assert_eq!(item["update_mode"], "replace");
+        for private in [OWNER, "other-group", "/other-project", "private group question", "private project answer"] {
+            assert!(!item.to_string().contains(private));
+        }
+    }
+    assert_eq!(requests[2].1["tags_match"], "all_strict");
+    assert!(requests.last().unwrap().0.starts_with(&format!("DELETE /v1/default/banks/{bank}/documents/source ")));
+}
+
+#[test]
+fn reverting_a_note_after_a_lost_replacement_ack_reindexes_the_original() {
+    let f = Fixture::new("revert-personal-revision");
+    let (client, requests) = mock_hindsight(vec![
+        (200, json!({})), (200, json!({"success":true})),
+        (200, json!({})), (503, json!({})),
+        (200, json!({})), (200, json!({"success":true})),
+    ]);
+    let core = Core::with_hindsight(f.dir.clone(), f.sink.clone(), client);
+    let initial = "复测时先对照客户端构建号";
+    core.lock().config.hindsight_personal = true;
+    core.lock().memory.push(memory::Entry {
+        id: "procedure".into(), owner_profile: OWNER.into(), personal_note: initial.into(), ..Default::default()
+    });
+    core.sync_hindsight_personal(OWNER).unwrap();
+    core.lock().memory[0].personal_note = "复测前记录运行基座的版本".into();
+    assert!(core.sync_hindsight_personal(OWNER).is_err());
+    core.lock().memory[0].personal_note = initial.into();
+    core.sync_hindsight_personal(OWNER).unwrap();
+    assert_eq!(requests.join().unwrap()[5].1["items"][0]["content"], initial);
+}
+
+#[test]
+fn one_sync_request_backfills_all_opted_in_project_batches() {
+    let f = Fixture::new("backfill-project-batches");
+    let (client, requests) = mock_hindsight(vec![
+        (200, json!({})), (200, json!({"success":true})),
+        (200, json!({})), (200, json!({"success":true})),
+    ]);
+    let core = Core::with_hindsight(f.dir.clone(), f.sink.clone(), client);
+    let count = hindsight::SYNC_BATCH + 2;
+    {
+        let mut inner = core.lock();
+        inner.config = f.config();
+        inner.config.bindings[0].hindsight = true;
+        inner.memory = (0..count).map(|i| memory::Entry {
+            id: format!("sample-{i}"), owner_profile: OWNER.into(), cwd: f.project.to_string_lossy().into_owned(),
+            conversation_id: "cidBound".into(), question: "移动端怎样复测？".into(), answer: "记录基座构建号".into(), ..Default::default()
+        }).collect();
+    }
+    core.schedule_hindsight_sync(OWNER);
+    wait_until("all opted-in batches have finished", 6, || !core.lock().hindsight_syncing);
+    let requests = requests.join().unwrap();
+    assert_eq!(requests[1].1["items"].as_array().unwrap().len(), hindsight::SYNC_BATCH);
+    assert_eq!(requests[3].1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(core.lock().hindsight_index.values().map(hindsight::BankIndex::indexed_count).sum::<usize>(), count);
+}
+
+#[test]
+fn unacknowledged_personal_writes_remain_removable_after_restart() {
+    let f = Fixture::new("pending-personal-retain");
+    let (client, requests) = mock_hindsight(vec![(200, json!({})), (503, json!({}))]);
+    let core = Core::with_hindsight(f.dir.clone(), f.sink.clone(), client);
+    core.lock().config.hindsight_personal = true;
+    core.lock().memory.push(memory::Entry {
+        id: "unconfirmed-write".into(), owner_profile: OWNER.into(), personal_note: "记录复现的目标平台".into(), ..Default::default()
+    });
+    assert!(core.sync_hindsight_personal(OWNER).is_err());
+    requests.join().unwrap();
+    let bank = hindsight::personal_bank_id(OWNER);
+    let persisted: Value = read_json(&f.dir.join(HINDSIGHT_INDEX_FILE));
+    assert_eq!(persisted[&bank], json!({"unconfirmed-write": null}));
+    // Simulate revocation before the next launch. The ledger and the switch now contain their defaults.
+    let (client, cleanup) = mock_hindsight(vec![(404, json!({}))]);
+    let reopened = Core::with_hindsight(f.dir.clone(), f.sink.clone(), client);
+    reopened.sync_hindsight_personal(OWNER).unwrap();
+    assert!(cleanup.join().unwrap()[0].0.starts_with(&format!("DELETE /v1/default/banks/{bank}/documents/unconfirmed-write ")));
+    assert_eq!(read_json::<Value>(&f.dir.join(HINDSIGHT_INDEX_FILE))[&bank], json!({}));
+}
+
+#[cfg(unix)]
+#[test]
+fn standalone_messages_fetch_only_relevant_group_context_and_greetings_skip_lookups() {
+    let f = Fixture::new("recent-context");
+    f.core.save_config(Config { enabled: false, ..f.config() }).unwrap();
+    std::fs::write(f.dir.join("history.json"), json!({"messages": [
+        {"messageId": "current", "content": "登录接口 500 了"},
+        {"messageId": "coffee", "content": "今天下午去喝咖啡"},
+        {"messageId": "ack", "content": "好的谢谢"},
+        {"messageId": "login", "content": "登录接口返回 500，安卓可复现"},
+    ]}).to_string()).unwrap();
+    let mut greeting = incoming("greeting", "cidBound");
+    greeting.text = "<@test-user> 你好！".into();
+    let greeting = claim(&f.core, greeting);
+    assert!(f.core.recall_for_draft(&greeting.id).context.is_empty());
+    assert!(!f.calls().contains("+chat-messages"));
+
+    let new_request = claim(&f.core, incoming("current", "cidBound"));
+    let result = f.core.recall_for_draft(&new_request.id);
+    assert_eq!(result.context.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(), ["登录接口返回 500，安卓可复现"]);
+    assert!(f.calls().contains("--profile test-corp:test-user chat +chat-messages"));
 }
 
 #[test]
@@ -530,36 +788,52 @@ fn automatic_sending_has_its_own_gates_enforced_here_not_in_the_ui() {
         records.sort_by(|a, b| a.message_id.cmp(&b.message_id));
         records.into_iter().map(|r| r.id).collect()
     };
-    let patch = |confidence: Option<f64>, needs_human: bool| RecordPatch { confidence, needs_human: Some(needs_human), ..RecordPatch::default() };
+    let patch = |confidence: Option<f64>, needs_human: bool, text: &str| RecordPatch { status: Some(status::DRAFTED.into()), draft: Some(text.into()), confidence, needs_human: Some(needs_human), ..Default::default() };
 
     // 没有把握 / 把握不足 / agent 说要你本人处理：都不自动发。
     assert!(f.core.send(&ids[0], "答复", true).unwrap_err().contains("把握不足"));
-    f.core.update_record(&ids[0], patch(Some(0.4), false)).unwrap();
+    f.core.update_record(&ids[0], patch(Some(0.64), false, "答复")).unwrap();
     assert!(f.core.send(&ids[0], "答复", true).unwrap_err().contains("把握不足"));
-    f.core.update_record(&ids[0], patch(Some(0.95), true)).unwrap();
+    f.core.update_record(&ids[0], patch(Some(0.95), true, "答复")).unwrap();
     assert!(f.core.send(&ids[0], "答复", true).unwrap_err().contains("本人处理"));
     assert!(f.calls().is_empty() || !f.calls().contains("+messages-send"));
 
     // 把握够、不需要人：发出去，而且自动发的带 AI 角标（没有 --ai-tag=false）。
-    f.core.update_record(&ids[1], patch(Some(0.95), false)).unwrap();
+    f.core.update_record(&ids[1], patch(Some(0.65), false, "已确认，是 token 校验写反了。")).unwrap();
+    assert!(f.core.send(&ids[1], "另一份草稿", true).unwrap_err().contains("原草稿"));
     let sent = f.core.send(&ids[1], "已确认，是 token 校验写反了。", true).unwrap();
     assert!(sent.auto && sent.status == status::SENT);
     let send = f.calls().lines().find(|l| l.contains("chat +messages-send")).unwrap().to_string();
     assert!(!send.contains("--ai-tag=false"), "automatic replies say they are automatic: {send}");
 
     // 每小时上限：到了就不再自动发，退回草稿等人。
-    f.core.update_record(&ids[2], patch(Some(0.95), false)).unwrap();
+    f.core.update_record(&ids[2], patch(Some(0.95), false, "第二条")).unwrap();
     assert!(f.core.send(&ids[2], "第二条", true).unwrap_err().contains("上限"));
     // 人工确认不受自动上限限制。
     assert!(f.core.send(&ids[2], "第二条", false).is_ok());
 
     // 群的详情开关即时影响 Rust 的发送判断。
     f.core.set_binding_mode("cidBound", model::MODE_DRAFT).unwrap();
-    f.core.update_record(&ids[3], patch(Some(0.99), false)).unwrap();
+    f.core.update_record(&ids[3], patch(Some(0.99), false, "第三条")).unwrap();
     assert!(f.core.send(&ids[3], "第三条", true).unwrap_err().contains("没有开启自动"));
     f.core.set_binding_mode("cidBound", model::MODE_AUTO).unwrap();
     // 重新打开直接发送后，只有自动回复限额会拦下这条。
     assert!(f.core.send(&ids[3], "第三条", true).unwrap_err().contains("上限"));
+}
+
+#[test]
+fn personal_semantic_setting_survives_restart_and_only_takes_effect_after_a_successful_save() {
+    let f = Fixture::new("personal-semantic-setting");
+    let config = f.core.save_config(Config { enabled: false, ..f.config() }).unwrap();
+    let enabled = Config { hindsight_personal: true, ..config.clone() };
+    f.core.save_config(enabled.clone()).unwrap();
+    let reopened = Core::new(f.dir.clone(), f.sink.clone());
+    assert_eq!(reopened.config(), enabled);
+    assert!(!enabled.bindings[0].hindsight);
+    std::fs::create_dir(f.dir.join("dingtalk.json.tmp")).unwrap();
+    assert!(reopened.save_config(config).is_err());
+    assert_eq!(reopened.config(), enabled);
+    assert_eq!(read_json::<Config>(&f.dir.join("dingtalk.json")), enabled);
 }
 
 #[test]
@@ -769,11 +1043,111 @@ fn status_reports_dws_login_listener_and_what_is_waiting() {
 #[test]
 fn login_runs_dws_auth_login_and_reports_the_outcome() {
     let f = Fixture::new("login");
-    f.core.save_config(Config { enabled: false, ..f.config() }).unwrap();
+    f.core.save_config(Config { enabled: false, profile: "corp-alias".into(), ..f.config() }).unwrap();
     f.core.start_login().unwrap();
     wait_until("login finished", 10, || f.core.lock().login.state == "ok");
-    assert!(f.calls().contains("auth login"));
+    assert!(f.calls().contains("--profile corp-alias auth login"));
     assert!(f.core.start_login().is_ok(), "can log in again after it finished");
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_sends_reserve_the_hourly_slot_and_protect_the_receipt() {
+    let f = Fixture::new("auto-reserve");
+    f.core.save_config(Config { enabled: false, max_replies_per_hour: 1, ..f.config() }).unwrap();
+    let ready = |id| {
+        let row = claim(&f.core, incoming(id, "cidBound"));
+        f.core.update_record(&row.id, RecordPatch { status: Some(status::DRAFTED.into()), draft: Some("答复".into()), confidence: Some(0.9), ..Default::default() }).unwrap().id
+    };
+    let first = ready("m1");
+    let other = ready("m2");
+    let core = f.core.clone();
+    let id = first.clone();
+    f.flag("hold-send", true);
+    let sending = thread::spawn(move || core.send(&id, "答复", true));
+    wait_until("send started", 5, || f.dir.join("send-started").exists());
+    let reserved = f.core.send(&other, "答复", true);
+    let remove = f.core.remove_record(&first);
+    let ignore = f.core.update_record(&first, RecordPatch { status: Some(status::IGNORED.into()), ..Default::default() });
+    let cleared = f.core.clear_inbox(true);
+    f.flag("hold-send", false);
+    let sent = sending.join().unwrap().unwrap();
+    assert!(reserved.unwrap_err().contains("上限"));
+    assert!(remove.is_err() && ignore.is_err());
+    assert_eq!(cleared, 1);
+    assert_eq!(sent.status, status::SENT);
+    assert_eq!(f.calls().matches("+messages-send").count(), 1);
+    f.core.clear_inbox(true);
+    let reopened = Core::new(f.dir.clone(), f.sink.clone());
+    for replay in ["m1", &sent.reply_message_id] { reopened.intake(incoming(replay, "cidBound")); }
+    assert!(reopened.inbox().is_empty(), "a replay and our own echo are recognized from the ledger after restart");
+}
+
+#[cfg(unix)]
+#[test]
+fn clearing_the_inbox_with_memory_off_preserves_hourly_limits_after_restart() {
+    let f = Fixture::new("hourly-window");
+    f.core.save_config(Config { enabled: false, memory: false, max_runs_per_hour: 2, max_replies_per_hour: 1, ..f.config() }).unwrap();
+    let ready = |core: &Arc<Core>, id: &str| {
+        let row = claim(core, incoming(id, "cidBound"));
+        core.update_record(&row.id, RecordPatch { status: Some(status::DRAFTED.into()), draft: Some("答复".into()), confidence: Some(0.9), ..Default::default() }).unwrap().id
+    };
+    let row = ready(&f.core, "first");
+    f.core.send(&row, "答复", true).unwrap();
+    assert_eq!(f.core.clear_inbox(true), 1);
+    let reopened = Core::new(f.dir.clone(), f.sink.clone());
+    let next = ready(&reopened, "next");
+    assert!(reopened.send(&next, "答复", true).unwrap_err().contains("上限"));
+    reopened.intake(incoming("third", "cidBound"));
+    assert_eq!(reopened.inbox().iter().find(|r| r.message_id == "third").unwrap().status, status::IGNORED);
+    let mut state = reopened.lock();
+    let binding = state.config.bindings[0].id.clone();
+    state.rates.expire(now_ms() + rates::HOUR_MS + 1);
+    assert_eq!(state.rates.runs(&binding, now_ms()) + state.rates.sent(&binding, now_ms()), 0);
+    assert!(state.memory.is_empty());
+}
+
+#[test]
+fn ignoring_and_reclaiming_a_record_invalidates_the_previous_worker() {
+    let f = Fixture::new("ignore-old-run");
+    f.core.save_config(Config { enabled: false, ..f.config() }).unwrap();
+    let old = claim(&f.core, incoming("m1", "cidBound"));
+    let patch = |state: &str| RecordPatch { status: Some(state.into()), ..Default::default() };
+    let stale = |state| RecordPatch { expected_draft_run: Some(old.draft_run.clone()), ..patch(state) };
+    assert!(f.core.update_record(&old.id, patch(status::RUNNING)).is_err());
+    f.core.update_record(&old.id, patch(status::IGNORED)).unwrap();
+    assert!(f.core.update_record(&old.id, stale(status::DRAFTED)).is_err());
+    assert!(f.core.update_record(&old.id, stale(status::FAILED)).is_err());
+    f.core.update_record(&old.id, patch(status::QUEUED)).unwrap();
+    let new = f.core.update_record(&old.id, patch(status::RUNNING)).unwrap();
+    assert_ne!(old.draft_run, new.draft_run);
+    assert!(f.core.update_record(&old.id, stale(status::DRAFTED)).is_err());
+    let attach = |run: &str| RecordPatch { expected_draft_run: Some(run.into()), session_path: Some("/sessions/current".into()), ..Default::default() };
+    assert!(f.core.update_record(&old.id, attach(&old.draft_run)).is_err());
+    f.core.update_record(&new.id, attach(&new.draft_run)).unwrap();
+    assert_eq!(f.core.config().bindings[0].session_path, "/sessions/current");
+    assert!(f.core.update_record(&new.id, patch(status::SENT)).is_err());
+    assert!(!f.calls().contains("+messages-send"));
+}
+
+#[cfg(unix)]
+#[test]
+fn account_selection_applies_to_groups_logout_and_listener_startup() {
+    let f = Fixture::new("exact-owner");
+    f.core.save_config(Config { enabled: false, profile: "corp-alias".into(), ..f.config() }).unwrap();
+    assert!(f.core.groups(Some("different:account")).is_err());
+    assert!(f.core.groups(Some(OWNER)).is_ok());
+    assert!(f.core.logout(Some("test-corp:other-user")).is_err());
+    f.core.logout(Some(OWNER)).unwrap();
+    let calls = f.calls();
+    assert!(calls.contains("--profile test-corp:test-user chat +my-groups"));
+    assert!(calls.contains("--profile test-corp:test-user auth logout --yes"));
+    f.flag("auth-unknown", true);
+    assert!(f.core.logout(None).is_err());
+    f.core.save_config(Config { enabled: true, ..f.core.config() }).unwrap();
+    wait_until("unattributed login", 5, || f.state() == "error");
+    assert_eq!(f.calls().matches("auth logout").count(), 1);
+    assert!(!f.calls().contains("event consume"));
 }
 
 #[test]

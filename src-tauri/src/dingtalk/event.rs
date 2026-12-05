@@ -25,6 +25,9 @@ pub(crate) struct Incoming {
     pub sender_id: String,
     pub text: String,
     pub quoted: String,
+    pub quoted_message_id: String,
+    /// 由监听进程按它实际使用的钉钉账号设置。
+    pub owner_profile: String,
     /// 消息时间，毫秒。
     pub created_at: i64,
     /// @ 了所有人：多半是通知，不是在问你。事件里明说了就听事件的，否则看正文。
@@ -44,7 +47,7 @@ impl Incoming {
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Line {
-    Message(Incoming),
+    Message(Box<Incoming>),
     /// dws 在 stdout 里报的错（鉴权过期、订阅被拒……）。
     Failure(String),
     Ignored,
@@ -204,13 +207,13 @@ const TIME_KEYS: [&str; 8] = [
     "gmt_create",
 ];
 
-/// 消息时间。取第一个「合理」的值（30 天内、不在未来）；都不合理就当现在——
-/// 年龄过滤是为了挡重连后重放的旧事件，时间读不出来不该让一条新消息被丢掉。
+/// 保留可解析的历史时间，交给入站时效限制。只有类似 Unix 零点的占位值和未来的异常值才回退。
 pub(crate) fn message_time(sources: &[&Map<String, Value>], now_ms: i64) -> i64 {
     for key in TIME_KEYS {
         for source in sources {
             if let Some(ms) = source.get(key).and_then(time_millis) {
-                if ms <= now_ms + 10 * 60_000 && ms >= now_ms - 30 * 24 * 3600 * 1000 {
+                const START_OF_2014: i64 = 1_388_534_400_000; // Before DingTalk launched.
+                if (START_OF_2014..=now_ms.saturating_add(10 * 60_000)).contains(&ms) {
                     return ms;
                 }
             }
@@ -312,34 +315,39 @@ pub(crate) fn parse_line(line: &str, now_ms: i64) -> Line {
     };
     let content = payload.get("content").or_else(|| payload.get("text")).or_else(|| outer.get("content"));
     let text = truncate_chars(content.map(extract_text).unwrap_or_default(), MAX_TEXT_CHARS);
-    let quoted = payload
-        .get("quoted_message")
-        .or_else(|| payload.get("quotedMessage"))
-        .and_then(Value::as_object)
-        .map(|object| {
-            let body = object.get("content").map(extract_text).unwrap_or_default();
-            let who = string_at(object, &["sender", "sender_nick", "sender_open_dingtalk_id"]);
-            if body.is_empty() { String::new() } else if who.is_empty() { body } else { format!("{who}：{body}") }
-        })
-        .unwrap_or_default();
+    let quoted_message = payload.get("quoted_message").or_else(|| payload.get("quotedMessage")).and_then(Value::as_object)
+        .filter(|object| {
+            let group = string_at(object, &["conversation_id", "open_conversation_id", "openConversationId", "conversationId"]);
+            group.is_empty() || group == conversation_id
+        });
+    let quoted_message_id = quoted_message.map_or_else(String::new, |object| {
+        string_at(object, &["message_id", "messageId", "openMessageId", "open_message_id", "openMsgId"])
+    });
+    let quoted = quoted_message.map(|object| {
+        let body = object.get("content").map(extract_text).unwrap_or_default();
+        let who = string_at(object, &["sender", "sender_nick", "sender_open_dingtalk_id"]);
+        if body.is_empty() { String::new() } else if who.is_empty() { body } else { format!("{who}：{body}") }
+    }).unwrap_or_default();
 
     let at_all = at_all(payload, outer, &text);
     let incoming = Incoming {
         event_id: pick(&["event_id", "eventId"]),
-        message_id: pick(&["message_id", "messageId", "open_message_id", "msg_id"]),
+        message_id: pick(&["message_id", "messageId", "open_message_id", "openMessageId", "openMsgId", "msg_id"]),
         conversation_id,
         title: pick(&["conversation_title", "conversationTitle", "group_name", "chat_title", "title"]),
         sender,
         sender_id,
         text,
         quoted: truncate_chars(quoted, MAX_QUOTED_CHARS),
+        quoted_message_id,
+        owner_profile: String::new(),
         created_at: message_time(&[payload, outer], now_ms),
         at_all,
     };
     if incoming.key().is_empty() {
         return Line::Ignored;
     }
-    Line::Message(incoming)
+    Line::Message(Box::new(incoming))
 }
 
 #[cfg(test)]
@@ -350,7 +358,7 @@ mod tests {
 
     fn message(line: &str) -> Incoming {
         match parse_line(line, NOW) {
-            Line::Message(message) => message,
+            Line::Message(message) => *message,
             other => panic!("expected a message, got {other:?}"),
         }
     }
@@ -428,6 +436,10 @@ mod tests {
         );
         assert_eq!(incoming.sender, "u7");
         assert_eq!(incoming.quoted, "孙七：部署到哪个环境");
+        assert_eq!(incoming.quoted_message_id, "q");
+
+        let foreign_quote = message(r#"{"message_id":"m6","conversation_id":"cidE","quoted_message":{"message_id":"q","conversation_id":"other","content":"另一个群"}}"#);
+        assert!(foreign_quote.quoted_message_id.is_empty() && foreign_quote.quoted.is_empty());
     }
 
     #[test]
@@ -479,6 +491,8 @@ mod tests {
         assert_eq!(message(&line_with("1")).created_at, NOW, "1970 is not a message time");
         assert_eq!(message(&line_with("99999999999999")).created_at, NOW, "the far future is not either");
         assert_eq!(message(&line_with(&(NOW - 5000).to_string())).created_at, NOW - 5000);
+        let replay = NOW - 45 * 24 * 3_600_000;
+        assert_eq!(message(&line_with(&replay.to_string())).created_at, replay);
     }
 
     #[test]

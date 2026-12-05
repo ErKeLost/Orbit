@@ -109,26 +109,21 @@ async function fetchSessionImage(part: SessionImage): Promise<string | undefined
 export function useImageSrc(part?: { data?: string; file?: string; mimeType?: string; url?: string; session?: string; at?: number; ordinal?: number }): string | undefined {
   const direct = imageSrc(part);
   const key = part ? cacheKey(part) : undefined;
-  const [resolved, setResolved] = useState<string | undefined>(() => (key ? cache.get(key) : undefined));
+  const [resolved, setResolved] = useState<{ key: string; url: string }>();
   useEffect(() => {
-    if (direct) return;
-    if (!key) {
+    if (direct || !key) {
       setResolved(undefined);
-      return;
-    }
-    const hit = cache.get(key);
-    if (hit) {
-      setResolved(hit);
       return;
     }
     let alive = true;
     void loadSessionImage(part ?? {}).then((url) => {
-      if (alive) setResolved(url);
+      if (alive) setResolved(url ? { key, url } : undefined);
     });
     return () => {
       alive = false;
     };
     // `key` covers session/at/ordinal; `direct` covers the inline transports.
   }, [key, direct]);
-  return direct ?? resolved;
+  if (direct || !key) return direct;
+  return resolved?.key === key ? resolved.url : cache.get(key);
 }

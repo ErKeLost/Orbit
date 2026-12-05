@@ -21,7 +21,7 @@ export type Transcript = { messages: DisplayMessage[]; active: number; running: 
  * `loading` 是骨架屏的开关：切换会话/项目时置位，`hydrate` 换上一份真正的 transcript
  * 就自然把它清掉（见 `lib/rpc.ts` 的 `loadMessages`）。
  */
-export const emptyTranscript = (): Transcript => ({ messages: [], active: -1, running: false, submitted: false, compacting: false, loading: false, phase: '就绪', tools: {}, error: null, aborted: false, queue: { steering: [], followUp: [] }, bash: null, turnStartedAt: null })
+export const emptyTranscript = (): Transcript => ({ messages: [], active: -1, running: false, submitted: false, compacting: false, loading: false, phase: '就绪', tools: Object.create(null), error: null, aborted: false, queue: { steering: [], followUp: [] }, bash: null, turnStartedAt: null })
 /** 用户已经要求、但 Pi 还没确认的模型切换（provider + model id）。 */
 export type PendingModel = { provider: string; id: string }
 export type Model = NonNullable<RpcSessionState['model']>

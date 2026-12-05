@@ -4053,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "orbit"
-version = "1.0.83"
+version = "1.0.84"
 dependencies = [
  "aes-gcm",
  "apple-cf",
@@ -4062,6 +4062,7 @@ dependencies = [
  "cef",
  "computer-use-core",
  "dispatch2",
+ "dunce",
  "flate2",
  "futures-util",
  "image",
@@ -4103,6 +4104,8 @@ dependencies = [
  "tauri-plugin-window-state",
  "tauri-runtime-cef",
  "tauri-runtime-wry",
+ "tempfile",
+ "time",
  "tokio",
  "tokio-openssl",
  "tokio-tungstenite",

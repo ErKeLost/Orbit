@@ -113,42 +113,9 @@ function refId(ref: { name: string; kind: string }): string {
   return `${ref.kind}:${ref.name}`;
 }
 
-function buildColorMap(
-  commits: GraphCommit[],
-): Map<string, string | undefined> {
-  const colorMap = new Map<string, string | undefined>();
-  const head = commits.find((commit) => commit.head);
-  const local = head?.refs?.find((ref) => ref.kind === "local");
-  const remote = local
-    ? head?.refs?.find(
-        (ref) =>
-          ref.kind === "remote" &&
-          (ref.name === local.name || ref.name.endsWith(`/${local.name}`)),
-      )
-    : undefined;
-  const currentLocalId = local ? refId(local) : undefined;
-  const currentRemoteId = remote ? refId(remote) : undefined;
-
-  if (currentLocalId) {
-    colorMap.set(currentLocalId, HISTORY_ITEM_REF_COLOR);
-    if (currentRemoteId) {
-      colorMap.set(currentRemoteId, HISTORY_ITEM_REMOTE_REF_COLOR);
-    }
-  }
-
-  for (const commit of commits) {
-    for (const ref of commit.refs ?? []) {
-      const id = refId(ref);
-      if (!colorMap.has(id)) colorMap.set(id, undefined);
-    }
-  }
-
-  return colorMap;
-}
-
 function getLabelColorIdentifier(
   refs: readonly { name: string; kind: string }[] | undefined,
-  colorMap: Map<string, string | undefined>,
+  colorMap: ReadonlyMap<string, string>,
 ): string | undefined {
   for (const ref of refs ?? []) {
     const color = colorMap.get(refId(ref));
@@ -194,8 +161,15 @@ function currentRefIds(commits: GraphCommit[]): {
 
 /** Assign swimlanes for `git log --topo-order` (newest first). */
 export function layoutGitGraph(commits: GraphCommit[]): HistoryItemViewModel[] {
-  const colorMap = buildColorMap(commits);
   const current = currentRefIds(commits);
+  const colorMap = new Map<string, string>();
+  if (current.local) colorMap.set(current.local, HISTORY_ITEM_REF_COLOR);
+  if (current.remote) colorMap.set(current.remote, HISTORY_ITEM_REMOTE_REF_COLOR);
+  const colorsBySha = new Map<string, string>();
+  for (const commit of commits) {
+    const color = getLabelColorIdentifier(commit.refs, colorMap);
+    if (color) colorsBySha.set(commit.sha, color);
+  }
   let colorIndex = -1;
   const viewModels: HistoryItemViewModel[] = [];
 
@@ -208,33 +182,17 @@ export function layoutGitGraph(commits: GraphCommit[]): HistoryItemViewModel[] {
     const parentIds = commit.parents.filter(Boolean);
     let firstParentAdded = false;
 
-    if (parentIds.length > 0) {
-      for (const node of inputSwimlanes) {
-        if (node.id === commit.sha) {
-          if (!firstParentAdded) {
-            outputSwimlanes.push({
-              id: parentIds[0] ?? node.id,
-              color:
-                getLabelColorIdentifier(commit.refs, colorMap) ?? node.color,
-            });
-            firstParentAdded = true;
-          }
-          continue;
-        }
+    for (const node of inputSwimlanes) {
+      if (node.id !== commit.sha) {
         outputSwimlanes.push({ ...node });
+      } else if (!firstParentAdded && parentIds.length) {
+        outputSwimlanes.push({ id: parentIds[0], color: colorsBySha.get(commit.sha) ?? node.color });
+        firstParentAdded = true;
       }
     }
 
     for (let i = firstParentAdded ? 1 : 0; i < parentIds.length; i += 1) {
-      let color: string | undefined;
-      if (i === 0) {
-        color = getLabelColorIdentifier(commit.refs, colorMap);
-      } else {
-        const parent = commits.find((item) => item.sha === parentIds[i]);
-        color = parent
-          ? getLabelColorIdentifier(parent.refs, colorMap)
-          : undefined;
-      }
+      let color = colorsBySha.get(i === 0 ? commit.sha : parentIds[i]);
       if (!color) {
         colorIndex = rot(colorIndex + 1, COLOR_REGISTRY.length);
         color = COLOR_REGISTRY[colorIndex] ?? COLOR_REGISTRY[0];
@@ -245,34 +203,13 @@ export function layoutGitGraph(commits: GraphCommit[]): HistoryItemViewModel[] {
       });
     }
 
-    const refs: GraphRef[] = (commit.refs ?? []).map((ref) => {
-      const id = refId(ref);
-      let color = colorMap.get(id);
-      if (colorMap.has(id) && color === undefined) {
-        const inputIndex = inputSwimlanes.findIndex(
-          (node) => node.id === commit.sha,
-        );
-        const circleIndex =
-          inputIndex !== -1 ? inputIndex : inputSwimlanes.length;
-        color =
-          circleIndex < outputSwimlanes.length
-            ? outputSwimlanes[circleIndex]?.color
-            : circleIndex < inputSwimlanes.length
-              ? inputSwimlanes[circleIndex]?.color
-              : HISTORY_ITEM_REF_FALLBACK;
-      }
-      return { name: ref.name, kind: ref.kind, color };
-    });
-    refs.sort((a, b) => compareRefs(a, b, current.local, current.remote));
-
-    viewModels.push({
-      sha: commit.sha,
-      parentIds,
-      kind,
-      inputSwimlanes,
-      outputSwimlanes,
-      refs,
-    });
+    const view: HistoryItemViewModel = { sha: commit.sha, parentIds, kind, inputSwimlanes, outputSwimlanes, refs: [] };
+    if (commit.refs?.length) {
+      const fallback = nodeColor(view, historyItemIndex(view));
+      view.refs = commit.refs.map(ref => ({ ...ref, color: colorMap.get(refId(ref)) ?? fallback }));
+      view.refs.sort((a, b) => compareRefs(a, b, current.local, current.remote));
+    }
+    viewModels.push(view);
   }
 
   return viewModels;
@@ -292,21 +229,19 @@ export function historyItemIndex(viewModel: HistoryItemViewModel): number {
   return inputIndex !== -1 ? inputIndex : viewModel.inputSwimlanes.length;
 }
 
+function nodeColor(row: HistoryItemViewModel, index: number): string {
+  // A root ends its lane. The output lane now occupying its column belongs to another branch.
+  const outgoing = row.parentIds.length ? row.outputSwimlanes[index] : undefined;
+  return outgoing?.color ?? row.inputSwimlanes[index]?.color ?? HISTORY_ITEM_REF_FALLBACK;
+}
+
 /** One row of graph paths and circles. */
 export function historyItemGraph(
   viewModel: HistoryItemViewModel,
 ): HistoryItemGraph {
   const { parentIds, inputSwimlanes, outputSwimlanes, kind } = viewModel;
-  const inputIndex = inputSwimlanes.findIndex(
-    (node) => node.id === viewModel.sha,
-  );
-  const circleIndex = inputIndex !== -1 ? inputIndex : inputSwimlanes.length;
-  const circleColor =
-    circleIndex < outputSwimlanes.length
-      ? (outputSwimlanes[circleIndex]?.color ?? HISTORY_ITEM_REF_FALLBACK)
-      : circleIndex < inputSwimlanes.length
-        ? (inputSwimlanes[circleIndex]?.color ?? HISTORY_ITEM_REF_FALLBACK)
-        : HISTORY_ITEM_REF_FALLBACK;
+  const circleIndex = historyItemIndex(viewModel);
+  const circleColor = nodeColor(viewModel, circleIndex);
 
   const paths: GraphPath[] = [];
   const pushPath = (d: string, color: string) => {
@@ -327,7 +262,7 @@ export function historyItemGraph(
           ].join(" "),
           color,
         );
-      } else {
+      } else if (parentIds.length) {
         outputSwimlaneIndex += 1;
       }
     } else if (
@@ -374,10 +309,10 @@ export function historyItemGraph(
     );
   }
 
-  if (inputIndex !== -1) {
+  if (circleIndex < inputSwimlanes.length) {
     pushPath(
       `M ${SWIMLANE_WIDTH * (circleIndex + 1)} 0 V ${SWIMLANE_HEIGHT / 2}`,
-      inputSwimlanes[inputIndex]?.color ?? HISTORY_ITEM_REF_FALLBACK,
+      inputSwimlanes[circleIndex]?.color ?? HISTORY_ITEM_REF_FALLBACK,
     );
   }
 

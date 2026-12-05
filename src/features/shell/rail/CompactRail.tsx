@@ -27,8 +27,6 @@ import { useShell, type SidebarTab } from "../shellStore";
 import { useInboxUnseenCount } from "../../inbox/model/inboxSeen";
 import { useDingtalkWaiting } from "../../dingtalk/useDingtalkWaiting";
 import { DingTalkMark } from "../../../shared/ui/DingTalkMark";
-import { DouyinMark } from "../../../shared/ui/DouyinMark";
-import { useDouyinWaiting } from "../../douyin/DouyinView";
 import { toast } from "../../../shared/ui/toast";
 
 /**
@@ -90,7 +88,7 @@ const NAV_PANELS: { id: "inbox" | "notes" | "automations" | "dingtalk" | "douyin
   { id: "notes", label: "笔记", icon: File },
   { id: "automations", label: "自动化", icon: Zap },
   { id: "dingtalk", label: "钉钉", icon: DingTalkMark, brand: true },
-  { id: "douyin", label: "抖音", icon: DouyinMark, brand: true },
+  // { id: "douyin", label: "抖音", icon: DouyinMark, brand: true },
   { id: "mobile-access", label: "移动端", icon: SmartPhone },
 ];
 
@@ -112,7 +110,6 @@ export function CompactRail() {
   const hasChanges = (stats?.files ?? 0) > 0;
   const inboxUnseen = useInboxUnseenCount();
   const dingtalkWaiting = useDingtalkWaiting();
-  const douyinWaiting = useDouyinWaiting();
   const chromeless = panel === "settings" || panel === "inbox" || panel === "search" || panel === "automations" || panel === "dingtalk" || panel === "douyin" || panel === "mobile-access" || panel === "notes";
 
   const openWorkspaceTab = (next: SidebarTab) => {
@@ -176,7 +173,7 @@ export function CompactRail() {
             icon={item.icon}
             brand={item.brand}
             active={panel === item.id}
-            dot={(item.id === "inbox" && inboxUnseen > 0) || (item.id === "dingtalk" && dingtalkWaiting > 0) || (item.id === "douyin" && douyinWaiting > 0)}
+            dot={(item.id === "inbox" && inboxUnseen > 0) || (item.id === "dingtalk" && dingtalkWaiting > 0)}
             onClick={() => togglePanel(item.id)}
           />
         ))}

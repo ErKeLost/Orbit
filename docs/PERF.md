@@ -71,9 +71,7 @@ render」都是性能事故的常见根因。
    我们的 `@vitejs/plugin-react` 目前没开 `babel-plugin-react-compiler`。开了之后
    所有组件的记忆化边界自动就位，人肉 `memo` 漏掉的地方（这一轮手工补了三处）
    会一起消失。风险中等：需要跑一遍 `bun run check` + 手动过一遍主流程。
-3. **`ChangesPanel` 的每帧 diff 解析**（`src/components/panels/ChangesPanel.tsx`）。
-   它订阅整个 `transcript`，流式时每帧对全部工具调用重跑 `getChange`。只在「变更」
-   面板打开时才会发生，但打开时是纯浪费。
+3. **`ChangesPanel` 的每帧 diff 解析**已在第 7 节处理。
 4. **流式提交频率**。现在是每帧一次（60/120fps）。超长回答（几十 KB）时每帧的
    markdown 渲染会逐渐逼近 16ms。t3code 用 `@tanstack/react-pacer` 的地方就是
    这类节流；我们可以在「活动消息超过 N 字符」时降到 ~30fps，视觉上几乎无感。
@@ -137,4 +135,62 @@ WKWebView 没有 longtask API，所以这里量的是 rAF 漂移——它等价�
 ### 6.3 还没做 / 需要你决定
 
 1. **React Compiler**（`babel-plugin-react-compiler`）仍未启用。
-2. `ChangesPanel` 在流式时仍会对所有工具调用重跑 `getChange`（仅当该面板打开时）。
+
+## 7. 会话与 Git 的本地性能基准
+
+下表记录同一台 arm64 Mac 上、相同合成输入的配对测量。基线采用 `3c70251` 的被测函数，两版共用同一份输入和计时逻辑。前端使用 Node 24.16.0，预热后取 11 组样本，每组按单次操作折算。原生重命名使用优化编译的 `sessions.rs`，测量文件打开、查找父记录、追加和关闭，使用热文件缓存。单位为毫秒。
+
+| 操作与输入 | 原 p50 | 现 p50 | 原 p95 | 现 p95 |
+| --- | ---: | ---: | ---: | ---: |
+| 重命名 32 MiB 会话，最后一条记录较短 | 22.238 | 0.02375 | 23.275 | 0.054 |
+| 变更面板收到新的文字帧，历史包含 128 次约 16 KiB 的文件写入 | 17.3929 | 0.0043 | 17.7938 | 0.0045 |
+| 1,500 条历史工具记录，交错处理 32 个工具更新和 32 个文字增量 | 8.5739 | 0.2880 | 8.7635 | 0.3128 |
+| 构建 3,000 个同级包的 Git 变更目录树 | 30.7918 | 2.0198 | 56.2597 | 3.6232 |
+
+重命名从末尾分块读取，找到最近一个有效 ID 就可以追加。通常只需读取最后 8 KiB。很长的末行或缺损的尾部会增加读取量。变更面板按不可变的工具调用对象和结果详情复用补丁，每帧仍需遍历调用列表。流式归约在一批事件中共用一份私有工具表，Git 变更树按目录路径索引后保留原有排序。
+
+### 复测
+
+```sh
+bench_dir=$(mktemp -d)
+bun build scripts/bench-workspace.ts --target=node --outfile="$bench_dir/workspace.mjs"
+node "$bench_dir/workspace.mjs"
+cargo test --manifest-path src-tauri/Cargo.toml --locked --release --lib bench_rename_large_session -- --ignored --nocapture
+```
+
+基准分别计量 Rust 文件操作和前端数据处理。运行时帧率和停顿可用第 6 节的 HUD 观察。
+
+## 8. macOS 桌面冷启动到首次可输入
+
+计时从父进程启动 Orbit 前开始。CEF 在活动工作区内找到可命中的聊天输入框，通过编辑器插入 `x`。探针确认 `input` 事件、输入框值和 React 渲染的草稿文字三者一致时停表。全程只编辑草稿。
+
+本机为 arm64、macOS 14.5，使用 Orbit 1.0.83 工作树、同一份 Chromium Embedded Framework 151.3.24、Rust `dev` 构建和 Vite 生产资源。测试包通过 Tauri 内嵌协议提供页面，使用独立应用标识和后台窗口。每轮都启动新的原生进程，保留系统文件缓存。屏幕呈现、物理键盘输入和分发版的签名启动耗时需要在可见的发布包另行测量。
+
+| 独立启动场景 | 完整配对 | 原 p50 | 现 p50 | 原 p95 | 现 p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 全新配置、空白会话 | 40 | 2,247 ms | 2,179 ms | 8,615 ms | 8,671 ms |
+| 已有配置、空白会话 | 20 | 2,041 ms | 2,017 ms | 2,086 ms | 2,077 ms |
+| 全新配置、zsh 初始化输出 1 MiB | 8 | 6,754 ms | 3,024 ms | — | — |
+
+每对按照 AB、BA 交替排序。已有配置的两个版本各先启动一次，再复用各自的隔离目录。全新配置的两批分别有 24 和 16 对，p50 分别为 2,275 → 2,302 ms 和 2,149 → 2,062 ms。共享机器上原生启动波动较大，完整样本均计入表中。zsh 场景另有一次旧版尝试在 45 秒时超时，已记录在明细中。p95 取最近秩。 [逐对耗时（CSV）](benchmarks/desktop-startup-macos.csv)
+
+- 全新配置从执行 HTML 页头到 React 确认首字，p50 从 **158.1 降到 134.2 ms**，p95 从 **323.5 降到 172.4 ms**。到达页头本身仍占约 2 秒，端到端长尾主要出现在这一段。
+- 聊天入口的静态 JS 依赖从 2,793,376 减到 1,778,495 字节，首屏 CSS 从 868,738 减到 319,302 字节，均按生产资源原始字节计。桌面和手机按需装载整页与文件视图。xterm 随首个终端标签装载，语音画布首次打开后跨面板保留。Tailwind 只扫描两个入口及应用源码。
+- 无缓存时，旧版等登录 shell 退出后才读取 stdout。初始化输出填满管道时两端相互等待，触发四秒超时。现在 shell 将 PATH 单独写入私有临时文件，父进程从 1 ms 开始检查退出状态。在 1 MiB 输出样本中，该步骤的 p50 从 4,022 降到 34 ms，普通全新配置从 30 降到 19 ms。
+
+### 复现
+
+在同一台 Mac 上使用同一个含匹配 CEF 框架的 Orbit 模板包。先保存基线，再在改后工作树保存第二个包。测试脚本只给临时构建加入探针和后台窗口配置。
+
+```sh
+trial=$(mktemp -d)
+template=/Applications/Orbit.app
+node node_modules/vite/bin/vite.js build --manifest --outDir "$trial/dist-A"
+python3 scripts/bench-startup.py build "$trial/dist-A" "$trial/A.app" --template "$template"
+# 在改后的工作树重复构建
+node node_modules/vite/bin/vite.js build --manifest --outDir "$trial/dist-B"
+python3 scripts/bench-startup.py build "$trial/dist-B" "$trial/B.app" --template "$template"
+python3 scripts/bench-startup.py measure --runs 24 "$trial/A.app" "$trial/B.app" > "$trial/fresh.jsonl"
+python3 scripts/bench-startup.py measure --reuse-profile --runs 20 "$trial/A.app" "$trial/B.app" > "$trial/returning.jsonl"
+python3 scripts/bench-startup.py measure --noisy-login --runs 8 "$trial/A.app" "$trial/B.app" > "$trial/noisy.jsonl"
+```

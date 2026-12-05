@@ -8,6 +8,7 @@
  */
 
 import { prepareImageAttachment, resolveImageMime, type PreparedImage } from "../../lib/image-attachment";
+import { updateComposerDraft } from "./composerDrafts";
 import type { PalettePick, PaletteRequest } from "./ComposerPalette";
 
 export type ImageAttachment = { kind: "image"; id: string; name: string; mimeType: string; blob: Blob };
@@ -59,33 +60,10 @@ export function pastedTextAttachment(text: string): PastedTextAttachment {
 /** Extensions we are willing to re-open through `read_file_attachment`. */
 export const IMAGE_EXTENSIONS = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp"]);
 
-/**
- * Drafts and attachments survive a composer remount (home → session, session →
- * home), which is the difference between "my unsent text is still here" and
- * "the app ate it". Four keys is enough for the panes of a split view.
- */
-const CACHE_LIMIT = 4;
-export const draftCache = new Map<string, string>();
-export const attachmentCache = new Map<string, Attachment[]>();
-
-export function lruCache<T>(cache: Map<string, T>, key: string, value: T): void {
-  cache.delete(key);
-  cache.set(key, value);
-  while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value!);
-}
-
-export function forgetDraft(key: string): void {
-  draftCache.delete(key);
-}
-
-export function rememberDraft(key: string, draft: string): void {
-  lruCache(draftCache, key, draft);
-}
-
-export const ATTACHMENTS_CHANGED = "orbit:attachments-changed";
-
-export function rememberAttachments(key: string, attachments: Attachment[]): void {
-  lruCache(attachmentCache, key, attachments);
+/** A connection can be reused to run a different session. Drafts follow the session. */
+export function sessionComposerKey(file?: string, id?: string): string | undefined {
+  if (file) return `session-file:${file}`;
+  if (id) return `session-id:${id}`;
 }
 
 export function cloneAttachment(attachment: Attachment): Attachment {
@@ -98,31 +76,23 @@ export function cloneAttachment(attachment: Attachment): Attachment {
 /** Drop a screenshot (or any chip) onto another composer's draft. */
 export function copyAttachmentTo(key: string, attachment: Attachment): void {
   if (!key) return;
-  rememberAttachments(key, [...recallAttachments(key), cloneAttachment(attachment)]);
-  window.dispatchEvent(new CustomEvent(ATTACHMENTS_CHANGED, { detail: key }));
+  const copy = cloneAttachment(attachment);
+  updateComposerDraft(key, (draft) => ({ ...draft, attachments: [...draft.attachments, copy] }));
 }
 
 export function otherComposerTargets(
   currentKey: string,
-  sessions: readonly { connectionId?: string; path: string; title: string; cwd: string }[],
+  sessions: readonly { path: string; title: string }[],
 ): { key: string; title: string }[] {
   const seen = new Set<string>();
   const targets: { key: string; title: string }[] = [];
   for (const session of sessions) {
-    const key = session.connectionId || session.cwd;
+    const key = sessionComposerKey(session.path);
     if (!key || key === currentKey || seen.has(key)) continue;
     seen.add(key);
     targets.push({ key, title: session.title || "会话" });
   }
   return targets;
-}
-
-export function recallDraft(key: string): string {
-  return draftCache.get(key) ?? "";
-}
-
-export function recallAttachments(key: string): Attachment[] {
-  return attachmentCache.get(key) ?? [];
 }
 
 /** Picked files, structurally, so the model stays free of `File` globals. */

@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Button, Group, Input, Row, Segmented, Select, Slider, Toggle } from "../../../shared/ui/controls";
+import { Button, Disclosure, Group, Input, Row, Segmented, Select, Slider, TextArea, Toggle } from "../../../shared/ui/controls";
 import { useWorkspace } from "../../../lib/store";
 import { useProjects, activeProjects, projectRoots } from "../../../lib/projects";
 import { ProjectPicker } from "../../channels/ProjectPicker";
@@ -36,10 +36,10 @@ const AI_TAG_OPTIONS = [
 
 /** 这个项目是单 root 还是多 root：agent 会拿到全部 root，这里说清楚，免得用户以为附加目录没带上。 */
 function RootsNote({ cwd, roots }: { cwd: string; roots: ReturnType<typeof projectRoots> }) {
-  if (roots.length <= 1) return <span className="text-ink-3">单 root：agent 只读 <code>{cwd.split("/").filter(Boolean).at(-1) || cwd}</code></span>;
+  if (roots.length <= 1) return <span className="text-ink-3">单 root：<code>{cwd.split("/").filter(Boolean).at(-1) || cwd}</code></span>;
   return (
     <span className="text-ink-3" title={roots.join("\n")}>
-      多 root 项目：主目录 + {roots.length - 1} 个附加 root，agent 都能读
+      多 root 项目：主目录 + {roots.length - 1} 个附加 root
       <span className="ml-1 max-w-[16rem] inline-block truncate align-bottom font-mono">（{roots.slice(1).join("，")}）</span>
     </span>
   );
@@ -47,6 +47,27 @@ function RootsNote({ cwd, roots }: { cwd: string; roots: ReturnType<typeof proje
 
 function newBinding(cwd: string, conversationId = "", title = ""): DingtalkBinding {
   return { id: "", conversationId, title, cwd, enabled: true, mode: "", permission: "readonly", allowedSenders: [], allowCode: false, sessionPath: "" };
+}
+
+// Apply only the fields changed in the form. Runtime session paths and changes from
+// the paired inbox can arrive while the user is editing an unrelated field.
+function changedFields<T extends object>(base: T, edited: T): Partial<T> {
+  const changes: Partial<T> = {};
+  for (const key of Object.keys(edited) as (keyof T)[]) {
+    if (JSON.stringify(edited[key]) !== JSON.stringify(base[key])) changes[key] = edited[key];
+  }
+  return changes;
+}
+
+function rebaseDraft(saved: DingtalkConfig, base: DingtalkConfig, draft: DingtalkConfig): DingtalkConfig {
+  const bindings = saved.bindings.flatMap((live) => {
+    const original = base.bindings.find((item) => item.id === live.id);
+    if (!original) return [live];
+    const edited = draft.bindings.find((item) => item.id === live.id);
+    return edited ? [{ ...live, ...changedFields(original, edited), sessionPath: live.sessionPath }] : [];
+  });
+  bindings.push(...draft.bindings.filter((item) => !item.id));
+  return { ...saved, ...changedFields(base, draft), bindings };
 }
 
 export function DingtalkSettingsPage() {
@@ -57,18 +78,23 @@ export function DingtalkSettingsPage() {
   const status = useQuery({ queryKey: DINGTALK_STATUS_KEY, queryFn: () => dingtalkStatus(true), enabled: desktop });
   const inbox = useQuery({ queryKey: DINGTALK_INBOX_KEY, queryFn: dingtalkInbox, enabled: desktop });
   // 我加入的群：登录了才列得出来；列不出来就手抄 openConversationId。
+  const owner = status.data?.auth.authenticated ? status.data.auth.ownerProfile : undefined;
   const groups = useQuery({
-    queryKey: DINGTALK_GROUPS_KEY,
-    queryFn: dingtalkGroups,
-    enabled: desktop && Boolean(status.data?.dws.installed && status.data.auth.authenticated),
+    queryKey: [...DINGTALK_GROUPS_KEY, owner ?? ""],
+    queryFn: () => dingtalkGroups(owner),
+    enabled: desktop && Boolean(status.data?.dws.installed && owner),
     staleTime: 10 * 60_000,
   });
   const [draft, setDraft] = useState<DingtalkConfig | null>(null);
   const [busy, setBusy] = useState("");
 
   const saved = status.data?.config;
+  const lastSaved = useRef<DingtalkConfig | undefined>(undefined);
   useEffect(() => {
-    if (saved) setDraft(saved);
+    if (!saved) return;
+    const base = lastSaved.current;
+    lastSaved.current = saved;
+    setDraft((current) => current && base && current !== base ? rebaseDraft(saved, base, current) : saved);
   }, [saved]);
   const dirty = Boolean(draft && saved && JSON.stringify(draft) !== JSON.stringify(saved));
   const refresh = () => {
@@ -80,23 +106,23 @@ export function DingtalkSettingsPage() {
   const groupOptions = (includeUnbound: boolean) => [
     { value: "", label: groups.isLoading ? "正在读取群列表…" : myGroups.length ? "从我的群里选…" : "没有可选的群", disabled: true },
     ...myGroups.map((group) => ({ value: group.conversationId, label: group.title || group.conversationId })),
-    ...(includeUnbound && inbox.data?.some((r) => r.status === "unbound" && !myGroups.some((g) => g.conversationId === r.conversationId))
+    ...(includeUnbound && inbox.data?.some((r) => owner && r.ownerProfile === owner && r.status === "unbound" && !myGroups.some((g) => g.conversationId === r.conversationId))
       ? [{ value: "__unbound__", label: "收件箱里还有没绑定的群，见下方 ↓", disabled: true }]
       : []),
   ];
   const addFromGroup = (conversationId: string) => {
     if (!draft || !conversationId) return;
     const group = (groups.data ?? []).find((item) => item.conversationId === conversationId);
-    const fromInbox = inbox.data?.find((r) => r.conversationId === conversationId)?.title;
+    const fromInbox = inbox.data?.find((r) => r.ownerProfile === owner && r.conversationId === conversationId)?.title;
     patch({ bindings: [...draft.bindings, newBinding(fallbackCwd, conversationId, group?.title || fromInbox || "")] });
   };
   const unboundGroups = useMemo(() => {
     const seen = new Map<string, string>();
     for (const record of inbox.data ?? []) {
-      if (record.status === "unbound" && !seen.has(record.conversationId)) seen.set(record.conversationId, record.title);
+      if (owner && record.ownerProfile === owner && record.status === "unbound" && !seen.has(record.conversationId)) seen.set(record.conversationId, record.title);
     }
     return [...seen].map(([conversationId, title]) => ({ value: conversationId, label: title ? `${title}（${conversationId.slice(0, 8)}…）` : conversationId }));
-  }, [inbox.data]);
+  }, [inbox.data, owner]);
 
   const patch = (next: Partial<DingtalkConfig>) => setDraft((current) => (current ? { ...current, ...next } : current));
   const patchBinding = (index: number, next: Partial<DingtalkBinding>) =>
@@ -107,6 +133,7 @@ export function DingtalkSettingsPage() {
     setBusy("save");
     try {
       const result = await dingtalkSaveConfig(draft);
+      lastSaved.current = result;
       setDraft(result);
       refresh();
       toast.success("钉钉设置已保存", { description: result.enabled ? listenerText(status.data?.listener ?? { state: "stopped", error: "", retryIn: null, lastEventAt: null }) : "桥接现在是关着的", showTimestamp: false });
@@ -129,6 +156,7 @@ export function DingtalkSettingsPage() {
   };
 
   if (!draft || !status.data) {
+    if (desktop && status.isError) return <p className="settings-empty-note" role="alert">读取钉钉设置失败：{String(status.error)}</p>;
     return <p className="settings-empty-note">{desktop ? "正在读取…" : "请在电脑端管理钉钉桥接。dws 和会话都跑在运行 Pi 的电脑上。"}</p>;
   }
   const { dws, auth, listener, login, install, memoryStatus } = status.data;
@@ -151,11 +179,11 @@ export function DingtalkSettingsPage() {
         {dws.installed ? (
           <Row label="钉钉账号" description={auth.authenticated ? auth.who || "已登录" : auth.failed ? `登录状态未知：${auth.message}` : "还没有登录"} anchorId="dingtalk-account">
             {auth.authenticated ? (
-              <Button variant="outline" disabled={busy !== ""} onClick={() => act("logout", dingtalkLogout, "已退出登录")}>
+              <Button variant="outline" disabled={busy !== "" || !owner || draft.profile !== saved?.profile || draft.dwsPath !== saved?.dwsPath} onClick={() => act("logout", () => dingtalkLogout(owner), "已退出当前账号")}>
                 退出登录
               </Button>
             ) : (
-              <Button variant="outline" disabled={busy !== ""} onClick={() => act("login", dingtalkLogin, "")}>
+              <Button variant="outline" disabled={busy !== "" || login.state === "running" || draft.profile !== saved?.profile || draft.dwsPath !== saved?.dwsPath} onClick={() => act("login", dingtalkLogin, "")}>
                 {login.state === "running" ? "等浏览器里授权…" : "登录钉钉"}
               </Button>
             )}
@@ -163,15 +191,15 @@ export function DingtalkSettingsPage() {
             {login.state === "failed" ? <span className="text-xs text-[var(--color-negative,#dc2626)]">{login.message}</span> : null}
           </Row>
         ) : null}
-        <Row label="监听 @ 我" description={draft.enabled ? listenerText(listener) : "关着：不收消息，也不起草。"}>
+        <Row label="监听 @ 我" description={saved?.enabled ? listenerText(listener) : "监听已关闭，新消息不会入队。"}>
           <Toggle label="监听 @ 我" on={draft.enabled} onChange={(enabled) => patch({ enabled })} />
         </Row>
-        <Row label="dws profile" description="钉钉多组织时才需要填；留空用默认。">
+        <Row label="dws profile" description="钉钉多组织时可指定账号；保存后用于登录、退出和群列表。">
           <Input aria-label="dws profile" value={draft.profile} placeholder="default" onChange={(event) => patch({ profile: event.target.value })} className="w-52" />
         </Row>
       </Group>
 
-      <Group title="回复方式" description="两种模式都会先在这个群绑定的项目里开一个只读的 Pi 会话起草。区别只是草稿写好后要不要你点一下。">
+      <Group title="回复方式" description="两种模式都会先在群绑定的项目里起草。会话默认只读，权限由群绑定决定。">
         <Row label="默认回复方式" anchorId="dingtalk-mode" description="未单独配置的群使用这个设置。">
           <Segmented label="默认回复方式" value={draft.mode} options={[{ value: "auto", label: MODE_LABEL.auto }, { value: "draft", label: MODE_LABEL.draft }]} onChange={(mode) => patch({ mode })} />
         </Row>
@@ -187,14 +215,20 @@ export function DingtalkSettingsPage() {
         <Row label="钉钉的 AI 角标" description="钉钉会给由 AI 生成的消息打角标。">
           <Select label="AI 角标" value={draft.aiTag} options={AI_TAG_OPTIONS} onChange={(aiTag) => patch({ aiTag: aiTag as DingtalkConfig["aiTag"] })} />
         </Row>
-        <Row label="带多少条群聊上下文" description="起草时附上群里最近的几条消息，agent 才知道前因后果。0 表示不带。">
+        <Row label="群聊上下文检索范围" description="起草前从最近的消息中最多选三条相关片段。已有明确引用时直接使用引用，0 表示关闭此检索。">
           <Slider label="群聊上下文" value={draft.contextMessages} display={`${draft.contextMessages} 条`} min={0} max={30} onChange={(contextMessages) => patch({ contextMessages })} />
         </Row>
-        <Row label="项目记忆" description="保留已发送的问答，供同一个群在同一个项目中起草时参考。开启 Hindsight 的群会把你确认发送的问答同步给本机记忆服务，供其配置的模型提取。">
+        <Row label="项目记忆" description="按钉钉账号保留已发送的问答。起草时参考同群同项目的人工确认问答，以及你保存的可跨群个人经验。">
           <Toggle label="项目记忆" on={draft.memory} onChange={(memory) => patch({ memory })} />
           <Button variant="outline" disabled={busy !== ""} onClick={() => act("memory-clear", dingtalkMemoryClear, "记忆已清空")}>清空记忆</Button>
-          {memoryStatus ? <span className="text-xs text-ink-3">本机 {memoryStatus.local} 条 · 已索引 {memoryStatus.indexed} 条</span> : null}
-          {memoryStatus?.error && draft.memory && draft.bindings.some((binding) => binding.hindsight) ? <span className="text-xs text-ink-3">{memoryStatus.error}</span> : null}
+          {memoryStatus ? <span className="text-xs text-ink-3">本机 {memoryStatus.local} 条 · 排查方法 {memoryStatus.learned ?? 0} 条 · 已索引 {memoryStatus.indexed} 条</span> : null}
+          {memoryStatus?.error && draft.memory && (draft.hindsightPersonal || draft.bindings.some((binding) => binding.hindsight)) ? <span className="text-xs text-ink-3">{memoryStatus.error}</span> : null}
+        </Row>
+        <Row label="自动学习排查方法" description="钉钉起草时记录实际读过的依据，发送成功后保存。跨群只带入本次工作区能核对的源码位置和原文。">
+          <Toggle label="自动学习排查方法" on={draft.learnFromDrafts !== false} disabled={!draft.memory} onChange={(learnFromDrafts) => patch({ learnFromDrafts })} />
+        </Row>
+        <Row label="个人经验语义检索" description="用本机 Hindsight 检索同一账号保存的经验。服务不可用时，仍可按关键词找回。">
+          <Toggle label="个人经验语义检索" on={Boolean(draft.hindsightPersonal)} disabled={!draft.memory} onChange={(hindsightPersonal) => patch({ hindsightPersonal })} />
         </Row>
         <Row label="回复长度上限" description="超过会截断。钉钉纯文本消息放不下长文。">
           <Slider label="回复长度上限" value={draft.maxReplyChars} display={`${draft.maxReplyChars} 字`} min={200} max={4000} step={100} onChange={(maxReplyChars) => patch({ maxReplyChars })} />
@@ -265,7 +299,7 @@ export function DingtalkSettingsPage() {
                       <ProjectPicker value={binding.cwd} onChange={(path) => patchBinding(index, { cwd: path })} />
                     </span>
                     <RootsNote cwd={binding.cwd} roots={projectRoots(activeProjects(projects).find((item) => item.path === binding.cwd) ?? { path: binding.cwd, name: "" })} />
-                    {binding.sessionPath ? <span className="text-ink-3" title={binding.sessionPath}>接着会话 {binding.sessionPath.split("/").at(-1)}</span> : null}
+                    {binding.sessionPath ? <span className="text-ink-3" title={binding.sessionPath}>最近起草会话 {binding.sessionPath.split("/").at(-1)}</span> : null}
                   </div>
                   <div className="mt-3 flex flex-wrap items-center gap-4 text-xs">
                     <label className="flex items-center gap-2">
@@ -293,9 +327,20 @@ export function DingtalkSettingsPage() {
                     </label>
                     <label className="flex items-center gap-2">
                       <span className="text-ink-3">Hindsight 语义记忆</span>
-                      <Toggle label={`Hindsight 语义记忆 · ${binding.title || "这个群"}`} on={Boolean(binding.hindsight)} onChange={(hindsight) => patchBinding(index, { hindsight })} />
+                      <Toggle label={`Hindsight 语义记忆 · ${binding.title || "这个群"}`} on={Boolean(binding.hindsight)} disabled={!draft.memory} onChange={(hindsight) => patchBinding(index, { hindsight })} />
                     </label>
                   </div>
+                  <Disclosure title="任务参考（可选）" className="mt-3">
+                    <div className="grid max-w-lg gap-2 pl-5 text-xs text-ink-2">
+                      <label>补充说明
+                        <TextArea aria-label="任务补充说明" rows={2} maxLength={4000} value={binding.taskInstructions ?? ""} placeholder="例如要参考的分支、项目规范或验收命令" onChange={event => patchBinding(index, { taskInstructions: event.target.value })} />
+                      </label>
+                      <div className="flex items-center gap-2">
+                        附上项目目录对应的 GitLab 链接
+                        <Toggle label="附上 GitLab 项目链接" on={Boolean(binding.includeGitlab)} onChange={includeGitlab => patchBinding(index, { includeGitlab })} />
+                      </div>
+                    </div>
+                  </Disclosure>
                   <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
                     <span className="text-ink-3">只响应这些人</span>
                     <Input aria-label="发送人名单" value={binding.allowedSenders.join(", ")} placeholder="留空 = 群里任何人；填 openDingTalkId，多个用逗号分开" onChange={(event) => patchBinding(index, { allowedSenders: event.target.value.split(/[,，\s]+/).filter(Boolean) })} className="w-96 max-w-full" />
