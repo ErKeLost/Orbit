@@ -164,6 +164,21 @@ tauri-runtime-wry = { git = "https://github.com/tauri-apps/tauri", rev = "9d1a5b
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp"] }
 
 
+# Release: the shipped binary. Cargo's defaults (`lto = false`, 16 codegen units,
+# debug info kept) are tuned for compile speed, which is the wrong trade for a
+# build that runs for hours on a user's machine. Thin LTO + one codegen unit
+# let the optimiser see across crate boundaries (JSON scanning, the Pi frame
+# pump, the WebSocket relay loops all sit in this crate); `debuginfo` strips
+# the stabs from the binary while keeping the symbol table so crash reports
+# stay symbolicable. `panic` stays `unwind` (the default): the reader, relay and
+# channel threads would otherwise turn any panic into a whole-process abort, which
+# is a separate decision from optimisation.
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
 [patch.crates-io]
 tauri = { git = "https://github.com/tauri-apps/tauri", rev = "9d1a5b176e337c8395362a4e7c99bac99b36a1d1" }
 tauri-build = { git = "https://github.com/tauri-apps/tauri", rev = "9d1a5b176e337c8395362a4e7c99bac99b36a1d1" }

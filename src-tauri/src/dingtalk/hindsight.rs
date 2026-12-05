@@ -251,7 +251,12 @@ impl RecallResponse {
 
 pub(crate) struct Client {
     base_url: String,
-    agent: ureq::Agent,
+    /// Built on the first request. `AgentBuilder::build()` stands up the TLS stack
+    /// (`rustls` + `native-certs`), which reads the OS trust store — 160–290 ms on
+    /// macOS. This client only ever talks to `http://127.0.0.1:9077`, and it is
+    /// constructed in the window `setup` hook, so building it eagerly put that time
+    /// between launch and first frame for a feature that is off by default.
+    agent: std::sync::OnceLock<ureq::Agent>,
 }
 
 impl Default for Client {
@@ -262,12 +267,17 @@ impl Default for Client {
 
 impl Client {
     pub(crate) fn new(base_url: String) -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .redirects(0)
-            .try_proxy_from_env(false)
-            .timeout_connect(Duration::from_millis(500))
-            .build();
-        Self { base_url, agent }
+        Self { base_url, agent: std::sync::OnceLock::new() }
+    }
+
+    fn agent(&self) -> &ureq::Agent {
+        self.agent.get_or_init(|| {
+            ureq::AgentBuilder::new()
+                .redirects(0)
+                .try_proxy_from_env(false)
+                .timeout_connect(Duration::from_millis(500))
+                .build()
+        })
     }
 
     fn url(&self, bank: &str, suffix: &str) -> Result<String, String> {
@@ -280,7 +290,7 @@ impl Client {
     fn json_request<T: serde::de::DeserializeOwned>(
         &self, method: &str, url: &str, body: Value, timeout: Duration,
     ) -> Result<T, String> {
-        let response = self.agent.request(method, url)
+        let response = self.agent().request(method, url)
             .timeout(timeout)
             .set("Content-Type", "application/json")
             .send_string(&body.to_string())
@@ -354,7 +364,7 @@ impl Client {
     }
 
     fn delete(&self, bank: &str, suffix: &str) -> Result<(), String> {
-        let result = self.agent.delete(&self.url(bank, suffix)?).timeout(Duration::from_secs(2)).call();
+        let result = self.agent().delete(&self.url(bank, suffix)?).timeout(Duration::from_secs(2)).call();
         match result {
             Ok(response) if (200..300).contains(&response.status()) => Ok(()),
             Ok(response) => Err(format!("Hindsight HTTP {}", response.status())),

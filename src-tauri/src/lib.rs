@@ -332,12 +332,23 @@ pub fn run() {
         .plugin(tauri_plugin_store::Builder::default().build())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            // Per-step timings go out with the total: the hook runs before the first
+            // frame, so every millisecond here is a millisecond the user waits.
             let setup_started = std::time::Instant::now();
+            let mut step_started = setup_started;
+            let mut steps: Vec<(&str, u128)> = Vec::new();
+            macro_rules! lap {
+                ($name:literal) => {{
+                    steps.push(($name, step_started.elapsed().as_millis()));
+                    step_started = std::time::Instant::now();
+                }};
+            }
             // First, so everything below leaves a trace: the host's own complaints
             // about a stalled socket, and both sides of a phone call.
             if let Ok(dir) = app.path().app_log_dir() {
                 filelog::install(&dir);
             }
+            lap!("log");
             // The screen channel pushes status changes to the UI instead of
             // being polled, and the pipeline thread — not the webview — is what
             // knows them.
@@ -345,32 +356,40 @@ pub fn run() {
             app.state::<screen::ScreenHost>().attach(app.handle().clone());
             #[cfg(desktop)]
             rime::attach(app.handle().clone());
+            lap!("hosts");
             // 开着就接着监听钉钉：事件先落进收件箱，界面起来后再按群绑定的项目处理。
             #[cfg(desktop)]
             dingtalk::attach(app.handle());
+            lap!("dingtalk");
             // 抖音同理：开着就接着按周期拉评论。
             #[cfg(desktop)]
             douyin::attach(app.handle());
+            lap!("douyin");
             #[cfg(desktop)]
             {
                 app.handle().plugin(tauri_plugin_process::init())?;
                 app.handle()
                     .plugin(tauri_plugin_updater::Builder::new().build())?;
             }
+            lap!("plugins");
             #[cfg(mobile)]
             if let Some(main) = app.get_webview_window("main") {
                 let _ = main.show();
             }
             #[cfg(all(desktop, not(target_os = "linux")))]
             browser_cdp::serve(app.handle().clone());
+            lap!("cdp");
             // 历史图片抽出来的文件是个缓存；超预算时在后台按修改时间清掉最旧的，
             // 不挡启动（缺的图下次装载时会重新抽）。
             if let Some(dir) = media::session_media_dir(app.handle()) {
                 std::thread::spawn(move || media::prune_session_media(&dir));
             }
+            // Last step: record without re-arming the lap timer.
+            steps.push(("media", step_started.elapsed().as_millis()));
             eprintln!(
-                "[orbit] window setup finished in {}ms",
-                setup_started.elapsed().as_millis()
+                "[orbit] window setup finished in {}ms [{}]",
+                setup_started.elapsed().as_millis(),
+                steps.iter().map(|(name, ms)| format!("{name} {ms}ms")).collect::<Vec<_>>().join(", ")
             );
             Ok(())
         })
