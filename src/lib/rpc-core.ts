@@ -163,14 +163,36 @@ function route(target=activeTarget()){
  return (lastFile?live.find(id=>current(id).state?.sessionFile===lastFile):undefined)??live[0]
 }
 function connectionsFor(cwd:string){return [...connections.entries()].flatMap(([id,meta])=>meta.cwd===cwd?[id]:[])}
-function readSessionFiles():Record<string,string>{try{return JSON.parse(localStorage.getItem(SESSION_FILES_KEY)??localStorage.getItem(LEGACY_SESSION_FILES_KEY)??'{}')}catch{return {}}}
-function persistSession(cwd:string,sessionFile?:string){if(!sessionFile)return;const files=readSessionFiles();if(files[cwd]===sessionFile)return;files[cwd]=sessionFile;localStorage.setItem(SESSION_FILES_KEY,JSON.stringify(files))}
+/**
+ * 项目 → 上次打开的会话文件。解析一次后留在内存里：`route()` 对裸项目路径的每次请求都会读它，
+ * 原来每次都要 `JSON.parse` 一遍整张表。写走 `writeSessionFiles`，缓存和磁盘始终一致。
+ *
+ * localStorage 满了或被禁用时 `setItem` 会抛：这张表只是加速缓存（见 ARCHITECTURE.md「缓存只是加速，
+ * 不是数据」），而它是在 `refresh()` 里写的——抛出去会让每次装载会话都以一条红条收场。
+ */
+let sessionFilesCache: Record<string, string> | null = null
+function readSessionFiles(): Record<string, string> {
+ if (sessionFilesCache) return sessionFilesCache
+ let parsed: unknown = {}
+ try { parsed = JSON.parse(localStorage.getItem(SESSION_FILES_KEY) ?? localStorage.getItem(LEGACY_SESSION_FILES_KEY) ?? '{}') } catch { /* 损坏的表当作空表。 */ }
+ sessionFilesCache = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, string> : {}
+ return sessionFilesCache
+}
+function writeSessionFiles(files: Record<string, string>) {
+ sessionFilesCache = files
+ try { localStorage.setItem(SESSION_FILES_KEY, JSON.stringify(files)) } catch { /* 存储不可用：内存里的那一份照常生效。 */ }
+}
+function persistSession(cwd: string, sessionFile?: string) {
+ if (!sessionFile) return
+ const files = readSessionFiles()
+ if (files[cwd] === sessionFile) return
+ files[cwd] = sessionFile
+ writeSessionFiles(files)
+}
 export function forgetPersistedSession(sessionPath: string) {
  const files = readSessionFiles()
  const remaining = Object.fromEntries(Object.entries(files).filter(([, path]) => path !== sessionPath))
- if (Object.keys(remaining).length !== Object.keys(files).length) {
-  try { localStorage.setItem(SESSION_FILES_KEY, JSON.stringify(remaining)) } catch { /* Storage may be unavailable. */ }
- }
+ if (Object.keys(remaining).length !== Object.keys(files).length) writeSessionFiles(remaining)
 }
 function current(id:string):Snapshot{return useWorkspace.getState().connectionId===id?snapshot():snapshots.get(id)??fresh()}
 /**
@@ -756,6 +778,7 @@ export {
   activeTarget,
   connectionsFor,
   readSessionFiles,
+  writeSessionFiles,
   persistSession,
   current,
   scanFirstUserTitle,

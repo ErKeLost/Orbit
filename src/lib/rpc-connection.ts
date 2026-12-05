@@ -14,7 +14,6 @@ import {
 } from "./remote-runtime";
 import {
   REMOTE_CONNECTION_KEY,
-  SESSION_FILES_KEY,
   clearEvents,
   connections,
   connectionsFor,
@@ -56,6 +55,7 @@ import {
   transcriptOwners,
   type Snapshot,
   activeTarget,
+  writeSessionFiles,
 } from "./rpc-core";
 import { mobileRuntime, native } from "./runtime";
 
@@ -399,7 +399,7 @@ export async function forgetProject(project:string){
  await Promise.all(connectionsFor(project).map(id=>closeConnection(id,'项目已移除')))
  projectActive.delete(project)
  queryClient.removeQueries({predicate:query=>query.queryKey.includes(project)})
- const files=readSessionFiles();delete files[project];localStorage.setItem(SESSION_FILES_KEY,JSON.stringify(files))
+ const files=readSessionFiles();delete files[project];writeSessionFiles(files)
  if(useWorkspace.getState().cwd===project)useWorkspace.getState().set({...fresh(),cwd:'',connectionId:''})
 }
 export function hasWorkspaceConnection(id: string) { return Boolean(id) && connections.has(id) }
