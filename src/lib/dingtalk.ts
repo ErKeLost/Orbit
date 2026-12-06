@@ -104,7 +104,7 @@ export type DingtalkConfig = {
   learnFromDrafts?: boolean;
   /** 没有单独勾选技能的群用这一份（只能选用户目录里的技能）。 */
   defaultSkills?: string[];
-  /** 来话只是确认、致谢、只有图片或标点时不开会话（默认开）。 */
+  /** 骂人、刷屏、乱码这类 @ 由 agent 判为 ignore，不回不记（默认开）。 */
   junkFilter?: boolean;
   bindings: DingtalkBinding[];
 };

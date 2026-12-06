@@ -218,10 +218,10 @@ test("two @s from the same group take turns in the group session: the second wai
 test("an @ the agent judges not worth answering is recorded as ignored with its reason, nothing is sent, and it is marked not worth remembering", async () => {
   const run = await start("dingtalk", { auto: true });
   const { id } = run.record();
-  assistant("stop", "CONFIDENCE: 0.95\nREPLY_ACTION: ignore\n依据：无\n记忆：skip\n\n只是确认，没有问题");
+  assistant("stop", "CONFIDENCE: 0.95\nREPLY_ACTION: ignore\n依据：无\n记忆：skip\n\n骂人，没有在问任何事");
   emit({ type: "agent_settled", aborted: false });
   await flush();
-  expect(run.record()).toMatchObject({ status: "ignored", draft: "", needsHuman: false, memoryWorth: false, notes: expect.arrayContaining([expect.stringContaining("agent 判断不用回复：只是确认，没有问题")]) });
+  expect(run.record()).toMatchObject({ status: "ignored", draft: "", needsHuman: false, memoryWorth: false, notes: expect.arrayContaining([expect.stringContaining("agent 判断不用回复：骂人，没有在问任何事")]) });
   expect(run.send).not.toHaveBeenCalledWith(id, expect.anything(), true);
   expect(run.autoSendBlocker).not.toHaveBeenCalled();
 });

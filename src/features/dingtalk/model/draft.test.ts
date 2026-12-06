@@ -138,15 +138,17 @@ test("the ignore option is offered only when the group filters content-free @s; 
   expect(system()).not.toContain("不值得回 → ignore");
   expect(system()).toContain("REPLY_ACTION: answer、develop、owner_review 中的一个");
   const filtering = system({ ignore: true });
-  expect(filtering).toContain("不值得回 → ignore");
-  expect(filtering).toContain("对方 @ 你打招呼、问问题、提要求，哪怕再短，都不算");
+  expect(filtering).toContain("不值得回 → ignore**：骂人、脏话、人身攻击、刷屏、广告拉群、乱码");
+  expect(filtering).toContain("群里正常的寒暄、致谢、确认、闲聊、进度、讨论都不算");
+  expect(filtering).toContain("skip：只有骂人、刷屏、乱码这类没有内容的东西");
+  expect(filtering).toContain("别人只是确认、致谢或打招呼，简短回一句就好");
   expect(filtering).toContain("REPLY_ACTION: answer、develop、owner_review、ignore 中的一个");
   expect(filtering).toContain("第四行：记忆：keep 或 skip");
 });
 
 test("the agent's ignore decision and its memory judgment are read from the headers and never left in the body", () => {
-  const ignored = parseDraft("CONFIDENCE: 0.95\nREPLY_ACTION: ignore\n依据：无\n记忆：skip\n\n只是确认，没有问题", true);
-  expect(ignored).toMatchObject({ action: "ignore", confidence: 0.95, needsMe: false, memoryWorth: false, body: "只是确认，没有问题", warnings: [] });
+  const ignored = parseDraft("CONFIDENCE: 0.95\nREPLY_ACTION: ignore\n依据：无\n记忆：skip\n\n骂人，没有在问任何事", true);
+  expect(ignored).toMatchObject({ action: "ignore", confidence: 0.95, needsMe: false, memoryWorth: false, body: "骂人，没有在问任何事", warnings: [] });
   expect(parseDraft("CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：无\n**记忆：** keep\n\n在 dev 分支上。", true)).toMatchObject({ action: "answer", memoryWorth: true, body: "在 dev 分支上。" });
   expect(parseDraft("CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：无\nMEMORY: 不记\n\n不客气。", true)).toMatchObject({ memoryWorth: false, body: "不客气。" });
   expect(parseDraft("CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：无\n\n没有记忆行就是没判断。", true)).toMatchObject({ memoryWorth: null });

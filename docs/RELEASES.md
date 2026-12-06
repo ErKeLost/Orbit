@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.89
+
+- 「垃圾」收窄为没有内容的东西：骂人、脏话、刷屏、广告、乱码才判 ignore、才不进记忆；寒暄、致谢、确认、闲聊照常回、照常记——群里说的话都是这个群的语境。设置里的开关改名为「不回骂人和刷屏」。
+
 ## v1.0.88
 
 - 钉钉的群聊记录改成照 Mastra Memory 的三层取法，每一层都能在设置里调：群里最近几条总是带（默认 10）；这条 @ 之前、之后各带几句（默认前 3 后 1）；再往前翻一段（默认 80 条）按用词相关度找几条相关片段，每条各带前后一句，命中的那行用 ▶ 标给 agent（默认 3 条）。数字员工自己的回复标成「我」，拉不到记录时写进 notes 而不是静默。

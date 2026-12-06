@@ -281,7 +281,7 @@ export function DingtalkSettingsPage() {
           <Slider label="相关片段" value={draft.contextRecall ?? 3} display={`相关 ${draft.contextRecall ?? 3} 条`} min={0} max={10} onChange={(contextRecall) => patch({ contextRecall })} />
           <Slider label="往前翻多少条" value={draft.contextWindow ?? 80} display={`往前翻 ${draft.contextWindow ?? 80} 条`} min={10} max={200} step={10} onChange={(contextWindow) => patch({ contextWindow })} />
         </Row>
-        <Row label="项目记忆" description="按钉钉账号保留已发送的问答。起草时参考同群同项目的人工确认问答，以及你保存的可跨群个人经验。记不记由起草会话的 agent 判断；「整理记忆」让 agent 过一遍账本，清掉寒暄、致谢和过时的条目（账本每多 20 条也会自动整理一次）。">
+        <Row label="项目记忆" description="按钉钉账号保留已发送的问答。起草时参考同群同项目的人工确认问答，以及你保存的可跨群个人经验。记不记由起草会话的 agent 判断；「整理记忆」让 agent 过一遍账本，清掉骂人、刷屏、乱码和过时的条目（账本每多 20 条也会自动整理一次）。">
           <Toggle label="项目记忆" on={draft.memory} onChange={(memory) => patch({ memory })} />
           <Button variant="outline" disabled={busy !== "" || !draft.memory} onClick={curate}>{busy === "memory-curate" ? "整理中…" : "整理记忆"}</Button>
           <Button variant="outline" disabled={busy !== ""} onClick={() => act("memory-clear", dingtalkMemoryClear, "记忆已清空")}>清空记忆</Button>
@@ -297,8 +297,8 @@ export function DingtalkSettingsPage() {
         <Row label="回复长度上限" description="超过会截断。钉钉纯文本消息放不下长文。">
           <Slider label="回复长度上限" value={draft.maxReplyChars} display={`${draft.maxReplyChars} 字`} min={200} max={4000} step={100} onChange={(maxReplyChars) => patch({ maxReplyChars })} />
         </Row>
-        <Row label="过滤没有内容的 @" anchorId="dingtalk-junk-filter" description="开着时，起草会话的 agent 可以判定一条 @ 不值得回——只是确认、致谢、只有一张图——记为已忽略，不回也不进记忆（要回就点「重新起草」）。判断靠理解，不靠词表。">
-          <Toggle label="过滤没有内容的 @" on={draft.junkFilter !== false} onChange={(junkFilter) => patch({ junkFilter })} />
+        <Row label="不回骂人和刷屏" anchorId="dingtalk-junk-filter" description="开着时，起草会话的 agent 可以把一条 @ 判为 ignore——骂人、脏话、刷屏、广告、乱码——记为已忽略，不回也不进记忆（要回就点「重新起草」）。寒暄、致谢、确认、闲聊都照常回、照常记：群里说的话都是这个群的语境。判断靠理解，不靠词表。">
+          <Toggle label="不回骂人和刷屏" on={draft.junkFilter !== false} onChange={(junkFilter) => patch({ junkFilter })} />
         </Row>
         <Row label="没绑定项目的群 @ 你" description="「进收件箱」：消息留下，等你绑定项目再处理；「忽略」：当没看见。">
           <Segmented label="未绑定群" value={draft.unbound} options={[{ value: "inbox", label: "进收件箱" }, { value: "ignore", label: "忽略" }]} onChange={(unbound) => patch({ unbound: unbound as DingtalkConfig["unbound"] })} />

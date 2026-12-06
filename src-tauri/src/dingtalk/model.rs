@@ -119,7 +119,7 @@ pub struct Config {
     pub learn_from_drafts: bool,
     /// 没有单独勾选技能的群用这一份。只能选用户目录里的技能：默认技能不知道会落在哪个项目。
     pub default_skills: Vec<String>,
-    /// 开着时，起草会话可以判定一条 @ 不值得回（只是确认、致谢、只有图片），记为已忽略。
+    /// 开着时，起草会话可以把骂人、刷屏、乱码这类 @ 判为 ignore，记为已忽略。寒暄、致谢、闲聊照常回。
     /// 判断由 agent 做，不靠词表；关掉就什么都答。
     pub junk_filter: bool,
     pub bindings: Vec<Binding>,
@@ -352,7 +352,7 @@ mod tests {
         let partial: Config = serde_json::from_str(r#"{"enabled":true,"bindings":[{"conversationId":"cidA","cwd":"/x"}]}"#).unwrap();
         assert!(partial.enabled);
         assert!(!partial.hindsight_personal);
-        assert!(partial.junk_filter, "the draft agent may ignore content-free @s unless the user turns the filter off");
+        assert!(partial.junk_filter, "the draft agent may ignore abuse and spam unless the user turns the filter off");
         assert_eq!(partial.mode, MODE_AUTO);
         assert_eq!(partial.bindings[0].permission, PERMISSION_READONLY);
         assert!(partial.bindings[0].enabled);
