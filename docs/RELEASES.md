@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.88
+
+- 钉钉的群聊记录改成照 Mastra Memory 的三层取法，每一层都能在设置里调：群里最近几条总是带（默认 10）；这条 @ 之前、之后各带几句（默认前 3 后 1）；再往前翻一段（默认 80 条）按用词相关度找几条相关片段，每条各带前后一句，命中的那行用 ▶ 标给 agent（默认 3 条）。数字员工自己的回复标成「我」，拉不到记录时写进 notes 而不是静默。
+
 ## v1.0.87
 
 - 钉钉改为一个群一个长期会话：每条 @ 都接着它起草，同一群排队、不交叉，侧栏里已开着就复用。数字员工记得之前群里让它做过什么，「我都让你做啥了」不再答「查不到」；起草规范里相应去掉了「每条 @ 都是新会话」的说法。

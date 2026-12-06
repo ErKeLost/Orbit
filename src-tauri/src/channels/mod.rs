@@ -18,12 +18,18 @@ use serde::Serialize;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 给 agent 的几条上下文：谁在什么时候说了什么（群聊记录、评论的回复……）。
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ContextMessage {
     pub sender: String,
     pub text: String,
     pub at: Option<i64>,
+    /// 语义召回命中的那一行（不是它的上下文）：提示词里用 ▶ 标出来，agent 知道哪几行是在回答它。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub highlight: bool,
+    /// 平台消息 id，用来认出哪些是数字员工自己发出去的回复；不出到界面。
+    #[serde(skip)]
+    pub message_id: String,
 }
 
 pub(crate) fn now_ms() -> i64 {

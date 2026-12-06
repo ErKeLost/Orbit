@@ -544,8 +544,9 @@ fn quotes_reconnect_original_requests_and_sibling_updates_even_after_clearing_th
     let result = f.core.recall_for_draft(&next.id);
     assert_eq!(result.thread.iter().map(|turn| turn.text.as_str()).collect::<Vec<_>>(), ["登录接口 500 了", "复测安卓仍返回 500"]);
     assert_eq!(result.thread[1].reply, "安卓需要检查 token 编码");
-    assert!(result.context.is_empty() && result.replies.is_empty());
-    assert!(!f.calls().contains("+chat-messages"), "explicit quotes don't need ambient history");
+    // 引用链是主上下文；群聊最近几条照样带（在群里就该知道刚才发生了什么），但不翻历史问答。
+    assert!(result.replies.is_empty());
+    assert!(f.calls().contains("+chat-messages"), "quoted follow-ups still get the latest group lines");
 
     followup.owner_profile = "test-corp:other-user".into();
     let different_account = claim(&f.core, followup);
@@ -738,24 +739,33 @@ fn standalone_messages_always_get_the_latest_group_lines_plus_relevant_older_one
         {"messageId": "ack", "content": "好的谢谢"},
         {"messageId": "login", "content": "登录接口返回 500，安卓可复现"},
     ]}).to_string()).unwrap();
-    // 没有文字的来话（只有表情 / 标点）不查任何东西；寒暄查不查由后面 agent 判断值不值得记，这里不靠词表拦。
+    // 没有文字的来话（只有表情 / 标点）也带最近几条：值不值得回由后面 agent 判断，这里不靠词表拦。
     let mut bare = incoming("bare", "cidBound");
     bare.text = "<@test-user> 👍👍".into();
     let bare = claim(&f.core, bare);
-    assert!(f.core.recall_for_draft(&bare.id).context.is_empty());
-    assert!(!f.calls().contains("+chat-messages"));
+    let bare_result = f.core.recall_for_draft(&bare.id);
+    assert_eq!(bare_result.context.len(), 5, "latest lines come along even for a contentless @ (the fixture's own 'current' line included: it is not this record)");
+    assert!(bare_result.replies.is_empty() && bare_result.thread.is_empty(), "but nothing is looked up in memory");
 
-    let new_request = claim(&f.core, incoming("current", "cidBound"));
-    let result = f.core.recall_for_draft(&new_request.id);
-    // 最近三条总在（咖啡、确认、登录）；更早的「暗色主题」和这条 @ 不重叠，不带。
-    assert_eq!(result.context.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
-        ["今天下午去喝咖啡", "好的谢谢", "登录接口返回 500，安卓可复现"]);
-    // 换一条和更早那条重叠的 @：最近三条照带，更早的相关那条按时间插在最前面。
+    // 全在「最近几条」里（默认 10），按时间排，不标 ▶。这条 @ 自己那行按 id 排除；别的记录的 @ 在记录里就是普通群聊。
+    // 这个假 dws 不带时间戳，顺序就是文件里的顺序。
+    let request = claim(&f.core, incoming("current", "cidBound"));
+    let result = f.core.recall_for_draft(&request.id);
+    assert_eq!(result.context.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(), ["暗色主题下按钮看不清", "今天下午去喝咖啡", "好的谢谢", "登录接口返回 500，安卓可复现"]);
     let mut theme = incoming("theme", "cidBound");
     theme.text = "暗色主题的按钮为什么看不清".into();
     let theme = claim(&f.core, theme);
-    assert_eq!(f.core.recall_for_draft(&theme.id).context.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
-        ["暗色主题下按钮看不清", "今天下午去喝咖啡", "好的谢谢", "登录接口返回 500，安卓可复现"]);
+    let result = f.core.recall_for_draft(&theme.id);
+    assert_eq!(result.context.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(), ["登录接口 500 了", "暗色主题下按钮看不清", "今天下午去喝咖啡", "好的谢谢", "登录接口返回 500，安卓可复现"]);
+    assert!(result.context.iter().all(|line| !line.highlight), "nothing is marked as a semantic hit when everything is already in the latest window");
+    // 把「最近几条」缩到 2（前后关掉）：更早的几条只有和 @ 用词重叠的那条会被召回，命中的那行标 ▶，并各带前后一句。
+    f.core.save_config(Config { enabled: false, context_messages: 2, context_before: 0, context_after: 0, ..f.config() }).unwrap();
+    let mut theme = incoming("theme2", "cidBound");
+    theme.text = "暗色主题的按钮为什么看不清".into();
+    let theme = claim(&f.core, theme);
+    let result = f.core.recall_for_draft(&theme.id);
+    let texts: Vec<(&str, bool)> = result.context.iter().map(|line| (line.text.as_str(), line.highlight)).collect();
+    assert_eq!(texts, [("登录接口 500 了", false), ("暗色主题下按钮看不清", true), ("今天下午去喝咖啡", false), ("好的谢谢", false), ("登录接口返回 500，安卓可复现", false)]);
     assert!(f.calls().contains("--profile test-corp:test-user chat +chat-messages"));
 }
 

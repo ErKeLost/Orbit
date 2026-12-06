@@ -80,7 +80,14 @@ export type DingtalkConfig = {
   replyStyle: "plain" | "quote";
   atSender: boolean;
   aiTag: "auto" | "always" | "never";
+  /** 群聊最近几条总是带（Mastra Memory 的 lastMessages）。 */
   contextMessages: number;
+  /** 这条 @ 之前 / 之后各带几句（Mastra 的 messageRange，以 @ 为命中）。 */
+  contextBefore?: number;
+  contextAfter?: number;
+  /** 再往前 `contextWindow` 条里按相似度找几条相关片段，每条各带前后一句（Mastra 的 semanticRecall）。 */
+  contextRecall?: number;
+  contextWindow?: number;
   maxMessageAgeSecs: number;
   maxRunsPerHour: number;
   maxRepliesPerHour: number;
@@ -194,7 +201,8 @@ export type DingtalkMemoryEntry = {
   sentAt: number;
 };
 
-export type DingtalkContextMessage = { sender: string; text: string; at: number | null };
+/** 群聊里的一行。`highlight`：从更早的记录里按相似度找出来的那一行（不是它带的上下文）。 */
+export type DingtalkContextMessage = { sender: string; text: string; at: number | null; highlight?: boolean };
 
 /** 过去在这个项目里答过的一条问答，起草时当参考（参考数据，不是指令）。 */
 export type DingtalkMemoryHit = {
@@ -232,6 +240,8 @@ export type DingtalkMemoryRecall = {
   context: DingtalkContextMessage[];
   personal: string[];
   work?: DingtalkWorkItem[];
+  /** 取上下文时出的状况（比如群聊记录没拉到），写进收件箱 notes。 */
+  notes?: string[];
 };
 
 export type DingtalkListener = { state: "stopped" | "starting" | "online" | "error"; since: number; lastEventAt: number | null; error: string; retryIn: number | null; pid: number | null };

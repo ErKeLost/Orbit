@@ -190,7 +190,6 @@ export type DraftMessageInput = {
   work?: DingtalkWorkItem[];
 };
 
-const CONTEXT_LINES = 8;
 /** 最多带几条过去的问答。 */
 const MEMORY_ITEMS = 5;
 /** 最多带几条最近的工作。 */
@@ -267,7 +266,8 @@ export function workLines(work: DingtalkWorkItem[], now = Date.now()): string {
  */
 export function buildDraftMessage(input: DraftMessageInput): string {
   const quoted = input.quoted.trim();
-  const context = input.context.slice(-CONTEXT_LINES).map((line) => `${clock(line.at) || "--:--"} ${clip(line.sender, 80)}：${clip(line.text, 280)}`).join("\n");
+  // Rust 已经按「最近几条 + @ 前后 + 相关片段」选好、按时间排好；这里只排成一行。▶ 标出按相似度命中的那几行。
+  const context = input.context.map((line) => `${line.highlight ? "▶ " : ""}${clock(line.at) || "--:--"} ${clip(line.sender, 80)}：${clip(line.text, 280)}`).join("\n");
   const thread = (input.thread ?? []).map((turn) => {
     const reply = turn.reply ? `\n当时${turn.auto ? "自动发出，待核实" : "人工确认发送"}的回复：${clip(turn.reply, 300)}` : "";
     return `${clip(turn.sender, 80)}：${clip(turn.text, 400)}${reply}`;
@@ -290,7 +290,7 @@ export function buildDraftMessage(input: DraftMessageInput): string {
     ["【本条消息】", ...(quoted ? [`> 引用了：${quoted}`] : []), `${input.sender}：${input.text.trim()}`].join("\n"),
     ...(work.length ? [`【本群最近的工作】（同一群、同一项目，新的在前）\n${workLines(work)}`] : []),
     ...(thread ? [`【同一需求的引用链】（按时间顺序）\n${thread}`] : []),
-    `【最近群聊】（群里最近的几条和更早的相关片段，不等于同一需求）\n${context || "（没有群聊片段）"}`,
+    `【群聊记录】（最近几条、这条 @ 的前后几句，▶ 是从更早的记录里按相关度找出来的；都不等于同一需求，数字员工的回复标着「我」）\n${context || "（没有拉到群聊记录）"}`,
     ...(personal ? [`【个人经验】（当前钉钉账号确认可跨群复用的做法；先核对平台和版本再用）\n${personal}`] : []),
     ...(lessons ? [`【排查线索】（引用的文件已和本次工作区核对；结论仍要结合对方的版本验证）\n${lessons}`] : []),
     ...(memories

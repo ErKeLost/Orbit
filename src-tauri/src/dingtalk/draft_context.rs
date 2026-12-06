@@ -9,8 +9,6 @@ use super::memory::{self, Entry, Scope};
 use super::model::{status, Record};
 
 const MAX_THREAD_TURNS: usize = 4;
-/// 最近几条（无论相不相关）和更早的相关片段各取几条。
-const MAX_RECENT_LINES: usize = 3;
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,25 +94,87 @@ pub(crate) fn query(record: &Record, thread: &[Turn]) -> String {
     parts.join("\n")
 }
 
-/// 群里最近几条总是带上——数字员工在群里就该知道刚才发生了什么，哪怕和这条 @ 无关；再往前
-/// 只挑和这条 @ 用词重叠的，最多几条。
-pub(crate) fn relevant_recent(query: &str, messages: Vec<ContextMessage>) -> Vec<ContextMessage> {
-    let latest_from = messages.len().saturating_sub(MAX_RECENT_LINES);
-    let mut picked: Vec<(usize, &ContextMessage)> = messages.iter().enumerate().skip(latest_from).collect();
-    let terms: HashSet<String> = memory::tokens(query).into_iter().collect();
-    if !terms.is_empty() {
-        let mut matched: Vec<_> = messages.iter().enumerate().take(latest_from).filter_map(|(index, message)| {
-            let text = memory::searchable(&message.text)?;
-            let words: HashSet<_> = memory::tokens(&text).into_iter().collect();
-            let common = terms.intersection(&words).count();
-            (common >= terms.len().min(2)).then_some((common, index, message))
-        }).collect();
-        matched.sort_by_key(|(score, index, _)| std::cmp::Reverse((*score, *index)));
-        matched.truncate(MAX_RECENT_LINES);
-        picked.extend(matched.into_iter().map(|(_, index, message)| (index, message)));
+/// 群聊上下文怎么取，照 Mastra Memory 的三层来（`lastMessages` / `messageRange` / `semanticRecall`）：
+///
+/// 1. **最近几条**（`last`）：群里最新的几条总是带，不管和这条 @ 有没有关系——在群里就该知道刚才发生了什么。
+/// 2. **这条 @ 的前后几句**（`before` / `after`）：以 @ 那条为命中，前后各带几句；@ 之后、处理之前又来的补充也算。
+/// 3. **相关片段**（`recall`）：再往前翻 `window` 条，按用词相似度找几条，每条各带前后一句；命中的那一行标 `highlight`，
+///    提示词里用 ▶ 标出来，agent 知道哪几行是在回答它。相似度是本地账本用的那套 TF-IDF 余弦，不另起服务。
+///
+/// 三层合并后按时间排，同一行只出现一次。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ChatWindow {
+    pub last: usize,
+    pub before: usize,
+    pub after: usize,
+    pub recall: usize,
+    pub window: usize,
+}
+
+impl Default for ChatWindow {
+    fn default() -> Self {
+        Self { last: 10, before: 3, after: 1, recall: 3, window: 80 }
     }
-    picked.sort_by_key(|(index, _)| *index);
-    picked.into_iter().map(|(_, message)| message.clone()).collect()
+}
+
+impl ChatWindow {
+    /// 三层都关着：一条群聊都不拉。
+    pub(crate) fn is_off(&self) -> bool {
+        self.last == 0 && self.before == 0 && self.after == 0 && self.recall == 0
+    }
+
+    /// 要向平台拉多少条：最大的那一层再加一（@ 那条自己会被排除）。
+    pub(crate) fn fetch(&self) -> u32 {
+        if self.is_off() { 0 } else { self.last.max(self.before + self.after + 1).max(self.window) as u32 + 1 }
+    }
+}
+
+/// 相关片段每条带的前后各几句（Mastra `semanticRecall.messageRange`）。
+const RECALL_RANGE: usize = 1;
+
+pub(crate) fn chat_window(messages: Vec<ContextMessage>, anchor_at: Option<i64>, query: &str, window: ChatWindow) -> Vec<ContextMessage> {
+    if window.last == 0 && window.before == 0 && window.after == 0 && window.recall == 0 {
+        return Vec::new();
+    }
+    let total = messages.len();
+    // @ 那条被排除在列表之外：按时间找插入点，它前面是 before，后面是 after。
+    let anchor = anchor_at.map_or(total, |at| messages.iter().position(|message| message.at.is_some_and(|m| m > at)).unwrap_or(total));
+    let history_from = total.saturating_sub(window.last);
+    let around_from = anchor.saturating_sub(window.before);
+    let around_to = (anchor + window.after).min(total);
+    let mut picked: Vec<usize> = (history_from..total).chain(around_from..around_to).collect();
+    picked.sort_unstable();
+    picked.dedup();
+
+    let mut messages = messages;
+    if window.recall > 0 && history_from > 0 {
+        // 更早的记录：TF-IDF 余弦打分，命中的标 highlight，并各带前后一句。
+        let docs: Vec<(usize, Vec<String>, Vec<String>)> = (0..history_from)
+            .filter(|index| !(*index >= around_from && *index < around_to))
+            .map(|index| (index, memory::tokens(&memory::searchable(&messages[index].text).unwrap_or_default()), Vec::new()))
+            .collect();
+        let idf = memory::document_frequency(&docs);
+        let query_tokens = memory::tokens(query);
+        let query_weight = memory::weighted(&query_tokens, &idf);
+        let mut hits: Vec<(f64, usize)> = docs
+            .iter()
+            .filter_map(|(index, tokens, _)| {
+                let score = memory::cosine(&query_weight, &memory::weighted(tokens, &idf));
+                (score >= memory::MIN_SCORE).then_some((score, *index))
+            })
+            .collect();
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        hits.truncate(window.recall);
+        for (_, index) in &hits {
+            messages[*index].highlight = true;
+            for neighbour in index.saturating_sub(RECALL_RANGE)..(*index + RECALL_RANGE + 1).min(history_from) {
+                picked.push(neighbour);
+            }
+        }
+        picked.sort_unstable();
+        picked.dedup();
+    }
+    picked.into_iter().map(|index| messages[index].clone()).collect()
 }
 
 /* ------------------------------------------------------------ 本群的工作 */
@@ -189,6 +249,35 @@ pub(crate) fn work(record: &Record, inbox: &[Record]) -> Vec<WorkItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn line(text: &str, at: i64) -> ContextMessage {
+        ContextMessage { sender: "张三".into(), text: text.into(), at: Some(at), highlight: false, message_id: text.into() }
+    }
+
+    #[test]
+    fn the_chat_window_merges_latest_lines_the_around_the_and_semantic_hits_in_time_order() {
+        // 12 条按时间排，每条一个不同的词；@ 那条在 10 和 11 之间（时间 105）。
+        let words = ["登录", "分包", "暗色", "构建", "发布", "审核", "回滚", "缓存", "灰度", "监控", "日志", "权限"];
+        let messages: Vec<ContextMessage> = words.iter().enumerate().map(|(i, word)| line(&format!("{word}出了问题"), i as i64 * 10 + 10)).collect();
+        let query = "暗色主题的按钮看不清";
+        // last=3 → 10,11,12（日志、权限 + 监控）；before=2/after=1 围绕 105 → 灰度、监控在前，日志在后；
+        // recall=1 → 「暗色」那条命中（▶），各带前后一句 → 分包、暗色、构建。
+        let got = chat_window(messages.clone(), Some(105), query, ChatWindow { last: 3, before: 2, after: 1, recall: 1, window: 12 });
+        let texts: Vec<(&str, bool)> = got.iter().map(|m| (m.text.as_str(), m.highlight)).collect();
+        assert_eq!(texts, [
+            ("分包出了问题", false), ("暗色出了问题", true), ("构建出了问题", false),
+            ("灰度出了问题", false), ("监控出了问题", false), ("日志出了问题", false), ("权限出了问题", false),
+        ]);
+        // 全关就一条不拉；只关召回就只剩最近几条 + 前后。
+        assert!(chat_window(messages.clone(), Some(105), query, ChatWindow { last: 0, before: 0, after: 0, recall: 0, window: 12 }).is_empty());
+        let got = chat_window(messages.clone(), Some(105), query, ChatWindow { last: 3, before: 2, after: 1, recall: 0, window: 12 });
+        assert_eq!(got.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["灰度出了问题", "监控出了问题", "日志出了问题", "权限出了问题"]);
+        // @ 是最新一条：after 为空，before 接在最近几条前面。
+        let got = chat_window(messages, Some(130), query, ChatWindow { last: 1, before: 2, after: 1, recall: 0, window: 12 });
+        assert_eq!(got.iter().map(|m| m.text.as_str()).collect::<Vec<_>>(), ["日志出了问题", "权限出了问题"]);
+        assert_eq!(ChatWindow { last: 10, before: 3, after: 1, recall: 3, window: 80 }.fetch(), 81);
+        assert_eq!(ChatWindow { last: 0, before: 0, after: 0, recall: 0, window: 80 }.fetch(), 0);
+    }
 
     fn dev_record(id: &str, status_name: &str, at: i64) -> Record {
         let mut record = Record::default();

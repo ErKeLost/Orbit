@@ -283,7 +283,8 @@ pub(crate) fn parse_context(stdout: &str, exclude_message_id: &str, limit: usize
             let at = ["createTime", "create_time", "time", "gmtCreate", "timestamp"]
                 .iter()
                 .find_map(|key| object.get(*key).and_then(event::time_millis));
-            Some(ContextMessage { sender, text, at })
+            let message_id = string_of(object, &["messageId", "message_id", "openMessageId", "msgId"]);
+            Some(ContextMessage { sender, text, at, highlight: false, message_id })
         })
         .collect();
     // 接口默认由新到旧；统一成由旧到新，读起来才是一段对话。
@@ -481,7 +482,7 @@ mod tests {
         // 别的包装形状、别的字段名。
         let wrapped = r#"{"data":{"messages":[{"message_id":"a","sender_nick":"甲","content":{"text":"你好"},"create_time":1799999990}]}}"#;
         let parsed = parse_context(wrapped, "", 5);
-        assert_eq!(parsed, vec![ContextMessage { sender: "甲".into(), text: "你好".into(), at: Some(1_799_999_990_000) }]);
+        assert_eq!(parsed, vec![ContextMessage { sender: "甲".into(), text: "你好".into(), at: Some(1_799_999_990_000), message_id: "a".into(), ..Default::default() }]);
         let bare = r#"[{"sender":"乙","text":"hi"}]"#;
         assert_eq!(parse_context(bare, "", 5)[0].sender, "乙");
     }

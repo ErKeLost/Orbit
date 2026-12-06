@@ -466,7 +466,7 @@ impl Core {
         }
         if let Ok(output) = run(&resolved.path, &cli::replies_args(&record.conversation_id, &record.message_id, 20), None, POLL_TIMEOUT) {
             if let Ok(data) = cli::parse_envelope(&output) {
-                context.replies = cli::parse_comments(&data).into_iter().map(|comment| ContextMessage { sender: comment.author, text: comment.text, at: (comment.created_at > 0).then_some(comment.created_at) }).collect();
+                context.replies = cli::parse_comments(&data).into_iter().map(|comment| ContextMessage { sender: comment.author, text: comment.text, at: (comment.created_at > 0).then_some(comment.created_at), ..Default::default() }).collect();
             }
         }
         context

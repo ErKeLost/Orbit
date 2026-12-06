@@ -90,8 +90,13 @@ pub struct Config {
     /// 钉钉的 AI 发送角标：`auto` 只在自动发送的回复上带（你确认过再发的不带），
     /// `always` 都带，`never` 都不带。
     pub ai_tag: String,
-    /// 起草时从最近多少条群消息中检索相关片段；0 = 不拉。
+    /// 群聊上下文，照 Mastra Memory 的三层（`draft_context::ChatWindow`）：这是「最近几条总是带」的那一层；
+    /// 后面三个是这条 @ 的前后几句，再往后是按相似度找的相关片段和它往前翻的范围。
     pub context_messages: u32,
+    pub context_before: u32,
+    pub context_after: u32,
+    pub context_recall: u32,
+    pub context_window: u32,
     /// 比这更早的事件（重连重放）不处理。
     pub max_message_age_secs: u64,
     /// 每个群每小时最多触发多少次会话（防刷、防烧 token）。
@@ -130,7 +135,11 @@ impl Default for Config {
             reply_style: "plain".into(),
             at_sender: true,
             ai_tag: "auto".into(),
-            context_messages: 8,
+            context_messages: 10,
+            context_before: 3,
+            context_after: 1,
+            context_recall: 3,
+            context_window: 80,
             max_message_age_secs: 600,
             max_runs_per_hour: 20,
             max_replies_per_hour: 12,
@@ -172,6 +181,16 @@ impl Config {
         self.bindings.iter().find(|binding| binding.id == id)
     }
 
+    pub(crate) fn chat_window(&self) -> super::draft_context::ChatWindow {
+        super::draft_context::ChatWindow {
+            last: self.context_messages as usize,
+            before: self.context_before as usize,
+            after: self.context_after as usize,
+            recall: self.context_recall as usize,
+            window: self.context_window as usize,
+        }
+    }
+
     /// 这个群实际生效的模式：群自己的设置优先，没有就用全局。
     pub(crate) fn effective_mode(&self, binding: &Binding) -> String {
         if binding.mode.is_empty() {
@@ -202,6 +221,10 @@ impl Config {
         self.dws_path = self.dws_path.trim().to_string();
         self.profile = self.profile.trim().to_string();
         self.context_messages = clamp(self.context_messages, 0, 30);
+        self.context_before = clamp(self.context_before, 0, 20);
+        self.context_after = clamp(self.context_after, 0, 10);
+        self.context_recall = clamp(self.context_recall, 0, 10);
+        self.context_window = clamp(self.context_window, 10, 200);
         self.max_message_age_secs = clamp(self.max_message_age_secs, 30, 24 * 3600);
         self.max_runs_per_hour = clamp(self.max_runs_per_hour, 1, 200);
         self.max_replies_per_hour = clamp(self.max_replies_per_hour, 1, 200);
@@ -387,12 +410,16 @@ mod tests {
     fn normalizing_clamps_numbers_and_assigns_ids() {
         let mut config = Config::default();
         config.context_messages = 999;
+        config.context_before = 999;
+        config.context_window = 999;
         config.max_runs_per_hour = 0;
         config.min_confidence = f64::NAN;
         config.max_reply_chars = 1;
         config.bindings = vec![binding("cidA"), binding("cidB")];
         let config = config.normalized(&Config::default()).unwrap();
         assert_eq!(config.context_messages, 30);
+        assert_eq!(config.context_before, 20);
+        assert_eq!(config.context_window, 200);
         assert_eq!(config.max_runs_per_hour, 1);
         assert_eq!(config.min_confidence, 0.65);
         assert_eq!(config.max_reply_chars, 100);

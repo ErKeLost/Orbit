@@ -524,7 +524,7 @@ impl Core {
     }
 
     pub(crate) fn recall_for_draft_with_roots(self: &Arc<Self>, id: &str, roots: &[String]) -> memory::Recall {
-        let (record, thread, project_bank, personal_bank, recall_project, recall_personal, context_limit) = {
+        let (record, thread, project_bank, personal_bank, recall_project, recall_personal) = {
             let inner = self.lock();
             let Some((record, binding)) = inner.draft_scope(id).filter(|(record, _)| !record.owner_profile.is_empty()) else {
                 return memory::Recall::default();
@@ -535,9 +535,31 @@ impl Core {
             let has_index = |bank| inner.hindsight_index.get(bank).is_some_and(|state| state.indexed_count() > 0);
             let recall_project = inner.config.memory && binding.hindsight && has_index(&project_bank);
             let recall_personal = inner.config.memory && inner.config.hindsight_personal && has_index(&personal_bank);
-            (record.clone(), thread, project_bank, personal_bank, recall_project, recall_personal, inner.config.context_messages)
+            (record.clone(), thread, project_bank, personal_bank, recall_project, recall_personal)
         };
         let work = self.work_ledger(&record);
+        // 群聊上下文（最近几条 + 这条 @ 的前后 + 更早的相关片段）：每轮都拉，不管有没有引用。
+        // 拉不到就记一笔，不静默成「没有片段」。
+        let chat_window = {
+            let inner = self.lock();
+            inner.config.chat_window()
+        };
+        let (context, context_notes) = if record.conversation_id.is_empty() || chat_window.is_off() {
+            (Vec::new(), Vec::new())
+        } else {
+            match self.context_as(&record.conversation_id, chat_window.fetch(), &record.message_id, &record.owner_profile) {
+                Ok(mut recent) => {
+                    // 数字员工自己的回复在记录里显示的是账号本人的名字：标出来，agent 才分得清哪句是它答的。
+                    let inner = self.lock();
+                    let own = |id: &str| !id.is_empty() && (inner.inbox.iter().any(|r| r.reply_message_id == id) || inner.memory.iter().any(|e| e.reply_message_id == id));
+                    for message in recent.iter_mut().filter(|message| own(&message.message_id)) {
+                        message.sender = "我（数字员工回复）".into();
+                    }
+                    (draft_context::chat_window(recent, Some(record.created_at), &draft_context::query(&record, &thread), chat_window), Vec::new())
+                }
+                Err(error) => (Vec::new(), vec![format!("群聊记录没拉到：{error}")]),
+            }
+        };
         let query = draft_context::query(&record, &thread);
         let (project_hits, personal_hits) = if !query.is_empty() {
             self.schedule_hindsight_sync(&record.owner_profile);
@@ -546,12 +568,6 @@ impl Core {
             )
         } else {
             Default::default()
-        };
-        let context = if !query.is_empty() && thread.is_empty() && record.quoted_message_id.is_empty() && record.quoted.is_empty() {
-            let recent = self.context_as(&record.conversation_id, context_limit, &record.message_id, &record.owner_profile).unwrap_or_default();
-            draft_context::relevant_recent(&query, recent)
-        } else {
-            Vec::new()
         };
 
         let candidates = {
@@ -571,7 +587,7 @@ impl Core {
             return memory::Recall::default();
         };
         let thread = draft_context::turns(current, &inner.inbox, inner.ledger_for_thread(current));
-        let mut result = memory::Recall { thread, context, work, ..memory::Recall::default() };
+        let mut result = memory::Recall { thread, context, work, notes: context_notes, ..memory::Recall::default() };
         if !inner.config.memory || current.owner_profile.is_empty() || query.is_empty() {
             return result;
         }

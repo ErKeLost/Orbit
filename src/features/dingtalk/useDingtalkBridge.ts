@@ -82,6 +82,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
         ...(skills.length ? [`按技能 ${skills.map((skill) => skill.name).join("、")} 处理`] : []),
         ...(missing.length ? [`技能 ${missing.join("、")} 在这台电脑的技能目录里找不到，已跳过`] : []),
         ...(work.length ? [`带入本群最近 ${work.length} 项工作（分支、状态、进度）`] : []),
+        ...(memory?.notes ?? []),
         ...(memory?.lessons?.length ? [`参考了 ${memory.lessons.length} 条当前项目文件支持的排查线索`] : []),
         ...(memory?.thread?.length ? [`续接同一需求的 ${memory.thread.length} 条消息`] : []),
         ...(memory?.personal?.length ? [`带入 ${memory.personal.length} 条个人经验`] : []),

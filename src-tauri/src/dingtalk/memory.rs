@@ -156,6 +156,8 @@ pub struct Recall {
     pub facts: Vec<Fact>,
     /// 本群、本项目里最近做过或正在做的需求（分支、状态、进度）。
     pub work: Vec<super::draft_context::WorkItem>,
+    /// 取上下文时出的状况（比如群聊记录没拉到），写进收件箱 notes，不静默。
+    pub notes: Vec<String>,
     pub(crate) thread: Vec<Turn>,
     pub(crate) context: Vec<ContextMessage>,
     pub(crate) personal: Vec<String>,
@@ -269,7 +271,7 @@ fn similarity(query: &HashMap<String, f64>, question: &[String], answer: &[Strin
     }
 }
 
-fn document_frequency(docs: &[(usize, Vec<String>, Vec<String>)]) -> HashMap<String, f64> {
+pub(crate) fn document_frequency(docs: &[(usize, Vec<String>, Vec<String>)]) -> HashMap<String, f64> {
     let mut df: HashMap<String, usize> = HashMap::new();
     for (_, question, answer) in docs {
         let seen: HashSet<_> = question.iter().chain(answer).collect();
@@ -281,7 +283,7 @@ fn document_frequency(docs: &[(usize, Vec<String>, Vec<String>)]) -> HashMap<Str
     df.into_iter().map(|(token, count)| (token, (1.0 + total / (1.0 + count as f64)).ln())).collect()
 }
 
-fn weighted(tokens: &[String], idf: &HashMap<String, f64>) -> HashMap<String, f64> {
+pub(crate) fn weighted(tokens: &[String], idf: &HashMap<String, f64>) -> HashMap<String, f64> {
     let mut counts: HashMap<&String, f64> = HashMap::new();
     for token in tokens {
         *counts.entry(token).or_insert(0.0) += 1.0;
@@ -292,7 +294,7 @@ fn weighted(tokens: &[String], idf: &HashMap<String, f64>) -> HashMap<String, f6
         .collect()
 }
 
-fn cosine(a: &HashMap<String, f64>, b: &HashMap<String, f64>) -> f64 {
+pub(crate) fn cosine(a: &HashMap<String, f64>, b: &HashMap<String, f64>) -> f64 {
     let (a, b) = if a.len() < b.len() { (a, b) } else { (b, a) };
     let mut dot = 0.0;
     for (token, value) in a {

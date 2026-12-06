@@ -270,8 +270,16 @@ export function DingtalkSettingsPage() {
         <Row label="钉钉的 AI 角标" description="钉钉会给由 AI 生成的消息打角标。">
           <Select label="AI 角标" value={draft.aiTag} options={AI_TAG_OPTIONS} onChange={(aiTag) => patch({ aiTag: aiTag as DingtalkConfig["aiTag"] })} />
         </Row>
-        <Row label="群聊上下文检索范围" description="起草前从最近的消息中最多选三条相关片段。已有明确引用时直接使用引用，0 表示关闭此检索。">
-          <Slider label="群聊上下文" value={draft.contextMessages} display={`${draft.contextMessages} 条`} min={0} max={30} onChange={(contextMessages) => patch({ contextMessages })} />
+        <Row
+          label="群聊记录"
+          anchorId="dingtalk-context"
+          description="每条 @ 都带三层（照 Mastra Memory 的做法）：群里最近几条总是带，不管相关不相关；这条 @ 之前、之后各几句；再往前翻一段，按用词相关度找几条，每条各带前后一句，命中的那行用 ▶ 标给 agent。数字员工自己的回复标着「我」。哪一层填 0 就关掉。"
+        >
+          <Slider label="最近几条" value={draft.contextMessages} display={`最近 ${draft.contextMessages} 条`} min={0} max={30} onChange={(contextMessages) => patch({ contextMessages })} />
+          <Slider label="@ 之前几句" value={draft.contextBefore ?? 3} display={`@ 前 ${draft.contextBefore ?? 3} 句`} min={0} max={20} onChange={(contextBefore) => patch({ contextBefore })} />
+          <Slider label="@ 之后几句" value={draft.contextAfter ?? 1} display={`@ 后 ${draft.contextAfter ?? 1} 句`} min={0} max={10} onChange={(contextAfter) => patch({ contextAfter })} />
+          <Slider label="相关片段" value={draft.contextRecall ?? 3} display={`相关 ${draft.contextRecall ?? 3} 条`} min={0} max={10} onChange={(contextRecall) => patch({ contextRecall })} />
+          <Slider label="往前翻多少条" value={draft.contextWindow ?? 80} display={`往前翻 ${draft.contextWindow ?? 80} 条`} min={10} max={200} step={10} onChange={(contextWindow) => patch({ contextWindow })} />
         </Row>
         <Row label="项目记忆" description="按钉钉账号保留已发送的问答。起草时参考同群同项目的人工确认问答，以及你保存的可跨群个人经验。记不记由起草会话的 agent 判断；「整理记忆」让 agent 过一遍账本，清掉寒暄、致谢和过时的条目（账本每多 20 条也会自动整理一次）。">
           <Toggle label="项目记忆" on={draft.memory} onChange={(memory) => patch({ memory })} />
