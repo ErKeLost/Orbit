@@ -728,11 +728,12 @@ fn unacknowledged_personal_writes_remain_removable_after_restart() {
 
 #[cfg(unix)]
 #[test]
-fn standalone_messages_fetch_only_relevant_group_context_and_contentless_messages_skip_lookups() {
+fn standalone_messages_always_get_the_latest_group_lines_plus_relevant_older_ones_and_contentless_ones_skip_lookups() {
     let f = Fixture::new("recent-context");
     f.core.save_config(Config { enabled: false, ..f.config() }).unwrap();
     std::fs::write(f.dir.join("history.json"), json!({"messages": [
         {"messageId": "current", "content": "登录接口 500 了"},
+        {"messageId": "dark", "content": "暗色主题下按钮看不清"},
         {"messageId": "coffee", "content": "今天下午去喝咖啡"},
         {"messageId": "ack", "content": "好的谢谢"},
         {"messageId": "login", "content": "登录接口返回 500，安卓可复现"},
@@ -746,7 +747,15 @@ fn standalone_messages_fetch_only_relevant_group_context_and_contentless_message
 
     let new_request = claim(&f.core, incoming("current", "cidBound"));
     let result = f.core.recall_for_draft(&new_request.id);
-    assert_eq!(result.context.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(), ["登录接口返回 500，安卓可复现"]);
+    // 最近三条总在（咖啡、确认、登录）；更早的「暗色主题」和这条 @ 不重叠，不带。
+    assert_eq!(result.context.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+        ["今天下午去喝咖啡", "好的谢谢", "登录接口返回 500，安卓可复现"]);
+    // 换一条和更早那条重叠的 @：最近三条照带，更早的相关那条按时间插在最前面。
+    let mut theme = incoming("theme", "cidBound");
+    theme.text = "暗色主题的按钮为什么看不清".into();
+    let theme = claim(&f.core, theme);
+    assert_eq!(f.core.recall_for_draft(&theme.id).context.iter().map(|line| line.text.as_str()).collect::<Vec<_>>(),
+        ["暗色主题下按钮看不清", "今天下午去喝咖啡", "好的谢谢", "登录接口返回 500，安卓可复现"]);
     assert!(f.calls().contains("--profile test-corp:test-user chat +chat-messages"));
 }
 

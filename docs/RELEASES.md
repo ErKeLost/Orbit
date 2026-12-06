@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.87
+
+- 钉钉改为一个群一个长期会话：每条 @ 都接着它起草，同一群排队、不交叉，侧栏里已开着就复用。数字员工记得之前群里让它做过什么，「我都让你做啥了」不再答「查不到」；起草规范里相应去掉了「每条 @ 都是新会话」的说法。
+- 群聊片段总是带最近三条，更早的只补和这条 @ 相关的；群会话按群命名。
+
 ## v1.0.86
 
 - 发布包按发布标准编译（thin LTO、单 codegen unit、去掉调试信息）：二进制 43.3 → 33.8 MB。同机基准实测冷启动到可输入从 2,090 ms 降到约 1,330 ms（快了约三分之一）。分段数据第一次写进 docs/PERF.md §9.5：七成耗时在 Orbit 第一行代码之前，是 macOS 对 ad-hoc 签名二进制的 exec 时校验，随二进制体积走；「CEF 初始化」本体约 250 ms。下一步最大的一块是用真正的证书签名。

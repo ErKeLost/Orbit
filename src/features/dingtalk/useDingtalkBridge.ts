@@ -72,8 +72,9 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
     });
     const missing = skillNames.filter((name) => !skills.some((skill) => skill.name === name));
     return {
-      // 每条 @ 开一个起草会话。它要知道上一条在干什么：本群最近的工作由 Rust 按作用域选取。
-      target: { cwd: record.cwd, sessionPath: "", readonly, bindingId: binding.id },
+      // 一个群一个长期会话：每条 @ 都接着它起草，所以数字员工记得之前群里让它做过什么。
+      // 本群最近的工作（分支、状态、进度）由 Rust 按作用域选取，补上会话里没有的开发进度。
+      target: { cwd: record.cwd, sessionPath: binding.sessionPath ?? "", readonly, bindingId: binding.id },
       systemPrompt,
       prompt,
       capture,

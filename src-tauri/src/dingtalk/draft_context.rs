@@ -9,6 +9,7 @@ use super::memory::{self, Entry, Scope};
 use super::model::{status, Record};
 
 const MAX_THREAD_TURNS: usize = 4;
+/// 最近几条（无论相不相关）和更早的相关片段各取几条。
 const MAX_RECENT_LINES: usize = 3;
 
 #[derive(Debug, Serialize)]
@@ -95,21 +96,25 @@ pub(crate) fn query(record: &Record, thread: &[Turn]) -> String {
     parts.join("\n")
 }
 
+/// 群里最近几条总是带上——数字员工在群里就该知道刚才发生了什么，哪怕和这条 @ 无关；再往前
+/// 只挑和这条 @ 用词重叠的，最多几条。
 pub(crate) fn relevant_recent(query: &str, messages: Vec<ContextMessage>) -> Vec<ContextMessage> {
+    let latest_from = messages.len().saturating_sub(MAX_RECENT_LINES);
+    let mut picked: Vec<(usize, &ContextMessage)> = messages.iter().enumerate().skip(latest_from).collect();
     let terms: HashSet<String> = memory::tokens(query).into_iter().collect();
-    if terms.is_empty() {
-        return Vec::new();
+    if !terms.is_empty() {
+        let mut matched: Vec<_> = messages.iter().enumerate().take(latest_from).filter_map(|(index, message)| {
+            let text = memory::searchable(&message.text)?;
+            let words: HashSet<_> = memory::tokens(&text).into_iter().collect();
+            let common = terms.intersection(&words).count();
+            (common >= terms.len().min(2)).then_some((common, index, message))
+        }).collect();
+        matched.sort_by_key(|(score, index, _)| std::cmp::Reverse((*score, *index)));
+        matched.truncate(MAX_RECENT_LINES);
+        picked.extend(matched.into_iter().map(|(_, index, message)| (index, message)));
     }
-    let mut matched: Vec<_> = messages.into_iter().enumerate().filter_map(|(index, message)| {
-        let text = memory::searchable(&message.text)?;
-        let words: HashSet<_> = memory::tokens(&text).into_iter().collect();
-        let common = terms.intersection(&words).count();
-        (common >= terms.len().min(2)).then_some((common, index, message))
-    }).collect();
-    matched.sort_by_key(|(score, index, _)| std::cmp::Reverse((*score, *index)));
-    matched.truncate(MAX_RECENT_LINES);
-    matched.sort_by_key(|(_, index, _)| *index);
-    matched.into_iter().map(|(_, _, message)| message).collect()
+    picked.sort_by_key(|(index, _)| *index);
+    picked.into_iter().map(|(_, message)| message.clone()).collect()
 }
 
 /* ------------------------------------------------------------ 本群的工作 */

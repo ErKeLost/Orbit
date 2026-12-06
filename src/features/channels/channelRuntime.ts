@@ -12,7 +12,7 @@ import { useEffect } from "react";
 import { useWorkspace } from "../../lib/store";
 import { answerDialog, connectionOwningSession, connectionSnapshot, report, request, setSessionRoots, subscribeSessionEvents } from "../../lib/rpc";
 import { sendPrompt } from "../../lib/rpc-session";
-import { messagePlainText, type Event, type PiMessage } from "../../lib/protocol";
+import { messagePlainText, type Event, type PiMessage, type RpcSessionState } from "../../lib/protocol";
 import { configuredExtraRoots } from "../../lib/projects";
 import type { DingtalkRecord, DingtalkRecordPatch } from "../../lib/dingtalk";
 import { workspaceTabs } from "../shell/use-workspace-tabs";
@@ -27,7 +27,7 @@ const SWEEP_MS = 30_000;
 
 type DraftTarget = {
   cwd: string;
-  /** 接着这个会话起草（空 = 新会话）。 */
+  /** 群的长期会话：每条 @ 都接着它起草，数字员工因此记得之前群里让它做过什么。空 = 新会话。 */
   sessionPath: string;
   readonly: boolean;
   bindingId: string;
@@ -92,9 +92,22 @@ function workerPatch(record: DingtalkRecord, patch: DingtalkRecordPatch): Dingta
   return record.draftRun ? { ...patch, expectedDraftRun: record.draftRun } : patch;
 }
 
+/** 等会话空闲：群的长期会话可能正被使用者手动聊着，或者上一轮还在收尾。 */
+async function waitIdle(connectionId: string, timeoutMs = 180_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const state = await request<RpcSessionState>({ type: "get_state" }, 30_000, connectionId).catch(() => null);
+    if (state && !state.isStreaming && !state.isCompacting) return;
+    if (Date.now() > deadline) throw new Error("群的会话一直在忙，这轮没有起草");
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+  }
+}
+
 export class ChannelRuntime {
   private readonly adapter: ChannelAdapter;
   private readonly inFlight = new Map<string, InFlight>();
+  /** 正在起草的群（按绑定）：同一个群的几条 @ 排队进同一个会话，上一轮 settle 之后再发下一条。 */
+  private readonly busy = new Set<string>();
   private finishing = 0;
   private pumping = false;
 
@@ -106,13 +119,26 @@ export class ChannelRuntime {
     const { adapter } = this;
     const { target, systemPrompt, prompt, notes: preparedNotes = [], timeoutSecs = 600, capture } = await adapter.prepare(claimed);
     if (!target.cwd) throw new Error("这条来话还没有可起草的目录");
-
-    const sessionPath = target.sessionPath && !connectionOwningSession(target.sessionPath) ? target.sessionPath : "";
-    const connectionId = await workspaceTabs.openBackground(target.cwd, sessionPath ? { sessionPath } : {});
+    const notes = [...claimed.notes, ...preparedNotes];
+    const unlock = () => this.busy.delete(claimed.bindingId || claimed.id);
+    let entry: InFlight | undefined;
+    try {
+    // 群的长期会话已经开着（侧栏里、或使用者正在里面聊）就接着用，不再开第二个进程写同一个文件。
+    let connectionId = target.sessionPath ? connectionOwningSession(target.sessionPath) : "";
+    if (!connectionId) {
+      try {
+        connectionId = await workspaceTabs.openBackground(target.cwd, target.sessionPath ? { sessionPath: target.sessionPath } : {});
+      } catch (error) {
+        if (!target.sessionPath) throw error;
+        notes.push(`群的会话打不开，这一轮用了新会话：${describe(error)}`);
+        connectionId = await workspaceTabs.openBackground(target.cwd, {});
+      }
+    }
+    await waitIdle(connectionId);
+    const sessionPath = target.sessionPath;
     const roots = extraRootsOf(target.cwd);
     if (adapter.source === "dingtalk") await setSessionRoots(roots, connectionId);
     else if (roots.length) await setSessionRoots(roots, connectionId).catch((error) => console.warn("channel: extra roots not attached", error));
-    const notes = [...claimed.notes, ...preparedNotes];
     if (target.readonly && !(await armGuard(connectionId, target.cwd, roots))) {
       if (adapter.source === "dingtalk") throw new Error("钉钉只读保护未就绪，已停止本轮起草");
       notes.push("只读 guard 没有生效：这一轮 agent 没有被限制成只读");
@@ -129,7 +155,7 @@ export class ChannelRuntime {
     if (claimed.draftRun || file !== claimed.sessionPath) await adapter.update(claimed.id, workerPatch(claimed, { sessionPath: file }));
 
     let assistant: PiMessage | undefined;
-    const entry: InFlight = {
+    const constructed: InFlight = {
       record: { ...claimed, sessionPath: file, notes },
       connectionId,
       timeoutSecs,
@@ -137,31 +163,37 @@ export class ChannelRuntime {
       stop: () => {
         window.clearTimeout(timer);
         unsubscribe();
+        unlock();
       },
     };
     // 轮询和历史加载都会改变 transcript.running。Pi 的 agent_settled 才覆盖自动重试的整轮。
     // 从本轮的 message_end 拿正文，续会话时也能把草稿限定在当前一轮。
     const unsubscribe = subscribeSessionEvents(connectionId, ({ sessionFile, event }) => {
-      if (entry.record.sessionPath && sessionFile !== entry.record.sessionPath) return;
-      if (sessionFile) entry.record.sessionPath = sessionFile;
-      entry.capture?.observe(event);
+      if (constructed.record.sessionPath && sessionFile !== constructed.record.sessionPath) return;
+      if (sessionFile) constructed.record.sessionPath = sessionFile;
+      constructed.capture?.observe(event);
       if (event.type === "message_end" && event.message?.role === "assistant") assistant = event.message;
       if (event.type === "agent_settled") {
         const lastAssistant = assistant;
         const aborted = event.aborted === true;
         // 源事件先于快照。等当条事件落到快照上再读取对话框和错误。
-        queueMicrotask(() => void this.finish(entry, () => this.finalize(entry, lastAssistant, aborted)));
+        queueMicrotask(() => void this.finish(constructed, () => this.finalize(constructed, lastAssistant, aborted)));
       }
     });
     const timer = window.setTimeout(() => {
-      void this.finish(entry, () => adapter.update(claimed.id, workerPatch(claimed, failedTurn(adapter.source, `agent 在 ${timeoutSecs} 秒内没有答完，会话还在侧栏里跑着`))));
+      void this.finish(constructed, () => adapter.update(claimed.id, workerPatch(claimed, failedTurn(adapter.source, `agent 在 ${timeoutSecs} 秒内没有答完，会话还在侧栏里跑着`))));
     }, timeoutSecs * 1000);
-    this.inFlight.set(connectionId, entry);
+    entry = constructed;
+    this.inFlight.set(connectionId, constructed);
     try {
       const submitted = await sendPrompt({ type: "prompt", message: prompt }, connectionId, false);
       if (submitted?.disposition && submitted.disposition !== "started") throw new Error("Pi 没有开始起草");
     } catch (error) {
-      if (this.release(entry)) throw error;
+      if (this.release(constructed)) throw error;
+    }
+    } finally {
+      // 没进 inFlight（准备阶段出错）时这里还没有人释放锁；进了就由 stop() 释放。
+      if (!entry) unlock();
     }
   }
 
@@ -173,7 +205,10 @@ export class ChannelRuntime {
     const attempted = new Set<string>();
     try {
       while (this.inFlight.size + this.finishing < MAX_IN_FLIGHT) {
-        const next = (await adapter.inbox()).filter((record) => record.status === "queued" && !attempted.has(record.id)).sort((a, b) => a.receivedAt - b.receivedAt)[0];
+        // 正在起草的群先跳过：它的下一条 @ 等这一轮 settle 后（finish 里会再 pump）再进同一个会话，别的群不受影响。
+        const next = (await adapter.inbox())
+          .filter((record) => record.status === "queued" && !attempted.has(record.id) && !this.busy.has(record.bindingId || record.id))
+          .sort((a, b) => a.receivedAt - b.receivedAt)[0];
         if (!next) return;
         attempted.add(next.id);
         let claimed: DingtalkRecord;
@@ -183,6 +218,7 @@ export class ChannelRuntime {
           report(error);
           continue;
         }
+        this.busy.add(claimed.bindingId || claimed.id);
         try {
           await this.start(claimed);
         } catch (error) {
@@ -287,7 +323,10 @@ export class ChannelRuntime {
     const updated = entry.capture && assistant?.stopReason === "stop" && status === "drafted" && !parsed.warnings.length
       ? await entry.capture.complete(record.id, workerPatch(record, patch), parsed.basis)
       : await update(patch);
-    const sessionName = `${adapter.source === "douyin" ? "抖音" : "钉钉"} · ${adapter.placeOf(record)}：${draftSummary({ ...record, draft: record.text }, 32)}`;
+    // 群的长期会话按群命名；抖音一条评论一个会话，带上评论摘要。
+    const sessionName = record.bindingId
+      ? `${adapter.source === "douyin" ? "抖音" : "钉钉"} · ${adapter.placeOf(record)}`
+      : `${adapter.source === "douyin" ? "抖音" : "钉钉"} · ${adapter.placeOf(record)}：${draftSummary({ ...record, draft: record.text }, 32)}`;
     void request({ type: "set_session_name", name: sessionName }, 30_000, connectionId).catch(() => undefined);
 
     await this.deliver(updated);

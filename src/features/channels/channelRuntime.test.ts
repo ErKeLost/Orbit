@@ -3,10 +3,13 @@ import type { DingtalkRecord, DingtalkRecordPatch } from "../../lib/dingtalk";
 import type { Event, RpcSessionState } from "../../lib/protocol";
 import { connections, dispatchRemoteEvent, fresh, patch, queryClient, snapshots } from "../../lib/rpc-core";
 import { ChannelRuntime, type ChannelAdapter } from "./channelRuntime";
+import * as dingtalkTabs from "../shell/use-workspace-tabs";
 import { dingtalkDraftAdapter } from "../dingtalk/useDingtalkBridge";
 import * as dingtalk from "../../lib/dingtalk";
 
 const mocks = vi.hoisted(() => ({
+  // 哪条连接正开着哪个会话文件（`connectionOwningSession`）。
+  owners: new Map<string, string>(),
   // `/gui-channel-context` 把规范装进系统提示：收到它就把会话状态置为「已装上」，和真扩展一样。
   request: vi.fn(async (command: { type?: string; message?: string }, _timeout?: number, id?: string) => {
     if (command.message?.startsWith("/gui-channel-context") && id) {
@@ -22,7 +25,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock("../../lib/rpc", async () => {
   const core = await import("../../lib/rpc-core");
   return {
-    connectionOwningSession: () => undefined,
+    connectionOwningSession: (path: string) => mocks.owners.get(path) ?? "",
     connectionSnapshot: (id: string) => core.snapshots.get(id),
     report: vi.fn(),
     request: mocks.request,
@@ -51,13 +54,15 @@ const assistant = (stopReason: string, text = "", errorMessage?: string) => emit
   message: { role: "assistant", stopReason, content: text ? [{ type: "text", text }] : [], errorMessage },
 });
 
-async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = false, realDingtalk = false, readonly = false }: { timeoutSecs?: number; auto?: boolean; realDingtalk?: boolean; readonly?: boolean } = {}) {
-  let record: DingtalkRecord = {
-    id: "record-1", eventKey: "message-1", messageId: "message-1", conversationId: "conversation-1",
+function currentRecord(): DingtalkRecord {
+  return { id: "record-1", eventKey: "message-1", messageId: "message-1", conversationId: "conversation-1",
     title: "需求", sender: "同事", senderId: "sender-1", ownerProfile: "org:me", text: "现在进度如何？", quoted: "", createdAt: 0,
     receivedAt: 0, status: "queued", bindingId: "binding-1", cwd: "/project", sessionPath: "",
-    draft: "", confidence: null, needsHuman: false, reply: "", sentAt: null, auto: false, attempts: 0, notes: [], error: "",
-  };
+    draft: "", confidence: null, needsHuman: false, reply: "", sentAt: null, auto: false, attempts: 0, notes: [], error: "" };
+}
+
+async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = false, realDingtalk = false, readonly = false }: { timeoutSecs?: number; auto?: boolean; realDingtalk?: boolean; readonly?: boolean } = {}) {
+  let record: DingtalkRecord = currentRecord();
   const update = vi.fn(async (_id: string, changes: DingtalkRecordPatch) => (record = {
     ...record, ...changes, ...(source === "dingtalk" && changes.status === "running" ? { draftRun: "claimed-run" } : {}),
   }));
@@ -86,6 +91,7 @@ async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = fal
   const state = { sessionFile, sessionId: "s1", isStreaming: false, isCompacting: false } as RpcSessionState;
   connections.set(connectionId, { cwd: record.cwd, token: Symbol() });
   snapshots.set(connectionId, { ...fresh(), state, connection: "online" });
+  mocks.owners.set(sessionFile, connectionId);
   await runtime.pump();
   emit({ type: "agent_start" });
   return { record: () => record, update, send, autoSendBlocker, develop };
@@ -98,6 +104,7 @@ afterEach(() => {
   queryClient.clear();
   snapshots.clear();
   connections.clear();
+  mocks.owners.clear();
   mocks.request.mockClear();
   mocks.sendPrompt.mockClear();
   vi.useRealTimers();
@@ -133,6 +140,79 @@ test("the production DingTalk adapter observes only its own draft and sends only
   expect(commit).toHaveBeenCalledExactlyOnceWith("record-1", expect.objectContaining({ draft: "结束事件会关闭加载提示。", sessionPath: sessionFile, expectedDraftRun: "claimed-run" }),
     { method: "核对 idle 事件", sources: [{ root: "/project", path: "guide.md", line: 2, text: "Read the idle event" }] }, []);
   expect(run.send).toHaveBeenCalledExactlyOnceWith("record-1", "结束事件会关闭加载提示。", true);
+});
+
+function queuedAdapter(prepare: ChannelAdapter["prepare"], record: DingtalkRecord) {
+  const update = vi.fn(async (_id: string, patch: DingtalkRecordPatch) => ({ ...record, ...patch, draftRun: "run" }));
+  const adapter: ChannelAdapter = {
+    source: "dingtalk", statusKey: ["d"], inboxKey: ["i"], inbox: async () => [record], update, send: async () => record,
+    bindingSession: async () => undefined, prepare, autoSendBlocker: async () => "等你确认", openPanel: () => undefined, placeOf: () => "群",
+  };
+  return { adapter, update };
+}
+
+test("a group keeps one ongoing session: an @ continues the session the binding already has instead of opening another", async () => {
+  const { bindingId, conversationId, cwd } = currentRecord();
+  const groupSession = "/sessions/group-测试2027.jsonl";
+  vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({ config: {
+    memory: false, maxReplyChars: 300, turnTimeoutSecs: 60,
+    bindings: [{ id: bindingId, enabled: true, conversationId, cwd, permission: "full", sessionPath: groupSession }],
+  } } as dingtalk.DingtalkStatusReport);
+  vi.spyOn(dingtalk, "dingtalkMemoryRecall").mockResolvedValue({ personal: [], thread: [], facts: [], replies: [], context: [] });
+  const open = vi.spyOn(dingtalkTabs.workspaceTabs, "openBackground");
+  // 这个会话已经在侧栏里开着：接着用那条连接，不再开第二个进程。
+  mocks.owners.set(groupSession, "group-connection");
+  snapshots.set("group-connection", { ...fresh(), state: { sessionFile: groupSession, sessionId: "s-group", isStreaming: false, isCompacting: false }, connection: "online" });
+  const live = queuedAdapter(dingtalkDraftAdapter.prepare, currentRecord());
+  await new ChannelRuntime(live.adapter).pump();
+  await flush();
+  expect(open).not.toHaveBeenCalled();
+  expect(mocks.sendPrompt.mock.calls.at(-1)?.[1]).toBe("group-connection");
+  // 没开着：打开它；打不开就退回新会话并记一笔。
+  mocks.owners.clear();
+  const freshFile = "/sessions/fresh.jsonl";
+  open.mockRejectedValueOnce(new Error("会话无法读取")).mockImplementation(async () => {
+    snapshots.set("fresh", { ...fresh(), state: { sessionFile: freshFile, sessionId: "s-fresh", isStreaming: false, isCompacting: false }, connection: "online" });
+    return "fresh";
+  });
+  const fallback = queuedAdapter(dingtalkDraftAdapter.prepare, { ...currentRecord(), id: "record-2" });
+  await new ChannelRuntime(fallback.adapter).pump();
+  await flush();
+  expect(open).toHaveBeenNthCalledWith(1, cwd, { sessionPath: groupSession });
+  expect(open).toHaveBeenLastCalledWith(cwd, {});
+  dispatchRemoteEvent("fresh", { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：无\n\n好" }] } });
+  dispatchRemoteEvent("fresh", { type: "agent_settled", aborted: false });
+  await flush();
+  expect(fallback.update.mock.calls.some(([, patch]) => patch.notes?.some((note) => note.startsWith("群的会话打不开")))).toBe(true);
+});
+
+test("two @s from the same group take turns in the group session: the second waits for the first to settle", async () => {
+  const groupSession = "/sessions/group.jsonl";
+  const first = { ...currentRecord(), id: "record-a", receivedAt: 1 };
+  const second = { ...currentRecord(), id: "record-b", receivedAt: 2 };
+  const update = vi.fn(async (id: string, patch: DingtalkRecordPatch) => ({ ...(id === "record-a" ? first : second), ...patch, draftRun: "run" }));
+  const adapter: ChannelAdapter = {
+    source: "dingtalk", statusKey: ["d"], inboxKey: ["i"], inbox: async () => [first, second], update, send: async () => first,
+    bindingSession: async () => undefined, prepare: async () => ({ target: { cwd: "/project", sessionPath: groupSession, readonly: false, bindingId: "b" }, prompt: "数据" }),
+    autoSendBlocker: async () => "等你确认", openPanel: () => undefined, placeOf: () => "群",
+  };
+  let opened = 0;
+  vi.spyOn(dingtalkTabs.workspaceTabs, "openBackground").mockImplementation(async () => {
+    opened++;
+    mocks.owners.set(groupSession, "background");
+    snapshots.set("background", { ...fresh(), state: { sessionFile: groupSession, sessionId: "s-group", isStreaming: false, isCompacting: false }, connection: "online" });
+    return "background";
+  });
+  await new ChannelRuntime(adapter).pump();
+  await flush();
+  expect(opened).toBe(1);
+  expect(mocks.sendPrompt).toHaveBeenCalledTimes(1);
+  emit({ type: "agent_settled", aborted: false });
+  await flush();
+  await flush();
+  expect(opened).toBe(1);
+  expect(mocks.sendPrompt).toHaveBeenCalledTimes(2);
+  expect(mocks.sendPrompt.mock.calls.every(([, id]) => id === "background")).toBe(true);
 });
 
 test("an @ the agent judges not worth answering is recorded as ignored with its reason, nothing is sent, and it is marked not worth remembering", async () => {
