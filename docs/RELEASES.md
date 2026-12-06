@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.90
+
+- Pi 进程崩溃时，错误条先显示 Node 的错误头行（`Error: …` / `TypeError [ERR_…]: …`）、多段消息的前几行，以及第一帧落在 Orbit 自带 runtime 里的栈。之前只保留最后两行含关键词的内容，栈帧里的 `modules` 把真正的错误挤掉了，Windows 新装机器上只能看到「Pi 进程已退出（1）」加一帧入口栈，看不出原因。
+- Pi 进程非零退出时，整段脱敏后的 stderr 写进 Orbit 日志（`[pi-exit]`，Windows 在 `%LOCALAPPDATA%\ai.pi.gui\logs`），别人电脑上的崩溃也能拿着完整报错对。
+
 ## v1.0.89
 
 - 「垃圾」收窄为没有内容的东西：骂人、脏话、刷屏、广告、乱码才判 ignore、才不进记忆；寒暄、致谢、确认、闲聊照常回、照常记——群里说的话都是这个群的语境。设置里的开关改名为「不回骂人和刷屏」。

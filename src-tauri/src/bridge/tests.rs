@@ -149,6 +149,65 @@ fn pi_diagnostics_are_bounded_redacted_and_ignore_secrets() {
     assert!(message.len() <= 500);
 }
 
+#[test]
+fn pi_diagnostics_lead_with_the_error_header_not_the_entry_frame() {
+    // Node's transcript for an uncaught throw inside the bundled runtime: the
+    // frames at the bottom contain "module" and used to eat the whole budget.
+    let home = PathBuf::from("/Users/example");
+    let lines = vec![
+        "file:///Applications/Orbit.app/Contents/Resources/resources/pi-runtime/cli-9mwg0kmq.js:62620".to_string(),
+        "    throw new Error(`No bash shell found. Options:\\n` +".to_string(),
+        "    ^".to_string(),
+        String::new(),
+        "Error: No bash shell found. Options:".to_string(),
+        "  1. Install Git for Windows: https://git-scm.com/download/win".to_string(),
+        "  2. Add your bash to PATH (Cygwin, MSYS2, etc.)".to_string(),
+        "  3. Set shellPath in settings.json".to_string(),
+        String::new(),
+        "    at getShellConfig (file:///Applications/Orbit.app/Contents/Resources/resources/pi-runtime/cli-9mwg0kmq.js:62620:15)".to_string(),
+        "    at async Module.executeUserEntryPoint [as node:internal/modules/run_main:101:5] {".to_string(),
+        "  code: 'ERR_UNHANDLED_REJECTION'".to_string(),
+        "Node.js v24.16.0".to_string(),
+    ];
+    let message = safe_pi_diagnostic(&lines, &home).unwrap();
+    let parts: Vec<&str> = message.split(" · ").collect();
+    assert_eq!(parts.len(), 4, "{message}");
+    assert_eq!(parts[0], "Error: No bash shell found. Options:");
+    assert_eq!(parts[1], "1. Install Git for Windows: https://git-scm.com/download/win");
+    assert_eq!(parts[2], "2. Add your bash to PATH (Cygwin, MSYS2, etc.)");
+    assert!(parts[3].starts_with("at getShellConfig ("), "{message}");
+    assert!(!message.contains("executeUserEntryPoint"), "{message}");
+    assert!(!message.contains("ERR_UNHANDLED_REJECTION"), "{message}");
+}
+
+#[test]
+fn pi_diagnostics_skip_a_header_that_carries_a_credential() {
+    let home = PathBuf::from("/Users/example");
+    let lines = vec![
+        "Error: token=abc123 is not a valid credential".to_string(),
+        "    at load (/Users/example/orbit/resources/pi-runtime/cli.js:1:1)".to_string(),
+        "Error [ERR_MODULE_NOT_FOUND]: Cannot find module '/Users/example/orbit/resources/helper.ts'"
+            .to_string(),
+    ];
+    let message = safe_pi_diagnostic(&lines, &home).unwrap();
+    assert!(message.starts_with("Error [ERR_MODULE_NOT_FOUND]"), "{message}");
+    assert!(message.contains("~/orbit/resources/pi-runtime/cli.js"), "{message}");
+    assert!(!message.contains("abc123"), "{message}");
+}
+
+#[test]
+fn pi_diagnostics_fall_back_to_keywords_without_a_header() {
+    let home = PathBuf::from("/Users/example");
+    let warning = vec!["Warning: No models available. Use /login to log into a provider.".to_string()];
+    assert!(safe_pi_diagnostic(&warning, &home).is_none());
+    let lines = vec![
+        "    at Module._load (node:internal/modules/cjs/loader:1:1)".to_string(),
+        "Cannot find module '/Users/example/orbit/resources/helper.ts'".to_string(),
+    ];
+    let message = safe_pi_diagnostic(&lines, &home).unwrap();
+    assert_eq!(message, "Cannot find module '~/orbit/resources/helper.ts'");
+}
+
 fn worker() -> Worker {
     let mut child = Command::new("/bin/cat")
         .stdin(Stdio::piped())

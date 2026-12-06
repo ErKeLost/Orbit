@@ -25,48 +25,135 @@ use crate::bridge::executable;
 use crate::mcp::ensure_mcp_auto_codemode_default;
 use crate::providers::repair_custom_model_costs;
 
-pub(crate) fn safe_pi_diagnostic(lines: &[String], home: &Path) -> Option<String> {
-    let sensitive = [
-        "authorization",
-        "bearer ",
-        "api_key",
-        "apikey",
-        "token=",
-        "secret",
-        "password",
-    ];
-    let useful = [
-        "error",
-        "cannot find",
-        "not found",
-        "failed",
-        "missing",
-        "syntax",
-        "module",
-        "enoent",
-        "unsupported",
-    ];
-    let home = home.to_string_lossy();
-    let mut selected = lines
+const PI_SENSITIVE_MARKERS: [&str; 7] = [
+    "authorization",
+    "bearer ",
+    "api_key",
+    "apikey",
+    "token=",
+    "secret",
+    "password",
+];
+
+/// One stderr line with the home directory shortened, whitespace collapsed and
+/// secrets excluded, or `None` when it carries a credential or nothing at all.
+fn redacted_pi_line(line: &str, home: &str) -> Option<String> {
+    let lower = line.to_ascii_lowercase();
+    if PI_SENSITIVE_MARKERS
         .iter()
-        .rev()
-        .filter_map(|line| {
-            let lower = line.to_ascii_lowercase();
-            if sensitive.iter().any(|needle| lower.contains(needle))
-                || !useful.iter().any(|needle| lower.contains(needle))
-            {
-                return None;
+        .any(|needle| lower.contains(needle))
+    {
+        return None;
+    }
+    let compact = line
+        .replace(home, "~")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!compact.is_empty()).then(|| compact.chars().take(500).collect::<String>())
+}
+
+/// Node's own error header: `Error: …`, `TypeError [ERR_…]: …`, the line that
+/// carries the message. Frames (`    at …`) and the quoted source line above
+/// the caret are not headers.
+fn is_error_header(line: &str) -> bool {
+    const HEADERS: [&str; 10] = [
+        "Error",
+        "TypeError",
+        "ReferenceError",
+        "RangeError",
+        "SyntaxError",
+        "AggregateError",
+        "EvalError",
+        "URIError",
+        "SystemError",
+        "UnhandledPromiseRejection",
+    ];
+    let line = line.trim_start();
+    HEADERS.iter().any(|name| {
+        line.strip_prefix(name)
+            .is_some_and(|rest| rest.starts_with(['[', ':', ' ']))
+    })
+}
+
+/// The whole redacted stderr tail of a Pi process, one log line.
+fn pi_stderr_tail(lines: &[String], home: &str) -> String {
+    lines
+        .iter()
+        .filter_map(|line| redacted_pi_line(line, home))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// What a crashed Pi process gets to say on screen: Node's error header first,
+/// then up to two lines of its detail (`code:`/`url:`, or the rest of a
+/// multi-line message), then the first frame inside Orbit's shipped code. The
+/// full tail goes to the log (`spawn_exit_watcher`).
+///
+/// This used to keep the last two lines containing a keyword such as "module"
+/// or "error". A stack frame satisfies that too (`at async
+/// Module.executeUserEntryPoint [as node:internal/modules/…]`), so the budget
+/// went to the frames at the bottom and the message above them never reached
+/// the screen — a Windows install could only report `Pi 进程已退出（1）` plus
+/// an entry-point frame.
+pub(crate) fn safe_pi_diagnostic(lines: &[String], home: &Path) -> Option<String> {
+    let home = home.to_string_lossy();
+    let trimmed: Vec<&str> = lines.iter().map(String::as_str).map(str::trim).collect();
+    let mut selected: Vec<String> = Vec::new();
+    if let Some(index) = trimmed
+        .iter()
+        .position(|line| is_error_header(line) && redacted_pi_line(line, &home).is_some())
+    {
+        selected.extend(redacted_pi_line(&lines[index], &home));
+        for line in &lines[index + 1..] {
+            let text = line.trim();
+            if text.is_empty() || text.starts_with("at ") {
+                break;
             }
-            let compact = line
-                .replace(home.as_ref(), "~")
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            (!compact.is_empty()).then(|| compact.chars().take(500).collect::<String>())
-        })
-        .take(2)
-        .collect::<Vec<_>>();
-    selected.reverse();
+            if let Some(detail) = redacted_pi_line(line, &home) {
+                selected.push(detail);
+            }
+            if selected.len() >= 3 {
+                break;
+            }
+        }
+    }
+    let own_frame = trimmed.iter().find(|line| {
+        line.starts_with("at ")
+            && !line.contains("node:internal")
+            && (line.contains("/resources/") || line.contains("\\resources\\"))
+    });
+    if let Some(frame) = own_frame.and_then(|frame| redacted_pi_line(frame, &home)) {
+        selected.push(frame);
+    }
+    if selected.is_empty() {
+        // No header to lead with: keep the old keyword scan, minus the frames
+        // that starved it.
+        const USEFUL: [&str; 9] = [
+            "error",
+            "cannot find",
+            "not found",
+            "failed",
+            "missing",
+            "syntax",
+            "module",
+            "enoent",
+            "unsupported",
+        ];
+        let mut found: Vec<String> = lines
+            .iter()
+            .rev()
+            .filter(|line| !line.trim_start().starts_with("at "))
+            .filter(|line| {
+                let lower = line.to_ascii_lowercase();
+                USEFUL.iter().any(|needle| lower.contains(needle))
+            })
+            .filter_map(|line| redacted_pi_line(line, &home))
+            .take(2)
+            .collect();
+        found.reverse();
+        selected = found;
+    }
     (!selected.is_empty()).then(|| selected.join(" · "))
 }
 
@@ -290,10 +377,25 @@ fn spawn_exit_watcher(
             .and_then(|mut c| c.try_wait().ok().flatten());
         if let Some(status) = status {
             let _ = stderr_thread.join();
+            let home = diagnostic_home.to_string_lossy().into_owned();
             let diagnostic = diagnostic_lines
                 .lock()
                 .ok()
                 .and_then(|lines| safe_pi_diagnostic(&lines, &diagnostic_home));
+            // The toast is a few lines; the log keeps the whole redacted tail,
+            // so a crash on a machine nobody can debug from still has a trace.
+            if status.code() != Some(0) {
+                if let Ok(lines) = diagnostic_lines.lock() {
+                    let tail = pi_stderr_tail(&lines, &home);
+                    if !tail.is_empty() {
+                        crate::filelog::write_from(
+                            "pi-exit",
+                            &format!("Pi 进程退出（{}）：{tail}", status.code().map_or("signal".to_string(), |code| code.to_string())),
+                            Some("error"),
+                        );
+                    }
+                }
+            }
             let removed = remove_worker_if_current(&workers, &watched_id, &watched_child);
             if removed {
                 crate::remote::publish_connection_closed(&exit_app, &watched_id);
