@@ -1370,16 +1370,22 @@ impl Core {
     fn send_now(&self, record: Record, config: &Config, dws_path: &Path, text: &str, auto: bool) -> Result<Record, String> {
         let binding = config.binding(&record.binding_id);
         let cwd = if record.cwd.is_empty() { binding.map(|b| b.cwd.clone()).unwrap_or_default() } else { record.cwd.clone() };
+        let quote = config.reply_style == "quote" && !record.message_id.is_empty();
         let sanitized = guard::sanitize(
             text,
-            &GuardOptions { cwd: &cwd, allow_code: binding.is_some_and(|b| b.allow_code), max_chars: config.max_reply_chars },
+            &GuardOptions {
+                cwd: &cwd,
+                allow_code: binding.is_some_and(|b| b.allow_code),
+                preserve_markdown: !quote,
+                max_chars: config.max_reply_chars,
+            },
         );
         let remainder: String = sanitized.text.replace(guard::CODE_OMITTED, "");
         if sanitized.text.trim().is_empty() {
             return Err("过滤之后没有可发送的内容".into());
         }
         if remainder.trim().is_empty() {
-            return Err("回复里只有代码块。钉钉的纯文本消息放不了代码；确实需要发代码的话，在这个群的绑定里打开「允许代码」".into());
+            return Err("回复里只有代码块，而这个群未开启「允许代码块」".into());
         }
         let attempt = record.attempts + 1;
         let key = if attempt == 1 { format!("orbit-dingtalk-{}", record.id) } else { format!("orbit-dingtalk-{}-r{attempt}", record.id) };
@@ -1397,7 +1403,7 @@ impl Core {
             message_id: &record.message_id,
             sender_id: &record.sender_id,
             text: &sanitized.text,
-            quote: config.reply_style == "quote",
+            quote,
             at_sender: config.at_sender && !to_myself,
             ai_tag,
             idempotency_key: &key,

@@ -411,7 +411,7 @@ impl Core {
     }
 
     fn send_now(&self, record: Record, config: &Config, cli_path: &std::path::Path, text: &str, auto: bool) -> Result<Record, String> {
-        let sanitized = guard::sanitize(text, &GuardOptions { cwd: &record.cwd, allow_code: false, max_chars: config.max_reply_chars });
+        let sanitized = guard::sanitize(text, &GuardOptions { cwd: &record.cwd, allow_code: false, preserve_markdown: false, max_chars: config.max_reply_chars });
         if sanitized.text.trim().is_empty() {
             return Err("过滤之后没有可发送的内容".into());
         }

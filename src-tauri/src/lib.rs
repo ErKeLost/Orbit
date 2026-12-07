@@ -647,8 +647,11 @@ pub fn run() {
             dingtalk::dingtalk_employee_tick,
             #[cfg(desktop)]
             dingtalk::dingtalk_config_save,
+            #[cfg(desktop)]
             dingtalk::dingtalk_persona,
+            #[cfg(desktop)]
             dingtalk::dingtalk_skill_evolution,
+            #[cfg(desktop)]
             dingtalk::dingtalk_skill_review,
             #[cfg(desktop)]
             dingtalk::dingtalk_binding_mode,
@@ -670,6 +673,7 @@ pub fn run() {
             dingtalk::dingtalk_skills,
             #[cfg(desktop)]
             dingtalk::dingtalk_context,
+            #[cfg(desktop)]
             dingtalk::dingtalk_images,
             #[cfg(desktop)]
             dingtalk::dingtalk_memory_recall,
@@ -679,7 +683,9 @@ pub fn run() {
             dingtalk::dingtalk_learned_method,
             #[cfg(desktop)]
             dingtalk::dingtalk_task_prepare,
+            #[cfg(desktop)]
             dingtalk::dingtalk_task_context,
+            #[cfg(desktop)]
             dingtalk::dingtalk_task_retry_mr,
             #[cfg(desktop)]
             dingtalk::dingtalk_task_finish,

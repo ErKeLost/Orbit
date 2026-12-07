@@ -114,7 +114,7 @@ function indent(text: string): string {
 /**
  * 系统提示分两层，评估时可以各自关掉（`scripts/eval-dingtalk-draft.mjs` 的 A / B / C 条件）：
  * `norms` 是判断标准与回答要求，`skills` 是本群技能里的角色 / 判断 / 回复格式。两层都关就只剩
- * 输出契约。能用代码保证的（Markdown 会被出站过滤拉平、开头的 @ 会被去掉、字数会被截断、
+ * 输出契约。能用代码保证的（开头的 @ 会被去掉、字数会被截断、
  * 只读由守卫拦）这里不再解释，只留 agent 必须自己做的判断。
  *
  * 技能层默认不进起草：2026-12-05 的消融（14 条用例 × 3 次重复，glm-5.4，docs/benchmarks/）
@@ -169,7 +169,7 @@ export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSys
           "",
           "- 复用旧回复前，核对本轮数据里的本人更正或停用记录。同一条回复以更正为准，已停用的内容需要重新核实。",
           "- 简短、口语，先给结论。能一句说清就一句，只有复杂问题才展开。对方用什么语言你就用什么语言。别人只是确认、致谢或打招呼，简短回一句就好。",
-          `- 写成钉钉能直接显示的纯文本（不用 Markdown、代码块、表格），不超过 ${input.maxChars} 字。`,
+          `- 按需使用 Markdown 排版，不超过 ${input.maxChars} 字。`,
           "- 不要写本机的绝对路径、密钥、内网地址或日志原文。不能核实的结果不能发。",
           input.readonly ? "- 这个会话是只读的：只能 read/grep/find/ls，不要尝试改文件或运行有副作用的命令。" : "- 不要改文件、不要提交；这条回复只需要你读代码。",
         ]
@@ -201,7 +201,7 @@ export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSys
       : []),
     "选择 retry_mr 时，在空行前另写一行 TASK_ID: <候选任务 ID>，并在需要补充目标时另写 TARGET_BRANCH: <目标分支>。正文简短说明将续接哪项发布。",
     ...(workflow ? [workflowFormat] : []),
-    "空一行。然后是回复正文（纯文本）。",
+    "空一行。然后是回复正文。",
   ].join("\n");
 }
 
@@ -519,14 +519,12 @@ export function parseDraft(text: string, requireSendHeaders = false): ParsedDraf
   const rawBasis = basisMatch?.[1]?.trim() ?? "";
   const basis = rawBasis && !NO_BASIS.test(rawBasis) ? rawBasis : null;
 
-  // 把两行表头摘掉；有的模型会把整段包在围栏里，顺手去掉首尾的围栏。
+  // 摘掉交付表头，保留正文的 Markdown 围栏。
   const body = source
     .split("\n")
     .filter((line) => !HEADER_LINE.test(line) && !(strict && sendHeader(line)))
     .join("\n")
     .trim()
-    .replace(/^```[a-z]*[ \t]*\n/i, "")
-    .replace(/\n```[ \t]*$/, "")
     .replace(/^(回复|正文|答复)\s*[:：]\s*/, "")
     .trim();
   if (confidenceMatch && !body) warnings.push("agent 只给了表头，没有正文");

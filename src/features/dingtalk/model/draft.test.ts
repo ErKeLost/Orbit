@@ -114,8 +114,8 @@ test("the system prompt carries the norms: chat vs requirement vs owner, reply r
   expect(prompt).toContain("CONFIDENCE:");
   expect(prompt).toContain("REPLY_ACTION:");
   expect(prompt).toContain("第三行：依据：");
-  expect(prompt, "the outbound filter flattens Markdown and strips a leading @, so the prompt no longer explains them").not.toContain("不要自己加 @");
-  expect(prompt).toContain("不用 Markdown、代码块、表格");
+  expect(prompt).not.toContain("不要自己加 @");
+  expect(prompt).toContain("按需使用 Markdown 排版");
   expect(prompt).toContain("这个会话是只读的");
   expect(prompt).not.toContain("## 本群启用的技能");
   expect(prompt).not.toContain("适用条件和排查步骤");
@@ -307,8 +307,8 @@ test("the basis line is read out for the inbox and never left in the body", () =
   expect(parseDraft("> CONFIDENCE：0.9\n> NEEDS_ME：false\n> **依据：** [2]\n\n正文")).toEqual({ confidence: 0.9, needsMe: false, body: "正文", basis: "[2]", memoryWorth: null, notes: [], warnings: [] });
 });
 
-test("percentages, bold headers, fences and a leading label are all read the same way", () => {
-  expect(parseDraft("**CONFIDENCE:** 85%\n**NEEDS_ME:** no\n\n```text\n回复：先回滚\n```")).toEqual({
+test("percentages, bold headers and a leading label are all read the same way", () => {
+  expect(parseDraft("**CONFIDENCE:** 85%\n**NEEDS_ME:** no\n\n回复：先回滚")).toEqual({
     confidence: 0.85,
     needsMe: false,
     body: "先回滚",
@@ -318,6 +318,13 @@ test("percentages, bold headers, fences and a leading label are all read the sam
     warnings: [],
   });
   expect(parseDraft("> CONFIDENCE：0.1\n> NEEDS_ME：yes\n\n这个要你决定要不要对外承诺。").needsMe).toBe(true);
+});
+
+test("the reply body preserves Markdown and its closing code fence", () => {
+  const body = "## 结果\n\n| 项目 | 状态 |\n| --- | --- |\n| 检查 | **通过** |\n\n```ts\nconst passed = true;\n```";
+  expect(parseDraft("CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：无\n\n" + body, true)).toMatchObject({
+    confidence: 0.9, action: "answer", body,
+  });
 });
 
 test("a missing action never triggers a decision based on draft wording", () => {

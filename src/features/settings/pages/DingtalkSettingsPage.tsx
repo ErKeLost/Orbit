@@ -303,7 +303,7 @@ export function DingtalkSettingsPage() {
         <Row label="自动发送的把握阈值" description="低于这个把握值的草稿留给你确认。">
           <Slider label="把握阈值" value={draft.minConfidence} display={`${Math.round(draft.minConfidence * 100)}%`} min={0.5} max={1} step={0.05} onChange={(minConfidence) => patch({ minConfidence })} />
         </Row>
-        <Row label="回复形式" description="引用原消息时钉钉会把回复挂在对方那条下面。">
+        <Row label="回复形式" description="普通消息支持 Markdown。引用原消息时，钉钉会把纯文本回复挂在对方那条消息下。">
           <Segmented label="回复形式" value={draft.replyStyle} options={[{ value: "plain", label: "普通消息" }, { value: "quote", label: "引用原消息" }]} onChange={(replyStyle) => patch({ replyStyle: replyStyle as DingtalkConfig["replyStyle"] })} />
         </Row>
         <Row label="@ 提问的人">

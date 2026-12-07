@@ -92,7 +92,7 @@ fn permitted_bank(bank: &str) -> bool {
 }
 
 pub(crate) fn clean(text: &str, cwd: &str, max_chars: usize) -> String {
-    sanitize(text, &GuardOptions { cwd, allow_code: false, max_chars }).text
+    sanitize(text, &GuardOptions { cwd, allow_code: false, preserve_markdown: false, max_chars }).text
 }
 
 fn retain_body(entries: &[Entry]) -> Value {

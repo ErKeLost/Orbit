@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.93
+
+- v1.0.92 没有发出去：它的 Android 包编译失败（六个新加的钉钉命令漏了 `#[cfg(desktop)]`，而钉钉模块只在桌面编译），发布工作流要求全部平台通过才发布。这一版包含 v1.0.92 的全部内容，Android 已修。
+- **钉钉回复按 Markdown 发送**：普通消息走 `--markdown`，标题、加粗、列表、表格、代码块在钉钉里直接渲染，提示词改为「按需使用 Markdown 排版」；引用回复钉钉只收纯文本，所以仍把 Markdown 拉平后挂在对方那条下面。出站过滤在 Markdown 模式下保留代码围栏，但把 `![图片](…)` 改成普通链接——DWS 把 Markdown 图片语法当作允许从磁盘上传文件。@ 某人时 @ 单独成一段。流程阶段的交付也可以用 Markdown；设置里「回复形式」的说明相应更新。
+
 ## v1.0.92
 
 - **会话级 Git worktree**：在项目菜单或聊天输入框的分支菜单选「独立工作树会话…」，挑一个起始分支、标签或提交，就得到另一条 `orbit/<uuid>` 分支和一份独立检出，两份可以同时改同一个相对路径，提交、合并、推送仍由你在各自分支上做。可勾选「使用起始分支的最新远端提交」先拉基线，或「复制当前目录的未提交改动」把源仓库磁盘上的改动（含未跟踪的新文件和删除）带过去；被忽略的本地文件在仓库根的 `.worktreeinclude` 里按 Git 忽略规则列出即可一并复制，冲突时直接报错回滚。「移除」回收检出目录但保留分支和 Pi 会话，之后能从原项目的工作树列表恢复；先关掉占用该目录的会话和内置终端。对照 Kimi 的实现见 docs/SESSION_WORKTREES.md。

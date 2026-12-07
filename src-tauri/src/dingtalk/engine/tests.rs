@@ -289,7 +289,7 @@ fn a_confirmed_reply_is_sanitised_and_sent_as_the_user_exactly_once() {
     let id = f.core.inbox()[0].id.clone();
     let cwd = f.project.to_string_lossy().into_owned();
 
-    let draft = format!("原因在 {cwd}/src/auth.ts，token 校验写反了。密钥 sk-abcdefghijklmnopqrstuvwx 不要外传。\n```ts\nsecret code\n```\n本机 /Users/alice/.env 也有。");
+    let draft = format!("## 结果\n\n原因在 {cwd}/src/auth.ts，token 校验写反了。密钥 sk-abcdefghijklmnopqrstuvwx 不要外传。\n\n| 项目 | 状态 |\n| --- | --- |\n| 检查 | **通过** |\n\n```ts\nsecret code\n```\n本机 /Users/alice/.env 也有。");
     let sent = f.core.send(&id, &draft, false).unwrap();
     assert_eq!(sent.status, status::SENT);
     assert!(sent.sent_at.is_some());
@@ -303,6 +303,7 @@ fn a_confirmed_reply_is_sanitised_and_sent_as_the_user_exactly_once() {
 
     let calls = f.calls();
     let send = calls.lines().find(|l| l.contains("chat +messages-send")).expect("dws was asked to send");
+    assert!(send.contains("--markdown=") && send.contains("## 结果") && send.contains("| 检查 | **通过** |"), "{send}");
     assert!(send.contains("--group cidBound"), "{send}");
     assert!(send.contains("--as user"), "sent as the user, not a bot: {send}");
     assert!(send.contains("--ai-tag=false"), "a reply the user confirmed carries no AI badge by default: {send}");

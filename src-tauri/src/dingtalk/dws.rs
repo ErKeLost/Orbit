@@ -4,7 +4,7 @@
 //! * 监听：`dws event consume user_im_message_receive_at --flatten -f ndjson`，stderr 打
 //!   `[event] ready` 之后才有事件；停机要用 SIGTERM 或关 stdin，不能 kill -9
 //!   （会跳过退订、在服务端泄漏订阅）。
-//! * 发送：`dws chat +messages-send --as user --group <cid> --text … --idempotency-key …`，
+//! * 发送：`dws chat +messages-send --as user --group <cid> --markdown … --idempotency-key …`，
 //!   或 `+messages-reply` 引用回复；非交互环境必须带 `--yes`。
 //! * 历史：`dws chat +chat-messages --group <cid> --limit N -f json`。
 
@@ -138,14 +138,19 @@ pub(crate) struct SendRequest<'a> {
     pub profile: &'a str,
 }
 
-/// 发送命令。正文用 `--text=…` 的连写形式：内容以 `-` 开头、含换行都不会被当成别的参数。
+/// 正文用 `--markdown=…` 或 `--content=…` 连写，前导 `-` 和换行属于正文。
 ///
 /// 群里 @ 人：正文里要有 `<@openDingTalkId>` 占位符，同时用 `--at-open-dingtalk-ids`
 /// 声明，钉钉才会渲染成真正的 @ 提及，两者缺一不可（dws 文档与实测一致）。
 pub(crate) fn send_args(request: &SendRequest) -> Vec<String> {
     let mention = request.at_sender && !request.sender_id.is_empty();
-    let body = if mention { format!("<@{}> {}", request.sender_id, request.text) } else { request.text.to_string() };
     let quote = request.quote && !request.message_id.is_empty();
+    let body = if mention {
+        let separator = if quote { " " } else { "\n\n" };
+        format!("<@{}>{separator}{}", request.sender_id, request.text)
+    } else {
+        request.text.to_string()
+    };
     let mut args: Vec<String> = if quote {
         vec![
             "chat".into(),
@@ -164,7 +169,7 @@ pub(crate) fn send_args(request: &SendRequest) -> Vec<String> {
             "user".into(),
             "--group".into(),
             request.conversation_id.into(),
-            format!("--text={body}"),
+            format!("--markdown={body}"),
         ]
     };
     if mention {
@@ -365,12 +370,12 @@ mod tests {
         assert_eq!(status_args("p"), ["--profile", "p", "event", "status"]);
     }
     #[test]
-    fn a_plain_send_names_the_group_the_identity_and_an_idempotency_key() {
+    fn a_markdown_send_names_the_group_the_identity_and_an_idempotency_key() {
         let args = send_args(&request());
         assert_eq!(args[..2], ["chat", "+messages-send"]);
         assert!(args.windows(2).any(|w| w == ["--as", "user"]));
         assert!(args.windows(2).any(|w| w == ["--group", "cidABC"]));
-        assert!(args.contains(&"--text=<@u123> 已经修复了".to_string()), "mention placeholder and text: {args:?}");
+        assert!(args.contains(&"--markdown=<@u123>\n\n已经修复了".to_string()), "mention is on its own paragraph: {args:?}");
         assert!(args.windows(2).any(|w| w == ["--at-open-dingtalk-ids", "u123"]));
         assert!(args.windows(2).any(|w| w == ["--idempotency-key", "orbit-dingtalk-r1"]));
         assert_eq!(args.last().map(String::as_str), Some("--yes"));
@@ -396,11 +401,11 @@ mod tests {
     #[test]
     fn mentioning_the_sender_is_optional_and_needs_an_id() {
         let off = send_args(&SendRequest { at_sender: false, ..request() });
-        assert!(off.contains(&"--text=已经修复了".to_string()));
+        assert!(off.contains(&"--markdown=已经修复了".to_string()));
         assert!(!off.contains(&"--at-open-dingtalk-ids".to_string()));
         let anonymous = send_args(&SendRequest { sender_id: "", ..request() });
         assert!(!anonymous.contains(&"--at-open-dingtalk-ids".to_string()));
-        assert!(anonymous.contains(&"--text=已经修复了".to_string()));
+        assert!(anonymous.contains(&"--markdown=已经修复了".to_string()));
     }
     #[test]
     fn a_quote_reply_cites_the_message_and_falls_back_without_one() {
@@ -410,12 +415,12 @@ mod tests {
         assert!(args.contains(&"--content=<@u123> 已经修复了".to_string()));
         let fallback = send_args(&SendRequest { quote: true, message_id: "", ..request() });
         assert_eq!(fallback[..2], ["chat", "+messages-send"]);
+        assert!(fallback.iter().any(|arg| arg.starts_with("--markdown=")));
     }
     #[test]
     fn hostile_text_cannot_become_another_flag() {
         let args = send_args(&SendRequest { text: "--yes\n--as bot --group evil", at_sender: false, ..request() });
-        // 整段正文是一个参数，而且是 `--text=` 的值。
-        let text_args: Vec<&String> = args.iter().filter(|a| a.starts_with("--text=")).collect();
+        let text_args: Vec<&String> = args.iter().filter(|a| a.starts_with("--markdown=")).collect();
         assert_eq!(text_args.len(), 1);
         assert!(text_args[0].contains("--as bot --group evil"));
         assert_eq!(args.iter().filter(|a| a.as_str() == "--as").count(), 1, "only our own --as");

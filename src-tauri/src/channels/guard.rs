@@ -13,6 +13,8 @@ pub(crate) struct GuardOptions<'a> {
     pub cwd: &'a str,
     /// 允许贴代码块。默认不允许：代码留在会话里，群里只说结论。
     pub allow_code: bool,
+    /// 接收方使用 Markdown 渲染正文。
+    pub preserve_markdown: bool,
     pub max_chars: usize,
 }
 
@@ -146,8 +148,7 @@ fn mask_internal_addresses(text: &str) -> (String, usize) {
     (pattern.replace_all(text, INTERNAL_ADDRESS).into_owned(), found)
 }
 
-/// 钉钉纯文本放不下的 Markdown：标题井号、加粗 / 斜体星号、行内反引号、列表符、表格竖线、引用尖括号，
-/// 都改成人能读的纯文本。提示词里不用说「别用 Markdown」——用了也会在这里变平。
+/// 发送纯文本时，把 Markdown 标记换成易读的文本。
 fn flatten_markdown(text: &str) -> (String, usize) {
     static HEADING: OnceLock<Regex> = OnceLock::new();
     static BOLD: OnceLock<Regex> = OnceLock::new();
@@ -193,7 +194,7 @@ fn strip_leading_mentions(text: &str) -> (String, usize) {
     static LEAD: OnceLock<Regex> = OnceLock::new();
     let pattern = compiled(&LEAD, r"^(?:\s*(?:<@[^<>\r\n]{1,80}>|@[^\s@<]{1,40}))+\s*");
     let found = count(pattern, text);
-    (pattern.replace_all(text.trim_start(), "").into_owned(), found)
+    (pattern.replace_all(text, "").into_owned(), found)
 }
 
 fn truncate(text: String, max_chars: usize) -> (String, bool) {
@@ -226,11 +227,13 @@ pub(crate) fn sanitize(text: &str, options: &GuardOptions) -> Sanitized {
         notes.push("去掉了开头的 @（系统会 @ 对方）".into());
     }
     text = next;
-    let (next, flattened) = flatten_markdown(&text);
-    if flattened > 0 {
-        notes.push(format!("把 {flattened} 处 Markdown 改成了纯文本"));
+    if !options.preserve_markdown {
+        let (next, flattened) = flatten_markdown(&text);
+        if flattened > 0 {
+            notes.push(format!("把 {flattened} 处 Markdown 改成了纯文本"));
+        }
+        text = next;
     }
-    text = next;
     let (next, secrets) = redact_secrets(&text);
     if secrets > 0 {
         notes.push(format!("隐藏了 {secrets} 处疑似密钥"));
@@ -243,7 +246,16 @@ pub(crate) fn sanitize(text: &str, options: &GuardOptions) -> Sanitized {
     if addresses > 0 {
         notes.push(format!("隐藏了 {addresses} 个内网地址"));
     }
-    let next = compiled(&BLANKS, r"\n{3,}").replace_all(next.trim(), "\n\n").into_owned();
+    let next = if options.preserve_markdown {
+        // DWS treats Markdown image syntax as permission to upload files from disk.
+        let images = next.matches("![").count();
+        if images > 0 {
+            notes.push("将 Markdown 图片改为链接".into());
+        }
+        next.trim_matches('\n').replace("![", "[")
+    } else {
+        compiled(&BLANKS, r"\n{3,}").replace_all(next.trim(), "\n\n").into_owned()
+    };
     let (next, cut) = truncate(next, options.max_chars);
     if cut {
         notes.push(format!("超过 {} 字，已截断", options.max_chars));
@@ -258,11 +270,11 @@ mod tests {
     const CWD: &str = "/Users/me/projects/shop";
 
     fn clean(text: &str) -> Sanitized {
-        sanitize(text, &GuardOptions { cwd: CWD, allow_code: false, max_chars: 1200 })
+        sanitize(text, &GuardOptions { cwd: CWD, allow_code: false, preserve_markdown: false, max_chars: 1200 })
     }
 
     fn clean_with_code(text: &str) -> Sanitized {
-        sanitize(text, &GuardOptions { cwd: CWD, allow_code: true, max_chars: 1200 })
+        sanitize(text, &GuardOptions { cwd: CWD, allow_code: true, preserve_markdown: false, max_chars: 1200 })
     }
 
     #[test]
@@ -273,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn markdown_is_flattened_for_dingtalk_and_leading_mentions_are_dropped() {
+    fn markdown_is_flattened_for_plain_text_and_leading_mentions_are_dropped() {
         let result = clean("## 结论\n\n**已修复**，改了 `src/auth.ts`：\n- 校验写反\n- 加了单测\n\n| 文件 | 改动 |\n|---|---|\n| a | b |\n\n> 引用\n\n见 _注意_ 和 snake_case_name。");
         assert_eq!(result.text, "结论\n\n已修复，改了 src/auth.ts：\n· 校验写反\n· 加了单测\n\n  文件  改动  \n\n  a  b  \n引用\n\n见 注意 和 snake_case_name。");
         assert!(result.notes.iter().any(|note| note.ends_with("处 Markdown 改成了纯文本")), "{:?}", result.notes);
@@ -312,6 +324,15 @@ mod tests {
         assert!(result.text.contains("const key"));
         assert!(!result.text.contains("sk-abcdefghij"));
         assert!(result.text.contains(REDACTED));
+    }
+
+    #[test]
+    fn markdown_keeps_code_fences_without_enabling_file_uploads() {
+        let result = sanitize(
+            "## 结果\n\n![截图](./screenshot.png)\n\n```ts\nconst key = \"sk-abcdefghijklmnopqrstuvwx\"\n```",
+            &GuardOptions { cwd: CWD, allow_code: true, preserve_markdown: true, max_chars: 1200 },
+        );
+        assert_eq!(result.text, "## 结果\n\n[截图](./screenshot.png)\n\n```ts\nconst key = \"[已隐藏]\"\n```");
     }
 
     #[test]
@@ -392,7 +413,7 @@ mod tests {
 
     #[test]
     fn long_replies_are_cut_on_a_character_boundary() {
-        let result = sanitize(&"字".repeat(50), &GuardOptions { cwd: CWD, allow_code: false, max_chars: 10 });
+        let result = sanitize(&"字".repeat(50), &GuardOptions { cwd: CWD, allow_code: false, preserve_markdown: false, max_chars: 10 });
         assert_eq!(result.text.chars().count(), 11);
         assert!(result.text.ends_with('…'));
         assert!(result.notes.iter().any(|note| note.contains("截断")));
