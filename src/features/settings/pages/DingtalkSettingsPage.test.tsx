@@ -29,6 +29,7 @@ test("the desktop can enable personal semantic recall independently of group ind
     if (command === "dingtalk_groups") return [{ conversationId: `group-${args.owner}`, title: `群-${args.owner}` }];
     if (command === "dingtalk_inbox") return [];
     if (command === "dingtalk_skills") return [];
+    if (command === "dingtalk_employee") return { current: { revision: 0, savedAt: 0, spec: { workers: [], references: [], flows: [], fallback: "", schedules: [] } }, history: [], clocks: {}, runs: [] };
     if (command === "dingtalk_config_save") return (saved = args.config);
     throw new Error(`Unexpected command: ${command}`);
   });

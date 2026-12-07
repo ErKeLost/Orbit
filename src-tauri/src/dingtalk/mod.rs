@@ -10,6 +10,7 @@
 //! 的消息，而个人事件订阅可以。
 
 pub(crate) mod development;
+pub(crate) mod employee;
 mod draft_context;
 mod dws;
 mod engine;
@@ -96,6 +97,18 @@ pub fn dingtalk_skills(cwd: Option<String>, roots: Option<Vec<String>>) -> Resul
 #[tauri::command(async)]
 pub fn dingtalk_config_save(host: State<'_, DingtalkHost>, config: Config) -> Result<Config, String> {
     host.core()?.save_config(config)
+}
+
+/// 群级数字员工：岗位、路由、流程、资料、计划，以及流程任务的推进 / 确认 / 重试。
+#[tauri::command(async)]
+pub fn dingtalk_employee(host: State<'_, DingtalkHost>, scope: employee::Scope, action: employee::Operation) -> Result<Value, String> {
+    host.core()?.employee(&scope, action)
+}
+
+/// 到点的计划在这里发起；网页端定时调用，启动和改配置时 Rust 自己也会跑一次。
+#[tauri::command(async)]
+pub fn dingtalk_employee_tick(host: State<'_, DingtalkHost>) -> Result<usize, String> {
+    host.core()?.employee_tick()
 }
 
 /// 收件箱的「本群直接发送」开关，只设置指定群的回复方式。

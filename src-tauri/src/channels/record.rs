@@ -58,6 +58,9 @@ pub struct Record {
     /// 开发会话开始的时间（毫秒）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) task_started_at: Option<i64>,
+    /// 这条记录按群级数字员工的流程走时的进度；没有 = 普通起草。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) assignment: Option<crate::dingtalk::employee::Assignment>,
     /// 起草会话的 agent 对「这条问答值不值得记进项目记忆」的判断；没说就当值得。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) memory_worth: Option<bool>,
@@ -133,6 +136,7 @@ impl Default for Record {
             task_session: None,
             task_branch: String::new(),
             task_started_at: None,
+            assignment: None,
             memory_worth: None,
             draft_run: String::new(),
             draft: String::new(),

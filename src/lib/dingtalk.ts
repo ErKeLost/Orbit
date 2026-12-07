@@ -132,6 +132,50 @@ export type DingtalkDevTask = {
 
 export type DingtalkProjectSession = { cwd: string; sessionPath: string };
 
+/* ------------------------------------------------------------ 群级数字员工 */
+
+export type DingtalkWorker = { name: string; duty: string };
+/** 一份稳定资料；`worker` 空 = 全部岗位，`member` 空 = 全部成员（平台发送人 ID）。 */
+export type DingtalkReference = { title: string; content: string; source: string; worker: string; member: string };
+export type DingtalkStage = { title: string; instruction: string; worker: string; when: string; confirm: boolean };
+export type DingtalkFlow = { name: string; keywords: string[]; stages: DingtalkStage[] };
+export type DingtalkSchedule = { id: string; flow: string; input: string; enabled: boolean; startAt: number; intervalMinutes: number; limit: number; until: number | null };
+/** 一个群的数字员工定义：声明式数据，没有脚本、没有凭据。 */
+export type DingtalkDefinition = { workers: DingtalkWorker[]; references: DingtalkReference[]; flows: DingtalkFlow[]; fallback: string; schedules: DingtalkSchedule[] };
+export type DingtalkRevision = { revision: number; savedAt: number; spec: DingtalkDefinition };
+export type DingtalkStageResult = { stage: string; author: string; text: string };
+export type DingtalkTrace = { at: number; kind: string; text: string };
+export type DingtalkAssignment = {
+  flow: string;
+  /** 发起时钉住的版本；中途改定义不影响已开始的任务。 */
+  revision: number;
+  /** 群消息 / 手动发起 / 定时计划。 */
+  source: string;
+  cursor: number;
+  total: number;
+  /** `confirm`（等本人确认上游结果）/ `input`（岗位要本人补充）/ 空。 */
+  waiting: string;
+  history: DingtalkStageResult[];
+  finished: boolean;
+  trace: DingtalkTrace[];
+};
+export type DingtalkEmployeeScope = { owner: string; bindingId: string; conversationId: string; cwd: string };
+export type DingtalkEmployeeView = { current: DingtalkRevision; history: DingtalkRevision[]; clocks: Record<string, { slot: number; count: number }>; runs: DingtalkRecord[] };
+/** 一个阶段开始前 Rust 给网页的东西：岗位、任务、可见资料、上游结果。 */
+export type DingtalkStageBrief = {
+  flow: string; cursor: number; total: number; stage: DingtalkStage; worker: DingtalkWorker;
+  references: DingtalkReference[]; history: DingtalkStageResult[]; input: string; sender: string; quoted: string;
+};
+export type DingtalkEmployeeAction =
+  | { op: "get" }
+  | { op: "save"; revision: number; spec: DingtalkDefinition }
+  | { op: "restore"; revision: number; version: number }
+  | { op: "launch"; revision: number; flow: string; input: string; key: string }
+  | { op: "next"; id: string; run: string }
+  | { op: "commit"; id: string; run: string; cursor: number; text: string; question: string | null }
+  | { op: "decide"; id: string; cursor: number; answer: string; reject: boolean }
+  | { op: "retry"; id: string };
+
 export type DingtalkRecord = {
   id: string;
   eventKey: string;
@@ -150,6 +194,8 @@ export type DingtalkRecord = {
   /** 开发会话开工、收工时项目所在的分支。 */
   taskBranch?: string;
   taskStartedAt?: number;
+  /** 这条记录按群级数字员工的流程走时的进度；没有 = 普通起草。 */
+  assignment?: DingtalkAssignment;
   /** 起草会话的 agent 对「这条问答值不值得记进项目记忆」的判断；没写就是没判断。 */
   memoryWorth?: boolean;
   orbitOnly?: boolean;
@@ -307,6 +353,11 @@ export const dingtalkTaskPublish = (id: string, title: string, description: stri
 export const dingtalkLogin = () => invoke<void>("dingtalk_login");
 export const dingtalkLogout = (owner?: string) => invoke<void>("dingtalk_logout", { owner });
 export const dingtalkInstall = () => invoke<void>("dingtalk_install");
+/** 群级数字员工：读 / 存定义（带版本）、发起任务、取阶段、推进、确认、重试。账号由 Rust 重新核对；返回类型随操作而定。 */
+export const dingtalkEmployee = <T>(scope: DingtalkEmployeeScope, action: DingtalkEmployeeAction) =>
+  invoke<T>("dingtalk_employee", { scope, action });
+/** 到点的计划在这里发起；网页端定时调用，Rust 启动和改配置时也会跑。 */
+export const dingtalkEmployeeTick = () => invoke<number>("dingtalk_employee_tick");
 
 /** 配置、收件箱或监听状态变了。只在桌面窗口里收到；手机靠轮询。 */
 export function subscribeDingtalkChanged(onChange: () => void): Promise<UnlistenFn> {

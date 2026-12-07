@@ -29,7 +29,9 @@ import { DingTalkMark } from "../../shared/ui/DingTalkMark";
 import { toast } from "../../shared/ui/toast";
 import { BindProject, ChannelInbox, type ChannelStatusLike, type InboxAdapter } from "../channels/ChannelInbox";
 import { DevelopmentTask } from "./DevelopmentTask";
+import { EmployeeTask } from "./EmployeeTask";
 import { subscribeRecordSelection, taskInScope } from "./model/development";
+import { stageLabel } from "./model/employee";
 import { confidencePercent, effectiveMode, listenerActivity, listenerText } from "./model/draft";
 
 /** 没绑定项目的群：选一个项目即绑定，这条消息接着处理。 */
@@ -228,9 +230,9 @@ const adapter: InboxAdapter = {
     />;
   },
   subscribeSelection: subscribeRecordSelection,
-  taskLabel: (record, channel) => (record.taskSession || record.devTask) && taskInScope(record, channel as DingtalkStatusReport)
+  taskLabel: (record, channel) => record.assignment ? stageLabel(record) : (record.taskSession || record.devTask) && taskInScope(record, channel as DingtalkStatusReport)
     ? (record.devTask?.mr ? `MR !${record.devTask.mr.number}` : record.status === "running" ? "开发中" : record.orbitOnly && record.status === "needs_you" ? "待处理" : "开发会话") : undefined,
-  development: (record, channel) => taskInScope(record, channel as DingtalkStatusReport) ? <DevelopmentTask key={record.id} record={record} /> : null,
+  development: (record, channel) => record.assignment ? <EmployeeTask key={record.id} record={record} /> : taskInScope(record, channel as DingtalkStatusReport) ? <DevelopmentTask key={record.id} record={record} /> : null,
   replySettings: (record, channel) => {
     const { config, auth } = channel as DingtalkStatusReport;
     const binding = config.bindings.find((item) => item.conversationId === record.conversationId);

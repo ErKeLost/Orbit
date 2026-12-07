@@ -54,6 +54,8 @@ export type ChannelAdapter = {
   /** 一条回复发出去之后的事（比如让 agent 整理这个群的记忆）；`run` 开一个只读的一次性会话。 */
   afterSend?: (record: DingtalkRecord, run: IsolatedRunner) => Promise<void>;
   develop?: (record: DingtalkRecord, timeoutSecs: number) => Promise<DingtalkRecord>;
+  /** 流程任务：岗位这一轮结束后把结果交回 Rust 推进阶段（不走起草的输出契约）。 */
+  settle?: (record: DingtalkRecord, assistant: PiMessage | undefined) => Promise<DingtalkRecord>;
   openPanel: () => void;
   /** 通知文案里的「哪里」：群名 / 作品名。 */
   placeOf: (record: DingtalkRecord) => string;
@@ -276,6 +278,14 @@ export class ChannelRuntime {
     }
     const completed = assistant?.stopReason === "stop" || assistant?.stopReason === "length";
     const dingtalk = adapter.source === "dingtalk";
+    if (record.assignment && adapter.settle) {
+      // 流程任务：结果交回 Rust 推进（下一阶段 / 等确认 / 等补充 / 完成），不按起草的输出契约解析。
+      if (guardNote.length) await update({ notes: [...record.notes, ...guardNote] });
+      const result = await adapter.settle(record, completed ? assistant : undefined);
+      if (result.status === "drafted") await this.deliver(result);
+      else if (result.status === "needs_you") toast.warning(`${adapter.placeOf(record)} 的任务需要你处理`, { description: result.error || draftSummary(result), action: { label: "查看", onClick: adapter.openPanel } });
+      return;
+    }
     const parsed = parseDraft(completed ? messagePlainText(assistant) : "", dingtalk);
     if (dingtalk && assistant?.stopReason === "length") parsed.warnings.push("模型达到输出长度上限，请确认回复是否完整");
     if (!parsed.body) {

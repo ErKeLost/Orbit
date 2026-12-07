@@ -5,6 +5,7 @@ import { useWorkspace } from "../../../lib/store";
 import { useProjects, activeProjects, projectRoots } from "../../../lib/projects";
 import { ProjectPicker } from "../../channels/ProjectPicker";
 import { SkillPicker } from "../../dingtalk/SkillPicker";
+import { EmployeePanel } from "../../dingtalk/EmployeePanel";
 import { toast } from "../../../shared/ui/toast";
 import { Plus, Trash } from "../../../shared/ui/icons";
 import {
@@ -418,6 +419,7 @@ export function DingtalkSettingsPage() {
                     <span className="text-ink-3">只响应这些人</span>
                     <Input aria-label="发送人名单" value={binding.allowedSenders.join(", ")} placeholder="留空 = 群里任何人；填 openDingTalkId，多个用逗号分开" onChange={(event) => patchBinding(index, { allowedSenders: event.target.value.split(/[,，\s]+/).filter(Boolean) })} className="w-96 max-w-full" />
                   </div>
+                  {binding.id ? <EmployeePanel key={binding.id} binding={binding} owner={owner} /> : null}
                 </div>
               );
             })}

@@ -4,6 +4,8 @@
 
 use super::*;
 #[cfg(unix)]
+mod employee_tests;
+#[cfg(unix)]
 mod learned_tests;
 #[cfg(unix)]
 mod task_tests;

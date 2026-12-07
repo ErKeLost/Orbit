@@ -630,6 +630,10 @@ pub fn run() {
             #[cfg(desktop)]
             dingtalk::dingtalk_status,
             #[cfg(desktop)]
+            dingtalk::dingtalk_employee,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_employee_tick,
+            #[cfg(desktop)]
             dingtalk::dingtalk_config_save,
             #[cfg(desktop)]
             dingtalk::dingtalk_binding_mode,

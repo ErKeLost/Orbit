@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.91
+
+- 钉钉群可以配一份显式的数字员工定义（设置 → 钉钉 → 某个群 → 「数字员工」）：岗位、流程脚本（`阶段 名称 | 岗位 | 任务 [确认] [当 条件]`）、资料、定时计划，带版本、保存时做职责冲突检测。群里 @ 你的消息按关键词路由到流程（没命中走默认，没配流程照常起草）；每个阶段一个隔离会话，结果交回 Rust 推进：下一阶段、等你确认、等你补充（岗位写 `WAIT_INPUT`）、完成后由你确认发送——流程结果永不自动发。普通的收件箱 patch 推进不了流程任务，发送闸要求走完且人工确认；任务详情里有阶段进度、上游结果和执行记录，失败可重试。到点的计划只为当前登录账号、每个时间槽发一次。
+
 ## v1.0.90
 
 - Pi 进程崩溃时，错误条先显示 Node 的错误头行（`Error: …` / `TypeError [ERR_…]: …`）、多段消息的前几行，以及第一帧落在 Orbit 自带 runtime 里的栈。之前只保留最后两行含关键词的内容，栈帧里的 `modules` 把真正的错误挤掉了，Windows 新装机器上只能看到「Pi 进程已退出（1）」加一帧入口栈，看不出原因。

@@ -61,8 +61,8 @@ function currentRecord(): DingtalkRecord {
     draft: "", confidence: null, needsHuman: false, reply: "", sentAt: null, auto: false, attempts: 0, notes: [], error: "" };
 }
 
-async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = false, realDingtalk = false, readonly = false }: { timeoutSecs?: number; auto?: boolean; realDingtalk?: boolean; readonly?: boolean } = {}) {
-  let record: DingtalkRecord = currentRecord();
+async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = false, realDingtalk = false, readonly = false, assignment }: { timeoutSecs?: number; auto?: boolean; realDingtalk?: boolean; readonly?: boolean; assignment?: DingtalkRecord["assignment"] } = {}) {
+  let record: DingtalkRecord = { ...currentRecord(), ...(assignment ? { assignment } : {}) };
   const update = vi.fn(async (_id: string, changes: DingtalkRecordPatch) => (record = {
     ...record, ...changes, ...(source === "dingtalk" && changes.status === "running" ? { draftRun: "claimed-run" } : {}),
   }));
@@ -85,6 +85,8 @@ async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = fal
       timeoutSecs,
     }),
     autoSendBlocker,
+    // 真适配器的流程阶段走它自己的 settle，和挂在我们应用里的那份一样。
+    settle: realDingtalk ? dingtalkDraftAdapter.settle : undefined,
     openPanel: () => undefined,
     placeOf: (item) => item.title,
   });
@@ -373,4 +375,64 @@ test("duplicate settle events write and send at most once", async () => {
   emit({ type: "agent_settled", aborted: false });
   await flush();
   expect(run.send).toHaveBeenCalledExactlyOnceWith("record-1", "主体做完了，等合并后再确认。", true);
+});
+
+test("a workflow stage's result goes back through settle instead of the reply parser; a queued next stage sends nothing", async () => {
+  vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({ config: {
+    memory: true, maxReplyChars: 300, turnTimeoutSecs: 60,
+    bindings: [{ id: "binding-1", enabled: true, conversationId: "conversation-1", cwd: "/project", permission: "full" }],
+  }, auth: { authenticated: true, ownerProfile: "org:me" } } as dingtalk.DingtalkStatusReport);
+  vi.spyOn(dingtalk, "dingtalkMemoryRecall").mockResolvedValue({ personal: [], thread: [], facts: [], replies: [], context: [{ sender: "李四", text: "刚说的是 v2", at: null }] });
+  const employee = vi.spyOn(dingtalk, "dingtalkEmployee").mockImplementation(async (scope, action) => {
+    expect(scope).toEqual({ owner: "org:me", bindingId: "binding-1", conversationId: "conversation-1", cwd: "/project" });
+    if (action.op === "next") return { flow: "评审", cursor: 1, total: 2, stage: { title: "技术评审", instruction: "给出方案", worker: "研发", when: "", confirm: false },
+      worker: { name: "研发", duty: "实现与评审" }, references: [{ title: "交付约定", content: "MR 提到 dev", source: "", worker: "", member: "" }],
+      history: [{ stage: "需求梳理", author: "协调", text: "三条风险" }], input: "评审登录接口的需求", sender: "同事", quoted: "" };
+    return { id: "record-1", status: "queued", draft: "", draftRun: "", assignment: { ...assignment!, cursor: 2 } } as DingtalkRecord;
+  });
+  const assignment: DingtalkRecord["assignment"] = { flow: "评审", revision: 1, source: "群消息", cursor: 1, total: 2, waiting: "", history: [], finished: false, trace: [] };
+  const run = await start("dingtalk", { auto: true, realDingtalk: true, assignment });
+  const context = mocks.request.mock.calls.find(([command]) => command.message?.startsWith("/gui-channel-context"))?.[0];
+  expect(context.message).toContain("岗位「研发」");
+  expect(context.message).toContain("WAIT_INPUT");
+  const prompt = mocks.sendPrompt.mock.calls[0][0].message;
+  expect(prompt).toContain("【任务】发起人：同事\n评审登录接口的需求");
+  expect(prompt).toContain("李四：刚说的是 v2");
+  expect(prompt).toContain("【本阶段任务】给出方案");
+  expect(prompt).toContain("三条风险");
+  expect(prompt).toContain("交付约定：MR 提到 dev");
+  assistant("stop", "方案：幂等键 + 回滚脚本");
+  emit({ type: "agent_settled", aborted: false });
+  await vi.waitFor(() => expect(employee.mock.calls.map(([, action]) => action.op)).toEqual(["next", "commit"]));
+  expect(employee).toHaveBeenLastCalledWith(expect.anything(), { op: "commit", id: "record-1", run: "claimed-run", cursor: 1, text: "方案：幂等键 + 回滚脚本", question: null });
+  expect(run.send).not.toHaveBeenCalled();
+});
+
+test("a finished flow never auto-sends even in an auto group, and a worker's question is handed to the person", async () => {
+  vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({ config: {
+    memory: false, maxReplyChars: 300, turnTimeoutSecs: 60,
+    bindings: [{ id: "binding-1", enabled: true, conversationId: "conversation-1", cwd: "/project", permission: "full" }],
+  }, auth: { authenticated: true, ownerProfile: "org:me" } } as dingtalk.DingtalkStatusReport);
+  vi.spyOn(dingtalk, "dingtalkMemoryRecall").mockResolvedValue({ personal: [], thread: [], facts: [], replies: [], context: [] });
+  const assignment: DingtalkRecord["assignment"] = { flow: "发布", revision: 1, source: "手动发起", cursor: 0, total: 1, waiting: "", history: [], finished: false, trace: [] };
+  let outcome: "finished" | "question" = "finished";
+  const employee = vi.spyOn(dingtalk, "dingtalkEmployee").mockImplementation(async (_scope, action) => {
+    if (action.op === "next") return { flow: "发布", cursor: 0, total: 1, stage: { title: "检查", instruction: "查清单", worker: "协调", when: "", confirm: false },
+      worker: { name: "协调", duty: "汇总" }, references: [], history: [], input: "准备发布检查", sender: "我", quoted: "" };
+    return { id: "record-1", draftRun: "", assignment: { ...assignment, finished: outcome === "finished" } } as DingtalkRecord;
+  });
+  const toast = await import("../../shared/ui/toast");
+  const run = await start("dingtalk", { auto: true, realDingtalk: true, assignment });
+  assistant("stop", "检查完成：清单通过");
+  emit({ type: "agent_settled", aborted: false });
+  await vi.waitFor(() => expect(employee).toHaveBeenLastCalledWith(expect.anything(), expect.objectContaining({ op: "commit", text: "检查完成：清单通过", question: null })));
+  expect(run.send).not.toHaveBeenCalled();
+  expect(toast.toast.success).not.toHaveBeenCalledWith(expect.stringContaining("替你回复"), expect.anything());
+
+  outcome = "question";
+  const asked = await start("dingtalk", { auto: true, realDingtalk: true, assignment });
+  assistant("stop", "WAIT_INPUT\n哪个分支？");
+  emit({ type: "agent_settled", aborted: false });
+  await vi.waitFor(() => expect(employee).toHaveBeenLastCalledWith(expect.anything(), { op: "commit", id: "record-1", run: "claimed-run", cursor: 0, text: "", question: "哪个分支？" }));
+  expect(asked.send).not.toHaveBeenCalled();
 });

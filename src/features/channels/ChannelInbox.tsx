@@ -232,7 +232,7 @@ function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel:
           <span className="font-medium text-ink-2">仅在 Orbit 中处理</span>
           {record.error && <p className="whitespace-pre-wrap break-words leading-relaxed text-ink-2">{record.error}</p>}
           {record.status === "needs_you" && <div className="flex gap-2">
-            {!record.devTask && !record.taskSession && <button type="button" disabled={busy} className={OUTLINE} onClick={() => void run("重新处理", () => adapter.update(record.id, { status: "queued", draft: "", error: "", needsHuman: false, notes: [] }))}>重新处理</button>}
+            {!record.devTask && !record.taskSession && !record.assignment && <button type="button" disabled={busy} className={OUTLINE} onClick={() => void run("重新处理", () => adapter.update(record.id, { status: "queued", draft: "", error: "", needsHuman: false, notes: [] }))}>重新处理</button>}
             <button type="button" disabled={busy} className={OUTLINE} onClick={ignore}>忽略</button>
           </div>}
         </section>}

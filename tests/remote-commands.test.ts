@@ -165,6 +165,8 @@ const EXCLUDED: Record<string, string> = {
   dingtalk_login: "opens a browser on this desktop to authorise dws; local account management",
   dingtalk_logout: "signs this desktop's dws out; local account management",
   dingtalk_install: "runs npm on this machine and writes its app_data",
+  dingtalk_employee: "manages the desktop account's group employee definitions and advances its workflow tasks; local files and sessions",
+  dingtalk_employee_tick: "launches due employee schedules on the desktop that owns the project",
   dingtalk_config_save: "names the executable this desktop spawns as its dws; local settings",
   // 项目记忆是这台电脑上的一个本地文件，起草只在这台机器上跑；手机既不需要也不该改它。
   dingtalk_memory_recall: "selects scoped context and recall for a draft that runs on the desktop",

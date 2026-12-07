@@ -1,9 +1,12 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { useWorkspace } from "../../lib/store";
 import {
   DINGTALK_INBOX_KEY,
   DINGTALK_STATUS_KEY,
   dingtalkBindingSession,
+  dingtalkEmployee,
+  dingtalkEmployeeTick,
   dingtalkFinishDraft,
   dingtalkInbox,
   dingtalkInboxUpdate,
@@ -12,17 +15,42 @@ import {
   dingtalkStatus,
   subscribeDingtalkChanged,
   subscribeDingtalkMessage,
+  type DingtalkBinding,
   type DingtalkConfig,
+  type DingtalkRecord,
+  type DingtalkStageBrief,
 } from "../../lib/dingtalk";
 import { ChannelRuntime, extraRootsOf, useChannelBridge, type ChannelAdapter, type DraftCapture } from "../channels/channelRuntime";
+import { messagePlainText, type PiMessage } from "../../lib/protocol";
+import { employeeScope } from "./employeeScope";
 import { developRequest } from "./model/autoDevelopment";
 import { DraftReads } from "./model/learning";
 import { autoSendBlocker, bindingOf, buildDraftMessage, buildDraftSystemPrompt } from "./model/draft";
 import { bindingSkills } from "./model/taskWorkspace";
+import { buildStagePrompt, buildStageSystemPrompt, stageQuestion } from "./model/employee";
 import { curateBindingMemory } from "./model/curateMemory";
 
 async function loadConfig(): Promise<DingtalkConfig> {
   return (await dingtalkStatus()).config;
+}
+
+/** 流程任务的一个阶段：向 Rust 要这一阶段的岗位、任务、可见资料和上游结果，再拼两层提示。 */
+async function prepareStage(record: DingtalkRecord, binding: DingtalkBinding, config: DingtalkConfig, timeoutSecs: number) {
+  const brief = await dingtalkEmployee<DingtalkStageBrief>(await employeeScope(record), { op: "next", id: record.id, run: record.draftRun ?? "" });
+  const readonly = binding.permission !== "full";
+  const memory = await dingtalkMemoryRecall(record.id, extraRootsOf(record.cwd)).catch(() => null);
+  return {
+    // 每个阶段一个新会话：隔离上游上下文，资料和上游结果由提示显式带入。
+    target: { cwd: record.cwd, sessionPath: "", readonly, bindingId: binding.id },
+    systemPrompt: buildStageSystemPrompt(brief, record.title, { readonly, maxChars: config.maxReplyChars }),
+    prompt: buildStagePrompt(brief, memory?.context),
+    notes: [
+      `流程「${brief.flow}」阶段 ${brief.cursor + 1}/${brief.total}「${brief.stage.title}」· 岗位「${brief.worker.name}」`,
+      ...(brief.references.length ? [`带入 ${brief.references.length} 份资料`] : []),
+      ...(memory?.notes ?? []),
+    ],
+    timeoutSecs,
+  };
 }
 
 export const dingtalkDraftAdapter: ChannelAdapter = {
@@ -35,11 +63,13 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   develop: developRequest,
   bindingSession: dingtalkBindingSession,
   async prepare(record) {
-    const config = await loadConfig();
+    const status = await dingtalkStatus();
+    const config = status.config;
     const binding = bindingOf(config, record);
     if (!binding?.enabled || binding.conversationId !== record.conversationId || binding.cwd !== record.cwd) {
       throw new Error("这条消息的群或项目绑定已变更");
     }
+    if (record.assignment) return prepareStage(record, binding, config, config.turnTimeoutSecs);
 
     const roots = extraRootsOf(record.cwd);
     const memory = await dingtalkMemoryRecall(record.id, roots).catch(() => null);
@@ -93,8 +123,21 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
     };
   },
   async autoSendBlocker(record) {
+    if (record.assignment) return "流程结果需要走完并由你确认后发送";
     const config = await loadConfig();
     return autoSendBlocker(config, bindingOf(config, record), record);
+  },
+  async settle(record, assistant: PiMessage | undefined) {
+    const work = record.assignment;
+    if (!work) throw new Error("这不是流程任务");
+    if (assistant?.stopReason !== "stop") {
+      const error = assistant?.errorMessage || "岗位这一轮没有完成，请在会话里查看";
+      return dingtalkInboxUpdate(record.id, { expectedDraftRun: record.draftRun, status: "needs_you", needsHuman: true, orbitOnly: true, draft: "", error });
+    }
+    const text = messagePlainText(assistant);
+    const question = stageQuestion(text);
+    // 岗位要本人补充：Rust 记为等补充；否则作为本阶段结果推进。
+    return dingtalkEmployee<DingtalkRecord>(await employeeScope(record), { op: "commit", id: record.id, run: record.draftRun ?? "", cursor: work.cursor, text: question ? "" : text, question });
   },
   // 发完顺手看一眼：这个群的账本比上次整理时多了 20 条，就让 agent 过一遍。
   async afterSend(record, run) {
@@ -114,7 +157,23 @@ async function subscribe(onChange: () => void, onMessage: () => void) {
   };
 }
 
+/** 到点的计划由网页端定时催一下；Rust 启动和改配置时也会自己跑。 */
+function useEmployeeTick(enabled: boolean) {
+  const queryClient = useQueryClient();
+  useEffect(() => {
+    if (!enabled) return;
+    const tick = () => void dingtalkEmployeeTick().then((launched) => {
+      if (launched > 0) void queryClient.invalidateQueries({ queryKey: DINGTALK_INBOX_KEY });
+    }).catch(() => undefined);
+    void tick();
+    const timer = window.setInterval(tick, 30_000);
+    return () => window.clearInterval(timer);
+  }, [enabled, queryClient]);
+}
+
 export function useDingtalkBridge() {
   const runtime = useMemo(() => new ChannelRuntime(dingtalkDraftAdapter), []);
+  const desktop = useWorkspace((state) => state.runtimeTarget === "desktop");
+  useEmployeeTick(desktop);
   useChannelBridge(runtime, dingtalkDraftAdapter, subscribe);
 }

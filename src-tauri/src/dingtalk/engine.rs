@@ -25,6 +25,7 @@ use super::{draft_context, hindsight, learning, memory};
 use crate::channels::guard::{self, GuardOptions};
 use super::model::{self, status, Config, Record, RecordPatch, MODE_AUTO};
 
+mod employee_ops;
 mod tasks;
 
 const READY_MARKER: &str = "[event] ready";
@@ -216,7 +217,7 @@ impl Core {
                 record.status = if record.orbit_only { status::NEEDS_YOU } else { status::FAILED }.into();
                 record.draft_run.clear();
                 record.error = "Orbit 在处理这条消息的中途退出了".into();
-            } else if record.status == status::QUEUED && now - record.created_at > max_age {
+            } else if record.status == status::QUEUED && record.assignment.is_none() && now - record.created_at > max_age {
                 record.status = status::IGNORED.into();
                 record.notes.push("Orbit 重启时已经过了处理时限".into());
             }
@@ -413,6 +414,15 @@ impl Core {
                 return Err("这条消息已经由其他会话认领".into());
             }
             if patch.status.as_deref() == Some(status::SENT) { return Err("已发送状态由钉钉发送回执更新".into()); }
+            if let Some(work) = &unbound.assignment {
+                // 流程任务只经员工命令推进：普通 patch 只能认领、记失败、忽略或补 notes / 会话路径。
+                let next = patch.status.as_deref();
+                let claim = next == Some(status::RUNNING) && unbound.status == status::QUEUED && work.waiting.is_empty() && !work.finished;
+                let fail = patch.expected_draft_run.is_some() && next == Some(status::NEEDS_YOU) && patch.orbit_only == Some(true);
+                if !(next.is_none() || claim || fail || next == Some(status::IGNORED)) {
+                    return Err("请从任务详情处理当前阶段".into());
+                }
+            }
             let new_scope = if unbound.status == status::UNBOUND && patch.status.as_deref() == Some(status::QUEUED) {
                 let binding = inner.config.binding_for(&unbound.conversation_id).filter(|b| b.enabled)
                     .ok_or("请先为这个群选择项目")?;
@@ -1066,6 +1076,8 @@ impl Core {
                     } else {
                         record.status = status::QUEUED.into();
                         record.thread_id = draft_context::linked_root(&record, &inner.inbox, inner.ledger_for_thread(&record));
+                        // 这个群配了流程就按岗位走；没配就照常起草。
+                        self.route_assignment(&mut record);
                         announce = Some(record.clone());
                     }
                     // 群名只用来展示；事件带了群名就顺手更新，免得列表里一排 cid。
@@ -1100,6 +1112,15 @@ impl Core {
             let record = inner.inbox.iter().find(|record| record.id == id).cloned().ok_or("找不到这条消息")?;
             if record.status == status::SENT {
                 return Err("这条回复已经发出".into());
+            }
+            if let Some(work) = &record.assignment {
+                // 流程的最终交付只由人确认发送：没走完、或群 / 项目变了，都发不出去。
+                if !work.finished || auto || record.status != status::DRAFTED && record.status != status::FAILED {
+                    return Err("流程结果需要走完并由你确认后发送".into());
+                }
+                if !inner.config.binding(&record.binding_id).is_some_and(|b| b.enabled && b.cwd == record.cwd && b.conversation_id == record.conversation_id) {
+                    return Err("群或项目绑定已变更，不能发送".into());
+                }
             }
             if record.orbit_only { return Err("这条任务的处理说明仅在 Orbit 中显示".into()); }
             if record.status == status::IGNORED { return Err("这条消息已忽略".into()); }
@@ -1398,6 +1419,9 @@ impl Core {
             self.start();
         } else if !enabled && state != "stopped" {
             self.stop();
+        }
+        if let Err(error) = self.employee_tick() {
+            log::warn!("dingtalk: scheduled employee work did not run: {error}");
         }
     }
 
