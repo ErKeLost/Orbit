@@ -215,11 +215,12 @@ test("group search, drafts and employee data stay separate for groups sharing a 
     if (command === "dingtalk_inbox" || command === "dingtalk_skills" || command === "dingtalk_groups") return [];
     throw new Error(`Unexpected command: ${command}`);
   });
-  const click = (label: string) => act(async () => {
-    const button = [...host.querySelectorAll("button")].find(el => el.getAttribute("aria-label") === label || el.textContent?.trim() === label);
-    expect(button, label).toBeTruthy();
-    button!.click();
-  });
+  // 面板跟着选中的群换，员工定义是异步读的：先等按钮出现再点，别依赖上一帧刚好渲染完。
+  const click = async (label: string) => {
+    const find = () => [...host.querySelectorAll("button")].find(el => el.getAttribute("aria-label") === label || el.textContent?.trim() === label);
+    await vi.waitFor(() => expect(find(), label).toBeTruthy());
+    await act(async () => { find()!.click(); });
+  };
   const field = (label: string) => host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
   const input = (label: string, value: string) => act(async () => {
     const el = field(label);
