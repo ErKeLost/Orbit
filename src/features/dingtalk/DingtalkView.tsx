@@ -8,6 +8,7 @@ import {
   DINGTALK_INBOX_KEY,
   DINGTALK_STATUS_KEY,
   dingtalkBindingMode,
+  dingtalkGroupCorrection,
   dingtalkInbox,
   dingtalkInboxClear,
   dingtalkInboxRemove,
@@ -40,7 +41,7 @@ async function bindGroup(config: DingtalkConfig, record: DingtalkRecord, cwd: st
     ...config,
     bindings: [
       ...config.bindings,
-      { id: "", conversationId: record.conversationId, title: record.title, cwd, enabled: true, mode: "", permission: "readonly", allowedSenders: [], allowCode: false, sessionPath: "" },
+      { id: "", conversationId: record.conversationId, title: record.title, cwd, enabled: true, mode: "", allowAutoDevelop: false, permission: "readonly", allowedSenders: [], allowCode: false, sessionPath: "" },
     ],
   });
   await dingtalkInboxUpdate(record.id, { status: "queued" });
@@ -81,37 +82,47 @@ function GroupReplyMode({ binding, config }: { binding: DingtalkBinding; config:
   );
 }
 
-function PersonalMemoryEditor({ id }: { id: string }) {
+function MemoryEditor({ id, bindingId }: { id: string; bindingId?: string }) {
   const queryClient = useQueryClient();
-  const queryKey = ["dingtalk", "personal-memory", id] as const;
-  const existing = useQuery({ queryKey, queryFn: () => dingtalkPersonalMemory(id), retry: false, gcTime: 0 });
+  const group = bindingId !== undefined;
+  const access = (text?: string) => group ? dingtalkGroupCorrection(id, bindingId, text) : dingtalkPersonalMemory(id, text);
+  const queryKey = group ? ["dingtalk", "group-correction", bindingId, id] : ["dingtalk", "personal-memory", id];
+  const existing = useQuery({ queryKey, queryFn: () => access(), retry: false, gcTime: 0 });
   const [edited, setEdited] = useState<string | null>(null);
   const save = useMutation({
-    mutationFn: (text: string) => dingtalkPersonalMemory(id, text),
+    mutationFn: access,
     onSuccess: (text) => {
       queryClient.setQueryData(queryKey, text);
       setEdited(null);
-      toast.success(text ? "已保存个人经验" : "已移除个人经验");
+      if (group) {
+        void queryClient.invalidateQueries({ queryKey: ["dingtalk", "learned-method", id] });
+        toast.success(text ? "已保存本群更正" : "已停用这条群记忆");
+      } else {
+        toast.success(text ? "已保存个人经验" : "已移除个人经验");
+      }
     },
-    onError: (error) => toast.error("个人经验保存失败", { description: error instanceof Error ? error.message : String(error) }),
+    onError: (error) => toast.error("记忆保存失败", { description: error instanceof Error ? error.message : String(error) }),
   });
-  if (existing.isFetching) return <p className="text-xs text-ink-3">正在读取个人经验…</p>;
+  if (existing.isFetching) return <p className="text-xs text-ink-3">正在读取记忆…</p>;
   if (existing.isError) return <p role="alert" className="text-xs text-negative">{String(existing.error)}</p>;
   const text = edited ?? existing.data ?? "";
   return (
     <div className="flex flex-col items-start gap-2">
       <TextArea
-        aria-label="可跨群复用的个人经验"
-        placeholder="写下适用场景、已经验证的做法和验证方式。保存后可在其他群起草时参考。"
+        aria-label={group ? "本群更正结论" : "可跨群复用的个人经验"}
+        placeholder={group ? "写下正确结论，供当前群和项目起草时参考。" : "写下适用场景、已经验证的做法和验证方式。保存后可在其他群起草时参考。"}
         maxLength={1000}
         rows={3}
         value={text}
         disabled={save.isPending}
         onChange={(event) => setEdited(event.target.value)}
       />
-      <SecondaryButton disabled={save.isPending || text.trim() === (existing.data ?? "")} onClick={() => save.mutate(text)}>
-        保存个人经验
+      <SecondaryButton disabled={save.isPending || text.trim() === (existing.data ?? "") || (group && !text.trim())} onClick={() => save.mutate(text)}>
+        {group ? "保存本群更正" : "保存个人经验"}
       </SecondaryButton>
+      {group && (existing.data === ""
+        ? <span className="text-xs text-ink-3">已停用这条群记忆，可填写新的更正结论。</span>
+        : <SecondaryButton disabled={save.isPending} onClick={() => save.mutate("")}>停用这条群记忆</SecondaryButton>)}
     </div>
   );
 }
@@ -133,12 +144,13 @@ function LearnedMethod({ id }: { id: string }) {
   </div>;
 }
 
-function PersonalMemory({ id, learned }: { id: string; learned: boolean }) {
+function RecordMemory({ id, bindingId, learned }: { id: string; bindingId?: string; learned: boolean }) {
   const target = useWorkspace((state) => state.runtimeTarget);
   if (target !== "desktop") return null;
   return <>
     {learned ? <Disclosure title="本轮自动学习的排查方法"><LearnedMethod id={id} /></Disclosure> : null}
-    <Disclosure title="个人经验 · 可跨群复用"><PersonalMemoryEditor id={id} /></Disclosure>
+    {bindingId && <Disclosure title="本群记忆 · 更正或停用"><MemoryEditor id={id} bindingId={bindingId} /></Disclosure>}
+    <Disclosure title="个人经验 · 可跨群复用"><MemoryEditor id={id} /></Disclosure>
   </>;
 }
 
@@ -199,6 +211,7 @@ const adapter: InboxAdapter = {
     const title = `${dws.version ?? ""} ${dws.path}`.trim();
     switch (listener.state) {
       case "online":
+        if (listener.ownerCommandError) return { ...base, title: listener.ownerCommandError, text: "暂时无法读取本人的电脑指令", badge: { label: "等待重试", tone: "warning" } };
         return { ...base, title, text: listenerActivity(listener), badge: { label: "监听中", tone: "positive" } };
       case "starting":
         return { ...base, title, text: "正在连接钉钉事件流", badge: { label: "连接中", tone: "accent" } };
@@ -239,7 +252,7 @@ const adapter: InboxAdapter = {
     return (
       <>
         {binding ? <GroupReplyMode key={binding.id} binding={binding} config={config} /> : null}
-        {config.memory && record.status === "sent" && record.ownerProfile && auth.authenticated && auth.ownerProfile === record.ownerProfile ? <PersonalMemory key={record.id} id={record.id} learned={Boolean(record.learnedMethod)} /> : null}
+        {config.memory && !record.ownerCommand && record.status === "sent" && record.ownerProfile && auth.authenticated && auth.ownerProfile === record.ownerProfile ? <RecordMemory key={record.id} id={record.id} bindingId={binding?.cwd === record.cwd && binding.id === record.bindingId ? binding.id : undefined} learned={Boolean(record.learnedMethod)} /> : null}
       </>
     );
   },

@@ -1,3 +1,4 @@
+import { owningProject, useWorktreeProjects } from "../../../lib/worktree-projects";
 import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useWorkspace, type Panel } from "../../../lib/store";
@@ -17,9 +18,11 @@ import {
 import { desktopRuntime, forgetProject, prefetchSession, renameSession, report, setSessionRoots } from "../../../lib/rpc";
 import { useWorkspaceTabs } from "../use-workspace-tabs";
 import { useSessionContextMenu } from "../sessions/SessionMenu";
+import { SessionRowActions } from "../sessions/SessionRowActions";
+import { useArchivedSessionPaths } from "../../../lib/session-archive";
 import { SessionTitleField } from "../sessions/SessionTitleField";
 import { runRemoteHostOperation } from "../../../lib/remote-runtime";
-import { compareSessionActivity, mergeProjectSessions, useProjectSessionGroups } from "../../../hooks/use-project-sessions";
+import { mergeProjectSessions, useProjectSessionGroups } from "../../../hooks/use-project-sessions";
 import { groupSessionsByDay, useSessionDay } from "../sessions/session-day";
 import { sessionGlyph, sessionRelativeTime, sessionTitle } from "../../../lib/session-visual";
 import { projectName as pathProjectName } from "../../../shared/lib/paths";
@@ -52,6 +55,7 @@ import {
 import { currentShortcut, shortcutLabel } from "../../../lib/keybindings";
 import { DevModeSlot, IS_MAC, MOD, ResizeHandle, TabVisitNav } from "../chrome";
 import { TerminalSpinner } from "../TerminalSpinner";
+import { SessionWorktreesDialog } from "../../chat/SessionWorktreesDialog";
 import { ProjectContextMenu } from "./ProjectContextMenu";
 import { ProjectsSection } from "./ProjectsSection";
 import { useShell } from "../shellStore";
@@ -242,53 +246,61 @@ const RailSessionCard = memo(function RailSessionCard({
   const title = sessionTitle(session);
   return (
     <div
-      role="button"
-      tabIndex={0}
       title={`${title}\n${projectLabel}`}
       data-session-card={session.path}
-      aria-current={active ? "true" : undefined}
       onClick={() => onSelect(session, project)}
       onContextMenu={event => onContextMenu(session, event)}
       onPointerEnter={() => prefetchSession(session.path)}
-      onKeyDown={(event) => {
-        if (event.key === "Enter" && !renaming) onSelect(session, project);
-        else if (event.key === "F2" && !renaming) {
-          event.preventDefault();
-          onStartRename(session.path);
-        }
-      }}
-      className={`group flex h-8 w-full cursor-default select-none items-center gap-2 rounded-control px-1.5 text-left outline-none focus-visible:ring-1 focus-visible:ring-accent/50 ${
+      className={`group flex h-8 w-full cursor-default select-none items-center gap-2 rounded-control px-1.5 text-left ${
         active ? "bg-selection-strong text-ink-1" : "text-ink-2 hover:bg-fill hover:text-ink-1"
       }`}
     >
-      {/* 图标列定宽：标题的左沿必须是一条线，否则一列扫下去全是毛边。 */}
-      <span className="grid w-4 shrink-0 place-items-center">
-        <Icon name={sessionGlyph(session.icon)} className="size-3.5 text-ink-3 group-hover:text-ink-2" />
-      </span>
-      <span className="flex min-w-0 flex-1 flex-col">
-        {renaming ? (
-          <SessionTitleField value={title} onCommit={name => onRename(session, name)} onCancel={() => onStartRename("")} className="text-ui" />
-        ) : (
-          <span
-            className={`truncate text-ui leading-tight ${active ? "font-medium" : ""}`}
-            onDoubleClick={(event) => {
-              event.preventDefault();
-              event.stopPropagation();
-              onStartRename(session.path);
-            }}
-          >
-            {title}
-          </span>
-        )}
-      </span>
-      <span className="flex min-w-6 shrink-0 items-center justify-end gap-1 whitespace-nowrap text-2xs leading-none tabular-nums text-ink-3">
-        {linkedUpdate ? <span aria-label="关联条目有新动态" title="关联条目有新动态" className="size-1.5 shrink-0 rounded-full bg-accent" /> : null}
-        {running ? (
-          <TerminalSpinner className="text-accent" />
-        ) : (
-          sessionRelativeTime(session.modified)
-        )}
-      </span>
+      <div
+        role="button"
+        tabIndex={0}
+        aria-current={active ? "true" : undefined}
+        onKeyDown={event => {
+          if ((event.key === "Enter" || event.key === " ") && !renaming) {
+            event.preventDefault();
+            onSelect(session, project);
+          } else if (event.key === "F2" && !renaming) {
+            event.preventDefault();
+            onStartRename(session.path);
+          }
+        }}
+        className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-accent/50"
+      >
+        {/* 图标列定宽：标题的左沿必须是一条线，否则一列扫下去全是毛边。 */}
+        <span className="grid w-4 shrink-0 place-items-center">
+          <Icon name={sessionGlyph(session.icon)} className="size-3.5 text-ink-3 group-hover:text-ink-2" />
+        </span>
+        <span className="flex min-w-0 flex-1 flex-col">
+          {renaming ? (
+            <SessionTitleField value={title} onCommit={name => onRename(session, name)} onCancel={() => onStartRename("")} className="text-ui" />
+          ) : (
+            <span
+              className={`truncate text-ui leading-tight ${active ? "font-medium" : ""}`}
+              onDoubleClick={(event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                onStartRename(session.path);
+              }}
+            >
+              {title}
+            </span>
+          )}
+        </span>
+      </div>
+      <SessionRowActions path={renaming ? undefined : session.path}>
+        <span className="flex items-center justify-end gap-1 whitespace-nowrap text-2xs leading-none tabular-nums text-ink-3">
+          {linkedUpdate ? <span aria-label="关联条目有新动态" title="关联条目有新动态" className="size-1.5 shrink-0 rounded-full bg-accent" /> : null}
+          {running ? (
+            <TerminalSpinner className="text-accent" />
+          ) : (
+            sessionRelativeTime(session.modified)
+          )}
+        </span>
+      </SessionRowActions>
     </div>
   );
 });
@@ -312,6 +324,8 @@ export const NAV: { id: Panel; label: string; icon: IconComponent; brand?: boole
 export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { visible: boolean; onSearch: () => void }) {
   const panel = useWorkspace((state) => state.panel);
   const cwd = useWorkspace((state) => state.cwd);
+  const owners = useWorktreeProjects();
+  const projectCwd = owningProject(cwd, owners);
   const workspaceMode = useWorkspace((state) => state.workspaceMode);
   const homeDir = useWorkspace((state) => state.homeDir);
   const liveSessions = useWorkspace((state) => state.liveSessions);
@@ -327,7 +341,8 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
   const openSession = useCallback((session: Session, scope?: string) => {
     useWorkspace.getState().set({ panel: "chat" });
     const from = scope || session.cwd;
-    const target = sameScope(from, homeDir) ? homeDir : session.cwd || from;
+    const homeSession = sameScope(from, homeDir) && owningProject(session.cwd) === session.cwd;
+    const target = homeSession ? homeDir : session.cwd || from;
     void tabs.openSession({ path: session.path, cwd: target }).catch(report);
   }, [homeDir, tabs]);
   const [picker, setPicker] = useState(false);
@@ -348,6 +363,7 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
   const dingtalkWaiting = useDingtalkWaiting();
   const { updates: linkedUpdates } = useLinkedSessionActivity();
   const [menu, setMenu] = useState<{ project: Project; x: number; y: number } | null>(null);
+  const [worktreeProject, setWorktreeProject] = useState<Project | null>(null);
   const [editing, setEditing] = useState<Project | null>(null);
   const [removing, setRemoving] = useState<Project | null>(null);
   const lockOverscroll = useLockOverscroll<HTMLDivElement>();
@@ -363,15 +379,15 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
   const visibleProjects = useMemo(
     () =>
       sortPinnedFirst(
-        activeProjects(mergeProjects(projects, cwd && workspaceMode === "project" ? [cwd] : [])),
+        activeProjects(mergeProjects(projects, projectCwd && workspaceMode === "project" ? [projectCwd] : [])),
       ),
-    [cwd, projects, workspaceMode],
+    [projectCwd, projects, workspaceMode],
   );
   const hidden = useMemo(() => archivedProjects(projects), [projects]);
   /** 正在跑会话的项目：项目行尾带一颗转圈，切走之前就知道它还活着。 */
   const runningPaths = useMemo(
-    () => liveSessions.filter((session) => session.running).map((session) => session.cwd),
-    [liveSessions],
+    () => liveSessions.filter((session) => session.running).map((session) => owningProject(session.cwd, owners)),
+    [liveSessions, owners],
   );
   /**
    * 会话区块扫两处：当前项目，以及「不在文件夹里工作」的主目录。
@@ -385,10 +401,11 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
       roots.push(path);
     };
     push(homeDir);
-    push(cwd);
+    push(projectCwd);
     return roots;
-  }, [cwd, homeDir]);
+  }, [projectCwd, homeDir]);
   const sessionGroups = useProjectSessionGroups(sessionRoots);
+  const archivedPaths = useArchivedSessionPaths();
   const listedPaths = useMemo(() => new Set(sessionGroups.flatMap(group => (group.listed ?? []).map(session => session.path))), [sessionGroups]);
   const { openMenu: openSessionMenu, menuNode: sessionMenuNode } = useSessionContextMenu({
     onOpen: openSession,
@@ -401,11 +418,12 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
   const railSessions = useMemo(() => {
     const entries = new Map<string, RailSession>();
     for (const group of sessionGroups) {
-      const { sessions } = mergeProjectSessions(group.cwd, group.listed ?? [], liveSessions);
+      const { sessions } = mergeProjectSessions(group.cwd, group.listed ?? [], liveSessions, archivedPaths);
       for (const session of sessions) if (!entries.has(session.path)) entries.set(session.path, { session, project: group.cwd });
     }
-    return [...entries.values()].sort((a, b) => compareSessionActivity(a.session, b.session));
-  }, [sessionGroups, liveSessions]);
+    // Each scope is already sorted and rendered as a separate section.
+    return [...entries.values()];
+  }, [sessionGroups, liveSessions, archivedPaths]);
 
   /**
    * 当前就在主目录时，无目录会话就是这一列，不再单独顶上一块。
@@ -428,10 +446,10 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
   const sessionAgeSections = useMemo(() => groupSessionsByDay(projectSessions, today), [projectSessions, today]);
 
   /** 会话所属范围的展示名。无目录会话不是注册项目。 */
-  const projectLabel = (path: string) => {
-    if (homeDir && sameScope(path, homeDir)) return LOOSE_LABEL;
-    return projects.find((project) => project.path === path)?.name ?? pathProjectName(path);
-  };
+  const projectLabels = useMemo(() => new Map(sessionRoots.map(path => [
+    path,
+    sameScope(path, homeDir) ? LOOSE_LABEL : projects.find(project => project.path === path)?.name ?? pathProjectName(path),
+  ])), [sessionRoots, projects, homeDir]);
 
   const commitRailRename = useCallback((session: Session, name: string) => {
     setRenamingPath("");
@@ -444,7 +462,7 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
       key={session.path}
       session={session}
       project={project}
-      projectLabel={projectLabel(project)}
+      projectLabel={projectLabels.get(project) ?? project}
       active={session.path === currentSessionFile}
       running={runningSessions.has(session.path)}
       linkedUpdate={linkedUpdates.has(session.path)}
@@ -522,7 +540,7 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
       await forgetProject(target.path);
       remove(target.path);
       setRemoving(null);
-      if (target.path === cwd) {
+      if (target.path === projectCwd) {
         // 落回另一个项目也走标签页系统：`connect()` 会直接改全局投影，正在显示的（已移除项目的）
         // 标签页就被改到别的范围里，下次 show 会拿它的连接 id 去那个目录重起进程。
         if (fallback) await tabs.selectProject(fallback.path, "project");
@@ -585,7 +603,7 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
             {/* 项目段：切项目的唯一入口。 */}
             <ProjectsSection
               projects={visibleProjects}
-              currentPath={workspaceMode === "project" ? cwd : undefined}
+              currentPath={workspaceMode === "project" ? projectCwd : undefined}
               busyPath={busyProject}
               runningPaths={runningPaths}
               onSelect={(path) => void chooseProject(path)}
@@ -670,11 +688,13 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
           project={menu.project}
           x={menu.x}
           y={menu.y}
+          onWorktrees={runtimeTarget === "desktop" ? setWorktreeProject : undefined}
           onEdit={setEditing}
           onRemove={setRemoving}
           onClose={() => setMenu(null)}
         />
       ) : null}
+      {worktreeProject ? <SessionWorktreesDialog cwd={worktreeProject.path} ownerProject={worktreeProject.path} initialBase="HEAD" onClose={() => setWorktreeProject(null)} /> : null}
       {sessionMenuNode}
       {editing ? (
         <ProjectEditorDialog

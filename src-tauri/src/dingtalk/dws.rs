@@ -268,11 +268,12 @@ pub(crate) fn parse_context(stdout: &str, exclude_message_id: &str, limit: usize
     let Some(items) = message_array(&value) else {
         return Vec::new();
     };
+    let message_ids = ["messageId", "message_id", "openMessageId", "open_message_id", "openMsgId", "msgId", "msg_id"];
     let mut messages: Vec<ContextMessage> = items
         .iter()
         .filter_map(Value::as_object)
         .filter(|object| {
-            let id = string_of(object, &["messageId", "message_id", "openMessageId", "msgId"]);
+            let id = string_of(object, &message_ids);
             exclude_message_id.is_empty() || id != exclude_message_id
         })
         .filter_map(|object| {
@@ -283,7 +284,7 @@ pub(crate) fn parse_context(stdout: &str, exclude_message_id: &str, limit: usize
             let at = ["createTime", "create_time", "time", "gmtCreate", "timestamp"]
                 .iter()
                 .find_map(|key| object.get(*key).and_then(event::time_millis));
-            let message_id = string_of(object, &["messageId", "message_id", "openMessageId", "msgId"]);
+            let message_id = string_of(object, &message_ids);
             Some(ContextMessage { sender, text, at, highlight: false, message_id })
         })
         .collect();

@@ -21,30 +21,35 @@ import { STATUS_LABEL } from "./model/draft";
 
 const REMOVE = "grid size-7 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1";
 
+type EmployeeDraft = { draft: DingtalkDefinition | null; editedFlows: string | null; input: string; flow: string; revision?: number };
+export type EmployeeDraftCache = Map<string, EmployeeDraft>;
+const emptyDraft: EmployeeDraft = { draft: null, editedFlows: null, input: "", flow: "" };
+
 /**
  * 设置页里一个群的数字员工：岗位、流程脚本、资料、计划；保存带版本，可恢复；也能在这里发起任务、看任务记录。
  * 定义只存在 Rust 里（按账号 + 群隔离），这里的草稿改了要显式保存。
  */
-export function EmployeePanel({ binding, owner }: { binding: DingtalkBinding; owner?: string }) {
+export function EmployeePanel({ binding, owner, draftCache }: { binding: DingtalkBinding; owner?: string; draftCache?: EmployeeDraftCache }) {
   const desktop = useWorkspace((state) => state.runtimeTarget === "desktop");
   const client = useQueryClient();
   const scope: DingtalkEmployeeScope | null = owner && binding.id ? { owner, bindingId: binding.id, conversationId: binding.conversationId, cwd: binding.cwd } : null;
-  const key = ["dingtalk", "employee", binding.id, owner ?? ""] as const;
+  const key = ["dingtalk", "employee", binding.id, owner ?? "", binding.conversationId, binding.cwd] as const;
   const view = useQuery({ queryKey: key, queryFn: () => dingtalkEmployee<DingtalkEmployeeView>(scope!, { op: "get" }), enabled: desktop && Boolean(scope), staleTime: 60_000 });
-  const [draft, setDraft] = useState<DingtalkDefinition | null>(null);
-  // 草稿为空 = 跟着已保存的版本；改过之后才有一份本地副本。
-  const [editedFlows, setEditedFlows] = useState<string | null>(null);
-  const [input, setInput] = useState("");
-  const [flow, setFlow] = useState("");
+  const cacheKey = JSON.stringify(key);
+  const [form, setForm] = useState(() => draftCache?.get(cacheKey) ?? emptyDraft);
+  const { draft, editedFlows, input, flow } = form;
+  function updateForm(changes: Partial<EmployeeDraft>) {
+    const next = { ...form, ...changes };
+    draftCache?.set(cacheKey, next);
+    setForm(next);
+  }
 
   const run = useMutation({
     mutationFn: async ({ task }: { task: () => Promise<unknown>; done?: string }) => task(),
     onSuccess: (_result, { done }) => {
       void client.invalidateQueries({ queryKey: ["dingtalk", "employee", binding.id] });
       void client.invalidateQueries({ queryKey: DINGTALK_INBOX_KEY });
-      setDraft(null);
-      setEditedFlows(null);
-      setInput("");
+      updateForm({ ...emptyDraft, revision: undefined, flow });
       if (done) toast.success(done);
     },
     onError: (error) => toast.error("没有完成", { description: error instanceof Error ? error.message : String(error) }),
@@ -58,13 +63,13 @@ export function EmployeePanel({ binding, owner }: { binding: DingtalkBinding; ow
   if (!spec || !current) return <p className="px-4 py-3 text-xs text-ink-3">{view.isError ? `读取失败：${String(view.error)}` : "正在读取员工定义…"}</p>;
   const parsed = parseFlowScript(flowText, spec.workers.map((worker) => worker.name));
   const dirty = JSON.stringify(spec) !== JSON.stringify(current.spec) || flowText !== formatFlowScript(current.spec);
-  const patch = (next: Partial<DingtalkDefinition>) => setDraft({ ...spec, ...next });
+  const revision = form.revision ?? current.revision;
+  const patch = (next: Partial<DingtalkDefinition>) => updateForm({ draft: { ...spec, ...next }, revision });
   const withFlows = () => ({ ...spec, flows: parsed.flows, fallback: parsed.fallback });
   const save = () => {
     if (parsed.errors.length) { toast.error("流程脚本有问题", { description: parsed.errors.join("；") }); return; }
     const next = withFlows();
-    setDraft(next);
-    run.mutate({ task: () => dingtalkEmployee<{ current: DingtalkRevision }>(scope, { op: "save", revision: current.revision, spec: next }), done: `已保存为版本 ${current.revision + 1}` });
+    run.mutate({ task: () => dingtalkEmployee<{ current: DingtalkRevision }>(scope, { op: "save", revision, spec: next }), done: `已保存为版本 ${revision + 1}` });
   };
   const restore = (version: number) => {
     run.mutate({ task: () => dingtalkEmployee<{ current: DingtalkRevision }>(scope, { op: "restore", revision: current.revision, version }), done: `已恢复到版本 ${version}（现为版本 ${current.revision + 1}）` });
@@ -86,7 +91,7 @@ export function EmployeePanel({ binding, owner }: { binding: DingtalkBinding; ow
       <div className="flex flex-col gap-4 py-2 text-xs">
         <p className="text-ink-3">
           版本 {current.revision} · {current.savedAt ? relativeFromNow(current.savedAt) : "尚未保存"} · {spec.workers.length} 个岗位 · {spec.flows.length} 个流程。
-          群里 @ 你的消息按关键词路由到流程（没命中走默认流程）；没有配流程时照常起草。流程结果走完后由你确认发送。
+          Agent 结合群聊、路由提示和阶段条件选择流程。普通对话照常起草，流程走完后由你确认发送。
         </p>
 
         <section className="flex flex-col gap-2" aria-label="岗位">
@@ -103,7 +108,7 @@ export function EmployeePanel({ binding, owner }: { binding: DingtalkBinding; ow
 
         <section className="flex flex-col gap-2" aria-label="流程脚本">
           <h4 className="font-medium text-ink-2">流程脚本</h4>
-          <TextArea aria-label="流程脚本" rows={6} value={flowText} spellCheck={false} onChange={(event) => setEditedFlows(event.target.value)} className="font-mono text-2xs leading-relaxed" />
+          <TextArea aria-label="流程脚本" rows={6} value={flowText} spellCheck={false} onChange={(event) => updateForm({ editedFlows: event.target.value, revision })} className="font-mono text-2xs leading-relaxed" />
           {parsed.errors.length ? <ul className="flex flex-col gap-0.5 text-negative">{parsed.errors.map((error, index) => <li key={index}>{error}</li>)}</ul> : null}
         </section>
 
@@ -132,7 +137,7 @@ export function EmployeePanel({ binding, owner }: { binding: DingtalkBinding; ow
 
         <div className="flex flex-wrap items-center gap-2">
           <Button variant="outline" disabled={!dirty || run.isPending} onClick={save}>{run.isPending ? "保存中…" : "保存员工定义"}</Button>
-          {dirty ? <SecondaryButton disabled={run.isPending} onClick={() => { setDraft(null); setEditedFlows(null); }}>放弃更改</SecondaryButton> : null}
+          {dirty ? <SecondaryButton disabled={run.isPending} onClick={() => updateForm({ draft: null, editedFlows: null, revision: undefined })}>放弃更改</SecondaryButton> : null}
         </div>
 
         <Disclosure title={`版本历史（${view.data?.history.length ?? 0}）`}>
@@ -150,8 +155,8 @@ export function EmployeePanel({ binding, owner }: { binding: DingtalkBinding; ow
 
         <Disclosure title="发起任务">
           <div className="flex flex-col gap-2 py-1.5">
-            <Select label="流程" value={flow} options={[{ value: "", label: spec.fallback ? `默认（${spec.fallback}）` : "选一个流程…" }, ...spec.flows.map((item) => ({ value: item.name, label: item.name }))]} onChange={setFlow} />
-            <TextArea aria-label="任务输入" rows={3} maxLength={8000} value={input} placeholder="目标、范围、输入、约束、交付" onChange={(event) => setInput(event.target.value)} />
+            <Select label="流程" value={flow} options={[{ value: "", label: spec.fallback ? `默认（${spec.fallback}）` : "选一个流程…" }, ...spec.flows.map((item) => ({ value: item.name, label: item.name }))]} onChange={value => updateForm({ flow: value })} />
+            <TextArea aria-label="任务输入" rows={3} maxLength={8000} value={input} placeholder="目标、范围、输入、约束、交付" onChange={event => updateForm({ input: event.target.value })} />
             <div><SecondaryButton disabled={run.isPending || !input.trim() || !launchFlow} onClick={launch}>发起</SecondaryButton></div>
           </div>
         </Disclosure>

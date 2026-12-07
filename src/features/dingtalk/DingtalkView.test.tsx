@@ -6,7 +6,7 @@ import type { DingtalkBinding, DingtalkMode, DingtalkRecord } from "../../lib/di
 import { useWorkspace } from "../../lib/store";
 import { DingtalkView } from "./DingtalkView";
 
-const api = vi.hoisted(() => ({ status: vi.fn(), inbox: vi.fn(), bindingMode: vi.fn(), learnedMethod: vi.fn(), personalMemory: vi.fn() }));
+const api = vi.hoisted(() => ({ status: vi.fn(), inbox: vi.fn(), bindingMode: vi.fn(), learnedMethod: vi.fn(), personalMemory: vi.fn(), groupCorrection: vi.fn() }));
 vi.mock("../../lib/dingtalk", async (original) => ({
   ...await original<typeof import("../../lib/dingtalk")>(),
   dingtalkStatus: api.status,
@@ -14,6 +14,7 @@ vi.mock("../../lib/dingtalk", async (original) => ({
   dingtalkBindingMode: api.bindingMode,
   dingtalkLearnedMethod: api.learnedMethod,
   dingtalkPersonalMemory: api.personalMemory,
+  dingtalkGroupCorrection: api.groupCorrection,
 }));
 vi.mock("../shell/chrome", () => ({ TrafficLightSpacer: () => null }));
 vi.mock("../shell/use-workspace-tabs", () => ({ useWorkspaceTabs: () => ({ openSession: vi.fn() }) }));
@@ -50,6 +51,7 @@ test("a sent message allows changing its group's mode and saving reusable person
     return saved;
   });
   api.personalMemory.mockImplementation(async (_id: string, note?: string) => note ?? "");
+  api.groupCorrection.mockImplementation(async (_id: string, _binding: string, note?: string) => note ?? null);
   const replySwitch = () => host.querySelector<HTMLButtonElement>('button[role="switch"][aria-label="本群直接发送"]');
   try {
     useWorkspace.getState().set({ panel: "dingtalk", runtimeTarget: "desktop" });
@@ -86,6 +88,19 @@ test("a sent message allows changing its group's mode and saving reusable person
     await vi.waitFor(() => expect(api.learnedMethod).toHaveBeenLastCalledWith(sent.id, true));
     await vi.waitFor(() => expect(host.textContent).not.toContain("plugin/events.ts:8"));
 
+    const groupButton = (label: string) => [...host.querySelectorAll("button")].find(button => button.textContent === label)!;
+    await act(async () => groupButton("本群记忆 · 更正或停用").click());
+    const groupEditor = () => host.querySelector<HTMLTextAreaElement>('textarea[aria-label="本群更正结论"]');
+    await vi.waitFor(() => expect(groupEditor()).toBeTruthy());
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(groupEditor(), "复测时使用预发布环境");
+      groupEditor()!.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => groupButton("保存本群更正").click());
+    await vi.waitFor(() => expect(api.groupCorrection).toHaveBeenLastCalledWith(sent.id, binding.id, "复测时使用预发布环境"));
+    await act(async () => groupButton("停用这条群记忆").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("已停用这条群记忆"));
+
     const memoryToggle = [...host.querySelectorAll("button")].find((button) => button.textContent === "个人经验 · 可跨群复用");
     expect(memoryToggle).toBeDefined();
     expect(api.personalMemory).not.toHaveBeenCalled();
@@ -109,6 +124,14 @@ test("a sent message allows changing its group's mode and saving reusable person
     });
     await vi.waitFor(() => expect(editor()).toBeNull());
     expect(host.textContent).not.toContain("个人经验 · 可跨群复用");
+    expect(host.textContent).not.toContain(sent.text);
+    await act(async () => {
+      queryClient.setQueryData(["dingtalk", "inbox"], [{ ...sent, id: "legacy", ownerProfile: "", text: "旧版问答", draft: "旧草稿",
+        status: "drafted", sessionPath: "/sessions/legacy.jsonl" }]);
+    });
+    await vi.waitFor(() => expect(host.textContent).toContain("旧版记录未保存钉钉账号，仅供查看。"));
+    expect(host.textContent).toContain("旧版问答");
+    expect(host.querySelector('button[title="/sessions/legacy.jsonl"], button[aria-label="删除这条记录"], textarea')).toBeNull();
   } finally {
     await act(async () => root.unmount());
     queryClient.clear();

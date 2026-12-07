@@ -1,5 +1,6 @@
 // Run with `bun scripts/bench-workspace.ts`. Fixtures are synthetic and never touch disk or RPC.
 import assert from "node:assert/strict";
+import { findProjectSession, mergeProjectSessions } from "../src/hooks/use-project-sessions";
 import { collectChanges } from "../src/lib/changes";
 import { emptyTranscript, reduceEventBatch, type DisplayMessage, type Event } from "../src/lib/protocol";
 import { buildChangeTree } from "../src/features/source-control/model/gitChanges";
@@ -53,4 +54,25 @@ measure("Git changes tree / 3000 sibling packages", () => {
   const tree = buildChangeTree(files);
   assert.equal(tree.dirs[0].dirs.length, files.length);
   assert.equal(tree.status, "modified");
+});
+
+// File-backed session lists arrive newest first. Cycle through the list so
+// the benchmark includes both recent and old opened tabs.
+const sessionRows = Array.from({ length: 10_000 }, (_, i) => ({
+  path: `/sessions/${i}`, id: String(i), cwd: "/app", firstMessage: `task ${i}`,
+  messageCount: i, modified: new Date(1760000000000 - 1000 * i).toISOString(),
+}));
+const liveRows = sessionRows.slice(0, 8).map(row => ({
+  path: row.path, cwd: row.cwd, title: row.firstMessage, running: true,
+}));
+const tabPaths = Array.from({ length: 17 }, (_, i) => sessionRows[Math.floor((i + 0.5) * sessionRows.length / 17)].path);
+let lookup = 0;
+measure("Session header / 10,000 saved rows, merge + sort then lookup", () => {
+  const path = tabPaths[lookup++ % tabPaths.length];
+  assert.equal(mergeProjectSessions("/app", sessionRows, liveRows).sessions.find(row => row.path === path)?.path, path);
+});
+lookup = 0;
+measure("Session header / 10,000 saved rows, direct lookup", () => {
+  const path = tabPaths[lookup++ % tabPaths.length];
+  assert.equal(findProjectSession("/app", path, sessionRows, liveRows)?.path, path);
 });

@@ -53,10 +53,13 @@ export function openDevelopmentSession(record: DingtalkRecord, task: DingtalkPro
     const config = getStatus()?.config;
     const binding = config?.bindings.find(item => item.id === record.bindingId);
     if (!binding || !config || !inScope()) throw new Error("群绑定已变更");
-    const { systemPrompt, message } = await taskParts(record, binding, config, roots);
+    const { systemPrompt, message, images } = await taskParts(record, binding, config, roots);
+    if (images?.length && state.model?.input && !state.model.input.includes("image")) {
+      throw new Error("当前开发模型不支持图片输入");
+    }
     // 规范进系统提示，用户消息只有需求；装不上就不开工。
     if (!(await armContext(id, systemPrompt))) throw new Error("开发回合的规范没有装进系统提示，已停止这次开发");
-    await sendPrompt({ type: "prompt", message }, id, false, () => {
+    await sendPrompt({ type: "prompt", message, ...(images?.length && { images }) }, id, false, () => {
       if (!inScope() || !owns() || !sameRoots(roots, taskRoots(record)) || !rootsAttached(id, roots)) throw new Error("任务会话或群绑定已变更");
     });
   };

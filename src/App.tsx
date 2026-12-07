@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useMemo, useState } from "react";
+import { Suspense, useCallback, useEffect, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { MetricsSync } from "./lib/metrics";
 import { useWorkspace } from "./lib/store";
@@ -9,9 +9,9 @@ import { RemotePairingScreen } from "./components/remote/RemotePairingScreen";
 import { ScreenOverlay } from "./components/screen/ScreenOverlay";
 import { PerfHud } from "./components/PerfHud";
 import { perfSpan } from "./lib/perf-monitor";
-import { Panel } from "./components/Panels";
+import { fullPagePanels, Panel } from "./components/Panels";
 
-import { AutomationsView, DingtalkView, DouyinView, InboxView, SearchView, SettingsView, VoicePage } from "./features/shell/lazySurfaces";
+import { VoicePage } from "./features/shell/lazySurfaces";
 import { flushForegroundEvents } from "./lib/rpc";
 import { useArtifactIntake } from "./features/artifacts/useArtifactIntake";
 import { useQuickSend } from "./features/quick-composer/useQuickSend";
@@ -28,13 +28,11 @@ import { TerminalDock } from "./features/terminal/TerminalDock";
 import { BrowserDock } from "./features/browser/BrowserDock";
 import { BrowserPip } from "./features/browser/BrowserPip";
 import { useLinkedSessionActivityPoller } from "./features/inbox/hooks/useLinkedSessionActivity";
-import { ErrorBoundary } from "./shared/ui/ErrorBoundary";
 import { useAutomationScheduler } from "./features/automations/useAutomationScheduler";
 import { useDingtalkBridge } from "./features/dingtalk/useDingtalkBridge";
 import { useDouyinChannel } from "./features/douyin/useDouyinChannel";
 import { useSessionTitles } from "./features/chat/sessionTitle";
 import { useBrowserViews } from "./features/browser/use-browser-views";
-import { setSplitRatio as setSplitRatioLayout, type LayoutNode } from "./features/shell/paneLayout";
 import { WorkspaceSurface } from "./features/shell/WorkspaceSurface";
 import { paneDropFromPoint, setTitleTabDrop, titleTabDropFromPoint, useTabDrop, type PaneDrop } from "./features/shell/paneDrop";
 import { useWorkspaceTabs, useWorkspaceTabsEffects } from "./features/shell/use-workspace-tabs";
@@ -53,6 +51,7 @@ function useMobileLayout(forced: boolean) {
     const media = window.matchMedia(MOBILE_QUERY);
     const update = () => setMatches(media.matches);
     media.addEventListener("change", update);
+    update();
     return () => media.removeEventListener("change", update);
   }, []);
   return forced || matches;
@@ -62,7 +61,7 @@ function WorkArea() {
   const panel = useWorkspace((state) => state.panel);
   const voiceVisible = panel === "voice";
   const [voiceVisited, setVoiceVisited] = useState(voiceVisible);
-  useEffect(() => { if (voiceVisible) setVoiceVisited(true); }, [voiceVisible]);
+  if (voiceVisible && !voiceVisited) setVoiceVisited(true);
   useSessionTitles();
 
   // 把当前面板写到 <html>：性能监控在记录停顿/掉帧时要能说出「当时在哪个界面」。
@@ -91,19 +90,11 @@ function WorkArea() {
   const connectionId = useWorkspace((state) => state.connectionId);
   const projectRailOpen = useShell((state) => state.projectRailOpen);
   const activeWorkspaceId = useShell((state) => state.activeWorkspaceId);
-  // 激活标签页的布局：分隔条拖拽预览要拿它改写；只在它真的变了时重渲染这一层。
-  const activeLayout = useShell((state) => state.workspaces.find((item) => item.id === state.activeWorkspaceId)?.layout ?? null);
-  // 存在的标签页集合（拼成一个字符串：只有开关标签页时才变，不会因为任何面板更新就重渲染）。
-  const workspaceIdsKey = useShell((state) => state.workspaces.map((item) => item.id).join("\n"));
-  const aliveIds = useMemo(() => (workspaceIdsKey ? workspaceIdsKey.split("\n") : []), [workspaceIdsKey]);
   const movePane = useShell((state) => state.movePane);
-  const setSplitRatio = useShell((state) => state.setSplitRatio);
   const terminalOpen = useShell((state) => state.terminalOpen);
   const terminalPosition = useShell((state) => state.terminalPosition);
   const terminalVertical = terminalPosition === "top" || terminalPosition === "bottom";
   const tabs = useWorkspaceTabs();
-  // A sash drag previews through a local tree and only writes on release.
-  const [previewLayout, setPreviewLayout] = useState<LayoutNode | null>(null);
   const [paneDrag, setPaneDrag] = useState<PaneDrop | null>(null);
   const [detaching, setDetaching] = useState<string | null>(null);
   const tabDrop = useTabDrop();
@@ -111,9 +102,7 @@ function WorkArea() {
   // 一棵消息树 + 一个 CodeMirror 实例。按最近使用保留几个 —— 来回切的两三个标签页
   // 永远在，更早的再切回去时像以前一样重新挂载。
   const recentIds = useShell((state) => state.recentWorkspaces);
-  const mountedIds = [activeWorkspaceId, ...recentIds]
-    .filter((id, index, all) => aliveIds.includes(id) && all.indexOf(id) === index)
-    .slice(0, KEEP_ALIVE_SURFACES);
+  const mountedIds = [activeWorkspaceId, ...recentIds.filter(id => id !== activeWorkspaceId)].slice(0, KEEP_ALIVE_SURFACES);
   // 终端是工作区级的 dock（Orbit 的 `ProjectTerminalDock`）：它和面板网格平级、
   // 一直挂载，所以关掉最后一个会话面板、或者切到设置/收件箱，都不会把正在跑的
   // shell 一起拆掉。其它整页面板不占终端的位置，只在聊天面上露出来。
@@ -143,9 +132,9 @@ function WorkArea() {
   // Orbit's `PaneTree` drag: track the pointer, hit-test the live panes and
   // resolve the target edge when the pointer is released.
   // monocode 的 DRAG_THRESHOLD：移动超过 5px 才算拖拽，避免点击把手就闪提示。
-  const DRAG_THRESHOLD = 5;
-  const paneDragStart = (fromId: string) => (event: ReactPointerEvent<HTMLElement>) => {
-    if (event.button !== 0) return;
+  const paneDragStart = useCallback((fromId: string) => (event: ReactPointerEvent<HTMLElement>) => {
+    if (event.button !== 0 || event.isPrimary === false) return;
+    const owner = useShell.getState().activeWorkspaceId;
     event.preventDefault();
     const pointerId = event.pointerId;
     const handle = event.currentTarget;
@@ -157,8 +146,9 @@ function WorkArea() {
     let lastX = event.clientX;
     let lastY = event.clientY;
     const move = (ev: globalThis.PointerEvent) => {
+      if (ev.pointerId !== pointerId) return;
       if (!active) {
-        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < DRAG_THRESHOLD) return;
+        if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 5) return;
         active = true;
         setGrabbing(true);
       }
@@ -176,9 +166,14 @@ function WorkArea() {
       setTitleTabDrop(null);
       setDetaching(null);
       const over = paneDropFromPoint(lastX, lastY);
-      setPaneDrag(over && over.id !== fromId ? { fromId, overId: over.id, edge: over.edge } : null);
+      setPaneDrag(previous => {
+        if (!over || over.id === fromId) return null;
+        if (previous?.fromId === fromId && previous.overId === over.id && previous.edge === over.edge) return previous;
+        return { fromId, overId: over.id, edge: over.edge };
+      });
     };
     const finish = (commit: boolean) => {
+      window.removeEventListener("blur", blur);
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", cancel);
@@ -189,7 +184,7 @@ function WorkArea() {
       setDetaching(null);
       setTitleTabDrop(null);
       if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
-      if (!commit || !active) return;
+      if (!commit || !active || useShell.getState().activeWorkspaceId !== owner) return;
       // Orbit 的 `onDetachPane`: a pane dropped on the title strip becomes a
       // workspace tab of its own; 指在某个标签页上时插到它的前/后。
       const element = document.elementFromPoint(lastX, lastY);
@@ -204,35 +199,31 @@ function WorkArea() {
       const over = paneDropFromPoint(lastX, lastY);
       if (over && over.id !== fromId) movePane(fromId, over.id, over.edge);
     };
-    const up = () => finish(true);
-    const cancel = () => finish(false);
+    const up = (ev: PointerEvent) => { if (ev.pointerId === pointerId) { move(ev); finish(true); } };
+    const cancel = (ev: PointerEvent) => { if (ev.pointerId === pointerId) finish(false); };
+    const blur = () => finish(false);
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== "Escape") return;
       ev.preventDefault();
       finish(false);
     };
+    window.addEventListener("blur", blur);
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
     window.addEventListener("pointercancel", cancel);
     window.addEventListener("keydown", onKey);
-  };
+  }, [movePane, tabs]);
 
   // Switching connections catches the newly visible stream up at once.
   useEffect(() => {
     flushForegroundEvents();
   }, [connectionId]);
 
-  // 整页界面（设置/收件箱/搜索/自动化）不替代会话面，只是画在它旁边：会话面用
-  // `hidden` 收起来但不卸载，终端 PTY、浏览器页、编辑器状态都不会因为“去设置看一下”
-  // 而重启。收起时 `BrowserTab` 会把原生子视图 hide（它不属于页面布局，不主动藏就会
-  // 浮在设置界面上面）。
-  // 但「移动端 / 笔记 / 产物 / 命令」这类侧栏页面就画在这个工作区里（`Panel`），所以
-  // 只有那四个整页 overlay 才把整块 `hidden`——否则挂在这里的 `Panel` 会跟着一起
-  // 藏掉，只剩一片黑。
-  const overlayPanel = panel === "settings" || panel === "inbox" || panel === "search" || panel === "automations" || panel === "dingtalk" || panel === "douyin";
+  // Keep the desktop pane grid mounted while a full-page route covers the workspace.
+  const fullPage = fullPagePanels[panel];
   return (
     <>
-      <section className={overlayPanel ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}>
+      <section className={fullPage ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}>
         {/* 红绿灯归属：展开栏开着→展开栏头部让位；侧栏真的画出来→侧栏头部让位；
             侧栏没画（关掉了、或首页/没有项目）→ 标题栏自己让位，不能被 tab 盖住。 */}
         <TitleBar
@@ -256,23 +247,17 @@ function WorkArea() {
                   key={id}
                   id={id}
                   active={id === activeWorkspaceId}
-                  previewLayout={id === activeWorkspaceId ? previewLayout : null}
+                  visible={id === activeWorkspaceId && panel === "chat"}
                   entering={id === activeWorkspaceId ? entering : EMPTY_ENTERING}
                   paneDrag={id === activeWorkspaceId ? paneDrag : null}
                   tabDrop={id === activeWorkspaceId ? tabDrop : null}
                   detaching={id === activeWorkspaceId ? detaching : null}
                   onClearEntering={clearEntering}
                   onPaneDragStart={paneDragStart}
-                  onSashPreview={(sash, boundary) => setPreviewLayout(activeLayout ? setSplitRatioLayout(activeLayout, sash.splitId, sash.index, boundary) : null)}
-                  onSashCommit={(sash, boundary) => {
-                    setPreviewLayout(null);
-                    setSplitRatio(sash.splitId, sash.index, boundary);
-                  }}
-                  onSashCancel={() => setPreviewLayout(null)}
                 />
               ))}
             </div>
-            {panel === "chat" ? null : <Panel />}
+            {!fullPage && panel !== "chat" && panel !== "voice" && <Panel panel={panel} />}
             {/*
               语音页首次打开后常驻：它里面是 three.js 的 WebGL 画布，每次挂载都要重建 context、
               重编译着色器、重传纹理——在 WKWebView 上这一步就是"进去闪一下、再重画一遍"。
@@ -302,24 +287,7 @@ function WorkArea() {
         </div>
       </section>
       <Suspense fallback={<div className="min-h-0 min-w-0 flex-1" />}>
-        {panel === "settings" ? <SettingsView /> : null}
-        {panel === "inbox" ? (
-          <ErrorBoundary label="收件箱">
-            <InboxView />
-          </ErrorBoundary>
-        ) : null}
-        {panel === "search" ? <SearchView /> : null}
-        {panel === "automations" ? <AutomationsView /> : null}
-        {panel === "dingtalk" ? (
-          <ErrorBoundary label="钉钉">
-            <DingtalkView />
-          </ErrorBoundary>
-        ) : null}
-        {panel === "douyin" ? (
-          <ErrorBoundary label="抖音">
-            <DouyinView />
-          </ErrorBoundary>
-        ) : null}
+        {fullPage?.view}
       </Suspense>
     </>
   );
@@ -363,13 +331,7 @@ export default function App() {
   // 关联了收件箱条目的会话：后台轮询条目有没有新动态，提醒画在会话面上。
   useLinkedSessionActivityPoller();
   // 唤起小窗的全局快捷键：主窗口活着就一直在（小窗自己起不了快捷键）。
-  useEffect(() => {
-    let release: (() => void) | undefined;
-    void installQuickComposerShortcut().then((off) => {
-      release = off;
-    });
-    return () => release?.();
-  }, []);
+  useEffect(installQuickComposerShortcut, []);
   // The browser column's own startup (orphaned views, `browser:open`) belongs to
   // the browser feature, not to this root.
   useBrowserViews();

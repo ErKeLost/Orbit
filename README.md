@@ -31,7 +31,7 @@ Orbit's own code stays at the repository root. Upstream trees are not mixed in w
 | Path | What it is |
 | --- | --- |
 | `src/`, `src-tauri/` | The app |
-| `references/` | Pinned git submodules (`t3code`, `monocode`, `codex`, `browse`, `agent-browser`, `opencode`) for comparison only. Optional: `git submodule update --init` |
+| `references/` | Pinned git submodules (`t3code`, `monocode`, `codex`, `browse`, `agent-browser`, `opencode`, `kimi-code`) for comparison only. Optional: `git submodule update --init` |
 | `vendor/` | Patched crates that are compiled in |
 | `crates/`, `tools/`, `relay/`, `website/` | Library, speech engine, relay, and the site |
 

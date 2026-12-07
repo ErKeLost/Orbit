@@ -1,3 +1,4 @@
+import { readLocalState, writeLocalState } from "./local-state"
 import { persistState } from "./persistent"
 import type { Panel } from "./store"
 
@@ -34,20 +35,12 @@ function known(panel: string | null): panel is Panel {
 
 /** The configured landing page; an unknown or missing value falls back. */
 export function readStartupPanel(): Panel {
-  try {
-    const stored = localStorage.getItem(STARTUP_PANEL_KEY)
-    return known(stored) ? stored : STARTUP_PANEL_DEFAULT
-  } catch {
-    return STARTUP_PANEL_DEFAULT
-  }
+  const stored = readLocalState(STARTUP_PANEL_KEY)
+  return known(stored) ? stored : STARTUP_PANEL_DEFAULT
 }
 
 export function writeStartupPanel(panel: Panel): void {
   const value = known(panel) ? panel : STARTUP_PANEL_DEFAULT
-  try {
-    localStorage.setItem(STARTUP_PANEL_KEY, value)
-  } catch {
-    // Storage unavailable: the default keeps the app usable, it just forgets.
-  }
+  writeLocalState(STARTUP_PANEL_KEY, value)
   persistState(STARTUP_PANEL_KEY, value)
 }

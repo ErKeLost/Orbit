@@ -15,6 +15,7 @@ export type RuntimeDiscovery = {
   nodeModules: string;
   extension: string;
   cwd: string;
+  worktreeProjects?: import("./worktree-projects").WorktreeProject[];
   piExecutable?: boolean;
   launchArgs?: string[];
   /** 探测结果：失败时 `piVersion` 是 `unknown`，原因在这里。 */

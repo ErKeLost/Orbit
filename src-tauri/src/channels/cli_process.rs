@@ -34,15 +34,19 @@ pub(crate) fn run(program: &Path, args: &[String], cwd: Option<&Path>, timeout: 
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
+    command.args(args);
+    run_command(&mut command, timeout)
+}
+
+pub(crate) fn run_command(command: &mut Command, timeout: Duration) -> Result<Output, String> {
     command
-        .args(args)
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    own_process_group(&mut command);
-    crate::hide_window_console(&mut command);
-    let mut child = command.spawn().map_err(|error| format!("无法启动 {}：{error}", program.display()))?;
+    own_process_group(command);
+    crate::hide_window_console(command);
+    let mut child = command.spawn().map_err(|error| format!("无法启动 {}：{error}", Path::new(command.get_program()).display()))?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let (out_fd, err_fd) = (fd_of(&stdout), fd_of(&stderr));
     let (stdout, stderr) = (Collector::spawn(stdout, out_fd), Collector::spawn(stderr, err_fd));
@@ -57,6 +61,8 @@ pub(crate) fn run(program: &Path, args: &[String], cwd: Option<&Path>, timeout: 
         if Instant::now() >= deadline {
             timed_out = true;
             kill_group(child.id());
+            #[cfg(not(unix))]
+            let _ = child.kill();
             break child.wait().ok();
         }
         thread::sleep(Duration::from_millis(25));

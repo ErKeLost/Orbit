@@ -66,8 +66,11 @@ fn an_automatic_dingtalk_send_learns_once_and_only_returns_verified_destination_
         assert!(!wire.contains(private), "cross-group data: {wire}");
     }
     let mut foreign = qa("other-user", "group-b");
-    foreign.owner_profile = "elsewhere:user".into();
+    let previous = core.config();
+    foreign.owner_profile = "test-corp:other-user".into();
+    core.save_config(Config { profile: foreign.owner_profile.clone(), ..previous.clone() }).unwrap();
     assert!(recall(&claim(&core, foreign).id).lessons.is_empty());
+    core.save_config(previous).unwrap();
     core.lock().config.learn_from_drafts = false;
     assert!(recall(&same.id).lessons.is_empty());
     core.lock().config.learn_from_drafts = true;
@@ -118,7 +121,9 @@ fn delivery_edits_scope_and_corrections_control_promotion() {
     let ledger = &f.core.lock().memory.clone();
     assert!(ledger[0].lesson_retired && !ledger[0].reusable());
     assert!(ledger[1].edited && ledger[1].lesson.is_none());
-    let no_owner = finish(&f.core, Incoming { owner_profile: String::new(), ..qa("legacy", "cidBound") }, &repo, sample(&repo, METHOD));
+    f.core.intake(Incoming { owner_profile: String::new(), ..qa("legacy", "cidBound") });
+    let no_owner = f.core.inbox().into_iter().find(|r| r.message_id == "legacy").unwrap();
+    assert!(f.core.update_record(&no_owner.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).is_err());
     assert!(no_owner.pending_lesson.is_none());
     let row = finish(&f.core, qa("rebound", "cidBound"), &repo, sample(&repo, METHOD));
     f.core.lock().config.bindings[0].cwd = f.dir.to_string_lossy().into_owned();

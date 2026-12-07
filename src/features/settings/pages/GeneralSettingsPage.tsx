@@ -8,6 +8,10 @@ import { Eye, X as EyeOff, Share as ScanLine } from "../../../shared/ui/icons";
 import { QrCode } from "../../../shared/ui/QrCode";
 import type { RpcCommand, RpcSessionState } from "@earendil-works/pi-coding-agent";
 import { useWorkspace, type Panel } from "../../../lib/store";
+import { normalizeProjectPath } from "../../../lib/projects";
+import { restoreSession, useArchivedSessionPaths } from "../../../lib/session-archive";
+import { sessionTitle } from "../../../lib/session-visual";
+import { mergeProjectSessions, useProjectSessionGroups } from "../../../hooks/use-project-sessions";
 import { useRuntimeDiscovery, type RuntimeDiscovery } from "../../../lib/runtime-diagnostics";
 import { clearSessionHistory, connect, deleteMcpServer, desktopRuntime, disconnect, getGuiSettings, getProjectTrustMode, imageConfig, listMcpServers, loadMessages, mcpConfigLocation, PI_NOTICE_KEYS, refresh, refreshCapabilities, report, request, saveImageConfig, saveMcpServer, setGuiSetting, setProjectTrustMode, type ImageConfigPatch, type McpServerView, type PiNoticeKey, type ProjectTrustMode } from "../../../lib/rpc";
 import { CACHE_WARMING_LABELS, CODEMODE_TOOL, MCP_EXPOSURE_LABELS, TOOL_SEARCH_TOOL, inactiveCapabilityTools, parseCapabilities, availableMediaModels } from "../../../lib/capabilities";
@@ -419,6 +423,41 @@ function DesktopUpdateSettings({ desktop }: { desktop: boolean }) {
   return <SettingRow title="软件更新" description={desktop ? "启动时会自动检查；也可以手动检查当前 Apple Silicon 安装包是否有新版本。" : "软件更新请在电脑端检查。"}><Button variant="outline" disabled={!desktop || busy} onClick={() => void checkNow()}>{busy ? "检查中…" : "检查更新"}</Button></SettingRow>;
 }
 
+function ArchivedChatSettings({ cwd }: { cwd: string }) {
+  const paths = useArchivedSessionPaths();
+  const homeDir = useWorkspace(state => state.homeDir);
+  const live = useWorkspace(state => state.liveSessions);
+  const roots = useMemo(() => paths.size
+    ? [...new Set([cwd, homeDir].filter(Boolean).map(normalizeProjectPath))]
+    : [], [cwd, homeDir, paths.size]);
+  const groups = useProjectSessionGroups(roots);
+  const archived = useMemo(() => groups.flatMap(group => {
+    const listed = (group.listed ?? []).filter(session => paths.has(session.path));
+    const pending = live.filter(session => paths.has(session.path));
+    return mergeProjectSessions(group.cwd, listed, pending).sessions;
+  }), [groups, paths, live]);
+
+  if (!archived.length) return null;
+
+  const restore = (path: string) => {
+    try { restoreSession(path); }
+    catch (error) { report(error); }
+  };
+
+  return <details className="border-b border-stroke">
+    <summary className="cursor-pointer px-4 py-3 text-ui font-medium text-ink-1">已归档聊天（{archived.length}）</summary>
+    <ul className="max-h-72 overflow-y-auto px-4 pb-2">
+      {archived.map(session => {
+        const title = sessionTitle(session);
+        return <li key={session.path} className="flex min-w-0 items-center gap-3 py-1">
+          <span className="min-w-0 flex-1 truncate text-ui text-ink-2" title={title}>{title}</span>
+          <Button variant="outline" aria-label={`恢复聊天：${title}`} onClick={() => restore(session.path)}>恢复</Button>
+        </li>;
+      })}
+    </ul>
+  </details>;
+}
+
 function HistorySettings({ cwd, desktop, busy, setBusy }: { cwd: string; desktop: boolean; busy: boolean; setBusy: (value: boolean) => void }) {
   async function clearHistory() {
     if (!desktop) return;
@@ -804,6 +843,9 @@ export function GeneralSettingsPage() {
     <SettingsGroup title="更新" icon="refresh-cw"><DesktopUpdateSettings desktop={desktop} /></SettingsGroup>
     <SettingsGroup title="工具与终端" icon="wrench"><ToolsSettings tools={tools} running={running} /><TerminalSettings cwd={cwd} desktop={desktop} /></SettingsGroup>
     <SettingsGroup title="Pi 能力" icon="plugs-connected" description="MCP、Codemode、Tool Search、图片与分类器模型、虚拟路由模型。"><PiCapabilitiesSettings desktop={desktop} online={status === "online"} running={running} tools={tools} /></SettingsGroup>
-    <SettingsGroup title="数据管理" icon="trash" description="管理保存在电脑上的会话历史。"><HistorySettings cwd={cwd} desktop={desktop} busy={historyBusy} setBusy={setHistoryBusy} /></SettingsGroup>
+    <SettingsGroup title="数据管理" icon="trash" description="管理保存在电脑上的会话历史。">
+      <ArchivedChatSettings cwd={cwd} />
+      <HistorySettings cwd={cwd} desktop={desktop} busy={historyBusy} setBusy={setHistoryBusy} />
+    </SettingsGroup>
   </>;
 }

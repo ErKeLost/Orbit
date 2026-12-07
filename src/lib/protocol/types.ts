@@ -4,7 +4,6 @@ export type Json = string | number | boolean | null | Json[] | { [key: string]: 
 export type Part = { type: string; text?: string; thinking?: string; thinkingComplete?: boolean; data?: string; /** 历史图片落盘后的本地路径（见 `media::offload_history`）。 */ file?: string; /** 历史图片在会话文件里的位置（见 `history::project`）：session + 行偏移 + 序号。 */ session?: string; at?: number; ordinal?: number; mimeType?: string; url?: string; id?: string; name?: string; arguments?: Record<string, Json>; argsText?: string }
 export type PiMessage = { role: string; content?: string | Part[]; command?: string; output?: string; summary?: string; display?: boolean; timestamp?: number; toolCallId?: string; toolName?: string; isError?: boolean; details?: unknown; usage?: ToolUsage; errorMessage?: string; stopReason?: string; exitCode?: number; cancelled?: boolean; truncated?: boolean; fullOutputPath?: string }
 export type DisplayMessage = { id: string; message: PiMessage; startedAt?: number; elapsedMs?: number; settled?: boolean }
-export type DisplayMessageGroup = { id: string; items: DisplayMessage[]; indexes: number[] }
 export type ToolUsage = { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens: number; cost?: { total?: number } }
 export type ToolImage = { data?: string; file?: string; session?: string; at?: number; ordinal?: number; mimeType: string }
 export type ToolImageInfo = { model?: string; size?: string; paths?: string[] }

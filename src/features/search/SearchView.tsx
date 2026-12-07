@@ -158,7 +158,7 @@ export function SearchView() {
   };
   const openSession = (hit: SearchSessionHit) => {
     useWorkspace.getState().set({ panel: "chat" });
-    void tabs.openSession({ path: hit.path, cwd }).catch(report);
+    void tabs.openSession({ path: hit.path, cwd: hit.cwd || cwd }).catch(report);
   };
   const activate = (row: FlatRow) => {
     if (row.kind === "file") openFile(row.hit);

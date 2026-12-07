@@ -1,3 +1,4 @@
+import { owningProject, useWorktreeProjects } from "../../../lib/worktree-projects";
 import { useMemo } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useWorkspace } from "../../../lib/store";
@@ -94,6 +95,8 @@ const NAV_PANELS: { id: "inbox" | "notes" | "automations" | "dingtalk" | "douyin
 
 export function CompactRail() {
   const cwd = useWorkspace((state) => state.cwd);
+  const owners = useWorktreeProjects();
+  const projectCwd = owningProject(cwd, owners);
   const workspaceMode = useWorkspace((state) => state.workspaceMode);
   const homeDir = useWorkspace((state) => state.homeDir);
   const online = useWorkspace((state) => state.connection === "online");
@@ -104,7 +107,7 @@ export function CompactRail() {
   const sidebarTab = useShell((state) => state.sidebarTab);
   const setProjectRailOpen = useShell((state) => state.setProjectRailOpen);
   const withSessions = workspaceMode === "project" && Boolean(cwd) && cwd !== homeDir;
-  const running = new Set(liveSessions.filter((session) => session.running).map((session) => session.cwd));
+  const running = new Set(liveSessions.filter((session) => session.running).map((session) => owningProject(session.cwd, owners)));
   const sortedProjects = useMemo(() => sortPinnedFirst(activeProjects(projects)), [projects]);
   const stats = useGitDiffStats(withSessions ? cwd : undefined, !sidebarOpen).data;
   const hasChanges = (stats?.files ?? 0) > 0;
@@ -184,7 +187,7 @@ export function CompactRail() {
       {/* 中段：项目 + 添加，放得下就全展示，放不下滚动 */}
       <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-y-auto py-1.5">
         {sortedProjects.map((project) => {
-          const selected = workspaceMode === "project" && project.path === cwd;
+          const selected = workspaceMode === "project" && project.path === projectCwd;
           return (
             <button
               key={project.path}

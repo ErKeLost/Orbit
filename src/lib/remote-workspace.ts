@@ -27,6 +27,15 @@ type RemoteWorkspaceState = {
   setProjects: (projects: readonly RemoteProject[]) => void
 }
 
+export function sameRemoteProjects(current: readonly RemoteProject[], next: readonly RemoteProject[]) {
+  return current.length === next.length && current.every((project, index) => {
+    const other = next[index];
+    return project.path === other.path && project.name === other.name &&
+      (project.roots?.length ?? 0) === (other.roots?.length ?? 0) &&
+      (project.roots ?? []).every((root, i) => root === other.roots?.[i]);
+  });
+}
+
 export const useRemoteWorkspace = create<RemoteWorkspaceState>((set) => ({
   commands: null,
   projects: [],
@@ -36,7 +45,7 @@ export const useRemoteWorkspace = create<RemoteWorkspaceState>((set) => ({
     if (state.commands && next && state.commands.length === next.length && state.commands.every((name, index) => name === next[index])) return state
     return { commands: next }
   }),
-  setProjects: (projects) => set({ projects: [...projects] }),
+  setProjects: (projects) => set(state => sameRemoteProjects(state.projects, projects) ? state : { projects: [...projects] }),
 }))
 
 /** Whether the paired desktop has said it answers this command. */

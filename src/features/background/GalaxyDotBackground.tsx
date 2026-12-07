@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 import {
   createMotes,
   drawGalaxyPlate,
@@ -62,12 +62,14 @@ function contentRgb(element?: Element | null) {
  * frame.
  */
 export function GalaxyDotBackground({
+  visible = true,
   fit,
   mode,
   ink,
   anchorX,
   anchorY,
 }: {
+  visible?: boolean;
   fit?: "cover" | "contain";
   mode?: "mono" | "color";
   /** Ink overrides on top of the theme's own budget. */
@@ -77,6 +79,13 @@ export function GalaxyDotBackground({
 } = {}) {
   const rootRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  const paneVisible = useRef(visible);
+  const syncVisibility = useRef<(() => void) | undefined>(undefined);
+  useLayoutEffect(() => {
+    paneVisible.current = visible;
+    syncVisibility.current?.();
+  }, [visible]);
 
   useEffect(() => {
     const root = rootRef.current;
@@ -98,7 +107,9 @@ export function GalaxyDotBackground({
     let height = 0;
     let nextMeteor = 0;
     /** 元素是否在视口里（首页被滚出屏幕后不再画）。 */
-    let visible = true;
+    let inViewport = true;
+    const canPaint = () => paneVisible.current && inViewport && !document.hidden;
+    let needsLayout = true;
     /** 静态档（低配 / 减少动态效果 / 已降级）只画一帧。 */
     let stillPainted = false;
     /** 布局算出来的矩形：指针移动时不再每次 getBoundingClientRect()。 */
@@ -120,6 +131,9 @@ export function GalaxyDotBackground({
     const stillMotion = () => still.matches || isLowPerf;
 
     const layout = () => {
+      needsLayout = !canPaint();
+      if (needsLayout) return;
+      rgb = contentRgb(root);
       const rect = root.getBoundingClientRect();
       bounds = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
       if (rect.width <= 0 || rect.height <= 0) {
@@ -184,7 +198,7 @@ export function GalaxyDotBackground({
     };
 
     const draw = (time: number) => {
-      if (document.hidden || !visible) {
+      if (!canPaint()) {
         raf = 0;
         return;
       }
@@ -240,7 +254,7 @@ export function GalaxyDotBackground({
     };
 
     const start = () => {
-      if (raf || document.hidden || !visible || width <= 0 || height <= 0) return;
+      if (raf || !canPaint() || width <= 0 || height <= 0) return;
       lastFrame = 0;
       raf = requestAnimationFrame(draw);
     };
@@ -250,37 +264,34 @@ export function GalaxyDotBackground({
       layout();
       start();
     };
-    image.src = SOURCE;
-
-    layout();
-
+    let requested = false;
     const onVisible = () => {
-      if (document.hidden) return;
+      if (!canPaint()) {
+        if (raf) cancelAnimationFrame(raf);
+        raf = 0;
+        return;
+      }
+      if (!requested) {
+        requested = true;
+        image.src = SOURCE;
+      }
+      if (needsLayout) layout();
       stillPainted = false;
       start();
     };
+    syncVisibility.current = onVisible;
+    onVisible();
     document.addEventListener("visibilitychange", onVisible);
     still.addEventListener("change", onVisible);
-    // 窗口在后台（但没最小化）时也停：全屏画布 25fps 一直在往合成器送新纹理。
-    const onFocus = () => {
-      stillPainted = false;
-      start();
-    };
-    window.addEventListener("focus", onFocus);
+    window.addEventListener("focus", onVisible);
 
     // 首页被滚出视口 / 面板藏起来时别再画：25fps 的全屏画布在后台是纯浪费。
     const intersection =
       typeof IntersectionObserver === "function"
         ? new IntersectionObserver(
             (entries) => {
-              visible = entries.some((entry) => entry.isIntersecting);
-              if (visible) {
-                stillPainted = false;
-                start();
-              } else if (raf) {
-                cancelAnimationFrame(raf);
-                raf = 0;
-              }
+              inViewport = entries.some((entry) => entry.isIntersecting);
+              onVisible();
             },
             { rootMargin: "96px" },
           )
@@ -292,7 +303,7 @@ export function GalaxyDotBackground({
     // cached rectangle — 之前每次 pointermove 都 getBoundingClientRect()，
     // 那是一次强制布局，鼠标一扫就是 120Hz 的同步 reflow。
     const onPointerMove = (event: globalThis.PointerEvent) => {
-      if (!visible || stillMotion() || isDegraded() || bounds.width <= 0 || bounds.height <= 0) return;
+      if (!canPaint() || stillMotion() || isDegraded() || bounds.width <= 0 || bounds.height <= 0) return;
       pointer = {
         x: Math.max(-1, Math.min(1, ((event.clientX - bounds.left) / bounds.width) * 2 - 1)),
         y: Math.max(-1, Math.min(1, ((event.clientY - bounds.top) / bounds.height) * 2 - 1)),
@@ -310,6 +321,10 @@ export function GalaxyDotBackground({
     // 主题切换会一次改多个属性：合并到下一帧，只重刷一次整块画布。
     let themeFrame = 0;
     const themeObserver = new MutationObserver(() => {
+      if (!canPaint()) {
+        needsLayout = true;
+        return;
+      }
       if (themeFrame) return;
       themeFrame = requestAnimationFrame(() => {
         themeFrame = 0;
@@ -326,11 +341,12 @@ export function GalaxyDotBackground({
     });
 
     return () => {
+      syncVisibility.current = undefined;
       cancelAnimationFrame(raf);
       if (themeFrame) cancelAnimationFrame(themeFrame);
       image.onload = null;
       intersection?.disconnect();
-      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("focus", onVisible);
       window.removeEventListener("pointermove", onPointerMove);
       document.removeEventListener("visibilitychange", onVisible);
       still.removeEventListener("change", onVisible);

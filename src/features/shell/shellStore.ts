@@ -1,3 +1,5 @@
+import { owningProject } from "../../lib/worktree-projects";
+import { readLocalState } from "../../lib/local-state";
 import { create } from "zustand";
 import { normalizeProjectPath } from "../../lib/projects";
 import {
@@ -237,7 +239,7 @@ type ShellState = {
   promoteHomeWorkspace: () => string | null;
   /** Split a session pane and open a new session in it (Orbit ⌘D / ⌘⇧D). */
   splitSessionPane: (paneId: string, dir: "right" | "down") => string | null;
-  bindSessionConnection: (paneId: string, connectionId: string) => void;
+  bindSessionConnection: (workspaceId: string, paneId: string, connectionId: string) => void;
   /** Move a pane out into a workspace of its own (Orbit `onDetachPane`).
    *  给出 targetTabId/position 时插到那个工作区标签页的前后（monocode 的
    *  标题栏插入行为），否则加在当前标签页后面。 */
@@ -305,10 +307,8 @@ type ShellState = {
  * bootstrap 确认后再刷新。
  */
 function initialCwd(): string {
-  try {
-    const raw = localStorage.getItem("pi-gui.cwd") ?? "";
-    return raw ? normalizeProjectPath(raw) : "";
-  } catch { return ""; }
+  const raw = readLocalState("pi-gui.cwd");
+  return raw ? normalizeProjectPath(raw) : "";
 }
 
 const initial = {
@@ -327,8 +327,9 @@ export function rememberRecent(recent: readonly string[], id: string, limit = 12
 
 function rememberActive(map: Record<string, string>, workspace: WorkspaceTab): Record<string, string> {
   if (isHomeWorkspace(workspace) || !workspace.cwd) return map;
-  if (map[workspace.cwd] === workspace.id) return map;
-  return { ...map, [workspace.cwd]: workspace.id };
+  const project = owningProject(workspace.cwd);
+  if (map[project] === workspace.id) return map;
+  return { ...map, [project]: workspace.id };
 }
 
 export const useShell = create<ShellState>((set, get) => {
@@ -336,10 +337,13 @@ export const useShell = create<ShellState>((set, get) => {
   const patchActive = (update: (workspace: WorkspaceTab) => WorkspaceTab, extra?: Partial<ShellState>) => {
     const state = get();
     const index = activeIndex(state);
+    const previous = state.workspaces[index];
+    const updated = update(previous);
+    if (updated === previous && !extra) return previous;
     const workspaces = [...state.workspaces];
-    workspaces[index] = update(workspaces[index]);
+    workspaces[index] = updated;
     set({ workspaces, ...extra });
-    return workspaces[index];
+    return updated;
   };
 
   return {
@@ -598,10 +602,14 @@ export const useShell = create<ShellState>((set, get) => {
       return newPaneId;
     },
 
-    bindSessionConnection: (paneId, connectionId) => {
-      patchActive((current) => (current.sessions[paneId]
-        ? { ...current, sessions: { ...current.sessions, [paneId]: { connectionId } } }
-        : current));
+    bindSessionConnection: (workspaceId, paneId, connectionId) => {
+      const { workspaces } = get();
+      const index = workspaces.findIndex(item => item.id === workspaceId);
+      const workspace = workspaces[index];
+      if (!workspace?.sessions[paneId] || workspace.sessions[paneId].connectionId === connectionId) return;
+      const next = [...workspaces];
+      next[index] = { ...workspace, sessions: { ...workspace.sessions, [paneId]: { connectionId } } };
+      set({ workspaces: next });
     },
 
     bindWorkspaceConnection: (id, connectionId) => {
@@ -624,7 +632,7 @@ export const useShell = create<ShellState>((set, get) => {
 
     focusPane: (paneId) => {
       patchActive((workspace) => {
-        if (paneId !== CHAT_PANE_ID && !workspace.panes[paneId]) return workspace;
+        if (!workspace.sessions[paneId] && !workspace.panes[paneId]) return workspace;
         return workspace.activePane === paneId ? workspace : { ...workspace, activePane: paneId };
       });
     },

@@ -30,7 +30,7 @@ describe("flow script", () => {
     const parsed = parseFlowScript("阶段 孤立 | 协调 | 无流程\n触发 关键词\n流程 A\n流程 A\n阶段 x | 测试 | y\n默认 不存在", ["协调"]);
     expect(parsed.errors).toEqual([
       "第 1 行：阶段要写在某个流程下面",
-      "第 2 行：关键词要写在某个流程下面",
+      "第 2 行：路由提示要写在某个流程下面",
       "第 4 行：流程「A」重复",
       "第 5 行：岗位「测试」不存在",
       "默认流程「不存在」不存在",
@@ -80,6 +80,7 @@ describe("stage turn", () => {
   test("labels and local time inputs", () => {
     expect(stageLabel({ assignment: { flow: "评审", cursor: 1, total: 3, finished: false } as never })).toBe("阶段 2/3");
     expect(stageLabel({ assignment: { flow: "评审", cursor: 2, total: 3, finished: true } as never })).toBe("流程完成");
+    expect(stageLabel({ assignment: { finished: true, trace: [{ kind: "skipped" }] } as never })).toBe("流程已跳过");
     expect(stageLabel({})).toBeUndefined();
     const at = new Date(2026, 11, 7, 9, 5).getTime();
     expect(toLocalInput(at)).toBe("2026-12-07T09:05");

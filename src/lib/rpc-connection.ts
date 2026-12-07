@@ -1,3 +1,5 @@
+import { writeLocalState } from "./local-state";
+import { persistState } from "./persistent";
 import { Channel } from "@tauri-apps/api/core";
 import { invoke } from "./native";
 import type { RpcCommand } from "@earendil-works/pi-coding-agent";
@@ -43,6 +45,7 @@ import {
   sessionOwners,
   snapshot,
   snapshotListeners,
+  notifySnapshot,
   snapshots,
   syncConfiguredProjectRoots,
   syncLiveSessions,
@@ -82,7 +85,7 @@ function closeConnection(id:string,message='连接已关闭'){
 async function runCloseConnection(id:string,message='连接已关闭'){
  const cwd=connections.get(id)?.cwd,s=current(id)
  if(s.transcript.running){try{await request({type:'clear_queue'},30000,id);await request({type:'abort'},60000,id)}catch{/* process may already be gone */}}
- clearEvents(id);syncedModes.delete(id);connections.delete(id);transcriptOwners.delete(id);connectionHandoffs.delete(id);loadGenerations.delete(id);failPending(id,message);patch(id,{connection:'offline'});snapshots.delete(id)
+ clearEvents(id);syncedModes.delete(id);connections.delete(id);transcriptOwners.delete(id);connectionHandoffs.delete(id);loadGenerations.delete(id);failPending(id,message);patch(id,{connection:'offline'});snapshots.delete(id);notifySnapshot(id)
  if(cwd&&projectActive.get(cwd)===id)projectActive.delete(cwd)
  for(const [file,owner] of [...sessionOwners]) if(owner===id) sessionOwners.delete(file)
  if(mobileRuntime()){if(useWorkspace.getState().connectionId===id){useWorkspace.getState().set({connection:'offline',connectionId:''})};syncLiveSessions();return}
@@ -99,7 +102,7 @@ function activateConnection(id:string,cwd:string){
  // 有正文的快照永远优先，旧的、没人再收的 loading 仍然收起来。
  const stillLoading = saved.transcript.messages.length === 0 && saved.transcript.loading
    && (saved.connection !== "online" || isLoadingConnection(id))
- useWorkspace.getState().set({...saved,cwd,connectionId:id,panel:'chat',transcript:transcriptLoading(saved.transcript,stillLoading)})
+ useWorkspace.getState().set({...saved,cwd,connectionId:id,transcript:transcriptLoading(saved.transcript,stillLoading)})
  persistSession(cwd,saved.state?.sessionFile);syncLiveSessions()
  // 快照里的状态先喂给轮询缓存：MetricsSync 换到这条连接的 key 时，刚写进去的数据算新鲜，
  // 不会再立刻拉一次 get_state —— 紧接着的 refresh 本来就会拉。
@@ -146,9 +149,10 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
  if(mobileRuntime()){
   try{
    await attachRemoteConnection(id)
+   if(connections.get(id)?.token!==token)return
    const state=await request<RpcSessionState>({type:'get_state'},45000,id)
-   patch(id,{state})
-   patch(id,{connection:'online'})
+   if(connections.get(id)?.token!==token)return
+   patch(id,{state,connection:'online'})
    // 手机点的是列表里那条会话：连上之后还要真的切过去，否则屏幕上是这条连接
    // 上次那个会话，点位却落在另一个标题上。
    let switchedTo:string|undefined
@@ -162,7 +166,12 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
    // Treating it as a failed connect is what turned one big `get_messages` into
    // 「连接失败」 and every later tap on the connection doing nothing.
    await loadMessages(id,switchedTo).catch(error=>patch(id,{error:String(error)}))
-  }catch(error){connections.delete(id);projectActive.delete(cwd);failPending(id,'连接失败');patch(id,{connection:'offline'});throw error}
+  }catch(error){
+   if(connections.get(id)?.token!==token)return
+   connections.delete(id)
+   if(projectActive.get(cwd)===id)projectActive.delete(cwd)
+   failPending(id,'连接失败');patch(id,{connection:'offline'});throw error
+  }
   return
  }
  const onEvent=new Channel<{kind:string;payload?:Event;payloads?:Event[];message?:string;code?:number}>()
@@ -226,8 +235,12 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   connections.delete(id);if(projectActive.get(cwd)===id)projectActive.delete(cwd);failPending(id,'连接失败');await invoke('pi_disconnect',{project:id}).catch(()=>{});patch(id,{connection:'offline',transcript:transcriptLoading(current(id).transcript,false)});throw error
  }
 }
+// A host lookup can finish after a newer project selection.
+let remoteSelection = 0
+
 export async function connectRemoteConnection(connection:{id:string;cwd:string},workspaceMode:WorkspaceMode='project',options?:{recovery?:boolean}){
  if(!mobileRuntime())throw new Error('远程 connection 只能在移动端使用')
+ remoteSelection += 1
  const previous=useWorkspace.getState();if(previous.connectionId&&previous.connectionId!==connection.id)snapshots.set(previous.connectionId,snapshot())
  projectActive.set(connection.cwd,connection.id)
  const saved=snapshots.get(connection.id)??fresh()
@@ -235,9 +248,8 @@ export async function connectRemoteConnection(connection:{id:string;cwd:string},
  // 快照里可能留着上一条连接没跑完的 loading；这里永远先把它收起来，要不要重新上
  // 骨架屏由 startConnection 按 keep 决定。
  useWorkspace.getState().set({...saved,runtimeTarget:'mobile',cwd:connection.cwd,workspaceMode,connectionId:connection.id,transcript:transcriptLoading(saved.transcript,false)})
- localStorage.setItem('pi-gui.cwd',connection.cwd)
- localStorage.setItem('pi-gui.workspaceMode',workspaceMode)
- localStorage.setItem(REMOTE_CONNECTION_KEY,connection.id)
+ rememberScope(connection.cwd, workspaceMode)
+ writeLocalState(REMOTE_CONNECTION_KEY,connection.id)
  // A cached online snapshot does not prove that the current WebSocket is
  // attached to this project. Always attach and rehydrate after switching or
  // reconnecting so events cannot keep flowing from a previously selected id.
@@ -245,24 +257,24 @@ export async function connectRemoteConnection(connection:{id:string;cwd:string},
 }
 export async function setMultiAgentMode(enabled:boolean){
  const previous=useWorkspace.getState().multiAgentEnabled
- useWorkspace.getState().set({multiAgentEnabled:enabled});localStorage.setItem('pi-gui.multiAgentEnabled',String(enabled))
+ useWorkspace.getState().set({multiAgentEnabled:enabled});writeLocalState('pi-gui.multiAgentEnabled',String(enabled))
  if(useWorkspace.getState().connection!=='online')return
  try{await request(multiAgentModeCommand(enabled),30000)}
- catch(error){useWorkspace.getState().set({multiAgentEnabled:previous});localStorage.setItem('pi-gui.multiAgentEnabled',String(previous));throw error}
+ catch(error){useWorkspace.getState().set({multiAgentEnabled:previous});writeLocalState('pi-gui.multiAgentEnabled',String(previous));throw error}
 }
 export async function setComputerUseMode(enabled:boolean){
  const previous=useWorkspace.getState().computerUseEnabled
- useWorkspace.getState().set({computerUseEnabled:enabled});localStorage.setItem('pi-gui.computerUseEnabled',String(enabled))
+ useWorkspace.getState().set({computerUseEnabled:enabled});writeLocalState('pi-gui.computerUseEnabled',String(enabled))
  if(useWorkspace.getState().connection!=='online')return
  try{await request(computerUseModeCommand(enabled),30000)}
- catch(error){useWorkspace.getState().set({computerUseEnabled:previous});localStorage.setItem('pi-gui.computerUseEnabled',String(previous));throw error}
+ catch(error){useWorkspace.getState().set({computerUseEnabled:previous});writeLocalState('pi-gui.computerUseEnabled',String(previous));throw error}
 }
 export async function setBrowserUseMode(enabled:boolean){
  const previous=useWorkspace.getState().browserUseEnabled
- useWorkspace.getState().set({browserUseEnabled:enabled});localStorage.setItem('pi-gui.browserUseEnabled',String(enabled))
+ useWorkspace.getState().set({browserUseEnabled:enabled});writeLocalState('pi-gui.browserUseEnabled',String(enabled))
  if(useWorkspace.getState().connection!=='online')return
  try{await request(browserUseModeCommand(enabled),30000)}
- catch(error){useWorkspace.getState().set({browserUseEnabled:previous});localStorage.setItem('pi-gui.browserUseEnabled',String(previous));throw error}
+ catch(error){useWorkspace.getState().set({browserUseEnabled:previous});writeLocalState('pi-gui.browserUseEnabled',String(previous));throw error}
 }
 /**
  * 手机端要「这个项目现在由电脑端哪条连接服务」。
@@ -297,7 +309,11 @@ export async function connect(cwd:string,workspaceMode:WorkspaceMode=useWorkspac
  const restoreLast=options?.restoreLast!==false
  if(!native&&!mobileRuntime())throw new Error('请在桌面应用中选择项目')
  if(mobileRuntime()){
+  const selection = ++remoteSelection
+  const previous = useWorkspace.getState()
   const connection=await resolveWorkspaceConnection(cwd)
+  const latest = useWorkspace.getState()
+  if (selection !== remoteSelection || latest.cwd !== previous.cwd || latest.connectionId !== previous.connectionId) return
   // 电脑端的主目录就是「主目录」，哪怕调用方（项目列表、会话恢复）说的是 project：
   // 手机以前没有主页这个概念，整条主目录连接都被当成一个叫用户名的项目。
   const home=useWorkspace.getState().homeDir
@@ -319,8 +335,7 @@ export async function connect(cwd:string,workspaceMode:WorkspaceMode=useWorkspac
  }
  const saved=snapshots.get(id)??fresh();useWorkspace.getState().set({...saved,cwd,workspaceMode,connectionId:id})
  if(connections.has(id))projectActive.set(cwd,id)
- localStorage.setItem('pi-gui.cwd',cwd)
- localStorage.setItem('pi-gui.workspaceMode',workspaceMode)
+ rememberScope(cwd, workspaceMode)
  if(connections.has(id)&&saved.connection==='online'){
   try{await Promise.all([refresh(id),ensureSessionModes(id)]);if(workspaceMode==='project')await syncConfiguredProjectRoots(cwd,id);return}
   catch(error){
@@ -338,11 +353,16 @@ export async function connect(cwd:string,workspaceMode:WorkspaceMode=useWorkspac
  await startConnection(cwd,id,{restoreLast})
  if(workspaceMode==='project')await syncConfiguredProjectRoots(cwd,id)
 }
+function rememberScope(cwd: string, mode: WorkspaceMode) {
+ writeLocalState("pi-gui.cwd", cwd)
+ writeLocalState("pi-gui.workspaceMode", mode)
+ persistState("pi-gui.cwd", cwd)
+ persistState("pi-gui.workspaceMode", mode)
+}
 /** 桌面 bootstrap：只确定当前范围，不启动 pi 进程。连接由 shell 的面上层按需拉起。 */
 export function setDesktopScope(cwd:string,workspaceMode:WorkspaceMode){
  const path=normalizeProjectPath(cwd)
- localStorage.setItem('pi-gui.cwd',path)
- localStorage.setItem('pi-gui.workspaceMode',workspaceMode)
+ rememberScope(path, workspaceMode)
  useWorkspace.getState().set({cwd:path,workspaceMode})
  return path
 }
@@ -414,12 +434,15 @@ export function workspaceConnectionIds() { return [...connections.keys()] }
  *  Inbox Ask pane runs a session the workspace never asked for, and landing the
  *  workspace on it after closing the Inbox would swap the conversation the user
  *  was reading. */
-export async function openWorkspaceConnection(cwd: string, id: string, options?: { sessionPath?: string; restoreLast?: boolean; keepTranscript?: boolean; background?: boolean }): Promise<string> {
+export async function openWorkspaceConnection(cwd: string, id: string, options?: { sessionPath?: string; restoreLast?: boolean; keepTranscript?: boolean; background?: boolean }, stillSelected?: () => boolean): Promise<string> {
  if (!mobileRuntime()) { await startConnection(cwd, id, options); return id }
  // 手机上的面板拿到的 id 通常是本地编的（`<cwd>#<uuid>`）：电脑端不认识它，
  // attach 只会得到「桌面连接不存在或已经关闭」。先问出电脑端那条真实连接，把
  // 脚手架（快照 / 项目路由 / 当前投影）都搬到它名下，再从它 attach。
  const connection = await resolveWorkspaceConnection(cwd)
+ // The phone's socket subscribes to one host connection at a time. A late
+ // lookup must not replace the subscription for the tab now on screen.
+ if (stillSelected && !stillSelected()) return id
  if (connection.id !== id) {
   const pending = snapshots.get(id)
   if (pending && !snapshots.has(connection.id)) snapshots.set(connection.id, pending)

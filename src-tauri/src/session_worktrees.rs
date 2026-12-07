@@ -1,0 +1,526 @@
+//! Session checkout ownership lives outside the repository. Pi still stores the
+//! transcript in its normal per-cwd directory and runs every tool in that cwd.
+mod changes;
+mod fetch;
+mod include;
+
+use crate::git::{git_checked, git_stdout};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionWorktree {
+    pub id: String,
+    pub project: PathBuf,
+    pub source: PathBuf,
+    pub tree: PathBuf,
+    pub cwd: PathBuf,
+    pub branch: String,
+    pub base: String,
+    pub session_path: PathBuf,
+}
+
+fn canonical(path: &Path) -> Result<PathBuf, String> {
+    dunce::canonicalize(path).map_err(|error| format!("无法打开目录 {}：{error}", path.display()))
+}
+
+fn storage() -> Result<PathBuf, String> {
+    Ok(crate::sessions::agent_dir()?.join("worktrees"))
+}
+
+fn bucket(storage: &Path, project: &Path) -> PathBuf {
+    storage.join(format!(
+        "{:x}",
+        Sha256::digest(project.as_os_str().as_encoded_bytes())
+    ))
+}
+
+fn read_record(meta: &Path) -> Option<SessionWorktree> {
+    if !meta.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let record: SessionWorktree = serde_json::from_slice(&fs::read(meta).ok()?).ok()?;
+    let id = Uuid::parse_str(&record.id).ok()?;
+    (record.id == id.to_string()
+        && record.tree == meta.with_extension("")
+        && record.tree.file_name()?.to_str()? == record.id
+        && record.branch == format!("orbit/{id}")
+        && record.cwd.starts_with(&record.tree)
+        && !record
+            .cwd
+            .components()
+            .any(|p| matches!(p, std::path::Component::ParentDir)))
+    .then_some(record)
+}
+
+fn tree_for_path(storage: &Path, path: &Path) -> Option<PathBuf> {
+    let mut parts = path.strip_prefix(storage).ok()?.components();
+    Some(storage.join(parts.next()?).join(parts.next()?))
+}
+
+fn indexed_tree(storage: &Path, tree: &Path) -> Option<SessionWorktree> {
+    read_record(&tree.with_extension("json"))
+        .filter(|record| tree.parent() == Some(bucket(storage, &record.project).as_path()))
+}
+
+fn owner(storage: &Path, path: &Path) -> PathBuf {
+    tree_for_path(storage, path)
+        .and_then(|tree| indexed_tree(storage, &tree))
+        .map_or_else(|| path.to_owned(), |record| record.project)
+}
+
+pub(crate) fn verify_worker_cwd(requested: &Path, resolved: &Path) -> Result<(), String> {
+    let storage = storage()?;
+    if !storage.exists() {
+        return Ok(());
+    }
+    let storage = canonical(&storage)?;
+    let tree = tree_for_path(&storage, dunce::simplified(requested))
+        .or_else(|| tree_for_path(&storage, dunce::simplified(resolved)));
+    if let Some(tree) = tree {
+        let record =
+            indexed_tree(&storage, &tree).ok_or("工作树记录缺失，请在原项目中检查独立会话")?;
+        if !dunce::simplified(resolved).starts_with(&record.tree) {
+            return Err("工作目录已移出独立工作树".into());
+        }
+        crate::session_worktree_remove::verify_checkout_location(&record)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn project_worktrees(project: &Path) -> Result<Vec<SessionWorktree>, String> {
+    records_in(&storage()?, project)
+}
+
+/// Project navigation needs only the checkout cwd and owning project. Restore
+/// both from the same validated records used to open sessions after restart.
+pub(crate) fn project_owners() -> Result<Vec<serde_json::Value>, String> {
+    let storage = storage()?;
+    if !storage.exists() {
+        return Ok(Vec::new());
+    }
+    let storage = canonical(&storage)?;
+    let mut owners = Vec::new();
+    for group in fs::read_dir(&storage).map_err(|e| e.to_string())?.flatten() {
+        if !group.file_type().is_ok_and(|ty| ty.is_dir()) {
+            continue;
+        }
+        for entry in fs::read_dir(group.path()).map_err(|e| e.to_string())?.flatten() {
+            let meta = entry.path();
+            if meta.extension().is_some_and(|ext| ext == "json") {
+                if let Some(record) = indexed_tree(&storage, &meta.with_extension("")) {
+                    owners.push(serde_json::json!({ "cwd": record.cwd, "project": record.project }));
+                }
+            }
+        }
+    }
+    Ok(owners)
+}
+
+fn records_in(storage: &Path, project: &Path) -> Result<Vec<SessionWorktree>, String> {
+    // A newly installed app has no index yet.
+    if !storage.exists() {
+        return Ok(vec![]);
+    }
+    let storage = canonical(storage)?;
+    let project = canonical(project)?;
+    let owner = owner(&storage, &project);
+    let dir = bucket(&storage, &owner);
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut records = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            if let Some(record) = read_record(&path).filter(|record| record.project == owner) {
+                records.push(record);
+            }
+        }
+    }
+    records.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(records)
+}
+
+fn write_new(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("无效的会话路径")?)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut tmp, value).map_err(|e| e.to_string())?;
+    writeln!(tmp).map_err(|e| e.to_string())?;
+    tmp.persist_noclobber(path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct SetupOptions {
+    include_changes: bool,
+    fetch_latest: bool,
+}
+
+fn create(
+    storage: &Path,
+    project: &Path,
+    cwd: &Path,
+    revision: &str,
+    options: SetupOptions,
+    session_dir: impl Fn(&Path) -> PathBuf,
+) -> Result<SessionWorktree, String> {
+    let cwd = canonical(cwd)?;
+    let source = canonical(Path::new(
+        &git_stdout(&cwd, &["rev-parse", "--show-toplevel"])
+            .ok_or("请在 Git 工作区中创建独立会话")?,
+    ))?;
+    let base = if options.fetch_latest {
+        fetch::fetch_branch_base(&source, revision)?
+    } else {
+        git_stdout(
+            &source,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{revision}^{{commit}}"),
+            ],
+        )
+        .ok_or_else(|| format!("找不到起始提交 {revision}，请检查分支名或先提交一次"))?
+    };
+    fs::create_dir_all(storage).map_err(|e| e.to_string())?;
+    let storage = canonical(storage)?;
+    if storage.starts_with(&source) {
+        return Err("工作树存储目录位于源仓库内，请选择独立项目或更改 Pi 数据目录".into());
+    }
+    let project = owner(&storage, &canonical(project)?);
+    let dir = bucket(&storage, &project);
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let id = Uuid::new_v4().to_string();
+    let tree = dir.join(&id);
+    let branch = format!("orbit/{id}");
+    let reference = format!("refs/heads/{branch}");
+    let path = tree.to_str().ok_or("工作树路径无法编码")?;
+    // Claim our ref atomically. On rollback only delete it if its tip is still the initial commit.
+    fs::create_dir(&tree).map_err(|e| e.to_string())?;
+    if let Err(error) = git_checked(&source, &["update-ref", &reference, &base, ""]) {
+        let _ = fs::remove_dir(&tree);
+        return Err(error);
+    }
+    let setup = (|| {
+        git_checked(&source, &["worktree", "add", "--", path, &branch])?;
+        if options.include_changes {
+            changes::copy_local_changes(&source, &tree)?;
+        }
+        include::copy_included_files(&source, &tree)?;
+        let mapped = tree.join(cwd.strip_prefix(&source).map_err(|e| e.to_string())?);
+        let cwd = if mapped.is_dir() {
+            canonical(&mapped)?
+        } else {
+            tree.clone()
+        };
+        if !cwd.starts_with(&tree) {
+            return Err("起始版本中的子目录指向工作树外部".to_owned());
+        }
+        let sessions = session_dir(&cwd);
+        fs::create_dir_all(&sessions).map_err(|e| e.to_string())?;
+        let timestamp = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .map_err(|e| e.to_string())?;
+        let session_path = sessions.join(format!("orbit-{id}.jsonl"));
+        let record = SessionWorktree {
+            id: id.clone(),
+            project,
+            source: canonical(Path::new(
+                git_stdout(&source, &["worktree", "list", "--porcelain", "-z"])
+                    .as_deref()
+                    .and_then(|listing| listing.split('\0').next())
+                    .and_then(|first| first.strip_prefix("worktree "))
+                    .ok_or("找不到主工作树")?,
+            ))?,
+            cwd,
+            base: base.clone(),
+            branch,
+            tree: tree.clone(),
+            session_path,
+        };
+        write_new(
+            &record.session_path,
+            &serde_json::json!({
+                "type": "session", "version": 3, "id": id, "timestamp": timestamp, "cwd": record.cwd,
+            }),
+        )?;
+        if let Err(error) = write_new(&tree.with_extension("json"), &record) {
+            fs::remove_file(&record.session_path)
+                .map_err(|e| format!("{error}；清理会话失败：{e}"))?;
+            return Err(error);
+        }
+        Ok(record)
+    })();
+    if let Err(error) = setup {
+        // Git can return failure after a post-checkout hook even though the
+        // worktree was registered. Only operate on this request's UUID.
+        let removed = git_checked(&source, &["worktree", "remove", "--force", "--", path]);
+        if removed.is_err() && tree.is_dir() {
+            let _ = fs::remove_dir(&tree);
+        }
+        if removed.is_err() && tree.exists() {
+            return Err(format!("{error}；请检查未完成的工作树 {}", tree.display()));
+        }
+        git_checked(&source, &["update-ref", "-d", &reference, &base])
+            .map_err(|e| format!("{error}；清理临时分支失败：{e}"))?;
+        return Err(error);
+    }
+    setup
+}
+
+#[tauri::command]
+pub(crate) async fn create_session_worktree(
+    project: PathBuf,
+    cwd: PathBuf,
+    base: String,
+    include_changes: Option<bool>,
+    fetch_latest: Option<bool>,
+) -> Result<SessionWorktree, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _checkout = crate::session_worktree_remove::CHECKOUT_GATE
+            .read()
+            .map_err(|e| e.to_string())?;
+        create(
+            &storage()?,
+            &project,
+            &cwd,
+            &base,
+            SetupOptions {
+                include_changes: include_changes.unwrap_or(false),
+                fetch_latest: fetch_latest.unwrap_or(false),
+            },
+            crate::sessions::encoded_sessions_dir,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorktreeStatus {
+    #[serde(flatten)]
+    record: SessionWorktree,
+    missing: bool,
+    has_session: bool,
+}
+
+#[tauri::command]
+pub(crate) async fn list_session_worktrees(
+    project: PathBuf,
+) -> Result<Vec<WorktreeStatus>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(project_worktrees(&project)?
+            .into_iter()
+            .map(|record| WorktreeStatus {
+                missing: !record.tree.exists(),
+                has_session: record.session_path.is_file(),
+                record,
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn restore(record: &SessionWorktree) -> Result<(), String> {
+    if record.tree.symlink_metadata().is_ok() {
+        return Err("工作树路径已存在，请重新打开列表".into());
+    }
+    let path = record.tree.to_str().ok_or("工作树路径无法编码")?;
+    let reference = format!("refs/heads/{}", record.branch);
+    git_checked(
+        &record.source,
+        &["show-ref", "--verify", "--quiet", &reference],
+    )
+    .map_err(|_| format!("原分支 {} 已不存在", record.branch))?;
+    // A deleted directory may still have this exact registered path in Git.
+    // Removing just that missing entry also respects Git's worktree lock.
+    let listing = git_stdout(&record.source, &["worktree", "list", "--porcelain", "-z"])
+        .ok_or("无法读取仓库工作树列表")?;
+    if listing
+        .split('\0')
+        .any(|field| field.strip_prefix("worktree ") == Some(path))
+    {
+        git_checked(&record.source, &["worktree", "remove", "--", path])?;
+    }
+    if let Err(error) = git_checked(
+        &record.source,
+        &["worktree", "add", "--", path, &record.branch],
+    ) {
+        // A post-checkout hook can fail after Git registered our new checkout.
+        // Remove only a verified checkout, preserving the pre-existing branch.
+        if crate::session_worktree_remove::verify_checkout(record).is_ok() {
+            git_checked(
+                &record.source,
+                &["worktree", "remove", "--force", "--", path],
+            )
+            .map_err(|e| format!("{error}；恢复失败后无法清理工作树：{e}"))?;
+        }
+        return Err(error);
+    }
+    crate::session_worktree_remove::verify_checkout(record)?;
+    Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn restore_session_worktree(project: PathBuf, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = crate::session_worktree_remove::CHECKOUT_GATE
+            .write()
+            .map_err(|e| e.to_string())?;
+        let record = project_worktrees(&project)?
+            .into_iter()
+            .find(|record| record.id == id)
+            .ok_or("找不到独立会话记录")?;
+        restore(&record)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let storage = dir.path().join("worktrees");
+        fs::create_dir_all(repo.join("sub")).unwrap();
+        git_checked(&repo, &["init", "-b", "main"]).unwrap();
+        git_checked(&repo, &["config", "user.name", "test"]).unwrap();
+        git_checked(&repo, &["config", "user.email", "test@example.org"]).unwrap();
+        fs::write(repo.join("sub/file"), "v1").unwrap();
+        git_checked(&repo, &["add", "."]).unwrap();
+        git_checked(&repo, &["commit", "-m", "first"]).unwrap();
+        git_checked(&repo, &["tag", "v1"]).unwrap();
+        fs::write(repo.join("sub/file"), "v2").unwrap();
+        git_checked(&repo, &["commit", "-am", "second"]).unwrap();
+        fs::write(repo.join("sub/file"), "working").unwrap();
+        (dir, repo, storage)
+    }
+
+    #[test]
+    fn concurrent_sessions_keep_their_own_files_and_resume_at_selected_base() {
+        let (dir, repo, storage) = fixture();
+        let sessions = dir.path().join("sessions");
+        let new_tree = || {
+            create(
+                &storage,
+                &repo,
+                &repo.join("sub"),
+                "v1",
+                SetupOptions::default(),
+                |_| sessions.clone(),
+            )
+            .unwrap()
+        };
+        let (first, second) = std::thread::scope(|scope| {
+            let a = scope.spawn(new_tree);
+            let b = scope.spawn(new_tree);
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        assert_ne!(first.branch, second.branch);
+        assert_ne!(first.session_path, second.session_path);
+        assert_eq!(records_in(&storage, &first.cwd).unwrap().len(), 2);
+        assert_eq!(first.cwd, first.tree.join("sub"));
+        let header: serde_json::Value =
+            serde_json::from_slice(&fs::read(&first.session_path).unwrap()).unwrap();
+        assert_eq!(header["cwd"].as_str(), first.cwd.to_str());
+        assert_eq!(header["id"].as_str(), Some(first.id.as_str()));
+        fs::write(first.cwd.join("file"), "my work").unwrap();
+        assert_eq!(fs::read_to_string(second.cwd.join("file")).unwrap(), "v1");
+        assert_eq!(
+            fs::read_to_string(repo.join("sub/file")).unwrap(),
+            "working"
+        );
+        git_checked(
+            &repo,
+            &["worktree", "remove", second.tree.to_str().unwrap()],
+        )
+        .unwrap();
+        restore(&second).unwrap();
+        assert_eq!(
+            git_stdout(&second.cwd, &["branch", "--show-current"]).unwrap(),
+            second.branch
+        );
+        assert!(second.session_path.exists());
+    }
+
+    #[test]
+    fn restores_only_its_missing_registration_and_resumes_after_branch_changes() {
+        let (dir, repo, storage) = fixture();
+        let tree = create(
+            &storage,
+            &repo,
+            &repo,
+            "HEAD",
+            SetupOptions::default(),
+            |_| dir.path().join("sessions"),
+        )
+        .unwrap();
+        git_checked(&tree.cwd, &["switch", "-c", "user-topic"]).unwrap();
+        assert!(crate::session_worktree_remove::verify_checkout_location(&tree).is_ok());
+        assert!(crate::session_worktree_remove::verify_checkout(&tree).is_err());
+
+        // Another checkout happens to need pruning too. Restore must leave it alone.
+        let other = dir.path().join("other");
+        git_checked(
+            &repo,
+            &["worktree", "add", "--detach", other.to_str().unwrap()],
+        )
+        .unwrap();
+        fs::remove_dir_all(&other).unwrap();
+        fs::remove_dir_all(&tree.tree).unwrap();
+        restore(&tree).unwrap();
+        assert!(crate::session_worktree_remove::verify_checkout(&tree).is_ok());
+        assert!(git_stdout(&repo, &["worktree", "list", "--porcelain"])
+            .unwrap()
+            .contains(other.file_name().unwrap().to_str().unwrap()));
+
+        // The recorded branch now has another live checkout. An explicit
+        // restore must not forcibly check it out twice.
+        git_checked(&repo, &["worktree", "remove", tree.tree.to_str().unwrap()]).unwrap();
+        git_checked(&repo, &["switch", &tree.branch]).unwrap();
+        assert!(restore(&tree).is_err());
+        assert!(!tree.tree.exists());
+        assert_eq!(
+            git_stdout(&repo, &["branch", "--show-current"]).unwrap(),
+            tree.branch
+        );
+    }
+
+    #[test]
+    fn failure_after_checkout_leaves_no_branch_tree_or_metadata() {
+        let (_dir, repo, storage) = fixture();
+        let trees = git_stdout(&repo, &["worktree", "list", "--porcelain"]);
+        let refs = git_stdout(&repo, &["show-ref"]);
+        assert!(create(
+            &storage,
+            &repo,
+            &repo,
+            "HEAD",
+            SetupOptions::default(),
+            |_| repo.join("sub/file")
+        )
+        .is_err());
+        assert_eq!(
+            git_stdout(&repo, &["worktree", "list", "--porcelain"]),
+            trees
+        );
+        assert_eq!(git_stdout(&repo, &["show-ref"]), refs);
+        assert!(records_in(&storage, &repo).unwrap().is_empty());
+    }
+}

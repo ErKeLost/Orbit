@@ -3,7 +3,7 @@ import { listen } from "@tauri-apps/api/event"
 import { invoke } from "../lib/native"
 import { projectExtraRoots, useProjects, type Project } from "../lib/projects"
 import { connect, report } from "../lib/rpc"
-import { useRemoteProjects } from "../lib/remote-workspace"
+import { sameRemoteProjects, useRemoteProjects } from "../lib/remote-workspace"
 import { useWorkspace } from "../lib/store"
 
 /** Emitted by the Host when a phone asks to change the project registry. */
@@ -12,12 +12,10 @@ const PROJECT_REQUEST_EVENT = "orbit://projects/request"
 type ProjectRequest = { action: "add" | "open" | "forget"; path: string }
 
 function published(projects: Project[]) {
-  return projects.map((project) => ({
-    path: project.path,
-    name: project.name,
-    // 附加 root 一起发布：手机要能看出一个项目其实有几个目录（也能按它过滤）。
-    ...(projectExtraRoots(project).length ? { roots: projectExtraRoots(project) } : {}),
-  }))
+  return projects.map((project) => {
+    const roots = projectExtraRoots(project)
+    return { path: project.path, name: project.name, ...(roots.length ? { roots } : {}) }
+  })
 }
 
 /**
@@ -70,9 +68,7 @@ export function useProjectRegistry() {
     // Mirroring is a plain swap, not a merge: the desktop is the source of
     // truth, and a project removed there must disappear here too.
     const current = useProjects.getState().projects
-    const same = current.length === projects.length && current.every((project, index) =>
-      project.path === projects[index]?.path && project.name === projects[index]?.name)
-    if (!same) useProjects.setState({ projects })
+    if (!sameRemoteProjects(current, projects)) useProjects.setState({ projects })
   }, [mobile, remote])
 }
 

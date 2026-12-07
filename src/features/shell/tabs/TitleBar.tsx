@@ -1,4 +1,6 @@
+import { owningProject, useWorktreeProjects } from "../../../lib/worktree-projects";
 import { useCallback, useMemo, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useWorkspace } from "../../../lib/store";
 import { useTitleTabDrop } from "../paneDrop";
 import { Globe, Loader, PanelLeft, PanelRightToggle, Plus, Settings, Terminal, X } from "../../../shared/ui/icons";
@@ -19,30 +21,33 @@ function workspaceLabel(cwd: string, homeDir: string) {
   return cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? cwd;
 }
 
-/** The session's own name for a workspace's pi connection. */
-function workspaceSessionTitle(workspace: { cwd: string; connectionId: string }, snapshot: Snapshot | null, homeDir: string) {
-  const folder = workspaceLabel(workspace.cwd, homeDir);
-  let name = "";
-  try {
-    const meta = snapshot?.statuses?.["gui-session-name"];
-    if (meta) {
-      const parsed = JSON.parse(meta) as { name?: unknown };
-      if (typeof parsed?.name === "string" && parsed.name.trim()) name = parsed.name;
-    }
-  } catch { /* malformed status falls back to get_state */ }
-  if (!name && snapshot?.state?.sessionName) name = snapshot.state.sessionName;
-  if (name) return compactTitle(name, folder, 40);
-  const firstUser = snapshot && firstUserTitle(snapshot.transcript);
-  if (firstUser) return compactTitle(firstUser, folder, 40);
-  return folder;
+function sessionName(snapshot: Snapshot | null) {
+  const status = snapshot?.statuses["gui-session-name"];
+  if (status) {
+    try {
+      const name: unknown = JSON.parse(status)?.name;
+      if (typeof name === "string" && name.trim()) return name;
+    } catch { /* An incomplete status may arrive before get_state. */ }
+  }
+  return snapshot?.state?.sessionName?.trim() || (snapshot && firstUserTitle(snapshot.transcript));
 }
 
-/** Subscribes to one pi connection's snapshot so session names stay live. */
-function useConnectionSnapshot(connectionId: string): Snapshot | null {
+/** Keep title bar updates tied to what the tab displays while its session streams. */
+function useTabPresentation(workspace: Pick<WorkspaceTab, "cwd" | "connectionId" | "title">, homeDir: string) {
+  const { connectionId } = workspace;
+  const select = useShallow((snapshot: Snapshot | null) => {
+    const name = sessionName(snapshot) || workspace.title?.trim();
+    return {
+      label: compactTitle(name, workspaceLabel(workspace.cwd, homeDir), 40),
+      loading: snapshot?.connection === "connecting" && !name,
+      working: Boolean(snapshot?.transcript.running || snapshot?.transcript.compacting),
+    };
+  });
+  const read = () => select(connectionSnapshot(connectionId));
   return useSyncExternalStore(
     useCallback((listener: () => void) => subscribeSnapshot(connectionId, listener), [connectionId]),
-    () => connectionSnapshot(connectionId),
-    () => connectionSnapshot(connectionId),
+    read,
+    read,
   );
 }
 
@@ -55,7 +60,7 @@ function WorkspaceTabItem({
   closable,
   dropHint,
 }: {
-  workspace: { id: string; cwd: string; connectionId: string };
+  workspace: Pick<WorkspaceTab, "id" | "cwd" | "connectionId" | "title">;
   active: boolean;
   onOpen: () => void;
   onClose: () => void;
@@ -65,13 +70,7 @@ function WorkspaceTabItem({
   dropHint?: "before" | "after";
 }) {
   const homeDir = useWorkspace((state) => state.homeDir);
-  const snapshot = useConnectionSnapshot(workspace.connectionId);
-  const label = workspaceSessionTitle(workspace, snapshot, homeDir);
-  // 还在连接、而且没有已知标题时，标签用骨架条，不要先闪一个目录名。
-  const titled = Boolean(snapshot?.state?.sessionName) || Boolean(snapshot && firstUserTitle(snapshot.transcript));
-  const loading = snapshot?.connection === "connecting" && !titled;
-  // 这条会话（后台标签也一样）正在跑：标题前面挂一个 loading，好认出是哪条在跑。
-  const working = Boolean(snapshot?.transcript.running || snapshot?.transcript.compacting);
+  const { label, loading, working } = useTabPresentation(workspace, homeDir);
   return (
     <div
       data-title-tab-id={workspace.id}
@@ -157,7 +156,8 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
   // header 里的会话是挂项目的：只显示当前项目的标签页，切项目就换一整套。
   // 其它项目的会话仍然活着（后台跑、被收养/休眠），只是不出现在这个项目的条里。
   const cwd = useWorkspace((state) => state.cwd);
-  const workspaces = useMemo(() => projectWorkspaceTabs(allWorkspaces, cwd), [allWorkspaces, cwd]);
+  const owner = useWorktreeProjects(owners => owningProject(cwd, owners));
+  const workspaces = useMemo(() => projectWorkspaceTabs(allWorkspaces, owner), [allWorkspaces, owner]);
   const activeWorkspaceId = useShell((state) => state.activeWorkspaceId);
   const tabs = useWorkspaceTabs();
   // 面板拖到标题栏时的插入提示（monocode 的 paneToTabDrop）。

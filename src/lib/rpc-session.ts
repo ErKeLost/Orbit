@@ -1,6 +1,6 @@
 import type { RpcCommand } from "@earendil-works/pi-coding-agent";
 import { invoke } from "./native";
-import { isSessionBusy, useWorkspace } from "./store";
+import { currentPanelRevision, isSessionBusy, useWorkspace } from "./store";
 import { findBranchEntry, type BranchEntry } from "./session-branch";
 import { reduceEvent, transcriptLoading, type PiMessage, type UiRequest } from "./protocol";
 import { emptyTelemetry } from "./telemetry";
@@ -10,6 +10,7 @@ import {
   connections,
   current,
   forgetCachedTranscript,
+  invalidateCheckoutSessions,
   forgetPersistedSession,
   fresh,
   loadMessages,
@@ -230,12 +231,14 @@ export async function stop(target=activeTarget()){
  await refresh(id)
 }
 export async function changeSession(command:RpcCommand, options?: { keepPanel?: boolean }){
+ const revision = currentPanelRevision()
+ const destination = useWorkspace.getState()
  try {
-  return await changeSessionOnce(command, options?.keepPanel)
+  return await changeSessionOnce(command, options?.keepPanel, revision)
  } catch (error) {
   // A stale worker after a restart or project switch: reconnect and retry once.
   const workspace=useWorkspace.getState()
-  if (!projectDisconnected(error) || mobileRuntime() || !workspace.cwd) throw error
+  if (!projectDisconnected(error) || mobileRuntime() || !workspace.cwd || workspace.cwd !== destination.cwd || workspace.connectionId !== destination.connectionId) throw error
   const cwd=workspace.cwd
   let task=reconnectingProjects.get(cwd)
   if(!task){
@@ -243,7 +246,8 @@ export async function changeSession(command:RpcCommand, options?: { keepPanel?: 
    reconnectingProjects.set(cwd,task)
   }
   await task
-  return changeSessionOnce(command, options?.keepPanel)
+  if (useWorkspace.getState().cwd !== cwd || currentPanelRevision() !== revision) throw error
+  return changeSessionOnce(command, options?.keepPanel, revision)
  }
 }
 const SESSION_SWITCH_COMMANDS=new Set(['switch_session','new_session','clone','fork'])
@@ -254,17 +258,18 @@ const markSessionLoading=(id:string)=>patch(id,{transcript:transcriptLoading(cur
  * 但内容整体换掉』的入口走这里，loadMessages 自己会（成功或失败）把骨架屏收起来。
  */
 export async function reloadMessages(target=activeTarget()){const id=route(target);markSessionLoading(id);return loadMessages(id)}
-async function changeSessionOnce(command:RpcCommand, keepPanel = false){
+async function changeSessionOnce(command:RpcCommand, keepPanel: boolean | undefined, revision: number){
+ const mayOpenChat = () => !keepPanel && currentPanelRevision() === revision
  const cwd=useWorkspace.getState().cwd,active=route(cwd)
  // 「正在忙」不只看 running：刚点发送、`agent_start` 还没回来的那几百毫秒里 running 还是
  // false，而 pi 的 switch_session / new_session 会先 teardownCurrent → abort()。把那一刻
  // 当成空闲去原地切，掐断的就是用户刚发出的一轮。等审批、压缩中也一样换连接。
  const busy=isSessionBusy({transcript:current(active).transcript})
  if(command.type==='switch_session'){
-  if(useWorkspace.getState().state?.sessionFile===command.sessionPath){useWorkspace.getState().set({panel:'chat'});return}
+  if(useWorkspace.getState().state?.sessionFile===command.sessionPath){if(mayOpenChat())useWorkspace.getState().set({panel:'chat'});return}
   const owner=sessionOwners.get(command.sessionPath)
   // 这个会话的遥接已经活着（快照里有消息），切过去是瞬时的，不上骨架屏。
-  if(owner&&connections.has(owner)){activateConnection(owner,cwd);await syncConfiguredProjectRoots(cwd,owner);await queryClient.invalidateQueries({queryKey:['pi','sessions',cwd]});return}
+  if(owner&&connections.has(owner)){activateConnection(owner,cwd);if(mayOpenChat())useWorkspace.getState().set({panel:'chat'});await syncConfiguredProjectRoots(cwd,owner);await invalidateCheckoutSessions(cwd);return}
  }
  const switching=SESSION_SWITCH_COMMANDS.has(String(command.type))
  // 正在跑的那一轮会切到一条新连接上（旧连接留在快照里继续跑），加载发生在
@@ -285,16 +290,16 @@ async function changeSessionOnce(command:RpcCommand, keepPanel = false){
    const result=await request<{cancelled?:boolean;text?:string}>(command,60000,active)
    if(result?.cancelled)throw new Error('扩展取消了会话切换')
    patch(active,{error:null,telemetry:emptyTelemetry(),draft:result?.text??'',dialogs:[],statuses:{},widgets:{},agents:null})
-   if(!keepPanel&&useWorkspace.getState().connectionId===active)useWorkspace.getState().set({panel:'chat'})
+   if(mayOpenChat()&&useWorkspace.getState().connectionId===active)useWorkspace.getState().set({panel:'chat'})
    await loadMessages(active,command.type==='switch_session'?command.sessionPath:undefined)
    if(useWorkspace.getState().workspaceMode==='project')await syncConfiguredProjectRoots(cwd,active)
-   await queryClient.invalidateQueries({queryKey:['pi','sessions',cwd]})
+   await invalidateCheckoutSessions(cwd)
    return
   }
   if((command.type==='new_session'||command.type==='switch_session')&&busy){
    const id=`${cwd}#${crypto.randomUUID()}`
    snapshots.set(active,snapshot())
-   useWorkspace.getState().set({...fresh(),cwd,connectionId:id,...(!keepPanel?{panel:'chat'}:{})})
+   useWorkspace.getState().set({...fresh(),cwd,connectionId:id,...(mayOpenChat()?{panel:'chat'}:{})})
    // 旧连接从这一刻起没有标签页持有（标签页跟着投影改绑到新连接上了），但它的会话还在跑、
    // 还要留给用户：新进程没起来时投影要还给它。对账在这期间不能把它收养成别的标签页。
    beginConnectionHandoff(active)
@@ -304,14 +309,14 @@ async function changeSessionOnce(command:RpcCommand, keepPanel = false){
     // `startConnection` 已经把 id 收掉（进程退出、快照离线）；屏幕上不能停在一条空的、离线的
     // 会话上 —— 把原连接的投影放回去，标签页会跟着投影改绑回它。用户已经切去别的面了就不动
     // 投影（那个标签页下次 show 会按它记的 sessionPath 复活）。
-    if(useWorkspace.getState().connectionId===id)useWorkspace.getState().set({...snapshots.get(active)??fresh(),cwd,connectionId:active,...(!keepPanel?{panel:'chat'}:{})})
+    if(useWorkspace.getState().connectionId===id)useWorkspace.getState().set({...snapshots.get(active)??fresh(),cwd,connectionId:active})
     throw error
    }finally{endConnectionHandoff(active)}
    if(opened!==id)useWorkspace.getState().set({connectionId:opened})
    if(useWorkspace.getState().workspaceMode==='project')await syncConfiguredProjectRoots(cwd,opened)
-   await queryClient.invalidateQueries({queryKey:['pi','sessions',cwd]});return
+   await invalidateCheckoutSessions(cwd);return
   }
-  const result=await request<{cancelled?:boolean;text?:string}>(command,60000,active);if(result?.cancelled)throw new Error('扩展取消了会话切换');patch(active,{error:null,telemetry:emptyTelemetry(),draft:result?.text??'',dialogs:[],statuses:{},widgets:{},agents:null});if(!keepPanel&&useWorkspace.getState().connectionId===active)useWorkspace.getState().set({panel:'chat'});await loadMessages(active,command.type==='switch_session'?command.sessionPath:undefined);if(useWorkspace.getState().workspaceMode==='project')await syncConfiguredProjectRoots(cwd,active);await queryClient.invalidateQueries({queryKey:['pi','sessions',cwd]})
+  const result=await request<{cancelled?:boolean;text?:string}>(command,60000,active);if(result?.cancelled)throw new Error('扩展取消了会话切换');patch(active,{error:null,telemetry:emptyTelemetry(),draft:result?.text??'',dialogs:[],statuses:{},widgets:{},agents:null});if(mayOpenChat()&&useWorkspace.getState().connectionId===active)useWorkspace.getState().set({panel:'chat'});await loadMessages(active,command.type==='switch_session'?command.sessionPath:undefined);if(useWorkspace.getState().workspaceMode==='project')await syncConfiguredProjectRoots(cwd,active);await invalidateCheckoutSessions(cwd)
  }
  catch(error){
   // 取消/失败时手动收起骨架屏：这条路径不会走到 loadMessages 的 hydrate。
@@ -360,7 +365,7 @@ export async function branchFromMessage(message: PiMessage) {
   try {
    endSessionReplacement(id)
    if(cloned)await loadMessages(id)
-   await queryClient.invalidateQueries({queryKey:['pi','sessions',cwd]})
+   await invalidateCheckoutSessions(cwd)
    await queryClient.invalidateQueries({queryKey:['pi','tree',cwd]})
   } finally { branchingConnections.delete(id) }
  }

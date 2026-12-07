@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import type { Session } from "../../lib/protocol";
-import { useWorkspace, type WorkspaceMode } from "../../lib/store";
+import { isSessionBusy, useWorkspace, type WorkspaceMode } from "../../lib/store";
 import { normalizeProjectPath } from "../../lib/projects";
 import {
   cachedTranscript,
@@ -54,15 +54,6 @@ function surfaceStillCurrent(id: string, cwd: string): boolean {
   return Boolean(current && normalizeProjectPath(current.cwd) === normalizeProjectPath(cwd));
 }
 
-/** 这条连接已经挂在别的面上。全局投影被它抢走时，不能再改绑当前标签。 */
-function connectionHeldElsewhere(id: string, workspaceId: string): boolean {
-  if (!id) return false;
-  return useShell.getState().workspaces.some((workspace) =>
-    workspace.id !== workspaceId
-    && (workspace.connectionId === id
-      || Object.values(workspace.sessions).some((session) => session.connectionId === id)));
-}
-
 /** 两个路径是不是同一个项目（尾部斜杠、符号链接的写法差别不算）。 */
 const sameProject = (left: string | null | undefined, right: string | null | undefined): boolean =>
   Boolean(left && right) && normalizeProjectPath(left!) === normalizeProjectPath(right!);
@@ -91,7 +82,7 @@ export function tabMayFollowScope(workspace: Pick<WorkspaceTab, "connectionId">,
 function connectionHasWork(id: string): boolean {
   const snapshot = connectionSnapshot(id);
   if (!snapshot) return false;
-  return snapshot.transcript.running || snapshot.transcript.compacting || snapshot.transcript.messages.length > 0;
+  return isSessionBusy(snapshot) || snapshot.dialogs.length > 0 || snapshot.transcript.messages.length > 0;
 }
 
 /**
@@ -139,19 +130,44 @@ async function show(id: string) {
   const workspace = shell.workspaces.find((item) => item.id === id);
   // 范围还没确定（bootstrap 之前）时不启动进程，否则会拿空 cwd 去连。
   if (!workspace || !workspace.cwd) return;
-  const key = `${id}:${normalizeProjectPath(workspace.cwd)}`;
+  // Select on every click, including a return to a tab whose worker is still starting.
+  // 离开首页前先把首页处理掉：它已经是某个真实会话（有正文或正在工作）就把它
+  // 升格成标签页，让那个会话继续留在后台；只有完全空着的首页才收掉连接。
+  // 绝不能因为「切到别的会话」就掐掉一个正在工作的会话——每个会话都要能后台跑。
+  if (shell.activeWorkspaceId === HOME_WORKSPACE_ID && !isHomeWorkspace(workspace)) {
+    const previousHome = shell.workspaces.find((item) => item.id === HOME_WORKSPACE_ID);
+    const previousHomeConnection = previousHome?.connectionId ?? "";
+    if (previousHomeConnection && connectionHasWork(previousHomeConnection)) {
+      shell.promoteHomeWorkspace();
+    } else if (previousHomeConnection) {
+      shell.bindWorkspaceConnection(HOME_WORKSPACE_ID, "");
+      void retireConnection(previousHomeConnection, "首页已关闭");
+    }
+  }
+  if (shell.activeWorkspaceId !== id) shell.activateWorkspace(id);
+  // The home id survives a scope change. A later visit to the same path with a
+  // fresh binding must start its own worker (A → B → A during cold start).
+  const target = workspace.connectionId || `${workspace.cwd}#${crypto.randomUUID()}`;
+  const key = `${id}:${normalizeProjectPath(workspace.cwd)}:${target}`;
+  const pending = transitions.inFlightShow(key);
+  if (pending) {
+    if (workspace.connectionId && !isClosingConnection(workspace.connectionId) && useWorkspace.getState().connectionId !== workspace.connectionId) {
+      focusWorkspaceConnection(workspace.connectionId, workspace.cwd);
+    }
+    return pending;
+  }
   // 切标签 / 切会话 / 切项目都从这里进：量整条路径（含挂载会话面、读历史、
   // 起 pi 进程），HUD 的「最近操作」里能直接看到哪一步慢。
   const span = perfSpan("switch-surface", workspace.cwd.split(/[\\/]/).filter(Boolean).at(-1));
   try {
     // 同一帧里重复显示同一个面 → 同一份 in-flight promise，不会白起两条 pi 进程。
-    return await transitions.show(key, () => runShow(id, workspace.cwd));
+    return await transitions.show(key, () => runShow(id, workspace.cwd, target));
   } finally {
     span.end();
   }
 }
 
-async function runShow(id: string, cwd: string) {
+async function runShow(id: string, cwd: string, requestedTarget: string) {
   const shell = useShell.getState();
   const workspace = shell.workspaces.find((item) => item.id === id);
   // 等连接起来时这个面可能已经被切到别的范围了；旧的那次直接作废，别回写。
@@ -164,24 +180,6 @@ async function runShow(id: string, cwd: string) {
     if (!surfaceStillCurrent(id, workspace.cwd)) return;
   }
   if (transitions.isClosing(workspace.connectionId)) return;
-  const home = isHomeWorkspace(workspace);
-  const previousId = shell.activeWorkspaceId;
-  const previous = useWorkspace.getState().connectionId;
-
-  // 离开首页前先把首页处理掉：它已经是某个真实会话（有正文或正在工作）就把它
-  // 升格成标签页，让那个会话继续留在后台；只有完全空着的首页才收掉连接。
-  // 绝不能因为「切到别的会话」就掐掉一个正在工作的会话——每个会话都要能后台跑。
-  if (previousId === HOME_WORKSPACE_ID && !home) {
-    const previousHome = shell.workspaces.find((item) => item.id === HOME_WORKSPACE_ID);
-    const previousHomeConnection = previousHome?.connectionId ?? "";
-    if (previousHomeConnection && connectionHasWork(previousHomeConnection)) {
-      shell.promoteHomeWorkspace();
-    } else if (previousHomeConnection) {
-      shell.bindWorkspaceConnection(HOME_WORKSPACE_ID, "");
-      void retireConnection(previousHomeConnection, "首页已关闭");
-    }
-  }
-  shell.activateWorkspace(id);
 
   if (Object.keys(workspace.sessions).length === 0) {
     setDesktopScope(workspace.cwd, workspace.cwd === useWorkspace.getState().homeDir ? "home" : "project");
@@ -217,14 +215,14 @@ async function runShow(id: string, cwd: string) {
   const cached = revivePath ? cachedTranscript(revivePath) : undefined;
   // 首页和标签页用同一套规则：能复用就复用，否则开一条新的。用随机 id 而不是
   // 固定 `<cwd>#home`，避免首页被升格成标签页后，新首页和它抢同一个连接。
-  const target = foreignLive ? `${workspace.cwd}#${crypto.randomUUID()}` : bound || `${workspace.cwd}#${crypto.randomUUID()}`;
+  const target = foreignLive ? `${workspace.cwd}#${crypto.randomUUID()}` : requestedTarget;
 
   // 同一个 target 已经在被别人拉起：只聚焦，等它连上，不再起第二条进程。
   const pending = transitions.pendingStart(target);
   if (pending) {
     if (surfaceStillCurrent(id, workspace.cwd)) focusWorkspaceConnection(target, workspace.cwd);
     await pending;
-    if (surfaceStillCurrent(id, workspace.cwd)) focusWorkspaceConnection(target, workspace.cwd);
+    if (surfaceStillCurrent(id, workspace.cwd) && useWorkspace.getState().connectionId !== target) focusWorkspaceConnection(target, workspace.cwd);
     return;
   }
   shell.bindWorkspaceConnection(id, target);
@@ -243,11 +241,19 @@ async function runShow(id: string, cwd: string) {
       // 不能让空 transcript 先渲染成首页。
       ? { sessionPath: revivePath, ...(cached ? { keepTranscript: true } : {}) }
       : empty ? { keepTranscript: true } : undefined,
+    () => {
+      const current = useShell.getState();
+      return current.workspaces.find(item => item.id === current.activeWorkspaceId)?.connectionId === target;
+    },
   ).then((actual) => {
-    if (actual && actual !== connectionId) {
+    if (actual && actual !== target) {
       connectionId = actual;
       primeConnectionSnapshot(actual);
-      useShell.getState().bindWorkspaceConnection(id, actual);
+      // The pending connection can have moved with a promoted home tab.
+      // A reused home slot must keep the connection opened for its new scope.
+      const state = useShell.getState();
+      const owner = state.workspaces.find(item => item.connectionId === target);
+      if (owner) state.bindWorkspaceConnection(owner.id, actual);
     }
   });
   const tracked = transitions.start(target, task);
@@ -257,6 +263,8 @@ async function runShow(id: string, cwd: string) {
   // 连接起来时用户可能已经点开了别的会话，或者首页范围已经变了。这次结果只能留在
   // 这个面自己的连接上，不能再把全局投影写回去——写回去就是被弹回首页。
   if (!surfaceStillCurrent(id, workspace.cwd)) return;
+  const selected = useShell.getState().workspaces.find(item => item.id === id);
+  if (selected?.connectionId !== connectionId) return;
   // bootstrap 不再预先建项目连接，附加 roots 跟着面上层后台同步，不挡首次渲染。
   if (useWorkspace.getState().workspaceMode === "project") {
     void syncConfiguredProjectRoots(workspace.cwd, connectionId).catch(() => undefined);
@@ -266,10 +274,8 @@ async function runShow(id: string, cwd: string) {
   if (stale && stale !== target && !connectionHasWork(stale) && !connectionInUseElsewhere(stale, id)) {
     void retireConnection(stale, "已切换范围");
   }
-  // 启动进程不能抢走原来那个工作区的路由 —— 但只有那条连接本来就在这个范围里才叫「原来的」；
-  // 用户刚从别的项目切过来时它是那个项目的连接，写进这个项目的路由就是错路由。
-  if (previous && previous !== connectionId && sameProject(connectionCwd(previous), workspace.cwd)) restoreProjectRoute(workspace.cwd, previous);
-  focusWorkspaceConnection(connectionId, workspace.cwd);
+  if (useWorkspace.getState().connectionId === connectionId) restoreProjectRoute(workspace.cwd, connectionId);
+  else focusWorkspaceConnection(connectionId, workspace.cwd);
   enforceConnectionBudget();
 }
 
@@ -310,7 +316,7 @@ async function showHomeScope(path: string, mode: WorkspaceMode) {
   // 项目之后，会话列表、发消息、终端全都走那条连接，没人替它开就永远是空的 ——
   // 表现就是点了项目没反应。`connect()` 在移动端会先 resolve、再让电脑端
   // `project.open`、最后 attach 并把范围写进投影。
-  if (mobileRuntime()) await connect(path, mode);
+  if (mobileRuntime() && surfaceStillCurrent(HOME_WORKSPACE_ID, path)) await connect(path, mode);
 }
 
 /**
@@ -327,9 +333,8 @@ async function selectProject(path: string, mode: WorkspaceMode = "project") {
   const remembered = shell.activeByProject[key] ?? shell.activeByProject[path];
   const existing = projectTabs.find((item) => item.id === remembered) ?? projectTabs.at(-1);
   if (existing) {
-    await show(existing.id);
-    // `show` 只把 cwd 跟着连接切过去；模式（project/home）也要落下来。
     setDesktopScope(path, mode);
+    await show(existing.id);
     return;
   }
   await showHomeScope(path, mode);
@@ -348,7 +353,7 @@ async function create(projectCwd?: string) {
   const workspace = useWorkspace.getState();
   // 没显式给项目时用当前范围。首页的 cwd 可能是上次切项目留下的旧值，
   // 直接 `show(首页)` 会跳到那个旧项目里去。
-  const target = projectCwd ?? workspace.cwd ?? active?.cwd ?? "";
+  const target = projectCwd ?? (workspace.cwd || active?.cwd || "");
   if (!target) {
     await show(HOME_WORKSPACE_ID);
     return;
@@ -371,7 +376,11 @@ async function closeSessionPane(paneId: string) {
     if (useWorkspace.getState().connectionId === id) useWorkspace.getState().set({ connectionId: "" });
     await retireConnection(id, "会话面板已关闭");
   }
-  if (next.connectionId) focusWorkspaceConnection(next.connectionId, next.cwd);
+  const current = useShell.getState();
+  const remaining = current.workspaces.find(item => item.id === workspace.id);
+  if (current.activeWorkspaceId === workspace.id && remaining?.connectionId && remaining.activePane === next.activePane) {
+    focusWorkspaceConnection(remaining.sessions[remaining.activePane]?.connectionId || remaining.connectionId, remaining.cwd);
+  }
 }
 
 /** 关闭标签页；关掉的是当前页时就切到相邻页，没有邻居就回首页。 */
@@ -524,7 +533,7 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string }
     && projection.connectionId
     && connectionCwd(projection.connectionId) === cwd
   ) {
-    await changeSession({ type: "switch_session", sessionPath: session.path });
+    await changeSession({ type: "switch_session", sessionPath: session.path }, { keepPanel: true });
     // 等切换的这一下里，初始化那次首页 show 可能刚好收尾并把焦点拉走。
     // 只有还停在首页上才升格，否则会把用户已经点开的标签顶掉。
     if (useShell.getState().activeWorkspaceId === HOME_WORKSPACE_ID) promoteHome();
@@ -550,7 +559,8 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string }
   }
   // 手机端会拿到电脑端真实的连接 id：标签页改绑过去，会话与附件都挂在这条上。
   let connectionId = target;
-  const task = openWorkspaceConnection(cwd, target, { sessionPath: session.path, ...(cached ? { keepTranscript: true } : {}) })
+  const task = openWorkspaceConnection(cwd, target, { sessionPath: session.path, ...(cached ? { keepTranscript: true } : {}) },
+    () => useShell.getState().activeWorkspaceId === workspace.id)
     .then((actual) => {
       if (actual && actual !== connectionId) {
         connectionId = actual;
@@ -572,7 +582,7 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string }
     throw error;
   }
   if (mode === "project") void syncConfiguredProjectRoots(cwd, connectionId).catch(() => undefined);
-  if (useShell.getState().activeWorkspaceId === workspace.id) focusWorkspaceConnection(connectionId, cwd);
+  if (useShell.getState().activeWorkspaceId === workspace.id && useWorkspace.getState().connectionId !== connectionId) focusWorkspaceConnection(connectionId, cwd);
   const openedSession = connectionSnapshot(connectionId)?.state?.sessionFile;
   if (openedSession) useShell.getState().updateWorkspace(workspace.id, { sessionPath: openedSession });
   enforceConnectionBudget();
@@ -589,13 +599,22 @@ async function splitSession(paneId: string, dir: "right" | "down") {
   const newPaneId = shell.splitSessionPane(paneId, dir);
   if (!newPaneId) return;
   const target = `${workspace.cwd}#${crypto.randomUUID()}`;
-  shell.bindSessionConnection(newPaneId, target);
-  const actual = await openWorkspaceConnection(workspace.cwd, target);
+  shell.bindSessionConnection(workspace.id, newPaneId, target);
+  const actual = await openWorkspaceConnection(workspace.cwd, target, undefined, () => {
+    const state = useShell.getState();
+    const active = state.workspaces.find(item => item.id === state.activeWorkspaceId);
+    return active?.id === workspace.id && active.activePane === newPaneId && active.sessions[newPaneId]?.connectionId === target;
+  });
+  const current = useShell.getState();
+  const owner = current.workspaces.find(item => item.id === workspace.id);
+  if (owner?.sessions[newPaneId]?.connectionId !== target) return;
   if (actual && actual !== target) {
     primeConnectionSnapshot(actual);
-    useShell.getState().bindSessionConnection(newPaneId, actual);
+    current.bindSessionConnection(workspace.id, newPaneId, actual);
   }
-  focusWorkspaceConnection(actual ?? target, workspace.cwd);
+  if (current.activeWorkspaceId === workspace.id && owner.activePane === newPaneId) {
+    focusWorkspaceConnection(actual || target, workspace.cwd);
+  }
 }
 
 /* ------------------------------------------------------------------ *
@@ -651,7 +670,7 @@ function lastActiveAt(id: string): number {
   const snapshot = connectionSnapshot(id);
   // 快照还没建的（刚收养/正在启动）按「忙」处理：绝不休眠看不清状态的东西。
   if (!snapshot) return Number.MAX_SAFE_INTEGER;
-  if (snapshot.transcript.running || snapshot.transcript.compacting) return Number.MAX_SAFE_INTEGER;
+  if (isSessionBusy(snapshot)) return Number.MAX_SAFE_INTEGER;
   if (snapshot.dialogs.length > 0) return Number.MAX_SAFE_INTEGER;
   return 0;
 }
@@ -720,7 +739,20 @@ async function openBackground(cwd: string, options?: { prompt?: string; sessionP
 }
 
 /** 一个共享的控制器：组件只拿它的动作，不各自起一份副作用。 */
-const controller = { show, create, close, closeSessionPane, deleteSession, promoteHome, openScope, selectProject, openSession, splitSession, openBackground, reconcile: reconcileOrphans };
+// Only an explicit navigation command opens the chat panel. Bootstrap and worker
+// completions use the same connection code while leaving the current panel alone.
+function navigate<Args extends unknown[]>(action: (...args: Args) => Promise<void>) {
+  return (...args: Args) => {
+    useWorkspace.getState().set({ panel: "chat" });
+    return action(...args);
+  };
+}
+
+const controller = {
+  show: navigate(show), create: navigate(create), openScope: navigate(openScope),
+  selectProject: navigate(selectProject), openSession: navigate(openSession),
+  close, closeSessionPane, deleteSession, promoteHome, splitSession, openBackground, reconcile: reconcileOrphans,
+};
 
 /** 供非组件作用域（调度器、事件处理）使用的同一份控制器：它不是 hook，只是纯对象。 */
 export const workspaceTabs = controller;
@@ -759,9 +791,12 @@ export function useWorkspaceTabsEffects() {
   // 这里再改绑，当前标签就会被画成首页。
   useEffect(() => {
     const shell = useShell.getState();
+    const projection = useWorkspace.getState();
+    if (projection.connectionId !== connectionId || projection.cwd !== cwd || shell.activeWorkspaceId !== activeWorkspaceId) return;
     const workspace = shell.workspaces.find((item) => item.id === shell.activeWorkspaceId);
     if (!workspace || isHomeWorkspace(workspace) || Object.keys(workspace.sessions).length === 0) return;
-    if (connectionId && workspace.connectionId !== connectionId && !connectionHeldElsewhere(connectionId, workspace.id)) {
+    if (connectionId && workspace.connectionId !== connectionId && !connectionInUseElsewhere(connectionId, workspace.id)
+      && !Object.values(workspace.sessions).some(session => session.connectionId === connectionId)) {
       shell.bindWorkspaceConnection(workspace.id, connectionId);
     }
     // 只有标签页本来就没绑活连接、或绑的连接就在这个范围里时，cwd 才跟着走（见 `tabMayFollowScope`）。
@@ -773,7 +808,7 @@ export function useWorkspaceTabsEffects() {
   // 否则 `WorkArea` 没有可画的内容——就是那块黑。
   useEffect(() => {
     // 读 store，不读这次渲染的闭包：点击可能发生在 effect 之前，闭包里还是首页。
-    if (useShell.getState().activeWorkspaceId !== HOME_WORKSPACE_ID) return;
+    if (useShell.getState().activeWorkspaceId !== HOME_WORKSPACE_ID || useWorkspace.getState().cwd !== cwd) return;
     const shell = useShell.getState();
     const home = shell.workspaces.find((item) => item.id === HOME_WORKSPACE_ID);
     if (!home) return;
@@ -797,9 +832,9 @@ export function useWorkspaceTabsEffects() {
     if (useShell.getState().activeWorkspaceId !== HOME_WORKSPACE_ID) return;
     const current = useShell.getState().workspaces.find((item) => item.id === HOME_WORKSPACE_ID);
     if (current?.connectionId && hasWorkspaceConnection(current.connectionId) && connectionCwd(current.connectionId) === current.cwd) return;
-    const key = `${HOME_WORKSPACE_ID}:${normalizeProjectPath(current?.cwd || cwd)}`;
+    const key = `${HOME_WORKSPACE_ID}:${normalizeProjectPath(current?.cwd || cwd)}:${current?.connectionId ?? ""}`;
     if (transitions.isShowing(key)) return;
-    void show(HOME_WORKSPACE_ID);
+    void show(HOME_WORKSPACE_ID).catch(report);
   }, [activeWorkspaceId, cwd, homeHasSession]);
 }
 

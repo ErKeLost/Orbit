@@ -4,6 +4,7 @@
 
 | 目录 | 上游 | 用来对照什么 |
 | --- | --- | --- |
+| `kimi-code` | https://github.com/MoonshotAI/kimi-code.git | 会话工作树的创建、改动复制、恢复和清理，见[实现对照](../docs/SESSION_WORKTREES.md) |
 | `codex` | https://github.com/openai/codex.git | 多 agent / 协议 |
 | `monocode` | https://github.com/hardbeat920/monocode | Orbit UI 的起点 |
 | `t3code` | https://github.com/pingdotgg/t3code.git | markdown、浏览器、性能 |

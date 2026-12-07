@@ -1,3 +1,4 @@
+import { readLocalState, writeLocalState } from "./local-state"
 import { persistState } from "./persistent"
 import {
   OrbitRemoteClient,
@@ -24,7 +25,7 @@ const PAIRING_KEY = "orbit.remote.pairing.v1"
 let client: StableRemoteRuntime | null = null
 
 export function storedPairingUri(): string {
-  return localStorage.getItem(PAIRING_KEY)?.trim() ?? ""
+  return readLocalState(PAIRING_KEY)?.trim() ?? ""
 }
 
 /** How often a connected client asks whether a better route has come back. */
@@ -450,7 +451,7 @@ export async function openRemoteRuntime(pairingUri: string, handlers: RemoteClie
   try {
     await next.connect()
     const snapshot = await next.getSnapshot()
-    localStorage.setItem(PAIRING_KEY, pairingUri.trim())
+    writeLocalState(PAIRING_KEY, pairingUri.trim())
     // The pairing URI is the one value whose loss sends the user back to the
     // computer, so it is mirrored durably.
     persistState(PAIRING_KEY, pairingUri.trim())

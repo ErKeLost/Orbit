@@ -764,6 +764,25 @@ html.has-chat-background.chat-background-effect-ready.chat-background-gradient-b
   mask-image: var(--tab-label-mask);
 }
 
+/* Hover and keyboard focus exchange the status for an action without shifting the title. */
+@media (hover: hover) {
+  .session-archive-button {
+    position: absolute;
+    right: 0;
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  [data-session-card]:is(:hover, :has(:focus-visible)) .session-row-status {
+    visibility: hidden;
+  }
+
+  [data-session-card]:is(:hover, :has(:focus-visible)) .session-archive-button {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
 /* Fade scrolling content at the bottom viewport edge. */
 .sidebar-session-scroll,
 /*

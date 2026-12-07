@@ -1,83 +1,79 @@
 import { useMemo, type ReactNode } from "react";
 import { SessionScopeContext, workspaceStore, type Workspace, type WorkspaceStore } from "../../lib/store";
-import {
-  connectionCwd,
-  connectionSnapshot,
-  fresh,
-  patchConnectionSnapshot,
-  primeConnectionSnapshot,
-  subscribeSnapshot,
-} from "../../lib/rpc";
+import { connectionCwd, connectionSnapshot, fresh, patchConnectionSnapshot, subscribeSnapshot } from "../../lib/rpc";
 
-/**
- * A pane that shows a connection the shell is *not* projecting (Orbit's
- * `TranscriptPool`: every session pane stays live). The facade merges that
- * connection's snapshot over the app state, so the whole chat stack
- * (`useWorkspace(...)`) reads the pane's own session with no call-site changes.
- */
-
-/** Keys that live per connection (mirrors `Snapshot` in lib/rpc.ts). */
-const PROJECTION_KEYS = ["telemetry", "transcript", "state", "connection", "error", "draft", "dialogs", "notices", "statuses", "widgets", "agents"] as const;
-
-const facades = new Map<string, WorkspaceStore>();
 const emptyProjection = fresh();
+const projectionKeys = new Set(Object.keys(emptyProjection));
+const sharedKeys = (Object.keys(workspaceStore.getInitialState()) as (keyof Workspace)[])
+  .filter(key => !projectionKeys.has(key) && key !== "cwd" && key !== "connectionId");
 
-function merge(connectionId: string): Workspace {
-  const global = workspaceStore.getState();
-  // An unbound or retired pane has no session. Keep the app settings but never borrow its active draft or transcript.
-  const snapshot = connectionSnapshot(connectionId) ?? emptyProjection;
-  return {
-    ...global,
-    ...snapshot,
-    connectionId,
-    cwd: connectionCwd(connectionId) ?? global.cwd,
-  };
-}
-
-/** A zustand-shaped store over one connection's snapshot. */
+/** A mounted pane observes global preferences and its own connection's messages. */
 function sessionStore(connectionId: string): WorkspaceStore {
-  const cached = facades.get(connectionId);
-  if (cached) return cached;
-  primeConnectionSnapshot(connectionId);
-  const listeners = new Set<() => void>();
-  const emit = () => {
-    for (const listener of [...listeners]) listener();
+  let previousGlobal: Workspace | undefined;
+  let previousProjection: typeof emptyProjection | undefined;
+  let merged: Workspace | undefined;
+
+  function read(): Workspace {
+    const global = workspaceStore.getState();
+    if (connectionId && global.connectionId === connectionId) return global;
+
+    const projection = connectionSnapshot(connectionId) ?? emptyProjection;
+    const cwd = connectionCwd(connectionId) ?? global.cwd;
+    const last = previousGlobal;
+    const sharedChanged = last && last !== global && sharedKeys.some(key => global[key] !== last[key]);
+    if (!merged || projection !== previousProjection || cwd !== merged.cwd || sharedChanged) {
+      merged = { ...global, ...projection, connectionId, cwd };
+      previousProjection = projection;
+    }
+    previousGlobal = global;
+    return merged;
+  }
+
+  type Listener = Parameters<WorkspaceStore["subscribe"]>[0];
+  const listeners = new Set<Listener>();
+  let published: Workspace;
+  let stop: (() => void) | undefined;
+  const notify = () => {
+    const next = read();
+    if (published === next) return;
+    const previous = published;
+    published = next;
+    for (const listener of listeners) listener(next, previous);
   };
-  subscribeSnapshot(connectionId, emit);
-  const facade: WorkspaceStore = {
-    getState: () => merge(connectionId),
-    getInitialState: () => merge(connectionId),
+
+  return {
+    getState: read,
+    getInitialState: read,
     setState: (partial) => {
-      const next = typeof partial === "function" ? partial(merge(connectionId)) : partial;
+      const next = typeof partial === "function" ? partial(read()) : partial;
       const projection: Record<string, unknown> = {};
       const rest: Record<string, unknown> = {};
-      for (const [key, value] of Object.entries(next as Record<string, unknown>)) {
-        if ((PROJECTION_KEYS as readonly string[]).includes(key)) projection[key] = value;
+      for (const [key, value] of Object.entries(next)) {
+        if (projectionKeys.has(key)) projection[key] = value;
         else rest[key] = value;
       }
       if (Object.keys(projection).length > 0) patchConnectionSnapshot(connectionId, projection);
-      if (Object.keys(rest).length > 0) workspaceStore.setState(rest as Partial<Workspace>);
+      if (Object.keys(rest).length > 0) workspaceStore.setState(rest);
     },
     subscribe: (listener) => {
-      // zustand hands listeners (state, previous); the chat stack relies on it.
-      let previous = merge(connectionId);
-      const wrapped = () => {
-        const next = merge(connectionId);
-        const last = previous;
-        previous = next;
-        (listener as (state: Workspace, previous: Workspace) => void)(next, last);
-      };
-      listeners.add(wrapped);
+      if (!listeners.size) {
+        published = read();
+        const offGlobal = workspaceStore.subscribe(notify);
+        const offSnapshot = subscribeSnapshot(connectionId, notify);
+        stop = () => { offGlobal(); offSnapshot(); };
+      }
+      listeners.add(listener);
       return () => {
-        listeners.delete(wrapped);
+        listeners.delete(listener);
+        if (!listeners.size) {
+          stop?.();
+          stop = undefined;
+        }
       };
     },
   };
-  facades.set(connectionId, facade);
-  return facade;
 }
 
-/** Renders `children` against `connectionId`'s own projection. */
 export function SessionScope({ connectionId, children }: { connectionId: string; children: ReactNode }) {
   const store = useMemo(() => sessionStore(connectionId), [connectionId]);
   return <SessionScopeContext.Provider value={store}>{children}</SessionScopeContext.Provider>;

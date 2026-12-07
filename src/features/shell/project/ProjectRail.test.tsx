@@ -14,17 +14,24 @@ vi.mock("../../../lib/runtime", async importOriginal => ({
   native: true,
   desktopRuntime: () => true,
 }));
-vi.mock("../chrome", () => ({ DevModeSlot: () => null, TabVisitNav: () => null, ResizeHandle: () => null, IS_MAC: false, MOD: "⌘" }));
-vi.mock("./ProjectsSection", () => ({ ProjectsSection: () => null }));
+vi.mock("../chrome", () => ({ DevModeSlot: () => null, TabVisitNav: () => null, ResizeHandle: () => null, TitleIconButton: () => null, IS_MAC: false, MOD: "⌘" }));
+vi.mock("../files/FileTree", () => ({ FileTree: () => null }));
+vi.mock("../../source-control/ui/GitChangesPanel", () => ({ GitChangesPanel: () => null }));
+vi.mock("./ProjectsSection", () => ({ ProjectsSection: ({ currentPath, projects }: { currentPath: string; projects: { path: string }[] }) =>
+  <div data-project-current={currentPath}>{projects.map(project => <span key={project.path} data-project-path={project.path} />)}</div> }));
 vi.mock("./ProjectContextMenu", () => ({ ProjectContextMenu: () => null }));
 vi.mock("./ProjectEditorDialog", () => ({ ProjectEditorDialog: () => null }));
 vi.mock("./ProjectDirectoryPicker", () => ({ ProjectDirectoryPicker: () => null }));
 vi.mock("../../settings/SettingsNav", () => ({ SettingsNav: () => null }));
 vi.mock("../../../lib/desktop-update", () => ({ installDesktopUpdate: vi.fn(), useDesktopUpdate: () => null }));
 
+import { SessionSidebar } from "../sessions/SessionSidebar";
 import { ProjectRail } from "./ProjectRail";
 import { queryClient, retireSession } from "../../../lib/rpc";
 import { useWorkspace } from "../../../lib/store";
+import { restoreSession } from "../../../lib/session-archive";
+import { rememberWorktreeProjects, useWorktreeProjects } from "../../../lib/worktree-projects";
+import { workspaceTabs } from "../use-workspace-tabs";
 import { dayStart } from "../sessions/session-day";
 
 const cwd = "/work/sidebar-project";
@@ -94,4 +101,80 @@ it("does not rerender session rows for parent renders or streaming text", async 
     state.set({ transcript: { ...state.transcript, error: "stream frame" } });
   });
   expect(renderSessionIcon).not.toHaveBeenCalled();
+});
+
+it.each(["rail", "sidebar"])("archives from the %s and keeps the conversation hidden in both lists after it is saved", async source => {
+  const session = makeSession(`archive-from-${source}`, 0);
+  const live = { path: session.path, cwd, title: session.name!, running: true, modified: session.modified };
+  useWorkspace.getState().set({ workspaceMode: "project", liveSessions: [live] });
+  const saved = [recent, session];
+  native.invoke.mockImplementation(async (operation: string) => operation === "list_sessions" ? saved : null);
+  const open = vi.spyOn(workspaceTabs, "openSession").mockResolvedValue();
+  try {
+    await act(async () => root.render(<QueryClientProvider client={queryClient}>
+      <div data-list="rail"><ProjectRail visible onSearch={onSearch} /></div>
+      <div data-list="sidebar"><SessionSidebar visible railVisible onSearch={onSearch} /></div>
+    </QueryClientProvider>));
+    const selector = `[data-session-card="${session.path}"]`;
+    expect(host.querySelectorAll(selector)).toHaveLength(2);
+    const button = host.querySelector<HTMLButtonElement>(`[data-list="${source}"] ${selector} button[title="归档聊天"]`);
+    expect(button).not.toBeNull();
+    await act(async () => button!.click());
+    expect(host.querySelectorAll(selector)).toHaveLength(0);
+    expect(open).not.toHaveBeenCalled();
+    expect(useWorkspace.getState().liveSessions).toEqual([live]);
+
+    await act(async () => {
+      useWorkspace.getState().set({ liveSessions: [{ ...live, running: false }] });
+      await queryClient.refetchQueries({ queryKey: listKey });
+    });
+    expect(queryClient.getQueryData(listKey)).toEqual(saved);
+    await vi.waitFor(() => expect(row(old)).toBeNull());
+    expect(host.querySelectorAll(selector)).toHaveLength(0);
+    expect(host.querySelectorAll(`[data-session-card="${recent.path}"]`)).toHaveLength(2);
+    expect(native.invoke).not.toHaveBeenCalledWith("delete_session", expect.anything());
+  } finally {
+    open.mockRestore();
+    await act(async () => restoreSession(session.path));
+  }
+});
+
+it("rerenders only the session being renamed in the workspace sidebar", async () => {
+  useWorkspace.getState().set({ workspaceMode: "project" });
+  native.invoke.mockResolvedValue(null);
+  await act(async () => root.render(<QueryClientProvider client={queryClient}>
+    <SessionSidebar visible railVisible onSearch={onSearch} />
+  </QueryClientProvider>));
+  const target = row(old)?.querySelector('[role="button"]');
+  expect(target).toBeTruthy();
+  renderSessionIcon.mockClear();
+  await act(async () => { target!.dispatchEvent(new KeyboardEvent("keydown", { key: "F2", bubbles: true })); });
+  expect(row(old)?.querySelector("input")?.value).toBe(old.name);
+  expect(row(recent)?.querySelector("input")).toBeNull();
+  expect(renderSessionIcon).toHaveBeenCalledTimes(1);
+});
+
+
+it("keeps the owner project selected and opens a sibling in its actual checkout", async () => {
+  const one = "/managed/checkout-one";
+  const two = "/managed/checkout-two";
+  const sibling = { ...recent, cwd: two };
+  const ownerMap = useWorktreeProjects.getState();
+  rememberWorktreeProjects([{ cwd: one, project: cwd }, { cwd: two, project: cwd }]);
+  queryClient.setQueryData(listKey, [sibling]);
+  useWorkspace.getState().set({ workspaceMode: "project", cwd: one });
+  native.invoke.mockImplementation(async (operation: string) => operation === "list_sessions" ? [sibling] : null);
+  const open = vi.spyOn(workspaceTabs, "openSession").mockResolvedValue();
+  try {
+    await act(async () => root.render(<QueryClientProvider client={queryClient}><ProjectRail visible onSearch={onSearch} /></QueryClientProvider>));
+    expect(host.querySelector("[data-project-current]")?.getAttribute("data-project-current")).toBe(cwd);
+    expect(host.querySelector(`[data-project-path="${one}"]`)).toBeNull();
+    const siblingRow = row(sibling) as HTMLElement;
+    expect(siblingRow).toBeTruthy();
+    await act(async () => siblingRow.click());
+    expect(open).toHaveBeenCalledWith({ path: sibling.path, cwd: two });
+  } finally {
+    open.mockRestore();
+    useWorktreeProjects.setState(ownerMap, true);
+  }
 });

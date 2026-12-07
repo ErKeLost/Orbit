@@ -9,6 +9,7 @@ import {
   Check,
   Copy,
   FolderOpen,
+  GitBranch,
   ImagePlus,
   Pencil,
   Pin,
@@ -26,6 +27,7 @@ export function ProjectContextMenu({
   x,
   y,
   onEdit,
+  onWorktrees,
   onRemove,
   onClose,
 }: {
@@ -34,6 +36,7 @@ export function ProjectContextMenu({
   y: number;
   /** 打开现有的 ProjectEditorDialog（管理 app roots）。 */
   onEdit: (project: Project) => void;
+  onWorktrees?: (project: Project) => void;
   /** 打开移除确认。 */
   onRemove: (project: Project) => void;
   onClose: () => void;
@@ -156,6 +159,13 @@ export function ProjectContextMenu({
           onClose();
         }}
       />
+      {onWorktrees ? (
+        <MenuRow
+          icon={<GitBranch className="size-4" strokeWidth={1.75} />}
+          label="独立工作树会话…"
+          onClick={() => { onWorktrees(project); onClose(); }}
+        />
+      ) : null}
       <MenuRow
         icon={<Pencil className="size-4" strokeWidth={1.75} />}
         label="编辑项目…"

@@ -46,6 +46,14 @@ fn claim(f: &Fixture, id: &str) -> Record {
     f.core.update_record(id, RecordPatch { status: Some(status::RUNNING.into()), ..RecordPatch::default() }).unwrap()
 }
 
+fn dispatch(f: &Fixture, record: &Record, revision: u64, flow: usize, stages: &[usize]) -> Result<Record, String> {
+    let operation = serde_json::from_value(json!({
+        "op": "dispatch", "id": record.id, "run": record.draft_run,
+        "plan": {"revision": revision, "flow": flow, "stages": stages},
+    })).unwrap();
+    f.core.employee(&scope(f), operation).map(|value| serde_json::from_value(value).unwrap())
+}
+
 fn commit(f: &Fixture, record: &Record, cursor: usize, text: &str, question: Option<&str>) -> Record {
     let value = f.core.employee(&scope(f), Operation::Commit { id: record.id.clone(), run: record.draft_run.clone(), cursor, text: text.into(), question: question.map(str::to_owned) }).unwrap();
     serde_json::from_value(value).unwrap()
@@ -58,7 +66,7 @@ fn decide(f: &Fixture, record: &Record, answer: &str, reject: bool) -> Record {
 }
 
 #[test]
-fn group_messages_route_by_keyword_pin_the_revision_and_leave_undefined_groups_alone() {
+fn group_messages_wait_for_a_model_route_and_pin_the_selected_revision() {
     let f = Fixture::new("employee-route");
     let mut config = f.config();
     config.bindings.push(model::Binding { conversation_id: "cidOther".into(), cwd: f.project.to_string_lossy().into_owned(), ..model::Binding::default() });
@@ -68,7 +76,7 @@ fn group_messages_route_by_keyword_pin_the_revision_and_leave_undefined_groups_a
     assert_eq!(revision, 1);
 
     let mut seen = incoming("m2", "cidBound");
-    seen.text = "帮忙评审一下登录接口".into();
+    seen.text = "看看登录接口这一版有没有坑".into();
     f.core.intake(seen);
     let mut other = incoming("m3", "cidBound");
     other.text = "今天天气不错".into();
@@ -83,6 +91,14 @@ fn group_messages_route_by_keyword_pin_the_revision_and_leave_undefined_groups_a
     let m0 = rows.iter().find(|r| r.message_id == "m0").unwrap();
     assert!(m0.assignment.is_none(), "a message that arrived before the employee existed drafts normally");
     let m2 = rows.iter().find(|r| r.message_id == "m2").unwrap();
+    assert!(m2.assignment.is_none());
+    let claimed = claim(&f, &m2.id);
+    let choices = f.core.workflow_candidates(&claimed).unwrap().unwrap();
+    assert_eq!(choices["revision"], revision);
+    assert_eq!(choices["flows"][0]["name"], "评审");
+    assert!(dispatch(&f, &claimed, revision + 1, 0, &[0, 1]).is_err());
+    assert!(dispatch(&f, &claimed, revision, 0, &[0]).is_err());
+    let m2 = dispatch(&f, &claimed, revision, 0, &[0, 1]).unwrap();
     let work = m2.assignment.clone().unwrap();
     assert_eq!(work.flow, "评审");
     assert_eq!(work.revision, 1);
@@ -91,9 +107,82 @@ fn group_messages_route_by_keyword_pin_the_revision_and_leave_undefined_groups_a
     assert!(m2.notes.iter().any(|n| n.contains("按流程「评审」处理")));
     assert_eq!(work.trace[0].kind, "routed");
     let m3 = rows.iter().find(|r| r.message_id == "m3").unwrap();
-    assert_eq!(m3.assignment.as_ref().unwrap().flow, "评审", "no keyword hit falls back to the default flow");
+    assert!(m3.assignment.is_none(), "an incoming message is never assigned directly");
     let m4 = rows.iter().find(|r| r.message_id == "m4").unwrap();
     assert!(m4.assignment.is_none(), "the other group has no employee definition");
+}
+
+#[test]
+fn attaching_a_stage_session_preserves_the_group_session() {
+    let f = Fixture::new("employee-stage-session");
+    let config = f.core.save_config(f.config()).unwrap();
+    f.core.set_binding_session(&config.bindings[0].id, "/sessions/group.jsonl").unwrap();
+    let revision = save(&f, 0, definition());
+    let task = launch(&f, revision, "评审", "评审需求", "stage-session");
+    let claimed = claim(&f, &task.id);
+    let attached = f.core.update_record(&task.id, RecordPatch {
+        expected_draft_run: Some(claimed.draft_run),
+        session_path: Some("/sessions/stage.jsonl".into()),
+        ..RecordPatch::default()
+    }).unwrap();
+
+    assert_eq!(attached.session_path, "/sessions/stage.jsonl");
+    assert_eq!(f.core.config().bindings[0].session_path, "/sessions/group.jsonl");
+}
+
+#[test]
+fn a_group_task_skips_inapplicable_initial_stages_and_waits_before_the_first_applicable_stage() {
+    let f = Fixture::new("employee-initial-stage");
+    f.core.save_config(f.config()).unwrap();
+    let mut spec = definition();
+    spec.flows[0].stages[0].when = "iOS".into();
+    save(&f, 0, spec);
+    let mut message = incoming("m1", "cidBound");
+    message.text = "评审 Android".into();
+    f.core.intake(message);
+    let row = f.core.inbox().remove(0);
+    let claimed = claim(&f, &row.id);
+    let task = dispatch(&f, &claimed, 1, 0, &[1]).unwrap();
+    let work = task.assignment.as_ref().unwrap();
+    assert_eq!((task.status.as_str(), work.cursor, work.waiting.as_str()), (status::NEEDS_YOU, 1, "confirm"));
+    assert!(work.history.is_empty());
+    assert!(f.core.update_record(&task.id, RecordPatch { status: Some(status::RUNNING.into()), ..RecordPatch::default() }).is_err());
+    let resumed = decide(&f, &task, "", false);
+    assert_eq!(resumed.status, status::QUEUED);
+    let claimed = claim(&f, &task.id);
+    let done = commit(&f, &claimed, 1, "已完成 Android 评审", None);
+    assert_eq!(done.assignment.unwrap().history.len(), 1);
+}
+
+#[test]
+fn a_model_can_skip_all_optional_stages_for_group_manual_and_scheduled_tasks() {
+    let f = Fixture::new("employee-no-stages");
+    f.core.save_config(f.config()).unwrap();
+    let mut spec = definition();
+    spec.flows[1].stages[0].when = "iOS".into();
+    spec.schedules.push(Schedule { id: "发布检查".into(), flow: "发布".into(), input: "Android".into(), enabled: true,
+        start_at: now_ms() - 1_000, interval_minutes: 60, ..Schedule::default() });
+    let revision = save(&f, 0, spec);
+    let mut message = incoming("m1", "cidBound");
+    message.text = "发布 Android".into();
+    f.core.intake(message);
+    launch(&f, revision, "发布", "Android", "manual");
+    assert_eq!(f.core.employee_tick().unwrap(), 1);
+    assert_eq!(f.core.employee_tick().unwrap(), 0);
+    let rows = f.core.inbox();
+    assert_eq!(rows.len(), 3);
+    for task in rows {
+        let flow = if task.assignment.is_some() { 0 } else { 1 };
+        let claimed = claim(&f, &task.id);
+        let task = dispatch(&f, &claimed, revision, flow, &[]).unwrap();
+        let work = task.assignment.as_ref().unwrap();
+        assert_eq!(task.status, status::IGNORED);
+        assert!(work.finished && work.history.is_empty());
+        assert_eq!(work.trace.last().unwrap().kind, "skipped");
+        assert!(f.core.employee(&scope(&f), Operation::Retry { id: task.id.clone() }).is_err());
+        assert!(f.core.send(&task.id, "跳过", false).is_err());
+    }
+    assert_eq!(f.sink.messages.lock().unwrap().len(), 3, "only the routing turns are queued");
 }
 
 #[test]
@@ -201,13 +290,12 @@ fn a_failed_stage_can_be_retried_and_a_rejection_ends_the_task() {
 }
 
 #[test]
-fn definitions_are_versioned_and_conflicts_or_stale_saves_are_rejected() {
+fn definitions_are_versioned_allow_shared_route_hints_and_reject_stale_saves() {
     let f = Fixture::new("employee-versions");
     f.core.save_config(f.config()).unwrap();
-    let mut conflicting = definition();
-    conflicting.flows[1].keywords.push("评审".into());
-    assert!(f.core.employee(&scope(&f), Operation::Save { revision: 0, spec: conflicting }).unwrap_err().contains("职责冲突"));
-    let first = save(&f, 0, definition());
+    let mut shared_hint = definition();
+    shared_hint.flows[1].keywords.push("评审".into());
+    let first = save(&f, 0, shared_hint);
     assert!(f.core.employee(&scope(&f), Operation::Save { revision: 0, spec: definition() }).unwrap_err().contains("已被修改"));
     let mut changed = definition();
     changed.fallback = "发布".into();
@@ -236,6 +324,37 @@ fn definitions_are_versioned_and_conflicts_or_stale_saves_are_rejected() {
     f.core.write_employee(&file).unwrap();
     let error = f.core.employee(&scope(&f), Operation::Decide { id: task.id.clone(), cursor: 1, answer: String::new(), reject: false }).unwrap_err();
     assert!(error.contains("已被清理"), "{error}");
+}
+
+#[test]
+fn a_saved_schedule_and_queued_task_cannot_follow_a_replaced_binding() {
+    let f = Fixture::new("employee-immutable-binding");
+    let config = f.core.save_config(f.config()).unwrap();
+    let mut spec = definition();
+    spec.schedules.push(Schedule { id: "review".into(), flow: "评审".into(), input: "巡检".into(), enabled: true,
+        interval_minutes: 60, start_at: now_ms() - 1_000, ..Default::default() });
+    let revision = save(&f, 0, spec);
+    let task = launch(&f, revision, "评审", "看代码", "before-move");
+    let mut moved = config.clone();
+    moved.bindings[0].conversation_id = "cidOther".into();
+    assert!(f.core.save_config(moved.clone()).is_err());
+    assert_eq!(f.core.config(), config);
+
+    let next = tempfile::tempdir().unwrap();
+    let mut updated = config.clone();
+    updated.bindings[0].cwd = next.path().to_string_lossy().into_owned();
+    let updated = f.core.save_config(updated).unwrap();
+    assert_ne!(updated.bindings[0].id, config.bindings[0].id);
+    assert!(f.core.update_record(&task.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).is_err());
+    assert_eq!(f.core.employee_tick().unwrap(), 0);
+
+    f.core.save_config(Config { bindings: vec![], ..updated }).unwrap();
+    let reopened = Core::new(f.dir.clone(), f.sink.clone());
+    assert!(reopened.save_config(moved.clone()).is_err());
+    moved.bindings[0].id.clear();
+    let replacement = reopened.save_config(moved).unwrap();
+    assert_ne!(replacement.bindings[0].id, config.bindings[0].id);
+    assert_eq!(reopened.employee_tick().unwrap(), 0);
 }
 
 #[test]

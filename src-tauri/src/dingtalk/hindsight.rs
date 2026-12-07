@@ -98,9 +98,11 @@ pub(crate) fn clean(text: &str, cwd: &str, max_chars: usize) -> String {
 fn retain_body(entries: &[Entry]) -> Value {
     let items: Vec<_> = entries.iter().map(|entry| {
         let question = clean(&entry.question, &entry.cwd, 1600);
-        let answer = clean(&entry.answer, &entry.cwd, 4000);
-        let context = format!("{SOURCE_PREFIX}{}", entry.id);
-        let content = if let Some(lesson) = &entry.lesson {
+        let answer = clean(entry.group_answer(), &entry.cwd, 4000);
+        let context = format!("{SOURCE_PREFIX}{}", entry.project_document());
+        let content = if entry.group_correction.is_some() {
+            format!("Historical DingTalk question: {question}\n\nOwner's corrected conclusion for this group and project: {answer}")
+        } else if let Some(lesson) = &entry.lesson {
             format!("Historical DingTalk diagnostic method (cited source was read, outcome needs verification): {}\nSources: {}", lesson.method, lesson.references().join(", "))
         } else if entry.thread_subject.is_empty() {
             format!("Historical DingTalk question: {question}\n\nManually confirmed reply: {answer}")
@@ -113,7 +115,7 @@ fn retain_body(entries: &[Entry]) -> Value {
         json!({
             "content": content,
             "context": context,
-            "document_id": entry.id,
+            "document_id": entry.project_document(),
             "timestamp": timestamp,
             "update_mode": "replace",
             "metadata": { "human_edited": entry.edited.to_string(), "sent_automatically": entry.auto.to_string() }
@@ -226,25 +228,28 @@ impl RecallResponse {
         let mut seen = HashSet::new();
         self.results.iter().filter_map(|hit| {
             let ids = self.documents(hit)?;
-            if !hit.strong_match() && !local.iter().any(|candidate| ids.contains(&candidate.entry.id.as_str())) {
+            if !hit.strong_match() && !local.iter().any(|candidate| ids.contains(&candidate.entry.project_document())) {
                 return None;
             }
             let mut latest: Option<&Entry> = None;
+            let mut sources = Vec::new();
             for &id in &ids {
                 if !indexed.indexed.contains(id) { return None; }
-                let source = ledger.iter().find(|entry| entry.id == id && scope.contains(entry)
+                let source = ledger.iter().find(|entry| entry.project_document() == id && scope.contains(entry)
                     && entry.thread_root() != root && entry.reusable())?;
                 if latest.is_none_or(|prior| source.sent_at > prior.sent_at) { latest = Some(source); }
+                sources.push(source.id.clone());
             }
             let source = latest?;
-            let text = clean(&hit.text, scope.cwd, 400);
+            let corrected = ids.len() == 1 && source.group_correction.is_some();
+            let text = clean(if corrected { source.group_answer() } else { &hit.text }, scope.cwd, 400);
             if text.trim().is_empty() || !seen.insert(text.clone()) { return None; }
             let supporting_ids = if hit.fact_type.as_deref() == Some("observation") {
-                ids.into_iter().map(str::to_owned).collect()
+                sources
             } else {
                 Vec::new()
             };
-            Some(Fact { text, source_id: source.id.clone(), sent_at: source.sent_at, edited: source.edited, supporting_ids })
+            Some(Fact { text, source_id: source.id.clone(), sent_at: source.sent_at, edited: source.edited, corrected, supporting_ids })
         }).take(memory::DEFAULT_HITS).collect()
     }
 }

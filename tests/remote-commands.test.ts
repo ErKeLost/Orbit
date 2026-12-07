@@ -60,6 +60,10 @@ function dispatchedCommands(): string[] {
  * about *the device the phone is holding*, or about the pairing host itself.
  */
 const EXCLUDED: Record<string, string> = {
+  create_session_worktree: "session checkout management is available in the desktop branch picker",
+  list_session_worktrees: "session checkout management is available in the desktop branch picker",
+  remove_session_worktree: "session checkout management is available in the desktop branch picker",
+  restore_session_worktree: "session checkout management is available in the desktop branch picker",
   pi_process_stats: "perf HUD instrument: pids and resident memory of this desktop's own Pi processes; the phone has none of them",
   list_provider_auth: "local Provider settings and account management; remote setup is not exposed",
   logout_provider: "local Provider settings and account management; remote setup is not exposed",
@@ -167,15 +171,22 @@ const EXCLUDED: Record<string, string> = {
   dingtalk_install: "runs npm on this machine and writes its app_data",
   dingtalk_employee: "manages the desktop account's group employee definitions and advances its workflow tasks; local files and sessions",
   dingtalk_employee_tick: "launches due employee schedules on the desktop that owns the project",
+  dingtalk_skill_evolution: "reviews evidence and applies local DingTalk skill revisions under the desktop account",
+  dingtalk_skill_review: "runs the local Pi review of completed DingTalk tasks in the bound project",
   dingtalk_config_save: "names the executable this desktop spawns as its dws; local settings",
+  dingtalk_persona: "reads and edits the verified DingTalk account's reply preferences on this desktop",
   // 项目记忆是这台电脑上的一个本地文件，起草只在这台机器上跑；手机既不需要也不该改它。
   dingtalk_memory_recall: "selects scoped context and recall for a draft that runs on the desktop",
   dingtalk_finish_draft: "attests read results observed in a DingTalk turn on this desktop",
   dingtalk_learned_method: "inspects or withdraws the current desktop account's source-backed method",
   dingtalk_personal_memory: "edits reusable knowledge for the desktop's currently authenticated DingTalk account",
+  dingtalk_group_correction: "edits a reply memory scoped to the desktop's current account and bound project and group",
   dingtalk_memory_entries: "lists the desktop's local reply ledger for one bound group so a desktop session can judge what to keep",
   dingtalk_memory_forget: "removes ledger entries the desktop's curation session judged worthless; local file on this machine",
   dingtalk_task_prepare: "reserves a project session for the desktop's authenticated group binding",
+  dingtalk_task_context: "selects the prior task's context for an authenticated desktop session",
+  dingtalk_images: "loads pictures from the original DingTalk message using the bound desktop account",
+  dingtalk_task_retry_mr: "reconciles a publication through the bound desktop's GitLab account",
   dingtalk_task_finish: "accepts the result of the attributed development turn on the desktop",
   dingtalk_task_gitlab: "resolves the configured desktop project's fetch remote to an existing GitLab project",
   // 技能目录在这台电脑上（用户目录 + 群绑定项目的检出），起草和开发会话也都在这里跑；

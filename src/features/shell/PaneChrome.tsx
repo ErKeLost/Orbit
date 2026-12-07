@@ -1,10 +1,10 @@
-import { useMemo, useState } from "react";
+import { useState } from "react";
 import type { PointerEvent as ReactPointerEvent, RefObject } from "react";
 import { renameSession, report } from "../../lib/rpc";
 import { workspaceTabs } from "./use-workspace-tabs";
 import { compactTitle } from "../../lib/session-visual";
 import { useWorkspace } from "../../lib/store";
-import { mergeProjectSessions, useProjectSessions } from "../../hooks/use-project-sessions";
+import { useProjectSession } from "../../hooks/use-project-sessions";
 import { setGrabbing, suppressTextSelection } from "../../shared/lib/drag";
 import { toast } from "../../shared/ui/toast";
 import { GripVertical, X } from "../../shared/ui/icons";
@@ -191,20 +191,14 @@ export function SessionPaneHeader({
   const cwd = useWorkspace((state) => state.cwd);
   const sessionFile = useWorkspace((state) => state.state?.sessionFile);
   const running = useWorkspace((state) => state.transcript.running);
-  const liveSessions = useWorkspace((state) => state.liveSessions);
-  const sessions = useProjectSessions(cwd);
-  const merged = useMemo(
-    () => mergeProjectSessions(cwd, sessions.data ?? [], liveSessions),
-    [cwd, sessions.data, liveSessions],
-  );
-  const session = merged.sessions.find((item) => item.path === sessionFile);
+  const session = useProjectSession(cwd, sessionFile);
   const title = compactTitle(session?.name || session?.firstMessage, "新会话", 60);
   // 双击抬头就能改名：这条路径改的就是用户正在看的那条会话。
   const [renaming, setRenaming] = useState(false);
   const commitTitle = (name: string) => {
     setRenaming(false);
     if (!session || name.trim() === title) return;
-    void renameSession(session.path, name, sessionFile ? liveSessions.find((item) => item.path === sessionFile)?.connectionId : undefined).catch(report);
+    void renameSession(session.path, name, useWorkspace.getState().liveSessions.find((item) => item.path === session.path)?.connectionId).catch(report);
   };
 
   const closeSession = async () => {

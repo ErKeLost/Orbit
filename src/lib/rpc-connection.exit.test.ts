@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
-import { startConnection } from "./rpc-connection";
+import { useWorkspace } from "./store";
+import { activateConnection, startConnection } from "./rpc-connection";
 import { current, sessionOwners } from "./rpc-core";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -29,4 +30,11 @@ it("keeps the final uncommitted frame when a desktop worker exits", async () => 
   expect(current(id).connection).toBe("offline");
   expect(sessionOwners.has(sessionFile)).toBe(false);
   expect(current(id).transcript.messages[0].message.content).toEqual([{ type: "text", text: "final output" }]);
+});
+
+
+it("preserves the selected panel when a connection is projected after startup", () => {
+  useWorkspace.getState().set({ panel: "settings" });
+  activateConnection("startup", "/fixture");
+  expect(useWorkspace.getState().panel).toBe("settings");
 });

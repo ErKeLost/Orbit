@@ -90,7 +90,7 @@ export async function setProjectTrustMode(mode:ProjectTrustMode):Promise<Project
 export async function computerUseKeyStatus():Promise<{hasKey:boolean}> { if(!workspaceBackend()) throw new Error('Jev Key 请在电脑端设置'); return invoke<{hasKey:boolean}>('computer_use_key_status') }
 export async function saveComputerUseKey(apiKey?:string):Promise<{hasKey:boolean}> { if(!workspaceBackend()) throw new Error('Jev Key 请在电脑端设置'); return invoke<{hasKey:boolean}>('save_computer_use_key',{apiKey:apiKey?.trim()||null}) }
 export type ComputerUseModel='jev'|'clef-flash'
-/** TypeSafe's versioned Jev IDs; `jev-latest` lags them, so the version is explicit. */
+/** TypeSafe's versioned Jev IDs, pinned independently of alias updates. */
 export type ComputerUseJevModel='jev-1.14.0'|'jev-1.13.0'
 export type ComputerUseConfig={decisionModel:ComputerUseModel;jevModel:ComputerUseJevModel;cloudflareAccountId:string;systemoneBaseUrl:string;keys:{jev:boolean;cloudflare:boolean}}
 export type ComputerUseTestResult={ok:boolean;provider:string;model:string;latencyMs:number;answer:Record<string,unknown>|null;usage:{input_tokens?:number;output_tokens?:number}|null}

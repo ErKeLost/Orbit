@@ -15,6 +15,7 @@ pub(crate) struct Repository {
     id: i64,
     repo: String,
     pub(crate) url: String,
+    pub(crate) default_branch: Option<String>,
 }
 
 // Compare GitLab's advertised clone URLs, including protocol and nonstandard
@@ -78,7 +79,8 @@ impl Repository {
         if ![fetch, push].iter().all(|raw| clone_endpoint(raw).is_some_and(|url| endpoints.contains(&url))) {
             return Err("任务的拉取或推送地址不属于同一个 GitLab 项目".into());
         }
-        Ok(Self { id, repo, url })
+        let default_branch = result["default_branch"].as_str().map(str::to_owned);
+        Ok(Self { id, repo, url, default_branch })
     }
 
     fn receipt(&self, row: &Value, source: &str, target: &str) -> Result<MergeRequest, String> {
@@ -101,6 +103,15 @@ impl Repository {
         source: &str,
         target: &str,
     ) -> Result<Option<MergeRequest>, String> {
+        self.find_with_state(config, source, target).map(|result| result.map(|(receipt, _)| receipt))
+    }
+
+    pub(crate) fn find_with_state(
+        &self,
+        config: &GitlabConfig,
+        source: &str,
+        target: &str,
+    ) -> Result<Option<(MergeRequest, String)>, String> {
         let path = format!(
             "/projects/{}/merge_requests?scope=all&state=all&source_branch={}&per_page=100",
             self.id,
@@ -116,7 +127,8 @@ impl Repository {
             if found.is_some() {
                 return Err("该任务分支关联了多个 MR，请在 GitLab 核对".into());
             }
-            found = Some(self.receipt(row, source, target)?);
+            let receipt = self.receipt(row, source, target)?;
+            found = Some((receipt, row["state"].as_str().unwrap_or_default().to_owned()));
         }
         if response.has_next_page {
             return Err("该任务分支的 MR 列表不完整，请在 GitLab 核对".into());
@@ -125,11 +137,24 @@ impl Repository {
     }
 
     pub(crate) fn check_target(&self, config: &GitlabConfig, target: &str) -> Result<(), String> {
+        self.branch(config, target).map(|_| ())
+    }
+
+    fn branch(&self, config: &GitlabConfig, target: &str) -> Result<Value, String> {
         let path = format!("/projects/{}/repository/branches/{}", self.id, encode_path_component(target));
-        if gitlab_get(config, &path)?.value["name"].as_str() != Some(target) {
+        let response = gitlab_get(config, &path)?;
+        if response.value["name"].as_str() != Some(target) {
             return Err("GitLab 上找不到选定的目标分支".into());
         }
-        Ok(())
+        Ok(response.value)
+    }
+
+    pub(crate) fn branch_head(&self, config: &GitlabConfig, branch: &str) -> Result<String, String> {
+        let row = self.branch(config, branch)?;
+        row["commit"]["id"].as_str()
+            .filter(|value| matches!(value.len(), 40 | 64) && value.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_owned)
+            .ok_or_else(|| "GitLab 未返回目标分支的提交 ID".into())
     }
 
     pub(crate) fn create(

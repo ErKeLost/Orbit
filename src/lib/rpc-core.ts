@@ -1,3 +1,4 @@
+import { owningProject } from "./worktree-projects";
 import { QueryClient } from "@tanstack/react-query";
 import { invoke } from "./native";
 import type { RpcCommand, RpcResponse } from "@earendil-works/pi-coding-agent";
@@ -254,9 +255,15 @@ function syncLiveSessions(){
  }
  if(!sameLiveSessions(useWorkspace.getState().liveSessions,items))useWorkspace.getState().set({liveSessions:items})
 }
+export function invalidateCheckoutSessions(cwd: string) {
+ const project = owningProject(cwd)
+ const checkout = queryClient.invalidateQueries({queryKey:['pi','sessions',cwd]})
+ if(project === cwd) return checkout
+ return Promise.all([checkout, queryClient.invalidateQueries({queryKey:['pi','sessions',project]})])
+}
 function invalidateSessionList(id:string){
  const cwd=connections.get(id)?.cwd??useWorkspace.getState().cwd
- if(cwd)void queryClient.invalidateQueries({queryKey:['pi','sessions',cwd]})
+ if(cwd)void invalidateCheckoutSessions(cwd)
 }
 async function ensureSessionMetadata(id:string){
  if(sessionMetadataPending.has(id))return

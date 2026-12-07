@@ -10,11 +10,11 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { useWorkspace } from "../../lib/store";
-import { answerDialog, connectionOwningSession, connectionSnapshot, report, request, setSessionRoots, subscribeSessionEvents } from "../../lib/rpc";
+import { answerDialog, connectionOwningSession, connectionSnapshot, report, request, setSessionRoots, subscribeSessionEvents, subscribeSnapshot } from "../../lib/rpc";
 import { sendPrompt } from "../../lib/rpc-session";
 import { messagePlainText, type Event, type PiMessage, type RpcSessionState } from "../../lib/protocol";
 import { configuredExtraRoots } from "../../lib/projects";
-import type { DingtalkRecord, DingtalkRecordPatch } from "../../lib/dingtalk";
+import type { DingtalkImage, DingtalkPublicationIntent, DingtalkRecord, DingtalkRecordPatch, DingtalkWorkflowPlan } from "../../lib/dingtalk";
 import { workspaceTabs } from "../shell/use-workspace-tabs";
 import { toast } from "../../shared/ui/toast";
 import { parseDraft, draftSummary } from "../dingtalk/model/draft";
@@ -47,13 +47,15 @@ export type ChannelAdapter = {
   send: (id: string, text: string, auto: boolean) => Promise<DingtalkRecord>;
   /** 记下某个绑定的专属会话文件。 */
   bindingSession: (bindingId: string, sessionPath: string) => Promise<unknown>;
-  /** 起草前的准备：取上下文和配置，定在哪个目录开 会话、规范（系统提示）和这一条的数据（用户消息）各是什么。 */
-  prepare: (record: DingtalkRecord) => Promise<{ target: DraftTarget; systemPrompt?: string; prompt: string; notes?: string[]; timeoutSecs?: number; capture?: DraftCapture }>;
+  /** 起草前的准备：取上下文和配置，定在哪个目录开 会话、规范（系统提示）和这一条的数据（用户消息）各是什么。`timeoutSecs` 只对抖音有意义。 */
+  prepare: (record: DingtalkRecord) => Promise<{ target: DraftTarget; systemPrompt?: string; prompt: string; images?: DingtalkImage[]; notes?: string[]; timeoutSecs?: number; capture?: DraftCapture; allowIgnore?: boolean }>;
   /** 能不能自动发；null = 能，否则是原因（真正的闸在 Rust）。 */
   autoSendBlocker: (record: DingtalkRecord) => Promise<string | null>;
   /** 一条回复发出去之后的事（比如让 agent 整理这个群的记忆）；`run` 开一个只读的一次性会话。 */
   afterSend?: (record: DingtalkRecord, run: IsolatedRunner) => Promise<void>;
-  develop?: (record: DingtalkRecord, timeoutSecs: number) => Promise<DingtalkRecord>;
+  /** 在这条需求自己的开发会话里把活干完（开分支、改代码、提 MR）。不看时间，只看会话状态。 */
+  develop?: (record: DingtalkRecord, publication?: DingtalkPublicationIntent) => Promise<DingtalkRecord>;
+  dispatch?: (record: DingtalkRecord, plan: DingtalkWorkflowPlan) => Promise<DingtalkRecord>;
   /** 流程任务：岗位这一轮结束后把结果交回 Rust 推进阶段（不走起草的输出契约）。 */
   settle?: (record: DingtalkRecord, assistant: PiMessage | undefined) => Promise<DingtalkRecord>;
   openPanel: () => void;
@@ -61,7 +63,13 @@ export type ChannelAdapter = {
   placeOf: (record: DingtalkRecord) => string;
 };
 
-type InFlight = { record: DingtalkRecord; connectionId: string; timeoutSecs: number; stop: () => void; capture?: DraftCapture };
+type InFlight = { record: DingtalkRecord; connectionId: string; timeoutSecs: number; stop: () => void; capture?: DraftCapture; allowIgnore?: boolean };
+
+/** Pi 进程退出或连接被关后快照就没了；只要快照还在且在线，这一轮就还可能收尾。 */
+function gone(snapshot: ReturnType<typeof connectionSnapshot>): string | null {
+  if (snapshot && snapshot.connection !== "offline") return null;
+  return snapshot?.error || "Pi 进程已退出，这一轮没有起草";
+}
 
 /**
  * 群绑定的项目在 Orbit 注册表里的附加 root——这是项目配置，不写进提示词：走
@@ -119,11 +127,13 @@ export class ChannelRuntime {
 
   private async start(claimed: DingtalkRecord) {
     const { adapter } = this;
-    const { target, systemPrompt, prompt, notes: preparedNotes = [], timeoutSecs = 600, capture } = await adapter.prepare(claimed);
+    const { target, systemPrompt, prompt, images, notes: preparedNotes = [], timeoutSecs = 600, capture, allowIgnore } = await adapter.prepare(claimed);
     if (!target.cwd) throw new Error("这条来话还没有可起草的目录");
     const notes = [...claimed.notes, ...preparedNotes];
-    const unlock = () => this.busy.delete(claimed.bindingId || claimed.id);
+    const bindingKey = claimed.bindingId || claimed.id;
+    const unlock = () => this.busy.delete(bindingKey);
     let entry: InFlight | undefined;
+    this.busy.add(bindingKey);
     try {
     // 群的长期会话已经开着（侧栏里、或使用者正在里面聊）就接着用，不再开第二个进程写同一个文件。
     let connectionId = target.sessionPath ? connectionOwningSession(target.sessionPath) : "";
@@ -137,6 +147,10 @@ export class ChannelRuntime {
       }
     }
     await waitIdle(connectionId);
+    const model = connectionSnapshot(connectionId)?.state?.model;
+    if (images?.length && model?.input && !model.input.includes("image")) {
+      throw new Error("当前 Pi 模型不支持图片输入，请换成支持图片的模型后重新起草");
+    }
     const sessionPath = target.sessionPath;
     const roots = extraRootsOf(target.cwd);
     if (adapter.source === "dingtalk") await setSessionRoots(roots, connectionId);
@@ -161,10 +175,12 @@ export class ChannelRuntime {
       record: { ...claimed, sessionPath: file, notes },
       connectionId,
       timeoutSecs,
+      allowIgnore,
       capture: file ? capture : undefined,
       stop: () => {
         window.clearTimeout(timer);
         unsubscribe();
+        unsubscribeSnapshot();
         unlock();
       },
     };
@@ -182,13 +198,22 @@ export class ChannelRuntime {
         queueMicrotask(() => void this.finish(constructed, () => this.finalize(constructed, lastAssistant, aborted)));
       }
     });
-    const timer = window.setTimeout(() => {
+    const offline = () => {
+      const error = gone(connectionSnapshot(connectionId));
+      if (error) void this.finish(constructed, () => adapter.update(claimed.id, workerPatch(claimed, failedTurn(adapter.source, error))));
+    };
+    const unsubscribeSnapshot = subscribeSnapshot(connectionId, offline);
+    // 钉钉不设时限：起草和开发都只看会话状态，agent 没说完就一直等（它停下来问人也是状态之一）。
+    // 抖音沿用 prepare 给的时限。
+    const timer = adapter.source === "dingtalk" ? 0 : window.setTimeout(() => {
       void this.finish(constructed, () => adapter.update(claimed.id, workerPatch(claimed, failedTurn(adapter.source, `agent 在 ${timeoutSecs} 秒内没有答完，会话还在侧栏里跑着`))));
     }, timeoutSecs * 1000);
     entry = constructed;
     this.inFlight.set(connectionId, constructed);
+    // 准备期间进程可能已经没了：这时发出去的 prompt 不会有回音，直接按失败收尾。
+    offline();
     try {
-      const submitted = await sendPrompt({ type: "prompt", message: prompt }, connectionId, false);
+      const submitted = await sendPrompt({ type: "prompt", message: prompt, ...(images?.length && { images }) }, connectionId, false);
       if (submitted?.disposition && submitted.disposition !== "started") throw new Error("Pi 没有开始起草");
     } catch (error) {
       if (this.release(constructed)) throw error;
@@ -220,7 +245,6 @@ export class ChannelRuntime {
           report(error);
           continue;
         }
-        this.busy.add(claimed.bindingId || claimed.id);
         try {
           await this.start(claimed);
         } catch (error) {
@@ -278,7 +302,8 @@ export class ChannelRuntime {
     }
     const completed = assistant?.stopReason === "stop" || assistant?.stopReason === "length";
     const dingtalk = adapter.source === "dingtalk";
-    if (record.assignment && adapter.settle) {
+    const planning = record.assignment?.planningFrom !== undefined;
+    if (record.assignment && !planning && adapter.settle) {
       // 流程任务：结果交回 Rust 推进（下一阶段 / 等确认 / 等补充 / 完成），不按起草的输出契约解析。
       if (guardNote.length) await update({ notes: [...record.notes, ...guardNote] });
       const result = await adapter.settle(record, completed ? assistant : undefined);
@@ -294,29 +319,35 @@ export class ChannelRuntime {
       return;
     }
     const memoryWorth = parsed.memoryWorth ?? undefined;
-    // agent 判定不值得回：记为已忽略，不发群、不提醒；它说 skip 的也不进记忆。
+    if (planning && parsed.action !== "workflow" && parsed.action !== "owner_review") {
+      parsed.warnings.push("这件流程任务仍需决定适用阶段");
+    }
+    if (dingtalk && parsed.workflow && !parsed.warnings.length) {
+      try {
+        if (!adapter.dispatch) throw new Error("流程入口不可用");
+        await adapter.dispatch(record, parsed.workflow);
+        return;
+      } catch (error) {
+        parsed.warnings.push(describe(error));
+      }
+    }
+    // 只执行开关允许且完整的忽略决定。
     if (dingtalk && parsed.action === "ignore") {
-      await update({ status: "ignored", draft: "", confidence: parsed.confidence, needsHuman: false, memoryWorth: false, error: "", notes: [...record.notes, `agent 判断不用回复：${parsed.body}`, ...parsed.notes, ...guardNote] });
-      return;
+      if (entry.allowIgnore === false) parsed.warnings.push("已关闭「跳过无意义消息」，请重新起草或手动回复");
+      if (!parsed.warnings.length) {
+        await update({ status: "ignored", draft: "", confidence: parsed.confidence, needsHuman: false, memoryWorth: false, error: "", notes: [...record.notes, `AI 判断无需回应：${parsed.body}`, ...parsed.notes, ...guardNote] });
+        return;
+      }
     }
     const needsHuman = parsed.needsMe || (dingtalk && parsed.warnings.length > 0);
-    if (dingtalk && (needsHuman || parsed.action === "develop")) {
+    if (dingtalk && (needsHuman || parsed.action === "develop" || parsed.action === "retry_mr")) {
       const local = { orbitOnly: true as const, draft: "", needsHuman: true, memoryWorth, notes: [...record.notes, ...parsed.notes, ...guardNote] };
       if (needsHuman || !adapter.develop) {
         await update({ ...local, status: "needs_you", error: [parsed.body, ...parsed.warnings].join("\n") });
         toast.warning(`${adapter.placeOf(record)} 有一条消息需要处理`, { description: parsed.body, action: { label: "查看", onClick: adapter.openPanel } });
         return;
       }
-      await update({ ...local, confidence: parsed.confidence, error: "" });
-      let result: DingtalkRecord;
-      try {
-        result = await adapter.develop(record, entry.timeoutSecs);
-      } catch (error) {
-        await update({ ...local, status: "needs_you", error: describe(error) });
-        toast.warning(`${adapter.placeOf(record)} 的开发任务需要处理`, { description: describe(error), action: { label: "查看", onClick: adapter.openPanel } });
-        return;
-      }
-      await this.deliver(result);
+      await this.runDevelopment(record, { ...local, confidence: parsed.confidence }, parsed.publication);
       return;
     }
     const status = needsHuman || parsed.confidence == null ? "needs_you" : "drafted";
@@ -340,6 +371,23 @@ export class ChannelRuntime {
     void request({ type: "set_session_name", name: sessionName }, 30_000, connectionId).catch(() => undefined);
 
     await this.deliver(updated);
+  }
+
+  private async runDevelopment(record: DingtalkRecord, patch: DingtalkRecordPatch, publication?: DingtalkPublicationIntent) {
+    const { adapter } = this;
+    if (!adapter.develop) throw new Error("开发入口不可用");
+    const update = (next: DingtalkRecordPatch) => adapter.update(record.id, workerPatch(record, next));
+    const local = { ...patch, orbitOnly: true as const, draft: "", needsHuman: true };
+    await update({ ...local, error: "" });
+    let result: DingtalkRecord;
+    try {
+      result = publication ? await adapter.develop(record, publication) : await adapter.develop(record);
+    } catch (error) {
+      await update({ ...local, status: "needs_you", error: describe(error) });
+      toast.warning(adapter.placeOf(record) + " 的开发任务需要处理", { description: describe(error), action: { label: "查看", onClick: adapter.openPanel } });
+      return;
+    }
+    await this.deliver(result);
   }
 
   private async deliver(updated: DingtalkRecord) {

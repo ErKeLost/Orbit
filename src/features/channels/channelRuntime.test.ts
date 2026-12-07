@@ -31,6 +31,7 @@ vi.mock("../../lib/rpc", async () => {
     request: mocks.request,
     setSessionRoots: vi.fn(async () => {}),
     subscribeSessionEvents: core.subscribeSessionEvents,
+    subscribeSnapshot: (await import("../../lib/rpc-connection")).subscribeSnapshot,
   };
 });
 vi.mock("../../lib/rpc-session", () => ({ sendPrompt: mocks.sendPrompt }));
@@ -61,14 +62,14 @@ function currentRecord(): DingtalkRecord {
     draft: "", confidence: null, needsHuman: false, reply: "", sentAt: null, auto: false, attempts: 0, notes: [], error: "" };
 }
 
-async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = false, realDingtalk = false, readonly = false, assignment }: { timeoutSecs?: number; auto?: boolean; realDingtalk?: boolean; readonly?: boolean; assignment?: DingtalkRecord["assignment"] } = {}) {
-  let record: DingtalkRecord = { ...currentRecord(), ...(assignment ? { assignment } : {}) };
+async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = false, realDingtalk = false, readonly = false, assignment, text }: { timeoutSecs?: number; auto?: boolean; realDingtalk?: boolean; readonly?: boolean; assignment?: DingtalkRecord["assignment"]; text?: string } = {}) {
+  let record: DingtalkRecord = { ...currentRecord(), ...(assignment ? { assignment } : {}), ...(text !== undefined && { text }) };
   const update = vi.fn(async (_id: string, changes: DingtalkRecordPatch) => (record = {
     ...record, ...changes, ...(source === "dingtalk" && changes.status === "running" ? { draftRun: "claimed-run" } : {}),
   }));
   const send = vi.fn(async () => record);
   const autoSendBlocker = vi.fn(async (item: DingtalkRecord): Promise<string | null> => auto && !item.needsHuman && item.confidence != null ? null : "等你确认");
-  const develop = vi.fn(async (item: DingtalkRecord, _timeoutSecs: number): Promise<DingtalkRecord> => ({ ...item, status: "drafted", confidence: 1, needsHuman: false, draft: "本地改动已核对。", orbitOnly: false }));
+  const develop = vi.fn(async (item: DingtalkRecord): Promise<DingtalkRecord> => ({ ...item, status: "drafted", confidence: 1, needsHuman: false, draft: "本地改动已核对。", orbitOnly: false }));
   const runtime = new ChannelRuntime({
     develop,
     source,
@@ -87,6 +88,7 @@ async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = fal
     autoSendBlocker,
     // 真适配器的流程阶段走它自己的 settle，和挂在我们应用里的那份一样。
     settle: realDingtalk ? dingtalkDraftAdapter.settle : undefined,
+    dispatch: realDingtalk ? dingtalkDraftAdapter.dispatch : undefined,
     openPanel: () => undefined,
     placeOf: (item) => item.title,
   });
@@ -114,7 +116,7 @@ afterEach(() => {
 });
 
 test("the production DingTalk adapter observes only its own draft and sends only the reply", async () => {
-  vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({ config: {
+  vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({ auth: { authenticated: true, ownerProfile: "org:me" }, config: {
     memory: true, learnFromDrafts: true, maxReplyChars: 300, turnTimeoutSecs: 60,
     bindings: [{ id: "binding-1", enabled: true, conversationId: "conversation-1", cwd: "/project", permission: "full" }],
   } } as dingtalk.DingtalkStatusReport);
@@ -144,6 +146,69 @@ test("the production DingTalk adapter observes only its own draft and sends only
   expect(run.send).toHaveBeenCalledExactlyOnceWith("record-1", "结束事件会关闭加载提示。", true);
 });
 
+test("an MR retry reaches the publisher only with the model's selected originating task", async () => {
+  vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({
+    auth: { authenticated: true, ownerProfile: "org:me" },
+    config: { memory: false, bindings: [{ id: "binding-1", enabled: true, conversationId: "conversation-1", cwd: "/project", permission: "full" }] },
+  } as dingtalk.DingtalkStatusReport);
+  vi.spyOn(dingtalk, "dingtalkMemoryRecall").mockResolvedValue({
+    publications: [{ id: "prior-task", request: "给 uni-agent 加空文件", previousReply: "已推分支，发布目标 dev", publication: { project: "https://git.example/uni-agent", source: "add-aaa-md", target: null } }],
+    personal: [], thread: [], facts: [], replies: [], context: [],
+  });
+  const run = await start("dingtalk", { auto: true, realDingtalk: true });
+  expect(run.develop).not.toHaveBeenCalled();
+  expect(mocks.sendPrompt.mock.calls[0][0].message).toContain("prior-task");
+  assistant("stop", "CONFIDENCE: 0.9\nREPLY_ACTION: retry_mr\nTASK_ID: prior-task\nTARGET_BRANCH: dev\n\n续接原发布任务。");
+  emit({ type: "agent_settled", aborted: false });
+  await flush();
+  expect(run.develop).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "record-1" }), { taskId: "prior-task", targetBranch: "dev" });
+  expect(run.send).toHaveBeenCalledOnce();
+});
+
+test("the production DingTalk adapter passes the original images to Pi in order", async () => {
+  vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({
+    auth: { authenticated: true, ownerProfile: "org:me" },
+    config: { memory: false, bindings: [{ id: "binding-1", enabled: true, conversationId: "conversation-1", cwd: "/project", permission: "full" }] },
+  } as dingtalk.DingtalkStatusReport);
+  vi.spyOn(dingtalk, "dingtalkMemoryRecall").mockResolvedValue({ personal: [], thread: [], facts: [], replies: [], context: [] });
+  const images = [
+    { type: "image", mimeType: "image/png", data: "first" },
+    { type: "image", mimeType: "image/jpeg", data: "second" },
+  ] as const;
+  const fetchImages = vi.spyOn(dingtalk, "dingtalkImages").mockResolvedValue({ images: [...images], notes: [] });
+  await start("dingtalk", { realDingtalk: true, text: "[图片]这两张图有什么区别？[图片]" });
+  expect(fetchImages).toHaveBeenCalledExactlyOnceWith("record-1", "claimed-run");
+  expect(mocks.sendPrompt.mock.calls[0][0]).toMatchObject({
+    message: expect.stringContaining("这两张图有什么区别"),
+    images,
+  });
+  assistant("stop", "CONFIDENCE: 0.9\nREPLY_ACTION: answer\n\n第二张显示了错误提示。");
+  emit({ type: "agent_settled", aborted: false });
+  await flush();
+});
+
+test("the model can dispatch a workflow with selected stages and the plan stays out of group replies", async () => {
+  vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({
+    auth: { authenticated: true, ownerProfile: "org:me" },
+    config: { memory: false, bindings: [{ id: "binding-1", enabled: true, conversationId: "conversation-1", cwd: "/project", permission: "full" }] },
+  } as dingtalk.DingtalkStatusReport);
+  vi.spyOn(dingtalk, "dingtalkMemoryRecall").mockResolvedValue({
+    workflows: { revision: 3, flows: [{ index: 0, name: "评审", hints: ["核对影响"], stages: [{ index: 0, title: "影响梳理", condition: "" }, { index: 1, title: "技术方案", condition: "对方要求方案" }] }] },
+    personal: [], thread: [], facts: [], replies: [], context: [],
+  });
+  const dispatch = vi.spyOn(dingtalk, "dingtalkEmployee").mockResolvedValue({ ...currentRecord(), status: "needs_you" });
+  const run = await start("dingtalk", { auto: true, realDingtalk: true });
+  expect(mocks.sendPrompt.mock.calls[0][0].message).toContain("群流程候选");
+  assistant("stop", 'CONFIDENCE: 0.9\nREPLY_ACTION: workflow\nWORKFLOW: {"revision":3,"flow":0,"stages":[0]}\n\n先核对影响。');
+  emit({ type: "agent_settled", aborted: false });
+  await flush();
+  expect(dispatch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ bindingId: "binding-1" }), {
+    op: "dispatch", id: "record-1", run: "claimed-run", plan: { revision: 3, flow: 0, stages: [0] },
+  });
+  expect(run.send).not.toHaveBeenCalled();
+  expect(run.develop).not.toHaveBeenCalled();
+});
+
 function queuedAdapter(prepare: ChannelAdapter["prepare"], record: DingtalkRecord) {
   const update = vi.fn(async (_id: string, patch: DingtalkRecordPatch) => ({ ...record, ...patch, draftRun: "run" }));
   const adapter: ChannelAdapter = {
@@ -156,7 +221,7 @@ function queuedAdapter(prepare: ChannelAdapter["prepare"], record: DingtalkRecor
 test("a group keeps one ongoing session: an @ continues the session the binding already has instead of opening another", async () => {
   const { bindingId, conversationId, cwd } = currentRecord();
   const groupSession = "/sessions/group-测试2027.jsonl";
-  vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({ config: {
+  vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({ auth: { authenticated: true, ownerProfile: "org:me" }, config: {
     memory: false, maxReplyChars: 300, turnTimeoutSecs: 60,
     bindings: [{ id: bindingId, enabled: true, conversationId, cwd, permission: "full", sessionPath: groupSession }],
   } } as dingtalk.DingtalkStatusReport);
@@ -186,6 +251,28 @@ test("a group keeps one ongoing session: an @ continues the session the binding 
   dispatchRemoteEvent("fresh", { type: "agent_settled", aborted: false });
   await flush();
   expect(fallback.update.mock.calls.some(([, patch]) => patch.notes?.some((note) => note.startsWith("群的会话打不开")))).toBe(true);
+});
+
+test("a preparation failure leaves the next message from the same group runnable", async () => {
+  const first = currentRecord();
+  const second = { ...first, id: "record-2", receivedAt: 1 };
+  const records = [first, second];
+  const { adapter } = queuedAdapter(async (record) => {
+    if (record.id === first.id) throw new Error("准备失败");
+    return { target: { cwd: record.cwd, sessionPath: sessionFile, readonly: false, bindingId: record.bindingId }, prompt: record.text };
+  }, first);
+  adapter.inbox = async () => records;
+  adapter.update = async (id, patch) => Object.assign(records.find(row => row.id === id)!, patch, { draftRun: "run" });
+  mocks.owners.set(sessionFile, connectionId);
+  snapshots.set(connectionId, { ...fresh(), connection: "online", state: { sessionFile, sessionId: "s-group", isStreaming: false, isCompacting: false } });
+
+  await new ChannelRuntime(adapter).pump();
+  expect(first).toMatchObject({ status: "needs_you", error: "准备失败" });
+  expect(second.status).toBe("running");
+  expect(mocks.sendPrompt).toHaveBeenCalledOnce();
+  assistant("stop", "CONFIDENCE: 1\nREPLY_ACTION: answer\n\n可以。");
+  emit({ type: "agent_settled", aborted: false });
+  await vi.waitFor(() => expect(second.status).toBe("drafted"));
 });
 
 test("two @s from the same group take turns in the group session: the second waits for the first to settle", async () => {
@@ -220,12 +307,26 @@ test("two @s from the same group take turns in the group session: the second wai
 test("an @ the agent judges not worth answering is recorded as ignored with its reason, nothing is sent, and it is marked not worth remembering", async () => {
   const run = await start("dingtalk", { auto: true });
   const { id } = run.record();
-  assistant("stop", "CONFIDENCE: 0.95\nREPLY_ACTION: ignore\n依据：无\n记忆：skip\n\n骂人，没有在问任何事");
+  assistant("stop", "CONFIDENCE: 0.95\nREPLY_ACTION: ignore\n依据：无\n记忆：skip\n\n没有交流内容");
   emit({ type: "agent_settled", aborted: false });
   await flush();
-  expect(run.record()).toMatchObject({ status: "ignored", draft: "", needsHuman: false, memoryWorth: false, notes: expect.arrayContaining([expect.stringContaining("agent 判断不用回复：骂人，没有在问任何事")]) });
+  expect(run.record()).toMatchObject({ status: "ignored", draft: "", needsHuman: false, memoryWorth: false, notes: expect.arrayContaining([expect.stringContaining("AI 判断无需回应：没有交流内容")]) });
   expect(run.send).not.toHaveBeenCalledWith(id, expect.anything(), true);
   expect(run.autoSendBlocker).not.toHaveBeenCalled();
+});
+
+test("an ignore decision is left for review when the DingTalk setting is off", async () => {
+  vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({ auth: { authenticated: true, ownerProfile: "org:me" }, config: {
+    junkFilter: false,
+    bindings: [{ id: "binding-1", enabled: true, conversationId: "conversation-1", cwd: "/project", permission: "full" }],
+  } } as dingtalk.DingtalkStatusReport);
+  vi.spyOn(dingtalk, "dingtalkMemoryRecall").mockResolvedValue({ personal: [], thread: [], facts: [], replies: [], context: [] });
+  const run = await start("dingtalk", { auto: true, realDingtalk: true });
+  assistant("stop", "CONFIDENCE: 0.95\nREPLY_ACTION: ignore\n\n没有交流内容");
+  emit({ type: "agent_settled", aborted: false });
+  await flush();
+  expect(run.record()).toMatchObject({ status: "needs_you", draft: "", orbitOnly: true, error: expect.stringContaining("已关闭「跳过无意义消息」") });
+  expect(run.send).not.toHaveBeenCalled();
 });
 
 test("the agent's memory judgment travels with an answer's draft", async () => {
@@ -329,13 +430,39 @@ test("settle reports the last provider error and never saves a partial response"
   expect(run.send).not.toHaveBeenCalled();
 });
 
-test("a late completion after the configured deadline cannot write or send a draft", async () => {
+test("a DingTalk draft has no deadline: it is collected whenever the agent settles", async () => {
   vi.useFakeTimers();
   const run = await start("dingtalk", { timeoutSecs: 75, auto: true });
+  await vi.advanceTimersByTimeAsync(24 * 3600_000);
+  expect(run.record().status).toBe("running");
+  assistant("stop", "CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：无\n\n主体做完了，等合并后再确认。");
+  emit({ type: "agent_settled", aborted: false });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(run.record()).toMatchObject({ status: "drafted", draft: "主体做完了，等合并后再确认。", error: "" });
+  expect(run.send).toHaveBeenCalledExactlyOnceWith("record-1", "主体做完了，等合并后再确认。", true);
+});
+
+test("a Pi process that exits mid-draft fails the record instead of leaving it running", async () => {
+  const run = await start("dingtalk", { auto: true });
+  patch(connectionId, { connection: "offline", error: "Pi 进程已退出（1）：killed" });
+  await flush();
+  expect(run.record()).toMatchObject({ status: "needs_you", orbitOnly: true, draft: "", error: "Pi 进程已退出（1）：killed" });
+  expect(run.send).not.toHaveBeenCalled();
+  const updates = run.update.mock.calls.length;
+  assistant("stop", draft.replace("true", "false"));
+  emit({ type: "agent_settled", aborted: false });
+  await flush();
+  expect(run.update).toHaveBeenCalledTimes(updates);
+  expect(run.send).not.toHaveBeenCalled();
+});
+
+test("a Douyin draft still gives up at its configured deadline", async () => {
+  vi.useFakeTimers();
+  const run = await start("douyin", { timeoutSecs: 75, auto: true });
   await vi.advanceTimersByTimeAsync(74_999);
   expect(run.record().status).toBe("running");
   await vi.advanceTimersByTimeAsync(1);
-  expect(run.record()).toMatchObject({ status: "needs_you", orbitOnly: true, error: expect.stringContaining("75 秒内没有答完") });
+  expect(run.record()).toMatchObject({ status: "failed", error: "agent 在 75 秒内没有答完，会话还在侧栏里跑着" });
   const updates = run.update.mock.calls.length;
   assistant("stop", draft.replace("true", "false"));
   emit({ type: "agent_settled", aborted: false });

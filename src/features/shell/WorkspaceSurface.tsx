@@ -1,7 +1,7 @@
-import { Suspense, useEffect, useMemo, useRef, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, Suspense, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useWorkspace } from "../../lib/store";
 import { CHAT_PANE_ID, isHomeWorkspace, useShell, type WorkspaceTab } from "./shellStore";
-import { layoutLeaves, layoutSashes, leafIds, removePane, type LayoutNode, type LayoutSash, type PaneEdge } from "./paneLayout";
+import { layoutLeaves, layoutSashes, leafIds, removePane, setSplitRatio, type LayoutNode, type PaneEdge } from "./paneLayout";
 import { PaneDropHint, PaneSash, SessionPaneHeader } from "./PaneChrome";
 import type { PaneDrop } from "./paneDrop";
 import { SessionScope } from "./session-scope";
@@ -13,16 +13,13 @@ import { useWorkspaceTabs } from "./use-workspace-tabs";
 
 type WorkspaceSurfaceProps = {
   active: boolean;
-  previewLayout: LayoutNode | null;
+  visible: boolean;
   entering: Record<string, PaneEdge>;
   paneDrag: PaneDrop | null;
   tabDrop: { toPane: string; edge: PaneEdge | null } | null;
   detaching: string | null;
   onClearEntering: (paneId: string) => void;
   onPaneDragStart: (fromId: string) => (event: ReactPointerEvent<HTMLElement>) => void;
-  onSashPreview: (sash: LayoutSash, boundary: number) => void;
-  onSashCommit: (sash: LayoutSash, boundary: number) => void;
-  onSashCancel: () => void;
 };
 
 /**
@@ -40,25 +37,22 @@ type WorkspaceSurfaceProps = {
  * 用 `visibility` 而不是 `display: none`：后者会把滚动位置清零、尺寸量成 0，切回来
  * ResizeObserver 再触发一轮；前者几何不变，浏览器只是不画。
  */
-export function WorkspaceSurface({ id, ...props }: { id: string } & WorkspaceSurfaceProps) {
+export const WorkspaceSurface = memo(function WorkspaceSurface({ id, ...props }: { id: string } & WorkspaceSurfaceProps) {
   const workspace = useShell((state) => state.workspaces.find((item) => item.id === id));
   if (!workspace) return null;
   return <SurfaceInner workspace={workspace} {...props} />;
-}
+});
 
 function SurfaceInner({
   workspace,
   active,
-  previewLayout,
+  visible,
   entering,
   paneDrag,
   tabDrop,
   detaching,
   onClearEntering,
   onPaneDragStart,
-  onSashPreview,
-  onSashCommit,
-  onSashCancel,
 }: { workspace: WorkspaceTab } & WorkspaceSurfaceProps) {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const focusPane = useShell((state) => state.focusPane);
@@ -66,7 +60,9 @@ function SurfaceInner({
   const tabs = useWorkspaceTabs();
   const { layout, panes, sessions, connectionId: workspaceConnectionId, activePane: focusedPane, cwd } = workspace;
   const homeWorkspace = isHomeWorkspace(workspace);
-  const tree = previewLayout ?? layout;
+  const [preview, setPreview] = useState<LayoutNode | null>(null);
+  if (!visible && preview) setPreview(null);
+  const tree = (visible && preview) || layout;
 
   // 关掉最后一个文件面板后，编辑器叶子会留在布局里但什么都没有（panes 已被删）。
   // 这种悬挂叶子不能占位置：先剪掉，剩下的面板才能真正合并到整块。
@@ -91,10 +87,10 @@ function SurfaceInner({
 
   // 切走时把焦点从这一个面上拿掉：面还挂着，里面正在编辑的 composer 不然会继续收键盘。
   useEffect(() => {
-    if (active) return;
+    if (visible) return;
     const focused = document.activeElement;
     if (rootRef.current && focused instanceof HTMLElement && rootRef.current.contains(focused)) focused.blur();
-  }, [active]);
+  }, [visible]);
 
   return (
     <div
@@ -108,8 +104,8 @@ function SurfaceInner({
           <ErrorBoundary label="会话面">
             <SessionScope connectionId={workspaceConnectionId}>
               <div className="chat-pane-background relative isolate flex h-full min-h-0 min-w-0 flex-1 flex-col">
-                <ChatPane visible={active} onSubmitted={homeWorkspace ? tabs.promoteHome : undefined} paneId={CHAT_PANE_ID} />
-                <ScopedLinkedWorkItemNotice />
+                <ChatPane visible={visible} onSubmitted={homeWorkspace ? tabs.promoteHome : undefined} paneId={CHAT_PANE_ID} />
+                <ScopedLinkedWorkItemNotice visible={visible} />
               </div>
             </SessionScope>
           </ErrorBoundary>
@@ -155,12 +151,12 @@ function SurfaceInner({
                         ) : null}
                         <ChatPane
                           key={session.connectionId || workspaceConnectionId || cwd}
-                          visible={active}
+                          visible={visible}
                           onSubmitted={homeWorkspace ? tabs.promoteHome : undefined}
                           paneId={entry.id}
                         />
                         {/* "The item this conversation is about moved" — only on the pane being read. */}
-                        <ScopedLinkedWorkItemNotice visible={!split || focusedPane === entry.id} />
+                        <ScopedLinkedWorkItemNotice visible={visible && (!split || focusedPane === entry.id)} />
                       </div>
                     </SessionScope>
                   </ErrorBoundary>
@@ -191,9 +187,13 @@ function SurfaceInner({
                   key={`${sash.splitId}:${sash.index}`}
                   sash={sash}
                   containerRef={rootRef}
-                  onPreview={(boundary) => onSashPreview(sash, boundary)}
-                  onCommit={(boundary) => onSashCommit(sash, boundary)}
-                  onCancel={onSashCancel}
+                  onPreview={(boundary) => setPreview(setSplitRatio(layout, sash.splitId, sash.index, boundary))}
+                  onCommit={(boundary) => {
+                    setPreview(null);
+                    const shell = useShell.getState();
+                    if (shell.activeWorkspaceId === workspace.id) shell.setSplitRatio(sash.splitId, sash.index, boundary);
+                  }}
+                  onCancel={() => setPreview(null)}
                 />
               ))
             : null}

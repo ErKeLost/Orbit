@@ -12,9 +12,9 @@ const splitKeywords = (text: string) => text.split(/[,，、]/).map((part) => pa
 /**
  * 每行一条：
  *   流程 评审            开始一个流程
- *   触发 评审, CR         路由关键词（不区分大小写，整群唯一）
+ *   触发 评审, CR         给 agent 的流程适用提示
  *   阶段 名称 | 岗位 | 任务 [确认] [当 条件]
- *   默认 评审            没命中关键词时用的流程
+ *   默认 评审            需要走流程且没有更合适候选时参考
  * `#` 开头是注释。岗位不存在、流程没有阶段都在 `errors` 里说清楚。
  */
 export function parseFlowScript(text: string, workers: string[]): FlowScript {
@@ -35,7 +35,7 @@ export function parseFlowScript(text: string, workers: string[]): FlowScript {
     }
     if (line.startsWith("触发 ") || line.startsWith("关键词 ")) {
       const keywords = splitKeywords(line.slice(3));
-      if (!current) errors.push(`${where}：关键词要写在某个流程下面`);
+      if (!current) errors.push(`${where}：路由提示要写在某个流程下面`);
       else current.keywords.push(...keywords);
       return;
     }
@@ -67,7 +67,7 @@ export function parseFlowScript(text: string, workers: string[]): FlowScript {
 }
 
 export function formatFlowScript(spec: Pick<DingtalkDefinition, "flows" | "fallback">): string {
-  const lines: string[] = ["# 流程名 → 路由关键词 → 阶段（名称 | 岗位 | 任务 [确认] [当 条件]）→ 默认流程"];
+  const lines: string[] = ["# 流程名 → 路由提示 → 阶段（名称 | 岗位 | 任务 [确认] [当 条件]）→ 默认流程"];
   for (const flow of spec.flows) {
     lines.push(`流程 ${flow.name}`);
     if (flow.keywords.length) lines.push(`触发 ${flow.keywords.join(", ")}`);
@@ -95,6 +95,7 @@ export function stageQuestion(text: string): string | null {
 export function stageLabel(record: { assignment?: DingtalkAssignment }): string | undefined {
   const work = record.assignment;
   if (!work) return undefined;
+  if (work.finished && work.trace?.at(-1)?.kind === "skipped") return "流程已跳过";
   return work.finished ? "流程完成" : `阶段 ${work.cursor + 1}/${work.total}`;
 }
 

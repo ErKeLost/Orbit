@@ -20,7 +20,7 @@ test("the curation prompt lists every entry with who, when, question and answer,
   expect(prompt).toContain('{"drop": ["<清单里的 id>", ...]}');
   expect(prompt).toContain("拿不准就留");
   expect(prompt).toContain("寒暄、致谢、确认、闲聊也是这个群的语境", "ordinary group talk is kept");
-  expect(prompt).toContain("脏话、人身攻击、刷屏、广告拉群、乱码", "abuse and spam are what gets deleted");
+  expect(prompt).toContain("结合问题、引用和答复仍看不出有效信息");
   const message = buildCurateMessage("后端组", [entries[0]!, entry("e2", "分包超限", "图片挪到分包", { edited: true, quoted: "主包 2M", threadSubject: "分包大小超限" })]);
   expect(message).toContain("共 2 条");
   expect(message).toContain("[keep-1] 09-12 张三·人工确认\n问：登录接口 500 怎么回事\n答：是校验写反了，已修");

@@ -2,7 +2,7 @@ use super::*;
 use crate::dingtalk::development::{ProjectSession, PublicationDraft, Task};
 use crate::gitlab::{task_mr::Repository, GitlabConfig};
 
-fn scoped_record<'a>(inner: &'a Inner, id: &str, owner: &str) -> Result<&'a Record, String> {
+pub(super) fn scoped_record<'a>(inner: &'a Inner, id: &str, owner: &str) -> Result<&'a Record, String> {
     let record = inner
         .inbox
         .iter()
@@ -16,9 +16,9 @@ fn scoped_record<'a>(inner: &'a Inner, id: &str, owner: &str) -> Result<&'a Reco
     Ok(record)
 }
 
-struct Claim<'a> {
+pub(super) struct Claim<'a> {
     core: &'a Core,
-    record: Record,
+    pub(super) record: Record,
     profile: String,
     dws_path: String,
     run: Option<String>,
@@ -31,7 +31,7 @@ impl Drop for Claim<'_> {
 }
 
 impl Claim<'_> {
-    fn check(&self, inner: &Inner) -> Result<(), String> {
+    pub(super) fn check(&self, inner: &Inner) -> Result<(), String> {
         if inner.config.profile != self.profile || inner.config.dws_path != self.dws_path {
             return Err("钉钉账号设置已变更".into());
         }
@@ -54,7 +54,7 @@ impl Claim<'_> {
         Ok(())
     }
 
-    fn check_account(&self) -> Result<(), String> {
+    pub(super) fn check_account(&self) -> Result<(), String> {
         let (inner, owner) = self.core.verified_owner()?;
         if owner != self.record.owner_profile {
             return Err("当前钉钉账号已变更".into());
@@ -62,7 +62,7 @@ impl Claim<'_> {
         self.check(&inner)
     }
 
-    fn save(&self, update: impl FnOnce(&mut Record)) -> Result<Record, String> {
+    pub(super) fn save(&self, update: impl FnOnce(&mut Record)) -> Result<Record, String> {
         let mut inner = self.core.lock();
         self.check(&inner)?;
         // Preserve concurrent reply/receipt changes. Only publish the in-memory
@@ -81,32 +81,32 @@ impl Claim<'_> {
 
 impl Core {
     pub(crate) fn visible_inbox(self: &Arc<Self>) -> Vec<Record> {
-        let mut records = self.inbox();
-        if records.iter().any(Record::has_development) {
-            // Share the status view's account cache on the regular inbox sweep.
-            // Each operation that starts work or transmits code checks dws afresh.
-            let report = self.status(false);
-            let reported = report["auth"]["ownerProfile"].as_str().unwrap_or_default();
-            let inner = self.lock();
-            let owner = inner
-                .auth
-                .as_ref()
-                .filter(|(_, a)| a.authenticated && !a.failed && a.owner_profile == reported)
-                .map(|(_, a)| a.owner_profile.as_str())
-                .unwrap_or_default();
-            for record in &mut records {
-                if record.has_development() && (owner.is_empty() || scoped_record(&inner, &record.id, owner).is_err()) {
-                    record.dev_task = None;
-                    record.task_session = None;
-                }
+        let report = self.status(false);
+        let reported = report["auth"]["ownerProfile"].as_str().unwrap_or_default();
+        let inner = self.lock();
+        let owner = inner.auth.as_ref().filter(|(_, auth)| auth.authenticated && !auth.failed && auth.owner_profile == reported)
+            .map_or("", |(_, auth)| auth.owner_profile.as_str());
+        let mut records: Vec<_> = inner.inbox.iter().filter(|r| r.owner_profile.is_empty() || r.owner_profile == owner).cloned().collect();
+        for record in &mut records {
+            if record.owner_profile.is_empty() {
+                record.session_path.clear();
+                record.draft_run.clear();
+                record.dev_task = None;
+                record.task_session = None;
+                record.assignment = None;
+            } else if record.has_development() && scoped_record(&inner, &record.id, owner).is_err() {
+                record.dev_task = None;
+                record.task_session = None;
             }
         }
+        records.sort_by_key(|record| std::cmp::Reverse(record.received_at));
         records
     }
 
-    fn claim_task(&self, id: &str, run: Option<&str>) -> Result<Claim<'_>, String> {
+    pub(super) fn claim_task(&self, id: &str, run: Option<&str>) -> Result<Claim<'_>, String> {
         let (mut inner, owner) = self.verified_owner()?;
         let record = scoped_record(&inner, id, &owner)?.clone();
+        if record.owner_command { return Err("电脑指令只在桌面上直接执行".into()); }
         if !inner.task_busy.insert(id.into()) {
             return Err("这条消息的开发任务正在操作，请稍候".into());
         }
@@ -118,17 +118,22 @@ impl Core {
 
     pub(crate) fn prepare_project_session(&self, id: &str, run: Option<&str>) -> Result<ProjectSession, String> {
         let claim = self.claim_task(id, run)?;
+        if run.is_some() {
+            let inner = self.lock();
+            let binding = inner.config.binding(&claim.record.binding_id).ok_or("找不到群绑定")?;
+            if binding.allow_auto_develop != Some(true) {
+                return Err("本群需要手动开始开发。请在桌面收件箱点「交给 agent」处理这条需求。".into());
+            }
+        }
         let session = ProjectSession::reserve(&claim.record.cwd, id)?;
         claim.check_account()?;
         match &claim.record.task_session {
             Some(saved) if saved != &session => return Err("开发会话的项目或归属已变更".into()),
             Some(_) => {},
             None => {
-                let branch = current_branch(&claim.record.cwd);
                 claim.save(|row| {
                     row.task_session = Some(session.clone());
                     row.task_started_at = Some(now_ms());
-                    row.task_branch = branch;
                 })?;
             }
         }
@@ -145,18 +150,14 @@ impl Core {
             return Err("开发会话尚无完整的回复或有效的把握值".into());
         }
         claim.check_account()?;
-        let branch = current_branch(&claim.record.cwd);
         claim.save(|row| {
             row.orbit_only = false;
             row.draft_run.clear();
             row.status = status::DRAFTED.into();
             row.needs_human = false;
             row.confidence = Some(confidence);
+            row.development_completed = true;
             row.draft = reply.trim().to_owned();
-            // 收工时的分支才是「在哪个分支做的」；开工时记的可能是开工前的。
-            if !branch.is_empty() {
-                row.task_branch = branch;
-            }
             if let Some(basis) = basis.map(str::trim).filter(|text| !text.is_empty()) {
                 row.notes.push(format!("依据：{basis}"));
             }

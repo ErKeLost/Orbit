@@ -36,7 +36,7 @@ pub struct Stage {
     pub title: String,
     pub instruction: String,
     pub worker: String,
-    /// 对原始输入的字面条件；空 = 无条件。
+    /// 由 agent 结合原始任务判断的适用条件；空 = 必经。
     pub when: String,
     /// 开始前需要本人确认上游结果。
     pub confirm: bool,
@@ -70,7 +70,7 @@ pub struct Definition {
     pub workers: Vec<Worker>,
     pub references: Vec<Reference>,
     pub flows: Vec<Flow>,
-    /// 没有命中任何关键词时用的流程；空 = 不按流程处理，照常起草。
+    /// 配置给 agent 的默认流程。
     pub fallback: String,
     pub schedules: Vec<Schedule>,
 }
@@ -91,21 +91,16 @@ impl Definition {
             }
         }
         let mut flows = HashSet::new();
-        let mut keywords: HashMap<String, &str> = HashMap::new();
         for f in &self.flows {
             if !text(&f.name, 80, true) || f.name.trim() != f.name || !flows.insert(f.name.as_str()) || f.stages.is_empty() || f.stages.len() > 10 {
                 return Err("每个流程需要唯一名称和 1 至 10 个阶段".into());
             }
             if f.keywords.len() > 16 {
-                return Err(format!("流程「{}」最多 16 个路由关键词", f.name));
+                return Err(format!("流程「{}」最多 16 条路由提示", f.name));
             }
             for k in &f.keywords {
-                let key = k.trim().to_lowercase();
                 if !text(k, 60, true) {
-                    return Err(format!("流程「{}」有空的或过长的关键词", f.name));
-                }
-                if let Some(other) = keywords.insert(key.clone(), f.name.as_str()) {
-                    return Err(format!("职责冲突：关键词「{k}」同时属于流程「{other}」和「{}」", f.name));
+                    return Err(format!("流程「{}」有空的或过长的路由提示", f.name));
                 }
             }
             for s in &f.stages {
@@ -139,17 +134,29 @@ impl Definition {
         self.flows.iter().find(|f| f.name == name)
     }
 
-    /// 关键词路由：恰好一个流程命中才算命中；没有或多个命中都退到默认流程。
-    pub(super) fn route(&self, message: &str) -> Option<&Flow> {
-        let input = message.to_lowercase();
-        let mut hits = self.flows.iter().filter(|f| f.keywords.iter().any(|k| input.contains(&k.trim().to_lowercase())));
-        let first = hits.next();
-        if first.is_some() && hits.next().is_none() { first } else { self.flow(&self.fallback) }
-    }
+}
 
-    /// 从 `from` 起第一个条件成立的阶段。
-    pub(super) fn next_stage(flow: &Flow, from: usize, input: &str) -> Option<usize> {
-        (from..flow.stages.len()).find(|&i| flow.stages[i].when.is_empty() || input.contains(&flow.stages[i].when))
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutePlan {
+    revision: u64,
+    flow: usize,
+    pub(super) stages: Vec<usize>,
+}
+
+impl RoutePlan {
+    pub(super) fn select<'a>(&self, revision: u64, flows: &[&'a Flow], from: usize) -> Result<&'a Flow, String> {
+        if self.revision != revision {
+            return Err("流程定义已更新，请重新判断".into());
+        }
+        let flow = *flows.get(self.flow).ok_or("选择的流程不存在")?;
+        if self.stages.iter().any(|&stage| stage < from || stage >= flow.stages.len())
+            || !self.stages.windows(2).all(|pair| pair[0] < pair[1])
+            || flow.stages.iter().enumerate().skip(from).any(|(i, stage)| stage.when.is_empty() && !self.stages.contains(&i))
+        {
+            return Err("agent 的阶段选择超出范围、顺序错误或漏掉必经阶段".into());
+        }
+        Ok(flow)
     }
 }
 
@@ -187,17 +194,21 @@ pub struct Assignment {
     pub history: Vec<StageResult>,
     pub finished: bool,
     pub trace: Vec<Trace>,
+    /// 等 agent 从这个阶段起判断适用范围。旧任务没有计划时在完成当前阶段后补齐。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub planning_from: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stages: Option<Vec<usize>>,
 }
 
 impl Assignment {
     pub(super) fn new(flow: &Flow, revision: u64, source: &str, at: i64) -> Self {
-        let first = flow.stages.first().map(|s| s.title.as_str()).unwrap_or_default();
         Self {
             flow: flow.name.clone(),
             revision,
             source: source.into(),
             total: flow.stages.len(),
-            trace: vec![Trace { at, kind: "routed".into(), text: format!("{source} → 流程「{}」→ 阶段「{first}」", flow.name) }],
+            trace: vec![Trace { at, kind: "routed".into(), text: format!("{source} → 流程「{}」", flow.name) }],
             ..Self::default()
         }
     }
@@ -274,6 +285,7 @@ pub enum Operation {
     Save { revision: u64, spec: Definition },
     Restore { revision: u64, version: u64 },
     Launch { revision: u64, flow: String, input: String, key: String },
+    Dispatch { id: String, run: String, plan: RoutePlan },
     Next { id: String, run: String },
     Commit { id: String, run: String, cursor: usize, text: String, question: Option<String> },
     Decide { id: String, cursor: usize, answer: String, reject: bool },
@@ -297,23 +309,24 @@ mod tests {
     }
 
     #[test]
-    fn routing_needs_exactly_one_hit_and_falls_back_otherwise() {
+    fn a_model_plan_must_match_revision_order_and_required_stages() {
         let s = spec();
-        assert_eq!(s.route("帮忙评审一下").unwrap().name, "评审");
-        assert_eq!(s.route("cr 请看").unwrap().name, "评审");
-        assert_eq!(s.route("评审后发布").unwrap().name, "评审", "two hits fall back to the default");
-        assert_eq!(s.route("随便聊聊").unwrap().name, "评审");
-        let none = Definition { flows: s.flows.clone(), ..Definition::default() };
-        assert!(none.route("评审").is_some());
-        assert!(none.route("随便").is_none(), "no fallback means ordinary drafting");
+        let flows: Vec<_> = s.flows.iter().collect();
+        let mut plan = RoutePlan { revision: 1, flow: 0, stages: vec![0] };
+        assert_eq!(plan.select(1, &flows, 0).unwrap().name, "评审");
+        assert!(plan.select(2, &flows, 0).is_err());
+        plan.stages = vec![1];
+        assert!(plan.select(1, &flows, 0).is_err());
+        plan.stages = vec![1, 0];
+        assert!(plan.select(1, &flows, 0).is_err());
     }
 
     #[test]
-    fn validation_reports_conflicts_and_dangling_references() {
+    fn validation_allows_overlapping_hints_and_rejects_dangling_references() {
         assert!(spec().validate().is_ok());
         let mut s = spec();
         s.flows[1].keywords.push("评审".into());
-        assert!(s.validate().unwrap_err().contains("职责冲突"));
+        assert!(s.validate().is_ok());
         let mut s = spec();
         s.flows[0].stages[0].worker = "测试".into();
         assert!(s.validate().unwrap_err().contains("已配置的岗位"));
@@ -326,11 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn stages_are_skipped_by_condition_and_schedules_fire_once_per_slot() {
-        let s = spec();
-        let flow = &s.flows[0];
-        assert_eq!(Definition::next_stage(flow, 1, "不用技术方案"), None);
-        assert_eq!(Definition::next_stage(flow, 1, "需要技术方案"), Some(1));
+    fn schedules_fire_once_per_slot() {
         let plan = Schedule { id: "p".into(), flow: "评审".into(), input: "x".into(), enabled: true, start_at: 1_000_000, interval_minutes: 10, limit: 2, until: None };
         assert_eq!(plan.due(999_999, None), None);
         assert_eq!(plan.due(1_500_000, None), Some(1_000_000));

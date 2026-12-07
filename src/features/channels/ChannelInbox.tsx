@@ -19,6 +19,7 @@ import { STATUS_LABEL, confidencePercent, draftSummary, isOpen } from "../dingta
  */
 
 export type ChannelStatusLike = {
+  auth?: { authenticated: boolean; ownerProfile?: string } | { loggedIn: boolean };
   config: { enabled: boolean; minConfidence?: number; bindings: { id: string; cwd: string; allowCode?: boolean }[] };
   counts: { waiting: number };
 };
@@ -164,6 +165,16 @@ function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel:
   const project = record.cwd.split("/").filter(Boolean).at(-1) || record.cwd;
   const confidenceTone = confidenceBadge(record.confidence, adapter.source, config);
 
+  if (adapter.source === "dingtalk" && !record.ownerProfile) {
+    return <section className="mx-auto grid w-full max-w-3xl gap-3 px-8 py-5">
+      <p className="text-xs text-ink-3">旧版记录未保存钉钉账号，仅供查看。</p>
+      <p className="text-xs text-ink-3">{record.title} · {record.sender}</p>
+      <h2 className="text-lg font-medium">{record.text}</h2>
+      {record.quoted && <blockquote className="text-sm text-ink-3">{record.quoted}</blockquote>}
+      {(record.reply || record.draft) && <p className="whitespace-pre-wrap text-sm">{record.reply || record.draft}</p>}
+    </section>;
+  }
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
       <div className="mx-auto flex w-full max-w-3xl flex-col gap-4 px-8 pb-16 pt-5">
@@ -175,7 +186,7 @@ function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel:
             <span className="min-w-0 truncate">{adapter.where(record)}</span>
             <span className={`inline-flex shrink-0 items-center gap-1 ${status.className}`}>
               <status.Icon className={`size-3.5 ${record.status === "running" ? "animate-spin" : ""}`} strokeWidth={1.75} />
-              {localOnly && record.status === "running" ? "正在开发" : STATUS_LABEL[record.status]}
+              {record.ownerCommand && record.status === "running" ? "正在执行电脑指令" : localOnly && record.status === "running" ? "正在开发" : STATUS_LABEL[record.status]}
             </span>
             <span className="shrink-0 tabular-nums">{relativeFromNow(record.createdAt)}</span>
           </div>
@@ -198,7 +209,7 @@ function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel:
               type="button"
               title="删除这条记录（不影响群里的消息）"
               aria-label="删除这条记录"
-              disabled={busy}
+              disabled={busy || (record.ownerCommand && record.status === "running")}
               onClick={() => void run("删除", async () => { await adapter.remove(record.id); toast.success("已删除"); })}
               className="ml-auto inline-flex h-6 items-center gap-1 rounded px-1.5 text-2xs text-ink-3 hover:bg-fill hover:text-ink-1 disabled:opacity-40"
             >
@@ -232,7 +243,7 @@ function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel:
           <span className="font-medium text-ink-2">仅在 Orbit 中处理</span>
           {record.error && <p className="whitespace-pre-wrap break-words leading-relaxed text-ink-2">{record.error}</p>}
           {record.status === "needs_you" && <div className="flex gap-2">
-            {!record.devTask && !record.taskSession && !record.assignment && <button type="button" disabled={busy} className={OUTLINE} onClick={() => void run("重新处理", () => adapter.update(record.id, { status: "queued", draft: "", error: "", needsHuman: false, notes: [] }))}>重新处理</button>}
+            {!record.ownerCommand && !record.devTask && !record.taskSession && !record.assignment && <button type="button" disabled={busy} className={OUTLINE} onClick={() => void run("重新处理", () => adapter.update(record.id, { status: "queued", draft: "", error: "", needsHuman: false, notes: [] }))}>重新处理</button>}
             <button type="button" disabled={busy} className={OUTLINE} onClick={ignore}>忽略</button>
           </div>}
         </section>}
@@ -273,14 +284,14 @@ function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel:
                 <Check className="size-3" strokeWidth={1.75} />
                 {record.deliveryUncertain ? "已核对原群，重新发送" : "发送"}
               </button>
-              <button
+              {!record.ownerCommand && <button
                 type="button"
                 disabled={busy}
                 onClick={() => void run("重新起草", async () => { await adapter.update(record.id, { status: "queued", draft: "", confidence: null, needsHuman: false, error: "", notes: [] }); })}
                 className={`${OUTLINE} text-ink-2 hover:bg-fill hover:text-ink-1 disabled:opacity-40`}
               >
                 重新起草
-              </button>
+              </button>}
               <button type="button" disabled={busy} onClick={ignore} className={`${OUTLINE} border-transparent text-ink-3 hover:bg-fill hover:text-ink-1 disabled:opacity-40`}>
                 忽略
               </button>
@@ -288,17 +299,17 @@ function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel:
           </section>
         ) : null}
 
-        {adapter.development?.(record, channel)}
+        {!record.ownerCommand && adapter.development?.(record, channel)}
 
         {record.status === "queued" || record.status === "running" || record.status === "ignored" ? (
           <div className="flex flex-wrap items-center gap-2 text-xs text-ink-3">
             {record.status === "running" ? (
               <span className="inline-flex items-center gap-1.5">
-                <Loader className="size-3.5 animate-spin text-accent" /> {localOnly ? `Pi 正在处理 ${project} 的开发需求…` : `Pi 正在 ${project} 里起草…`}
+                <Loader className="size-3.5 animate-spin text-accent" /> {record.ownerCommand ? "正在电脑上执行指令…" : localOnly ? `Pi 正在处理 ${project} 的开发需求…` : `Pi 正在 ${project} 里起草…`}
               </span>
             ) : null}
             {record.status === "queued" ? <span>排队中</span> : null}
-            {record.status !== "ignored" ? (
+            {record.status !== "ignored" && !record.ownerCommand ? (
               <button type="button" disabled={busy} onClick={ignore} className="text-ink-3 hover:text-ink-1">
                 忽略
               </button>
@@ -347,7 +358,10 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
   const lockOverscroll = useLockOverscroll<HTMLDivElement>();
   const status = useQuery({ queryKey: adapter.statusKey, queryFn: () => adapter.status(true), enabled: onComputer, refetchInterval: target === "mobile" ? 15_000 : false });
   const inbox = useQuery({ queryKey: adapter.inboxKey, queryFn: adapter.inbox, enabled: onComputer, refetchInterval: target === "mobile" ? 15_000 : false });
-  const records = useMemo(() => inbox.data ?? [], [inbox.data]);
+  const auth = status.data?.auth;
+  const signedIn = auth && "authenticated" in auth && auth.authenticated ? auth.ownerProfile : undefined;
+  const records = useMemo(() => (inbox.data ?? []).filter(record => adapter.source !== "dingtalk" || !record.ownerProfile
+    || record.ownerProfile === signedIn), [inbox.data, adapter.source, signedIn]);
   const visible = useMemo(() => records.filter((record) => matches(record, filter) ||
     // Completed project sessions remain accessible from their message in the full inbox.
     (filter === "open" && record.devTask && !record.devTask.mr && status.data && adapter.taskLabel?.(record, status.data))), [records, filter, status.data, adapter]);
@@ -367,7 +381,9 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
     try {
       const removed = await adapter.clear(false);
       await queryClient.invalidateQueries({ queryKey: adapter.inboxKey });
-      toast.info(removed > 0 ? `已清理 ${removed} 条已处理的记录` : "没有已处理的记录", { showTimestamp: false });
+      // 这个按钮只清已处理的；没清到时说清楚还剩什么、单条怎么删，免得像是删不掉。
+      const kept = (queryClient.getQueryData<DingtalkRecord[]>(adapter.inboxKey) ?? []).filter((record) => isOpen(record.status)).length;
+      toast.info(removed > 0 ? `已清理 ${removed} 条已处理的记录` : kept ? `没有已处理的记录；还有 ${kept} 条没处理完，删单条用记录右上角的「删除」` : "没有已处理的记录", { showTimestamp: false });
     } catch (error) {
       report(error);
     }
@@ -451,7 +467,7 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
                       <span className="flex min-w-0 flex-1 items-center gap-1.5 text-2xs text-ink-3">
                         <rowStatus.Icon className={`size-3 shrink-0 ${rowStatus.className} ${record.status === "running" ? "animate-spin" : ""}`} strokeWidth={1.75} />
                         <span className="min-w-0 truncate">
-                          {record.title || adapter.title} · {record.orbitOnly && record.status === "running" ? "正在开发" : STATUS_LABEL[record.status]}
+                          {record.title || adapter.title} · {record.ownerCommand && record.status === "running" ? "正在执行电脑指令" : record.orbitOnly && record.status === "running" ? "正在开发" : STATUS_LABEL[record.status]}
                         </span>
                       </span>
                       <span className={`shrink-0 tabular-nums${adapter.source === "dingtalk" ? " text-2xs text-ink-3" : ""}`}>{relativeFromNow(record.createdAt)}</span>

@@ -9,9 +9,8 @@ export type DecisionModel = "jev" | "clef-flash"
 const CLOUDFLARE_RUN_URL = "https://api.cloudflare.com/client/v4/accounts"
 
 /**
- * Jev's pinned model. `getModels`-style listing only exposes the aliases, and
- * `jev-latest` still points at the previous stable release, so the version is
- * named here rather than left to the SDK default.
+ * Jev's pinned model. TypeSafe aliases can move between releases, so keep the
+ * decision model stable until the setting is updated.
  */
 export const DEFAULT_JEV_MODEL = "jev-1.14.0"
 

@@ -145,59 +145,34 @@ export function planFromSteps(steps: readonly TurnStep[], tools: Record<string, 
   };
 }
 
-/** Latest plan in the session, ignoring a failed write. */
-export function latestTodos(messages: readonly DisplayMessage[], tools: Record<string, Tool>): Todo[] {
-  let found: Todo[] = [];
-  for (const item of messages) {
+/** Search newest first. All assistant messages of a live run carry its start stamp, including steer segments. */
+function latestTodoWrite(messages: readonly DisplayMessage[], tools: Record<string, Tool>, currentTurn?: number) {
+  for (let messageIndex = messages.length - 1; messageIndex >= 0; messageIndex--) {
+    const item = messages[messageIndex];
+    if (currentTurn !== undefined && item.message.role === "assistant" && item.startedAt !== currentTurn) break;
     const content = item.message.content;
     if (!Array.isArray(content)) continue;
-    for (const part of content) {
-      if (part.type !== "toolCall") continue;
-      const name = part.name ?? (part.id ? tools[part.id]?.name : "") ?? "";
-      if (!isTodoToolName(name)) continue;
-      const tool = part.id ? tools[part.id] : undefined;
-      if (tool?.isError) continue;
-      const todos = todosFromCall(part, tool);
-      if (todos) found = todos;
-    }
-  }
-  return found;
-}
-
-/**
- * The plan sitting on the composer: the latest successful write, and the tool
- * calls that followed it until the next user message. A settled plan is still
- * returned; the dock decides whether to keep showing it.
- */
-export function latestPlan(messages: readonly DisplayMessage[], tools: Record<string, Tool>): TaskPlan | null {
-  let todos: Todo[] | null = null;
-  let writeMessage = -1;
-  let writePart = -1;
-  let turn: number | undefined;
-  let durationMs: number | undefined;
-  let running = false;
-
-  for (let messageIndex = 0; messageIndex < messages.length; messageIndex += 1) {
-    const content = messages[messageIndex].message.content;
-    if (!Array.isArray(content)) continue;
-    for (let partIndex = 0; partIndex < content.length; partIndex += 1) {
+    for (let partIndex = content.length - 1; partIndex >= 0; partIndex--) {
       const part = content[partIndex];
       if (part.type !== "toolCall") continue;
-      const name = part.name ?? (part.id ? tools[part.id]?.name : "") ?? "";
-      if (!isTodoToolName(name)) continue;
       const tool = part.id ? tools[part.id] : undefined;
-      if (tool?.isError) continue;
-      const next = todosFromCall(part, tool);
-      if (!next) continue;
-      todos = next;
-      writeMessage = messageIndex;
-      writePart = partIndex;
-      turn = messages[messageIndex].startedAt;
-      durationMs = tool?.durationMs;
-      running = Boolean(tool?.running);
+      if (tool?.isError || !isTodoToolName(part.name ?? tool?.name ?? "")) continue;
+      const todos = todosFromCall(part, tool);
+      if (todos) return { todos, writeMessage: messageIndex, writePart: partIndex, turn: item.startedAt, durationMs: tool?.durationMs, running: Boolean(tool?.running) };
     }
   }
-  if (!todos || (!todos.length && !running)) return null;
+  return null;
+}
+
+export function latestTodos(messages: readonly DisplayMessage[], tools: Record<string, Tool>): Todo[] {
+  return latestTodoWrite(messages, tools)?.todos ?? [];
+}
+
+/** Latest successful write and the subsequent tool calls in its turn. */
+export function latestPlan(messages: readonly DisplayMessage[], tools: Record<string, Tool>): TaskPlan | null {
+  const write = latestTodoWrite(messages, tools);
+  if (!write || (!write.todos.length && !write.running)) return null;
+  const { todos, writeMessage, writePart, turn, durationMs, running } = write;
 
   const children: TaskChild[] = [];
   for (let messageIndex = Math.max(0, writeMessage); messageIndex < messages.length; messageIndex += 1) {
@@ -244,9 +219,9 @@ export function latestPlan(messages: readonly DisplayMessage[], tools: Record<st
  * otherwise re-render the whole composer for nothing.
  */
 export function sessionPlanKey(transcript: Pick<Transcript, "messages" | "tools" | "running" | "turnStartedAt">): string {
-  if (!transcript.running) return "";
-  const plan = latestPlan(transcript.messages, transcript.tools);
-  if (!plan || plan.turn === undefined || plan.turn !== transcript.turnStartedAt) return "";
+  if (!transcript.running || transcript.turnStartedAt === null) return "";
+  const plan = latestTodoWrite(transcript.messages, transcript.tools, transcript.turnStartedAt);
+  if (!plan || plan.turn !== transcript.turnStartedAt || (!plan.todos.length && !plan.running)) return "";
   return JSON.stringify([plan.running ? 1 : 0, plan.todos.map((todo) => [todo.status, todo.content])]);
 }
 

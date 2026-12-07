@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { gitCheckout, gitCreateBranch, gitCurrentBranchKey, useGitBranches, useGitCurrentBranch, type GitBranchEntry } from "../../lib/git";
 import { notifyGitChanged } from "../../platform/tauri/fs";
 import { isSessionBusy, useWorkspace, useWorkspaceStore } from "../../lib/store";
+import { SessionWorktreesDialog } from "./SessionWorktreesDialog";
 import { Popover } from "../../shared/ui/Popover";
 import { useLockOverscroll } from "../../shared/hooks/useLockOverscroll";
 import { Check, GitBranch, Loader, Plus, Search } from "../../shared/ui/icons";
@@ -25,6 +26,8 @@ export function BranchPicker({ cwd, scope }: { cwd: string; scope?: string }) {
   const { data: current } = useGitCurrentBranch(cwd);
   const previousBranch = useRef(current);
   const [open, setOpen] = useState(false);
+  const [worktreeBase, setWorktreeBase] = useState<string | null>(null);
+  const desktop = useWorkspace(state => state.runtimeTarget === "desktop");
   const [query, setQuery] = useState("");
   const [active, setActive] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -157,6 +160,14 @@ export function BranchPicker({ cwd, scope }: { cwd: string; scope?: string }) {
             })}
             {branches && rows.length === 0 && !canCreate ? <p className="px-2.5 py-5 text-center text-xs text-ink-3">没有匹配的分支</p> : null}
           </div>
+          {desktop ? (
+            <button type="button" disabled={busy} onClick={() => {
+              setWorktreeBase(query.trim() || "HEAD");
+              setOpen(false);
+            }} className="shrink-0 border-t border-stroke px-3 py-2 text-left text-ui text-ink-2 hover:bg-fill-strong">
+              独立工作树会话…
+            </button>
+          ) : null}
           {error ? <p className="max-h-16 shrink-0 overflow-y-auto whitespace-pre-wrap border-t border-stroke px-2.5 py-2 text-2xs leading-4 text-negative/90">{error}</p> : null}
           {canCreate ? (
             <div className="shrink-0 border-t border-stroke p-1 px-1.5">
@@ -173,6 +184,7 @@ export function BranchPicker({ cwd, scope }: { cwd: string; scope?: string }) {
           ) : null}
         </Popover>
       ) : null}
+      {worktreeBase !== null ? <SessionWorktreesDialog cwd={cwd} initialBase={worktreeBase} onClose={() => setWorktreeBase(null)} /> : null}
     </div>
   );
 }

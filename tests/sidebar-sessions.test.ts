@@ -3,7 +3,7 @@ import { dayStart, groupSessionsByDay } from "../src/features/shell/sessions/ses
 import { removeSessionViews } from "../src/features/shell/sessions/session-views";
 import { newHomeWorkspace, newWorkspaceTab } from "../src/features/shell/shellModel";
 import { placeNewPane } from "../src/features/shell/paneLayout";
-import { mergeProjectSessions } from "../src/hooks/use-project-sessions";
+import { findProjectSession, mergeProjectSessions } from "../src/hooks/use-project-sessions";
 
 const today = new Date(2026, 10, 28, 15).getTime();
 const row = (day: number, path: string) => ({ session: { path, modified: new Date(dayStart(today, day)).toISOString() } });
@@ -23,6 +23,15 @@ describe("sidebar session dates", () => {
     expect(groups.map(group => [group.id, group.items.map(item => item.session.path)])).toEqual([
       ["yesterday", ["today"]], ["week", ["yesterday"]], ["older", ["week", "unknown"]],
     ]);
+  });
+
+  test("headers use the saved row first and scope unsaved sessions to the displayed project", () => {
+    const live = { path: "pending", cwd: "/project/", title: "New", running: true };
+    const saved = { path: live.path, cwd: "/project", name: "Renamed", id: "saved", firstMessage: "Old", modified: "", messageCount: 1 };
+    expect(findProjectSession("/project", live.path, [saved], [live])).toBe(saved);
+    expect(findProjectSession("/project", live.path, [], [live])).toEqual(mergeProjectSessions("/project", [], [live]).sessions[0]);
+    expect(findProjectSession("/other", live.path, [], [live])).toBeUndefined();
+    expect(findProjectSession("/project", undefined, undefined, [live])).toBeUndefined();
   });
 
   test("live status updates preserve the activity timestamp and never add a second row", () => {

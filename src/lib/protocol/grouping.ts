@@ -1,48 +1,58 @@
-import type { DisplayMessage, DisplayMessageGroup, TurnClock } from './types'
+import type { DisplayMessage, TurnClock } from './types'
 
 /** 排队中尚未被 pi 确认的乐观预览（见 `reduceEvent` 的 `queued_preview`）。 */
 export const isQueuedPreview = (item: DisplayMessage) => item.id.startsWith('queued-')
-/**
- * 与上一次分组结果对齐：内容（id + 每条消息引用）完全一致的 group 直接复用旧对象。
- * 流式时每个 tick 只有最后一组真的变了，其余历史组复用后，下游 memo 的
- * `items` 引用比较一步命中，不必再逐条比对。纯引用复用，不改变分组结果。
- */
-export function reuseGroups<G extends DisplayMessageGroup>(previous: readonly G[], next: G[]): G[] {
-  if (previous.length === 0) return next
-  return next.map((group, index) => {
-    const old = previous[index];
-    if (!old || old.id !== group.id || old.items.length !== group.items.length) return group;
-    for (let i = 0; i < group.items.length; i++) {
-      if (old.items[i] !== group.items[i] || old.indexes[i] !== group.indexes[i]) return group
-    }
-    return old
-  })
+export type GroupRange = { start: number; end: number }
+type TranscriptLayout = {
+  groups: GroupRange[]
+  userTurns: number
+  lastUser: number
+  lastResponse: number
 }
-export function groupDisplayMessages(messages: DisplayMessage[]): DisplayMessageGroup[] {
-  // `custom` is an extension-injected message (a sub-agent result). It belongs
-  // to the assistant run that is currently in flight, not to a turn of its own:
-  // on its own it would be projected as that turn's final answer and rendered at
-  // full size in the body, which is exactly where a worker's report does not
-  // belong. Kept in the run it is ordinary work prose, so it folds with the rest.
-  const inRun = (role: string) => role === 'assistant' || role === 'custom'
-  return messages.reduce<DisplayMessageGroup[]>((groups, item, index) => {
-    const previous = groups.at(-1)
-    // Groups are homogeneous by construction: an assistant/custom run only grows with more run items.
-    if (inRun(item.message.role) && previous && inRun(previous.items[0].message.role)) {
-      previous.items.push(item)
-      previous.indexes.push(index)
-      return groups
+const layouts = new WeakMap<DisplayMessage[], TranscriptLayout>()
+
+/** Content deltas preserve message identity, role, position and turn timestamps. */
+export function copyStreamingMessages(messages: DisplayMessage[]): DisplayMessage[] {
+  const next = messages.slice()
+  const layout = layouts.get(messages)
+  if (layout) layouts.set(next, layout)
+  return next
+}
+
+/** Ranges do not retain message bodies. Project only the rows the pane mounts. */
+export function transcriptLayout(messages: DisplayMessage[]): TranscriptLayout {
+  const cached = layouts.get(messages)
+  if (cached) return cached
+  const groups: GroupRange[] = []
+  let userTurns = 0, lastUser = -1, lastResponse = -1
+  let previousInRun = false
+  for (let i = 0; i < messages.length; i++) {
+    const item = messages[i]
+    const role = item.message.role
+    const inRun = role === 'assistant' || role === 'custom'
+    if (!previousInRun || !inRun) {
+      groups.push({ start: i, end: i + 1 })
+      if (role === 'user') {
+        userTurns++
+        lastUser = groups.length - 1
+      } else {
+        lastResponse = groups.length - 1
+      }
     }
-    groups.push({ id: item.id, items: [item], indexes: [index] })
-    return groups
-  }, [])
+    const group = groups[groups.length - 1]
+    group.end = i + 1
+    previousInRun = inRun
+  }
+  const layout = { groups, userTurns, lastUser, lastResponse }
+  layouts.set(messages, layout)
+  return layout
 }
 
 /**
- * 一个可见的轮（`groupDisplayMessages` 那一组）是从哪条 assistant 开始计时的。
+ * 一个可见的轮（`transcriptLayout` 那一组）是从哪条 assistant 开始计时的。
  *
  * 一组里可能有**多次** agent 运行：worker 的结果是 `custom` 消息，会被并进同一组
- * （见 `groupDisplayMessages`），所以从末尾往回走，跳过 assistant / custom，停在
+ * （见 `transcriptLayout`），所以从末尾往回走，跳过 assistant / custom，停在
  * 最后一条用户消息之后，取那一组的首条 assistant 作为整组的起跑线。
  */
 export function visibleTurnStart(messages: DisplayMessage[]): DisplayMessage | undefined {

@@ -8,7 +8,7 @@ const text = (html: string) => html.replace(/<style[\s\S]*?<\/style>/g, "").repl
 
 function render(items: DisplayMessage[], tools: Record<string, Tool> = {}, streaming = false, elapsedMs?: number) {
   return renderToStaticMarkup(
-    <TranscriptGroupView group={{ id: items[0]?.id ?? "g", items, elapsedMs }} tools={tools} streaming={streaming} modelName="GPT-6.1-Sol" />,
+    <TranscriptGroupView group={{ id: items[0]?.id ?? "g", items, elapsedMs }} tools={tools} streaming={streaming} />,
   );
 }
 
@@ -34,6 +34,13 @@ const phaseTools: Record<string, Tool> = {
 };
 
 describe("user messages", () => {
+  test("corrupt history timestamps leave messages readable and epoch zero renders a time", () => {
+    const group = (role: string, timestamp: number) => [{ id: "m", message: { role, timestamp, content: "display this" } }];
+    for (const role of ["user", "assistant"]) {
+      expect(render(group(role, Number.MAX_VALUE))).toContain("display this");
+    }
+    expect(render(group("user", 0))).toContain('dateTime="1970-01-01T00:00:00.000Z"');
+  });
   test("renders a Orbit chat bubble with copy and time below it", () => {
     const html = render([{ id: "u", message: { role: "user", content: "你好", timestamp: Date.UTC(2026, 8, 17, 6, 0) } }]);
     expect(html).toContain("user-message-bubble");

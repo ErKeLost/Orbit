@@ -1,5 +1,6 @@
+import { transcriptGroup } from "../src/features/chat/transcript-group"
 import {describe,test,expect} from 'bun:test'
-import {assignTurnClocks,emptyTranscript,groupDisplayMessages,reuseGroups,reduceEvent,reduceEventBatch,hydrate,sameModel,toolResultImages,toolResultText,withPendingModel} from '../src/lib/protocol'
+import {assignTurnClocks,emptyTranscript,transcriptLayout,reduceEvent,reduceEventBatch,hydrate,sameModel,toolResultImages,toolResultText,withPendingModel} from '../src/lib/protocol'
 import { summarizeToolCalls } from '../src/lib/tool-activity'
 import { projectTurn, userImages } from '../src/features/chat/turnModel'
 import { turnDurationId } from '../src/lib/turn-duration'
@@ -219,10 +220,10 @@ test('consecutive assistant fragments render as one logical turn',()=>{
   {id:'answer',message:{role:'assistant',content:[{type:'text',text:'done'}]}},
   {id:'next-user',message:{role:'user',content:'next'}},
  ]
- const groups=groupDisplayMessages(messages)
+ const groups=transcriptLayout(messages).groups.map(range => transcriptGroup(messages, range, {}))
  expect(groups).toHaveLength(3)
  expect(groups[1].items.map(item=>item.id)).toEqual(['thought-1','thought-2','answer'])
- expect(groups[1].indexes).toEqual([1,2,3])
+ expect(transcriptLayout(messages).groups[1]).toEqual({start:1,end:4})
  expect(turnDurationId(groups[1].items)).toBe('tool:read-1')
 })
 test('a sub-agent result joins the run instead of opening a turn of its own',()=>{
@@ -233,7 +234,7 @@ test('a sub-agent result joins the run instead of opening a turn of its own',()=
   {id:'result',message:{role:'custom',customType:'subagent_result',content:[{type:'text',text:envelope}]}},
   {id:'answer',message:{role:'assistant',content:[{type:'text',text:'the reviewer found nothing.'}]}},
  ]
- const groups=groupDisplayMessages(messages)
+ const groups=transcriptLayout(messages).groups.map(range => transcriptGroup(messages, range, {}))
  // A `custom` role used to start a new group, which made the worker's report
  // that group's final answer and painted it full size in the transcript body.
  expect(groups).toHaveLength(2)
@@ -348,6 +349,16 @@ describe('streaming delta delivery',()=>{
   expect(previous.messages[0].message.content).toEqual([{type:'text',text:'original'}])
   expect(previous.tools).toEqual({})
  })
+ test('ignored notifications and unchanged text ends preserve the rendered snapshot', () => {
+   const state = {...hydrate([{role: 'assistant', content: [{type: 'text', text: 'done'}]}]), active: 0}
+   const ignored = [
+     {type: 'message_update', assistantMessageEvent: {type: 'start', contentIndex: 0}},
+     {type: 'message_update', assistantMessageEvent: {type: 'text_delta', contentIndex: 3, delta: 'late'}},
+     {type: 'message_update', assistantMessageEvent: {type: 'text_end', contentIndex: 0, content: 'done'}},
+   ]
+   expect(reduceEventBatch(state, ignored)).toBe(state)
+   for (const event of ignored) expect(reduceEvent(state, event)).toBe(state)
+ })
  test('lifecycle or out-of-order deltas cannot insert a sparse content part',()=>{
   const start=reduceEvent(emptyTranscript(),{type:'message_start',message:{role:'assistant',content:[]}})
   const events=[
@@ -390,30 +401,52 @@ describe('streaming delta delivery',()=>{
  })
 })
 
-describe('reuseGroups',()=>{
- const msg=(id:string,role:'user'|'assistant')=>({id,message:{role,content:id}})
- test('未变化的历史组复用旧对象，变化的组用新对象，结果与直接分组一致',()=>{
-  const a=msg('a','user'),b=msg('b','assistant'),c=msg('c','user'),d=msg('d','assistant')
-  const first=groupDisplayMessages([a,b,c,d])
-  const d2={...d,message:{...d.message,content:'d2'}}
-  const next=groupDisplayMessages([a,b,c,d2])
-  const reused=reuseGroups(first,next)
-  expect(reused).toEqual(next)
-  expect(reused[0]).toBe(first[0]);expect(reused[1]).toBe(first[1]);expect(reused[2]).toBe(first[2])
-  expect(reused[3]).toBe(next[3]);expect(reused[3]).not.toBe(first[3])
- })
- test('removing an earlier preview shifts downstream group indexes even when the items are identical',()=>{
-  const preview=msg('queued-first','user'),reply=msg('reply','assistant')
-  const first=groupDisplayMessages([preview,reply])
-  const next=groupDisplayMessages([reply])
-  expect(reuseGroups(first,next)).toEqual(next)
- })
- test('新增消息并入末组时该组不复用',()=>{
-  const a=msg('a','user'),b=msg('b','assistant'),b2=msg('b2','assistant')
-  const first=groupDisplayMessages([a,b])
-  const reused=reuseGroups(first,groupDisplayMessages([a,b,b2]))
-  expect(reused[0]).toBe(first[0]);expect(reused[1].items).toHaveLength(2)
- })
+describe('streaming transcript layout', () => {
+  const saved = {}
+  const history = () => hydrate([
+    {role: 'user', content: 'first prompt'},
+    {role: 'assistant', content: [{type: 'text', text: 'first answer'}]},
+    {role: 'user', content: 'second prompt'},
+    {role: 'assistant', content: [{type: 'text', text: 'second answer'}]},
+  ])
+  test('deltas reuse the group boundaries and preserve unrelated visible row identities', () => {
+    const initial = {...history(), active: 3}
+    const layout = transcriptLayout(initial.messages)
+    const first = transcriptGroup(initial.messages, layout.groups[0], saved)
+    const last = transcriptGroup(initial.messages, layout.groups[3], saved)
+    const delta = {type: 'message_update', assistantMessageEvent: {type: 'text_delta', contentIndex: 0, delta: '!'}}
+    for (const next of [reduceEvent(initial, delta), reduceEventBatch(initial, [delta, delta])]) {
+      expect(transcriptLayout(next.messages)).toBe(layout)
+      expect(transcriptGroup(next.messages, layout.groups[0], saved)).toBe(first)
+      expect(transcriptGroup(next.messages, layout.groups[3], saved).items).toEqual([next.messages[3]])
+      expect(transcriptGroup(next.messages, layout.groups[3], saved)).not.toBe(last)
+    }
+  })
+  test('removing an earlier queued preview recalculates downstream positions', () => {
+    const state = history()
+    state.messages[2] = {...state.messages[2], id: 'queued-test'}
+    const before = transcriptLayout(state.messages)
+    const next = reduceEvent(state, {type: 'queued_preview_clear'})
+    const layout = transcriptLayout(next.messages)
+    expect(layout).not.toBe(before)
+    expect(layout).toEqual({userTurns: 1, lastUser: 0, lastResponse: 1, groups: [{start: 0, end: 1}, {start: 1, end: 3}]})
+  })
+  test('appending an assistant expands just the last group', () => {
+    const state = history()
+    const before = transcriptLayout(state.messages)
+    const first = transcriptGroup(state.messages, before.groups[0], saved)
+    const next = reduceEvent(state, {type: 'message_start', message: {role: 'assistant', content: 'continued'}})
+    const layout = transcriptLayout(next.messages)
+    expect(transcriptGroup(next.messages, layout.groups[0], saved)).toBe(first)
+    expect(transcriptGroup(next.messages, layout.groups[3], saved).items).toHaveLength(2)
+  })
+  test('independent turns may take the same number of milliseconds', () => {
+    const state = history()
+    state.messages[1] = {...state.messages[1], elapsedMs: 3000}
+    state.messages[3] = {...state.messages[3], elapsedMs: 3000}
+    const groups = transcriptLayout(state.messages).groups.map(range => transcriptGroup(state.messages, range, saved))
+    expect(groups.map(group => group.elapsedMs)).toEqual([undefined, 3000, undefined, 3000])
+  })
 })
 
 /**
@@ -475,7 +508,7 @@ test('a late worker delivery does not shorten the turn to its last run',()=>{
   state=reduceEvent(state,{type:'agent_settled'})
 
   // 用户消息自成一组；assistant + custom + assistant 是一个可见的轮。
-  const groups=groupDisplayMessages(state.messages)
+  const groups=transcriptLayout(state.messages).groups.map(range => transcriptGroup(state.messages, range, {}))
   expect(groups).toHaveLength(2)
   expect(groups[1].items).toHaveLength(3)
   // 整组的时间仍然从第一次运行算起，且只写在首段：不会被最后 2s 的那一轮覆盖。

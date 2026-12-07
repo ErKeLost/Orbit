@@ -34,7 +34,7 @@ fn path_to_js(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn git_cmd() -> Command {
+pub(crate) fn git_cmd() -> Command {
     let cmd = Command::new("git");
     #[cfg(windows)]
     let cmd = {

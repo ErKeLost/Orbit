@@ -1,4 +1,5 @@
 import { invoke } from "./native";
+import { readLocalState, writeLocalState } from "./local-state"
 import { persistState } from "./persistent"
 import { REMOTE_PROTOCOL, type RemoteTheme } from "./remote-protocol"
 
@@ -50,14 +51,9 @@ export function startRemoteHost(options: { mode?: "lan" | "relay" | "auto"; port
 const ENABLED_KEY = "orbit.remote.hostEnabled"
 
 export function rememberRemoteHostEnabled(enabled: boolean): void {
-  try {
-    if (enabled) localStorage.setItem(ENABLED_KEY, "true")
-    else localStorage.removeItem(ENABLED_KEY)
-    persistState(ENABLED_KEY, enabled ? "true" : null)
-  } catch {
-    // Private mode or a locked profile; the Host still works, it just will not
-    // come back by itself.
-  }
+  const value = enabled ? "true" : null
+  writeLocalState(ENABLED_KEY, value)
+  persistState(ENABLED_KEY, value)
 }
 
 /**
@@ -67,14 +63,8 @@ export function rememberRemoteHostEnabled(enabled: boolean): void {
  * turning mobile access on.
  */
 export async function restoreRemoteHost(): Promise<RemoteHostInfo | null> {
-  let enabled = false
-  try {
-    enabled = localStorage.getItem(ENABLED_KEY) === "true"
-  } catch {
-    return null
-  }
-  if (!enabled) return null
-  const mode = (localStorage.getItem("orbit.remote.transport") as "lan" | "relay" | "auto" | null) ?? "lan"
+  if (readLocalState(ENABLED_KEY) !== "true") return null
+  const mode = (readLocalState("orbit.remote.transport") as "lan" | "relay" | "auto" | null) ?? "lan"
   // A relay is only usable once its settings exist; falling back to LAN keeps
   // the phone reachable on the local network instead of failing outright.
   return startRemoteHost({ mode: mode === "relay" ? "relay" : mode }).catch(() =>

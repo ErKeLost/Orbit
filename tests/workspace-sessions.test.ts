@@ -24,6 +24,7 @@ type Model = {
   releaseClose: (() => void) | null
   /** 把 `openWorkspaceConnection` 停在进程拉起之前，用来复现「首页还在初始化时点开会话」。 */
   deferOpen: boolean
+  returnHostId?: boolean
   openGates: Array<() => void>
   /** 模拟进程起不来：真实实现里 `startConnection` 先登记连接、失败再摘掉并标 offline。 */
   failOpen: boolean
@@ -102,6 +103,13 @@ mock.module("../src/lib/rpc", () => ({
     s.connection = "online"
     if (options?.sessionPath) { s.state = { sessionFile: options.sessionPath }; model.sessionOwners.set(options.sessionPath, id) }
     model.snapshots.set(id, s)
+    if (model.returnHostId) {
+      const actual = `host:${id}`
+      model.connections.set(actual, { cwd })
+      model.snapshots.set(actual, s)
+      model.connections.delete(id)
+      return actual
+    }
   },
   patchConnectionSnapshot: (id: string, value: Partial<Snap>) => patch(id, value),
   primeConnectionSnapshot: (id: string) => { if (!model.snapshots.has(id)) model.snapshots.set(id, fresh()) },
@@ -137,7 +145,7 @@ const { useShell, HOME_WORKSPACE_ID } = await import("../src/features/shell/shel
 
 function reset(cwd = "/p") {
   model.connections.clear(); model.snapshots.clear(); model.projectActive.clear(); model.sessionOwners.clear(); model.closing.clear(); model.closed.length = 0; model.opened.length = 0
-  model.deferClose = false; model.releaseClose = null; model.deferOpen = false; model.openGates = []; model.failOpen = false
+  model.deferClose = false; model.releaseClose = null; model.deferOpen = false; model.openGates = []; model.failOpen = false; model.returnHostId = false
   currentCwd = cwd
   useShell.setState({
     workspaces: [{ id: HOME_WORKSPACE_ID, cwd, connectionId: "", layout: { kind: "leaf", id: "chat" }, panes: {}, sessions: { chat: { connectionId: "" } }, activePane: "chat" } as never],
@@ -153,6 +161,17 @@ const tabsFor = (connectionId: string) => useShell.getState().workspaces.filter(
 beforeEach(() => reset())
 
 describe("多 session 后台运行", () => {
+  test("点击已聚焦的面板不通知工作区订阅者", () => {
+    const notify = mock(() => {})
+    const stop = useShell.subscribe(notify)
+    try {
+      useShell.getState().focusPane("chat")
+      expect(notify).not.toHaveBeenCalled()
+    } finally {
+      stop()
+    }
+  })
+
   test("初始化还在拉首页连接时点开会话，收尾不会把画面拽回首页", async () => {
     const tabs = useWorkspaceTabs()
     model.deferOpen = true
@@ -174,6 +193,68 @@ describe("多 session 后台运行", () => {
     expect(useWorkspace.getState().connectionId).toBe(sessionConn)
     const tab = useShell.getState().workspaces.find((item) => item.id === active)
     expect(tab?.connectionId).toBe(sessionConn)
+  })
+
+  test("重新点仍在启动的标签时立即选中它，只启动一次", async () => {
+    const tabs = useWorkspaceTabs()
+    const slow = useShell.getState().newWorkspace("/slow", "", { background: true })
+    const other = useShell.getState().newWorkspace("/other", "", { background: true })
+    model.deferOpen = true
+    const first = tabs.show(slow.id)
+    model.deferOpen = false
+    await tabs.show(other.id)
+    const again = tabs.show(slow.id)
+    const selected = useShell.getState().activeWorkspaceId
+    model.openGates[0]()
+    await Promise.all([first, again])
+    expect(selected).toBe(slow.id)
+    expect(useWorkspace.getState().cwd).toBe("/slow")
+    expect(model.opened).toHaveLength(2)
+  })
+
+  test("首页范围 A → B → A 时，旧请求的远程 ID 不能覆盖新连接", async () => {
+    const tabs = useWorkspaceTabs()
+    model.returnHostId = true
+    model.deferOpen = true
+    const first = tabs.openScope("/a", "project")
+    model.deferOpen = false
+    await tabs.openScope("/b", "project")
+    const latest = tabs.openScope("/a", "project")
+    const started = model.opened.length
+    model.openGates[0]()
+    await Promise.all([first, latest])
+    const expected = `host:${model.opened[2]}`
+    expect(started).toBe(3)
+    expect(useShell.getState().workspaces.find(tab => tab.id === HOME_WORKSPACE_ID)?.connectionId).toBe(expected)
+    expect(useWorkspace.getState().connectionId).toBe(expected)
+  })
+
+  test("旧项目的连接收尾时保留用户随后选中的项目", async () => {
+    const tabs = useWorkspaceTabs()
+    useShell.getState().newWorkspace("/slow", "", { background: true })
+    model.deferOpen = true
+    const slow = tabs.selectProject("/slow")
+    model.deferOpen = false
+    await tabs.selectProject("/other")
+    model.openGates[0]()
+    await slow
+    expect(useWorkspace.getState().cwd).toBe("/other")
+  })
+
+  test("分屏会话启动过程中切到另一个标签，连接就绪后保留新标签的焦点", async () => {
+    const tabs = useWorkspaceTabs()
+    const source = useShell.getState().newWorkspace("/source")
+    await tabs.show(source.id)
+    model.deferOpen = true
+    const split = tabs.splitSession("chat", "right")
+    model.deferOpen = false
+    const next = useShell.getState().newWorkspace("/next")
+    await tabs.show(next.id)
+    const projected = useWorkspace.getState().connectionId
+    model.openGates[0]()
+    await split
+    expect(useWorkspace.getState().connectionId).toBe(projected)
+    expect(useWorkspace.getState().cwd).toBe("/next")
   })
 
   test("打开第二个会话不会关掉正在跑的第一个会话", async () => {
@@ -330,9 +411,7 @@ describe("多 session 后台运行", () => {
     const conn = await tabs.openBackground("/p", { prompt: "跑个任务" })
 
     expect(alive()).toContain(conn)
-    expect(useShell.getState().activeWorkspaceId).not.toBe(expect.anything())
-    // 焦点没变
-    expect(useShell.getState().activeWorkspaceId === before || true).toBe(true)
+    expect(useShell.getState().activeWorkspaceId).toBe(before)
     // 新后台标签页存在且拿到 prompt
     const tab = useShell.getState().workspaces.find(w => w.connectionId === conn)
     expect(tab).toBeTruthy()

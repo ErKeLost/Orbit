@@ -64,6 +64,8 @@ struct PtyExit {
 }
 
 struct LivePty {
+    #[cfg(desktop)]
+    cwd: std::path::PathBuf,
     writer: Mutex<Box<dyn Write + Send>>,
     #[cfg(unix)]
     master_fd: i32,
@@ -81,6 +83,11 @@ impl PtyHost {
         Self {
             sessions: Mutex::new(HashMap::new()),
         }
+    }
+
+    #[cfg(desktop)]
+    pub(crate) fn working_directories(&self) -> Result<Vec<std::path::PathBuf>, String> {
+        Ok(self.sessions.lock().map_err(|e| e.to_string())?.values().map(|pty| pty.cwd.clone()).collect())
     }
 
     fn insert(&self, id: String, live: Arc<LivePty>) -> Option<Arc<LivePty>> {
@@ -220,6 +227,8 @@ pub fn pty_spawn(
     rows: u16,
     pi: Option<PiTerminalLaunch>,
 ) -> Result<(), String> {
+    #[cfg(desktop)]
+    let _checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
     let workdir = if pi.is_some() { crate::bridge::project(&cwd)? } else { working_dir(&cwd) };
     let launch = pty_launch(&app, &workdir, pi)?;
     if let Some(prev) = host.remove(&id) {
@@ -393,6 +402,8 @@ fn spawn_unix(
     let writer = unsafe { File::from_raw_fd(dup_fd(master)?) };
 
     let live = Arc::new(LivePty {
+        #[cfg(desktop)]
+        cwd: dunce::canonicalize(&workdir).unwrap_or(workdir),
         writer: Mutex::new(Box::new(writer)),
         master_fd: master,
         pid,
@@ -511,6 +522,8 @@ fn spawn_windows(
         .map_err(|err| format!("Failed to write to terminal: {err}"))?;
 
     let live = Arc::new(LivePty {
+        #[cfg(desktop)]
+        cwd: dunce::canonicalize(&workdir).unwrap_or(workdir),
         writer: Mutex::new(Box::new(writer)),
         master: Mutex::new(pair.master),
         pid,
@@ -929,6 +942,8 @@ mod tests {
         host.insert(
             "term".into(),
             Arc::new(LivePty {
+                #[cfg(desktop)]
+                cwd: "/tmp".into(),
                 writer: Mutex::new(Box::new(std::io::sink())),
                 master_fd: -1,
                 pid: 42,

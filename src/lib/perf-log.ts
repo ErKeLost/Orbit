@@ -4,10 +4,11 @@
 // 引擎 longtask + 堆占用），这里只保留「点击发送 → 下一次绘制」这个单点测量。
 // 之前这个文件自己挂着第二个 rAF 循环，两边各算一份停顿：合并成一个循环，
 // 数字只有一个来源，HUD 和 console 也不会互相矛盾。
+import { readLocalState } from "./local-state";
 import { installPerfMonitor, setPerfDiagnostics } from "./perf-monitor";
 
 function diagnosticsEnabled() {
-  return typeof localStorage !== "undefined" && localStorage.getItem("pi-gui.perfLog") === "1";
+  return readLocalState("pi-gui.perfLog") === "1";
 }
 
 /** 点击发送 → 下一次绘制的耗时（开启 perfLog 时才记录）。

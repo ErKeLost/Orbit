@@ -25,11 +25,11 @@ render」都是性能事故的常见根因。
 - 增量 markdown 解析：`src/shared/lib/markdown/incremental.ts`（移植自 t3code）。
 - 高亮不在流式期间跑：`src/components/CodeBlock.tsx` 的 `useSettled(180ms)`，
   shiki 走 Worker + LRU 缓存（`src/lib/highlight/`），t3code 同款策略。
-- 流式提交按帧合并：`src/features/chat/ChatPane.tsx` 的 `useFrameStream`，后台
+- 流式提交按帧合并：`src/features/chat/useFrameStream.ts` 的 `useFrameStream`，后台
   连接按 100ms（`src/lib/rpc-core.ts`）。
-- 分组对象、渲染对象、时间值三级缓存：`reuseGroups` + `groupViewCache` +
-  `groupTimeCache`，保证流式帧只让「正在跑的那一组」换引用。
-- 装饰动画不常驻：`GalaxyDotBackground` 在面板 0×0 或 `document.hidden` 时停
+- `transcriptLayout` 按消息快照缓存分组边界。流式文本更新沿用同一份边界，
+  `ChatPane` 仅为当前窗口生成行，内容相同的行沿用上次渲染对象。
+- 装饰动画不常驻：`GalaxyDotBackground` 在标签页隐藏、面板 0×0 或 `document.hidden` 时停
   循环；`GridReveal` 跑完就 `cancelAnimationFrame`，离屏用 IntersectionObserver
   暂停。
 - 窄选择器订阅：全仓库没有 `useWorkspace()` 整体订阅；`statuses` 这类每 5 秒
@@ -353,3 +353,21 @@ example 用 `--release` 编出来（`build()` 写死了 `debug/examples`，见�
   删掉的量，含 APFS 克隆），磁盘一度 100% 满。磁盘满会让 `cargo` 以
   "No space left on device" 失败，也会让应用自己写不下会话文件。`cargo sweep`
   或定期 `cargo clean`。
+
+
+## 10. 冷启动导航与流式更新（2026-12-07）
+
+生产前端的点击对照使用全新 Chromium 页面和延迟返回的桌面运行环境。设置页可见后才放行初始化。修改前设置消失并回到聊天，修改后仍停在设置。工作区控制器另有回归，覆盖 A 的连接未就绪时选择 B 再返回 A，以及旧分屏请求在别的工作区打开后才完成。
+
+| 同机对照 | 修改前 | 修改后 |
+| --- | ---: | ---: |
+| 5,000 轮历史，读取输入框当前任务计划，每次调用中位数 | 70.06 µs | 0.16 µs |
+| 同一会话，归约一条文本增量并读取计划，每次调用中位数 | 95.59 µs | 8.17 µs |
+| 10,000 条已保存会话和 8 条运行中会话，按路径取标题行，中位数 | 2.4973 ms | 0.0156 ms |
+| 50 次只改变正文的流式更新，React Profiler 记录的标题栏提交数 | 50 | 0 |
+
+计划查询和归约使用合成会话，每种输入预热后取 9 组、每组 300 次的中位数。将同一份 `scripts/bench-transcript.ts` 分别放在基线与当前工作树，用 Bun 执行即可对照。标题查找用 `bun scripts/bench-workspace.ts`，在同一份按最近活动排序的列表上轮换 17 个路径。标题栏的行为验证在 `src/features/shell/tabs/TitleBar.test.tsx`。
+
+桌面冷启动使用 `scripts/bench-startup.py`。计时从创建 macOS 进程开始，到编辑器收到首次输入、React 提交高亮结束。两份生产前端使用相同版本的调试原生宿主和 CEF，每次启动创建独立用户配置，按 AB、BA 交替运行以减少顺序影响。
+
+两版各启动 12 次，中位数从 1,869.8 ms 到 1,851.5 ms，相差约 1%。同机还有构建和测试任务，样本波动较大。按最近秩计算的 P95 在这个样本量下就是最大值，分别为 9,980.9 ms 和 7,683.8 ms。这个结果不足以判断冷启动有稳定提速。[24 次启动的分段耗时](benchmarks/desktop-startup-navigation-2026-12.csv)

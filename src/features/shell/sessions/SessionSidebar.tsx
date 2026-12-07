@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { owningProject, useWorktreeProjects } from "../../../lib/worktree-projects";
+import { memo, useCallback, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import type { Session } from "../../../lib/protocol";
 import { useWorkspace } from "../../../lib/store";
 import { useRootScope } from "../../../lib/active-root";
@@ -11,13 +12,15 @@ import { useLockOverscroll } from "../../../shared/hooks/useLockOverscroll";
 import { CircleAlert, GitBranch, ListFilter, MessageSquare, Plus, Search } from "../../../shared/ui/icons";
 import { Icon } from "../../../components/Icon";
 import { sessionGlyph, sessionRelativeTime, sessionTitle } from "../../../lib/session-visual";
-import { linkedSessionUpdateIds, useLinkedSessionActivity } from "../../inbox/model/linkedSessionActivity";
+import { useLinkedSessionActivity } from "../../inbox/model/linkedSessionActivity";
 import { DevModeSlot, IS_MAC, MOD, ResizeHandle, TabVisitNav, TitleIconButton } from "../chrome";
 import { useShell, type SidebarTab } from "../shellStore";
 import { FileTree } from "../files/FileTree";
 import { GitChangesPanel } from "../../source-control/ui/GitChangesPanel";
 import { useSessionContextMenu } from "./SessionMenu";
 import { useWorkspaceTabs } from "../use-workspace-tabs";
+import { SessionRowActions } from "./SessionRowActions";
+import { useArchivedSessionPaths } from "../../../lib/session-archive";
 import { SessionTitleField } from "./SessionTitleField";
 import { TerminalSpinner } from "../TerminalSpinner";
 
@@ -30,18 +33,24 @@ function relativeTo(cwd: string, path: string) {
   return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
 }
 
-function SessionCard({
+function WorktreeBranch({ cwd }: { cwd: string }) {
+  const branch = useGitCurrentBranch(cwd, false).data;
+  return <span className="min-w-0 truncate" title={cwd}>{branch ? `独立工作树 · ${branch}` : "独立工作树"}</span>;
+}
+
+const SessionCard = memo(function SessionCard({
   session,
   active,
   working,
   needsInput,
   branch,
+  worktree,
+  timeLabel,
   linkedUpdate = false,
   onSelect,
   onContextMenu,
   renaming,
   onStartRename,
-  onCancelRename,
   onRename,
 }: {
   session: Session;
@@ -49,25 +58,26 @@ function SessionCard({
   working: boolean;
   needsInput: boolean;
   branch: string | null;
+  worktree: boolean;
+  timeLabel: string;
   /** The linked Inbox item moved since this conversation's last turn. */
   linkedUpdate?: boolean;
-  onSelect: () => void;
-  onContextMenu: (event: ReactMouseEvent) => void;
+  onSelect: (session: Session) => void;
+  onContextMenu: (session: Session, event: ReactMouseEvent) => void;
   /** 这一行是否正在行内编辑标题（双击标题或右键菜单进入）。 */
-  renaming?: boolean;
-  onStartRename?: () => void;
-  onCancelRename?: () => void;
-  onRename?: (name: string) => void;
+  renaming: boolean;
+  onStartRename: (path: string | null) => void;
+  onRename: (session: Session, name: string) => void;
 }) {
   const title = sessionTitle(session);
   const statusClass = needsInput ? "text-warning" : working ? "text-accent" : "text-ink-3";
   return (
     <li className="group relative">
       <div
-        title={onStartRename ? `${title}\n双击或按 F2 重命名` : title}
+        title={`${title}\n双击或按 F2 重命名`}
         data-session-card={session.path}
-        onClick={onSelect}
-        onContextMenu={onContextMenu}
+        onClick={() => onSelect(session)}
+        onContextMenu={event => onContextMenu(session, event)}
         onPointerEnter={() => prefetchSession(session.path)}
         className={`relative flex w-full cursor-default select-none flex-col rounded-md border px-2.5 py-2 text-left ${
           needsInput
@@ -77,36 +87,39 @@ function SessionCard({
               : "border-transparent text-ink-1 hover:bg-fill hover:text-ink-1"
         }`}
       >
-        <div
-          role="button"
-          tabIndex={0}
-          aria-current={active ? "true" : undefined}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") onSelect();
-            else if (event.key === "F2" && onStartRename) {
-              event.preventDefault();
-              onStartRename();
-            }
-          }}
-          className="rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-accent/50"
-        >
-          <span className="relative flex min-w-0 items-center gap-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <div
+            role="button"
+            tabIndex={0}
+            aria-current={active ? "true" : undefined}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                onSelect(session);
+              } else if (event.key === "F2") {
+                event.preventDefault();
+                onStartRename(session.path);
+              }
+            }}
+            className="flex min-w-0 flex-1 items-center gap-2 rounded-sm outline-none focus-visible:ring-1 focus-visible:ring-accent/50"
+          >
             <Icon name={sessionGlyph(session.icon)} className="size-3.5 shrink-0 text-ink-2" />
-            {renaming && onRename && onCancelRename ? (
-              <SessionTitleField value={title} onCommit={onRename} onCancel={onCancelRename} />
+            {renaming ? (
+              <SessionTitleField value={title} onCommit={name => onRename(session, name)} onCancel={() => onStartRename(null)} />
             ) : (
               <span
                 className="line-clamp-1 min-w-0 flex-1 text-ui font-semibold leading-snug text-ink-1"
                 onDoubleClick={(event) => {
-                  if (!onStartRename) return;
                   event.preventDefault();
                   event.stopPropagation();
-                  onStartRename();
+                  onStartRename(session.path);
                 }}
               >
                 {title}
               </span>
             )}
+          </div>
+          <SessionRowActions path={renaming ? undefined : session.path}>
             <span className={`flex shrink-0 items-center gap-1 whitespace-nowrap text-2xs tabular-nums ${statusClass}`}>
               {linkedUpdate ? (
                 <span title="关联的条目在这条会话之后有更新" aria-label="Linked work item updated" className="size-1.5 shrink-0 rounded-full bg-accent" />
@@ -122,16 +135,16 @@ function SessionCard({
                   <span>Working...</span>
                 </>
               ) : (
-                <span>{sessionRelativeTime(session.modified)}</span>
+                <span>{timeLabel}</span>
               )}
             </span>
-          </span>
+          </SessionRowActions>
         </div>
         <span className="relative mt-1 flex items-center gap-2">
-          {branch ? (
+          {branch || worktree ? (
             <span className="flex min-w-0 flex-1 items-center gap-1 text-2xs text-ink-3">
               <GitBranch className="size-3 shrink-0" strokeWidth={1.75} />
-              <span className="min-w-0 truncate">{branch}</span>
+              {worktree ? <WorktreeBranch cwd={session.cwd} /> : <span className="min-w-0 truncate">{branch}</span>}
             </span>
           ) : (
             <span className="min-w-0 flex-1" />
@@ -140,19 +153,21 @@ function SessionCard({
       </div>
     </li>
   );
-}
+});
 
 function SessionsList({ cwd, query }: { cwd: string; query: string }) {
   const liveSessions = useWorkspace((state) => state.liveSessions);
   // Rows whose linked Inbox item moved get the same accent dot monocode's sidebar shows.
-  const linkedUpdates = linkedSessionUpdateIds(useLinkedSessionActivity().updates);
+  const { updates: linkedUpdates } = useLinkedSessionActivity();
   const currentFile = useWorkspace((state) => state.state?.sessionFile);
   const dialogs = useWorkspace((state) => state.dialogs.length);
   const projects = useProjects((state) => state.projects);
   const sessions = useProjectSessions(cwd);
+  const archivedPaths = useArchivedSessionPaths();
   const branch = useGitCurrentBranch(cwd, false).data;
-  const merged = useMemo(() => mergeProjectSessions(cwd, sessions.data ?? [], liveSessions), [cwd, sessions.data, liveSessions]);
+  const merged = useMemo(() => mergeProjectSessions(cwd, sessions.data ?? [], liveSessions, archivedPaths), [cwd, sessions.data, liveSessions, archivedPaths]);
   const projectName = projects.find((project) => project.path === cwd)?.name ?? cwd.split("/").filter(Boolean).at(-1) ?? "";
+  const owners = useWorktreeProjects();
   const branchLabel = branch ? `${projectName}/${branch}` : projectName;
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -160,18 +175,19 @@ function SessionsList({ cwd, query }: { cwd: string; query: string }) {
   }, [merged.sessions, query]);
 
   const tabs = useWorkspaceTabs();
-  const openSession = (session: Session) => void tabs.openSession(session).catch(report);
+  const openSession = useCallback((session: Session) => void tabs.openSession(session).catch(report), [tabs]);
+  const running = useMemo(() => new Set(liveSessions.filter(item => item.running).map(item => item.path)), [liveSessions]);
 
   // 行内改标题：同一时刻只允许一行在编辑，切走就当作取消。
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
-  const commitRename = (session: Session, name: string) => {
+  const commitRename = useCallback((session: Session, name: string) => {
     setRenamingPath(null);
     if (name.trim() === sessionTitle(session)) return;
-    void renameSession(session.path, name, liveSessions.find((item) => item.path === session.path)?.connectionId).catch(report);
-  };
+    void renameSession(session.path, name, useWorkspace.getState().liveSessions.find((item) => item.path === session.path)?.connectionId).catch(report);
+  }, []);
 
   const { openMenu, menuNode } = useSessionContextMenu({
-    onOpen: (session) => void openSession(session),
+    onOpen: openSession,
     onRename: (session) => setRenamingPath(session.path),
     canDelete: (session) => merged.listedPaths.has(session.path),
   });
@@ -192,28 +208,65 @@ function SessionsList({ cwd, query }: { cwd: string; query: string }) {
     <>
       <ul data-session-list className="flex flex-col gap-0.5 p-1.5 pb-10">
         {visible.map((session) => {
-          const live = liveSessions.find((item) => item.path === session.path);
           const active = session.path === currentFile;
           return (
             <SessionCard
               key={session.path}
               session={session}
               active={active}
-              working={Boolean(live?.running)}
+              working={running.has(session.path)}
               needsInput={active && dialogs > 0}
               branch={branchLabel}
+              worktree={owningProject(session.cwd, owners) !== session.cwd}
+              timeLabel={sessionRelativeTime(session.modified)}
               linkedUpdate={linkedUpdates.has(session.path)}
-              onSelect={() => void openSession(session)}
-              onContextMenu={(event) => openMenu(session, event)}
+              onSelect={openSession}
+              onContextMenu={openMenu}
               renaming={renamingPath === session.path}
-              onStartRename={() => setRenamingPath(session.path)}
-              onCancelRename={() => setRenamingPath(null)}
-              onRename={(name) => commitRename(session, name)}
+              onStartRename={setRenamingPath}
+              onRename={commitRename}
             />
           );
         })}
       </ul>
       {menuNode}
+    </>
+  );
+}
+
+function SessionResults({ project, visible }: { project: string; visible: boolean }) {
+  const [query, setQuery] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
+  const lockOverscroll = useLockOverscroll<HTMLDivElement>();
+  return (
+    <>
+      {visible && project ? (
+        <div className="flex h-9 shrink-0 items-center gap-1 border-b border-stroke px-2">
+          <div className="relative flex h-7 min-w-0 flex-1 items-center">
+            <Search className="pointer-events-none absolute left-2 size-3 shrink-0 opacity-50" />
+            <input
+              ref={searchRef}
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              placeholder="搜索会话…"
+              aria-label="搜索会话"
+              className="h-full w-full min-w-0 rounded-md bg-transparent py-0 pl-7 pr-2 text-xs text-ink-1 outline-none placeholder:text-ink-3"
+            />
+          </div>
+          <button
+            type="button"
+            title="筛选会话"
+            aria-label="筛选会话"
+            onClick={() => searchRef.current?.focus()}
+            className="relative grid size-6 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1"
+          >
+            <ListFilter className="size-3" strokeWidth={1.75} />
+          </button>
+        </div>
+      ) : null}
+      <div ref={lockOverscroll} className={`sidebar-scroll sidebar-session-scroll min-h-0 flex-1 overflow-y-auto overscroll-none ${visible ? "" : "hidden"}`}>
+        {project ? <SessionsList cwd={project} query={query} /> : <p className="px-3 py-2 text-xs text-ink-3">没有项目文件夹</p>}
+      </div>
     </>
   );
 }
@@ -260,17 +313,13 @@ export function SessionSidebar({ visible, railVisible, onSearch }: { visible: bo
   const width = useShell((state) => state.sessionSidebarWidth);
   const setWidth = useShell((state) => state.setSessionSidebarWidth);
   const setProjectRailOpen = useShell((state) => state.setProjectRailOpen);
-  const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<{ path: string; kind: "staged" | "unstaged" } | null>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
-  const lockOverscroll = useLockOverscroll<HTMLDivElement>();
   const project = workspaceMode === "project" && cwd && cwd !== homeDir ? cwd : "";
   // 侧栏的文件 / 变更也跟着工作区选中的那颗 root 走，和右栏检视栏保持一致。
   const { active: root } = useRootScope(project);
+  const owner = useWorktreeProjects(owners => owningProject(project, owners));
   const resize = useDragResize({ min: SIDEBAR_MIN, max: () => SIDEBAR_MAX, defaultWidth: 272, initial: width, onCommit: setWidth });
   const tabs = useWorkspaceTabs();
-
-  useEffect(() => setQuery(""), [project]);
 
   const newSession = () => {
     useWorkspace.getState().set({ panel: "chat" });
@@ -336,33 +385,7 @@ export function SessionSidebar({ visible, railVisible, onSearch }: { visible: bo
         )}
       </div>
 
-      {tab === "sessions" && project ? (
-        <div className="flex h-9 shrink-0 items-center gap-1 border-b border-stroke px-2">
-          <div className="relative flex h-7 min-w-0 flex-1 items-center">
-            <Search className="pointer-events-none absolute left-2 size-3 shrink-0 opacity-50" />
-            <input
-              ref={searchRef}
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="搜索会话…"
-              aria-label="搜索会话"
-              className="h-full w-full min-w-0 rounded-md bg-transparent py-0 pl-7 pr-2 text-xs text-ink-1 outline-none placeholder:text-ink-3"
-            />
-          </div>
-          <button
-            type="button"
-            title="筛选会话"
-            aria-label="筛选会话"
-            onClick={() => searchRef.current?.focus()}
-            className="relative grid size-6 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1"
-          >
-            <ListFilter className="size-3" strokeWidth={1.75} />
-          </button>
-        </div>
-      ) : null}
-      <div ref={lockOverscroll} className={`sidebar-scroll sidebar-session-scroll min-h-0 flex-1 overflow-y-auto overscroll-none ${tab === "sessions" ? "" : "hidden"}`}>
-        {project ? <SessionsList cwd={project} query={query} /> : <p className="px-3 py-2 text-xs text-ink-3">没有项目文件夹</p>}
-      </div>
+      <SessionResults key={owner} project={owner} visible={tab === "sessions"} />
       <ResizeHandle label="调整侧栏宽度" dragging={resize.dragging} onPointerDown={resize.onPointerDown} onDoubleClick={resize.onDoubleClick} />
     </aside>
   );

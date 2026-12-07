@@ -75,11 +75,6 @@ export function useLinkedSessionActivity(): LinkedActivityState {
   return useSyncExternalStore(subscribeLinkedSessionActivity, getLinkedSessionActivity, getLinkedSessionActivity);
 }
 
-/** Sessions whose linked item has activity they have not acknowledged yet. */
-export function linkedSessionUpdateIds(updates: ReadonlyMap<string, unknown> = state.updates): Set<string> {
-  return new Set(updates.keys());
-}
-
 /* ------------------------------------------------------------- sessions */
 
 /**

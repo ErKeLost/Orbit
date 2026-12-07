@@ -10,6 +10,110 @@ use std::os::unix::fs::PermissionsExt;
 const FETCH: &str = "git@127.0.0.1:team/chat.git";
 const BASE: &str = "release/qa";
 
+#[test]
+fn retry_resolves_the_published_branch_of_the_original_repository() {
+    for existing in [true, false] {
+        let f = Fixture::new(if existing { "mr-retry-closed" } else { "mr-retry-new" });
+        let runtime = f.dir.join("uni-agent");
+        let gitlab = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host = format!("http://{}", gitlab.local_addr().unwrap());
+        let root_url = format!("{host}/ide/host");
+        let runtime_url = format!("{host}/ide/uni-agent");
+        for (cwd, url) in [(&f.project, &root_url), (&runtime, &runtime_url)] {
+            fs::create_dir_all(cwd).unwrap();
+            git_checked(cwd, &["init"]).unwrap();
+            git_checked(cwd, &["remote", "add", "origin", &format!("{url}.git")]).unwrap();
+        }
+        let config = serde_json::from_value::<GitlabConfig>(json!({"url":host,"token":"fixture-token"})).unwrap();
+        let mut cfg = f.config();
+        cfg.bindings[0].allow_auto_develop = Some(true);
+        f.core.save_config(cfg).unwrap();
+        let prior = claim(&f.core, incoming("original", "cidBound"));
+        let prior_reply = format!("分支已推送，MR 还没建：{runtime_url}/-/merge_requests/new?merge_request%5Bsource_branch%5D=add-aaa-md\nbase 找到了，是 dev。");
+        {
+            let mut inner = f.core.lock();
+            let row = inner.inbox.iter_mut().find(|r| r.id == prior.id).unwrap();
+            row.status = status::SENT.into();
+            row.reply = prior_reply;
+            row.task_session = Some(crate::dingtalk::development::ProjectSession { cwd: row.cwd.clone(), session_path: "fixture-session".into() });
+            row.task_branch = "feat/sandbox-srt-all".into();
+            f.core.persist_inbox(&mut inner);
+        }
+        let mut retry = incoming("retry", "cidBound");
+        retry.text = "权限那边处理好了，把刚才卡住的那一步补上。".into();
+        let retry = claim(&f.core, retry);
+        f.core.update_record(&retry.id, RecordPatch { expected_draft_run: Some(retry.draft_run.clone()), orbit_only: Some(true), ..Default::default() }).unwrap();
+        assert!(f.core.retry_project_mr(&retry.id, &retry.draft_run, "unrelated-task", None, &[], || panic!("unexpected GitLab call")).is_err());
+
+        gitlab.set_nonblocking(true).unwrap();
+        let project_url = runtime_url.clone();
+        let worker = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let number = if existing { 3 } else { 6 };
+            let mut requests = Vec::new();
+            while requests.len() < number {
+                let mut socket = match gitlab.accept() {
+                    Ok((socket, _)) => socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(error) => panic!("missing mock GitLab request: {error}, {requests:?}"),
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&socket);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" { break; }
+                    if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                let mr = json!({
+                    "iid":9,"draft":true,"state":if existing {"closed"} else {"opened"},
+                    "source_project_id":41,"target_project_id":41,"source_branch":"add-aaa-md",
+                    "target_branch":"dev","web_url":format!("{project_url}/-/merge_requests/9")
+                });
+                let response = if line.starts_with("GET /api/v4/projects/ide%2Fhost ") {
+                    json!({"id":31,"web_url":root_url,"path_with_namespace":"ide/host","http_url_to_repo":format!("{root_url}.git")})
+                } else if line.starts_with("GET /api/v4/projects/ide%2Funi-agent ") {
+                    json!({"id":41,"web_url":project_url,"path_with_namespace":"ide/uni-agent","http_url_to_repo":format!("{project_url}.git"),"default_branch":"dev"})
+                } else if line.starts_with("GET /api/v4/projects/41/merge_requests?") {
+                    assert!(line.contains("source_branch=add-aaa-md"));
+                    if existing { json!([mr]) } else { json!([]) }
+                } else if line.starts_with("GET /api/v4/projects/41/repository/branches/add-aaa-md ") {
+                    json!({"name":"add-aaa-md"})
+                } else if line.starts_with("GET /api/v4/projects/41/repository/branches/dev ") {
+                    json!({"name":"dev","commit":{"id":"0123456789012345678901234567890123456789"}})
+                } else if !existing && line.starts_with("POST /api/v4/projects/41/merge_requests ") {
+                    let form = String::from_utf8(body).unwrap();
+                    assert!(form.contains("source_branch=add-aaa-md") && form.contains("target_branch=dev"));
+                    mr
+                } else {
+                    panic!("unexpected request {line}");
+                }.to_string();
+                requests.push(line);
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+            requests
+        });
+        let done = f.core.retry_project_mr(&retry.id, &retry.draft_run, &prior.id, Some("dev"), &[runtime.to_string_lossy().into_owned()], || Ok(config)).unwrap();
+        assert_eq!(done.status, status::DRAFTED);
+        assert_eq!(done.thread_id, prior.id);
+        assert!(done.task_session.is_none());
+        assert!(done.draft.contains(&format!("{runtime_url}/-/merge_requests/9")));
+        assert!(done.draft.contains(if existing { "已关闭" } else { "已创建草稿" }));
+        let requests = worker.join().unwrap();
+        assert_eq!(requests.iter().filter(|line| line.starts_with("POST ")).count(), usize::from(!existing));
+    }
+}
+
 struct ReservedSession(PathBuf);
 impl Drop for ReservedSession {
     fn drop(&mut self) {
@@ -74,11 +178,11 @@ fn project_task_reopens_in_the_bound_checkout_and_preserves_legacy_work() {
     assert_eq!(fs::read_to_string(f.project.join("app.txt")).unwrap(), "colleague's uncommitted change");
     assert_eq!((refs(), trees()), before);
     core.update_record(&record.id, RecordPatch { status: Some(status::IGNORED.into()), ..Default::default() }).unwrap();
-    assert_eq!(core.clear_inbox(false), 0);
+    assert_eq!(core.clear_inbox(false).unwrap(), 0);
     let mut config = core.config();
     config.profile = "test-corp:other-user".into();
     core.save_config(config.clone()).unwrap();
-    assert!(!core.visible_inbox()[0].has_development());
+    assert!(core.visible_inbox().is_empty());
     assert!(core.prepare_project_session(&record.id, None).unwrap_err().contains("当前钉钉账号"));
     config.profile.clear();
     config.bindings[0].cwd = f.dir.to_string_lossy().into_owned();
@@ -96,6 +200,11 @@ fn non_git_project_accepts_only_its_agent_result_and_retains_its_confidence() {
     let run = &claimed.draft_run;
     f.core.update_record(&id, RecordPatch { expected_draft_run: Some(run.clone()), orbit_only: Some(true), ..Default::default() }).unwrap();
     assert!(f.core.prepare_project_session(&id, Some("obsolete")).is_err());
+    assert!(f.core.prepare_project_session(&id, Some(run)).unwrap_err().contains("手动开始开发"));
+    assert!(f.core.inbox()[0].task_session.is_none());
+    let mut config = f.core.config();
+    config.bindings[0].allow_auto_develop = Some(true);
+    f.core.save_config(config).unwrap();
     let task = f.core.prepare_project_session(&id, Some(run)).unwrap();
     let _session = ReservedSession(PathBuf::from(&task.session_path));
     assert_eq!(Path::new(&task.cwd), f.project);
@@ -116,6 +225,31 @@ fn non_git_project_accepts_only_its_agent_result_and_retains_its_confidence() {
     assert!(finish(&task.session_path, 1.0).is_err());
 }
 
+#[test]
+fn auto_development_migrates_existing_groups_and_preserves_new_choices_across_restarts() {
+    let f = Fixture::new("auto-develop-config");
+    let mut legacy = serde_json::to_value(Config { enabled: false, ..f.config() }).unwrap();
+    legacy["bindings"][0]["id"] = json!("existing");
+    legacy["bindings"][0].as_object_mut().unwrap().remove("allowAutoDevelop");
+    write_json(&f.dir.join("dingtalk.json"), &legacy).unwrap();
+    let core = Core::new(f.dir.clone(), f.sink.clone());
+    let mut config = core.config();
+    assert_eq!(config.bindings[0].allow_auto_develop, Some(true));
+    config.bindings[0].allow_auto_develop = Some(false);
+    config.bindings.push(model::Binding {
+        conversation_id: "another-group".into(), cwd: f.project.to_string_lossy().into_owned(), ..Default::default()
+    });
+    let mut saved = core.save_config(config).unwrap();
+    assert_eq!(saved.bindings[1].allow_auto_develop, Some(false));
+    // A client which doesn't know the setting can still edit the reply mode.
+    saved.bindings[0].allow_auto_develop = None;
+    saved.bindings[0].mode = model::MODE_DRAFT.into();
+    core.save_config(saved).unwrap();
+    let reloaded = Core::new(f.dir.clone(), f.sink.clone()).config();
+    assert_eq!(reloaded.bindings[0].allow_auto_develop, Some(false));
+    assert_eq!(reloaded.bindings[0].mode, model::MODE_DRAFT);
+}
+
 // Serve a GitLab project locally. The first POST takes effect but its response
 // is lost. A second Orbit process must obtain the same MR through the GET.
 fn mock_gitlab(task: &Task, lose_create_receipt: bool) -> (GitlabConfig, thread::JoinHandle<Vec<String>>) {
@@ -126,13 +260,19 @@ fn mock_gitlab(task: &Task, lose_create_receipt: bool) -> (GitlabConfig, thread:
     let config = serde_json::from_value(json!({"url": host, "token": "fixture-token"})).unwrap();
     let branch = task.branch.clone();
     let worker = thread::spawn(move || {
-        let start = Instant::now();
         let mut seen = Vec::new();
         let mut created = false;
-        while start.elapsed() < Duration::from_secs(15) {
-            let Ok((mut socket, _)) = listener.accept() else {
-                thread::sleep(Duration::from_millis(3));
-                continue;
+        loop {
+            // Git and the simulated restart run between HTTP requests.
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                        thread::sleep(Duration::from_millis(3));
+                    }
+                    Err(error) => panic!("expected a request to the GitLab fixture: {error}"),
+                }
             };
             socket.set_nonblocking(false).unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();

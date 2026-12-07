@@ -4,6 +4,62 @@
 use super::*;
 use crate::dingtalk::employee::{self, Assignment, Definition, File, Operation, Revision, Scope, StageResult};
 
+fn enter_stage(record: &mut Record, work: &mut Assignment, flow: &employee::Flow, cursor: usize, now: i64) {
+    let stage = &flow.stages[cursor];
+    work.cursor = cursor;
+    record.orbit_only = stage.confirm;
+    record.needs_human = stage.confirm;
+    if stage.confirm {
+        work.waiting = "confirm".into();
+        record.status = status::NEEDS_YOU.into();
+        record.draft = work.history.last().map(|r| r.text.clone()).unwrap_or_default();
+        record.error = format!("阶段「{}」开始前需要你确认", stage.title);
+        work.note(now, "wait_confirm", format!("等你确认后进入阶段「{}」", stage.title));
+    } else {
+        record.status = status::QUEUED.into();
+        record.draft.clear();
+        record.error.clear();
+        work.note(now, "stage_queued", format!("阶段「{}」· {}", stage.title, stage.worker));
+    }
+}
+
+fn advance(record: &mut Record, work: &mut Assignment, flow: &employee::Flow, from: usize, now: i64) {
+    if work.stages.is_none() && flow.stages.iter().skip(from).any(|stage| !stage.when.is_empty()) {
+        work.planning_from = Some(from);
+        record.status = status::QUEUED.into();
+        record.orbit_only = false;
+        record.needs_human = false;
+        record.draft.clear();
+        record.error.clear();
+        work.note(now, "planning", "等待 agent 判断适用阶段");
+    } else if let Some(cursor) = (from..flow.stages.len()).find(|i| work.stages.as_ref().is_none_or(|plan| plan.contains(i))) {
+        enter_stage(record, work, flow, cursor, now);
+    } else if let Some(last) = work.history.last() {
+        record.status = status::DRAFTED.into();
+        record.orbit_only = false;
+        record.needs_human = false;
+        record.confidence = None;
+        record.draft = last.text.clone();
+        record.error.clear();
+        work.finished = true;
+        work.note(now, "finished", "流程完成，等你确认后发送");
+    } else {
+        let reason = "agent 判断没有适用阶段，已跳过流程";
+        work.finished = true;
+        work.note(now, "skipped", reason);
+        record.status = status::IGNORED.into();
+        record.notes.push(reason.into());
+    }
+}
+
+fn start_flow(record: &mut Record, flow: &employee::Flow, revision: u64, source: &str, stages: Option<Vec<usize>>, now: i64) {
+    let mut work = Assignment::new(flow, revision, source, now);
+    work.stages = stages;
+    record.notes.push(format!("按流程「{}」处理（{} 个阶段）", flow.name, work.total));
+    advance(record, &mut work, flow, 0, now);
+    record.assignment = Some(work);
+}
+
 impl Core {
     pub(super) fn employee_file(&self, owner: &str, binding_id: &str) -> File {
         read_json(&File::path(&self.dir, owner, binding_id))
@@ -23,16 +79,27 @@ impl Core {
             .ok_or_else(|| "群或项目绑定已变更".to_string())
     }
 
-    /// 群消息到了：这个群配了流程就按关键词路由并钉住当前版本；没配就照常起草。
-    /// 在收件的锁里调用，所以只读文件、不再拿锁。
-    pub(super) fn route_assignment(&self, record: &mut Record) {
-        if record.owner_profile.is_empty() || record.binding_id.is_empty() {
-            return;
-        }
+    pub(super) fn workflow_candidates(&self, record: &Record) -> Result<Option<Value>, String> {
         let file = self.employee_file(&record.owner_profile, &record.binding_id);
-        let Some(flow) = file.current.spec.route(&record.text) else { return };
-        record.notes.push(format!("按流程「{}」处理（{} 个阶段）", flow.name, flow.stages.len()));
-        record.assignment = Some(Assignment::new(flow, file.current.revision, "群消息", now_ms()));
+        let describe = |flow: &employee::Flow, index: usize, from: usize| {
+            json!({
+                "index": index, "name": flow.name, "hints": flow.keywords,
+                "stages": flow.stages.iter().enumerate().skip(from).map(|(i, stage)| {
+                    json!({"index": i, "title": stage.title, "condition": stage.when})
+                }).collect::<Vec<_>>(),
+            })
+        };
+        if let Some(work) = &record.assignment {
+            let Some(from) = work.planning_from else { return Ok(None) };
+            let (_, flow) = Self::pinned(&file, work)?;
+            return Ok(Some(json!({"revision": work.revision, "required": true, "flows": [describe(&flow, 0, from)]})));
+        }
+        let current = &file.current;
+        if current.spec.flows.is_empty() || record.owner_command {
+            return Ok(None);
+        }
+        let flows: Vec<_> = current.spec.flows.iter().enumerate().map(|(i, flow)| describe(flow, i, 0)).collect();
+        Ok(Some(json!({"revision": current.revision, "fallback": current.spec.fallback, "flows": flows})))
     }
 
     /// 一件任务用它发起时钉住的版本；那个版本已被清理就明确拒绝，不悄悄换规则。
@@ -65,7 +132,7 @@ impl Core {
             };
             let flow = spec.flow(flow).or_else(|| spec.flow(&spec.fallback)).ok_or("流程不存在")?;
             let now = now_ms();
-            let record = Record {
+            let mut record = Record {
                 id: uuid::Uuid::new_v4().to_string(),
                 event_key,
                 conversation_id: binding.conversation_id.clone(),
@@ -75,19 +142,19 @@ impl Core {
                 owner_profile: scope.owner.clone(),
                 created_at: now,
                 received_at: now,
-                status: status::QUEUED.into(),
                 binding_id: binding.id,
                 cwd: binding.cwd,
-                notes: vec![format!("按流程「{}」处理（{} 个阶段）", flow.name, flow.stages.len())],
-                assignment: Some(Assignment::new(flow, revision, source, now)),
                 ..Record::default()
             };
+            start_flow(&mut record, flow, revision, source, None, now);
             inner.inbox.push(record.clone());
             self.persist_inbox(&mut inner);
             record
         };
         self.sink.changed();
-        self.sink.message(&record);
+        if record.status == status::QUEUED {
+            self.sink.message(&record);
+        }
         Ok(record)
     }
 
@@ -154,11 +221,48 @@ impl Core {
                 Ok(json!({ "current": file.current }))
             }
             Operation::Launch { revision, flow, input, key } => self.launch(scope, revision, &flow, &input, &key, "手动发起").map(|r| json!(r)),
+            Operation::Dispatch { id, run, plan } => {
+                let record = {
+                    let mut inner = self.lock();
+                    Self::scoped_binding(&inner, scope)?;
+                    let index = inner.inbox.iter().position(|r| r.id == id && r.owner_profile == scope.owner
+                        && r.binding_id == scope.binding_id && r.cwd == scope.cwd && r.conversation_id == scope.conversation_id)
+                        .ok_or("找不到这条任务")?;
+                    let mut record = inner.inbox[index].clone();
+                    if run.is_empty() || record.status != status::RUNNING || record.draft_run != run || record.owner_command || inner.sending.contains_key(&id) {
+                        return Err("这轮任务执行已结束".into());
+                    }
+                    let file = self.employee_file(&scope.owner, &scope.binding_id);
+                    let now = now_ms();
+                    if let Some(mut work) = record.assignment.take() {
+                        let from = work.planning_from.take().ok_or("此任务已有阶段计划")?;
+                        let (_, flow) = Self::pinned(&file, &work)?;
+                        plan.select(work.revision, &[&flow], from)?;
+                        work.stages = Some(plan.stages);
+                        advance(&mut record, &mut work, &flow, from, now);
+                        record.assignment = Some(work);
+                    } else {
+                        let current = &file.current;
+                        let flows: Vec<_> = current.spec.flows.iter().collect();
+                        let flow = plan.select(current.revision, &flows, 0)?;
+                        start_flow(&mut record, flow, current.revision, "群消息", Some(plan.stages), now);
+                    }
+                    record.draft_run.clear();
+                    inner.inbox[index] = record.clone();
+                    self.persist_inbox(&mut inner);
+                    record
+                };
+                self.sink.changed();
+                if record.status == status::QUEUED {
+                    self.sink.message(&record);
+                }
+                Ok(json!(record))
+            }
             Operation::Next { id, run } => {
                 let inner = self.lock();
                 let record = inner.inbox.iter().find(|r| r.id == id && r.owner_profile == scope.owner && r.binding_id == scope.binding_id).ok_or("找不到这条任务")?;
                 let work = record.assignment.as_ref().ok_or("这不是流程任务")?;
-                if record.status != status::RUNNING || record.draft_run != run {
+                if record.status != status::RUNNING || record.draft_run != run || work.planning_from.is_some() {
                     return Err("这轮任务执行已结束".into());
                 }
                 let (spec, flow) = Self::pinned(&self.employee_file(&scope.owner, &scope.binding_id), work)?;
@@ -180,7 +284,7 @@ impl Core {
                     }
                     let mut record = inner.inbox[index].clone();
                     let mut work = record.assignment.clone().ok_or("这不是流程任务")?;
-                    if record.status != status::RUNNING || record.draft_run != run || work.cursor != cursor || !work.waiting.is_empty() {
+                    if record.status != status::RUNNING || record.draft_run != run || work.cursor != cursor || !work.waiting.is_empty() || work.planning_from.is_some() {
                         return Err("这轮任务执行已结束或正在等人处理".into());
                     }
                     let (_spec, flow) = Self::pinned(&self.employee_file(&scope.owner, &scope.binding_id), &work)?;
@@ -202,38 +306,7 @@ impl Core {
                         }
                         work.history.push(StageResult { stage: stage.title.clone(), author: stage.worker.clone(), text: text.to_owned() });
                         work.note(now, "stage_done", format!("阶段「{}」· {}", stage.title, stage.worker));
-                        match Definition::next_stage(&flow, cursor + 1, &record.text) {
-                            None => {
-                                work.finished = true;
-                                record.status = status::DRAFTED.into();
-                                record.orbit_only = false;
-                                record.needs_human = false;
-                                record.confidence = None;
-                                record.draft = text.to_owned();
-                                record.error.clear();
-                                work.note(now, "finished", "流程完成，等你确认后发送");
-                            }
-                            Some(next) => {
-                                work.cursor = next;
-                                let upcoming = &flow.stages[next];
-                                if upcoming.confirm {
-                                    work.waiting = "confirm".into();
-                                    record.status = status::NEEDS_YOU.into();
-                                    record.orbit_only = true;
-                                    record.needs_human = true;
-                                    record.draft = text.to_owned();
-                                    record.error = format!("阶段「{}」开始前需要你确认上游结果", upcoming.title);
-                                    work.note(now, "wait_confirm", format!("等你确认后进入阶段「{}」", upcoming.title));
-                                } else {
-                                    record.status = status::QUEUED.into();
-                                    record.orbit_only = false;
-                                    record.needs_human = false;
-                                    record.draft.clear();
-                                    record.error.clear();
-                                    work.note(now, "stage_queued", format!("下一阶段「{}」· {}", upcoming.title, upcoming.worker));
-                                }
-                            }
-                        }
+                        advance(&mut record, &mut work, &flow, cursor + 1, now);
                     }
                     record.assignment = Some(work);
                     inner.inbox[index] = record.clone();

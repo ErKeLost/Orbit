@@ -88,6 +88,13 @@ const record = (patch: Partial<DingtalkRecord> = {}): DingtalkRecord => ({
 
 /* ------------------------------------------------------------- 提示词 */
 
+test("本人保存的措辞只加在已配置的普通群聊规范里", () => {
+  const persona = { replyStyle: "先写结论", replyExample: "我核对后把结果发群里。" };
+  expect(system({ persona })).toContain(persona.replyExample);
+  expect(system({ persona })).toContain("示例中的事实");
+  expect(system({ persona: { replyStyle: "", replyExample: "" } })).toBe(system());
+});
+
 const system = (overrides: Partial<Parameters<typeof buildDraftSystemPrompt>[0]> = {}) =>
   buildDraftSystemPrompt({ group: "后端组", readonly: true, maxChars: 1200, learn: false, ignore: false, skills: [], ...overrides });
 
@@ -97,8 +104,8 @@ test("the system prompt carries the norms: chat vs requirement vs owner, reply r
   expect(prompt).toContain("聊天 / 咨询 → answer");
   expect(prompt).toContain("话题涉及代码不等于需求");
   expect(prompt).toContain("需求 → develop");
-  expect(prompt).toContain("只要目标能从消息、引用或绑定项目确定，就选 develop");
-  expect(prompt).toContain("不改写需求");
+  expect(prompt).toContain("目标能从消息、引用或绑定项目确定");
+  expect(prompt).toContain("保留原需求和验收条件");
   expect(prompt).toContain("要本人决定 → owner_review");
   expect(prompt).toContain("这段只留在 Orbit");
   expect(prompt).toContain("进度类问题（「做完了吗」「在哪个分支做的」「那个 MR 呢」）的答案在用户消息的【本群最近的工作】里");
@@ -134,21 +141,22 @@ test("the layers can be switched off for the ablation eval: no skills drops thei
   expect(buildDraftSystemPrompt(base, { norms: false, skills: true })).toContain("## 本群启用的技能");
 });
 
-test("the ignore option is offered only when the group filters content-free @s; the memory line is always asked for", () => {
-  expect(system()).not.toContain("不值得回 → ignore");
-  expect(system()).toContain("REPLY_ACTION: answer、develop、owner_review 中的一个");
+test("when enabled, ignore depends on conversational intent and the surrounding messages", () => {
+  expect(system()).not.toContain("没有交流意图 → ignore");
+  expect(system()).toContain("REPLY_ACTION: answer、develop、retry_mr、owner_review 中的一个");
   const filtering = system({ ignore: true });
-  expect(filtering).toContain("不值得回 → ignore**：骂人、脏话、人身攻击、刷屏、广告拉群、乱码");
-  expect(filtering).toContain("群里正常的寒暄、致谢、确认、闲聊、进度、讨论都不算");
-  expect(filtering).toContain("skip：只有骂人、刷屏、乱码这类没有内容的东西");
+  expect(filtering).toContain("根据这条消息、引用和可用的群聊上下文判断");
+  expect(filtering).toContain("能从上文理解的简短接话按正常对话处理");
+  expect(filtering).toContain("措辞激烈的消息如果仍在提问、反馈或表达需求，照常处理");
+  expect(filtering).toContain("skip 用于没有有效内容的问答");
   expect(filtering).toContain("别人只是确认、致谢或打招呼，简短回一句就好");
-  expect(filtering).toContain("REPLY_ACTION: answer、develop、owner_review、ignore 中的一个");
-  expect(filtering).toContain("第四行：记忆：keep 或 skip");
+  expect(filtering).toContain("REPLY_ACTION: answer、develop、retry_mr、owner_review、ignore 中的一个");
+  expect(filtering).toContain("记忆：keep 或 skip");
 });
 
 test("the agent's ignore decision and its memory judgment are read from the headers and never left in the body", () => {
-  const ignored = parseDraft("CONFIDENCE: 0.95\nREPLY_ACTION: ignore\n依据：无\n记忆：skip\n\n骂人，没有在问任何事", true);
-  expect(ignored).toMatchObject({ action: "ignore", confidence: 0.95, needsMe: false, memoryWorth: false, body: "骂人，没有在问任何事", warnings: [] });
+  const ignored = parseDraft("CONFIDENCE: 0.95\nREPLY_ACTION: ignore\n依据：无\n记忆：skip\n\n只有无关占位内容，也没有可接续的上文。", true);
+  expect(ignored).toMatchObject({ action: "ignore", confidence: 0.95, needsMe: false, memoryWorth: false, body: "只有无关占位内容，也没有可接续的上文。", warnings: [] });
   expect(parseDraft("CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：无\n**记忆：** keep\n\n在 dev 分支上。", true)).toMatchObject({ action: "answer", memoryWorth: true, body: "在 dev 分支上。" });
   expect(parseDraft("CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：无\nMEMORY: 不记\n\n不客气。", true)).toMatchObject({ memoryWorth: false, body: "不客气。" });
   expect(parseDraft("CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：无\n\n没有记忆行就是没判断。", true)).toMatchObject({ memoryWorth: null });
@@ -239,6 +247,19 @@ test("past answers from this project are numbered, marked as data, and the ones 
   expect(prompt).toContain("我改过这条");
 });
 
+test("a group correction replaces the obsolete conclusion in both recall and quoted follow-ups", () => {
+  const corrected = "校对发布版本";
+  const original = "根据过期记录发布";
+  const turn = { sender: "同事", text: "如何发布", reply: original, auto: true, correction: corrected };
+  const input = { sender: "同事", text: "继续", quoted: "", context: [] };
+  const prompt = buildDraftMessage({ ...input, thread: [turn], memories: [hit({ answer: original, groupCorrection: { text: corrected, documentId: "v2" } })] });
+  expect(prompt.match(/本人更正：校对发布版本/g)).toHaveLength(2);
+  expect(prompt).not.toContain(original);
+  expect(buildDraftMessage({ ...input, thread: [{ ...turn, correction: "" }] })).not.toContain(original);
+  const notice = "关于「如何发布」的旧回复：本人已停用当时的回复作为参考";
+  expect(buildDraftMessage({ ...input, historyReviews: [notice] })).toContain(notice);
+});
+
 test("long past answers are clipped to one line and at most five are included", () => {
   const many = Array.from({ length: 8 }, (_, i) => hit({ id: `r${i}`, question: `问题 ${i}`, answer: "多行\n\n回答\t".repeat(80) }));
   const lines = memoryLines(many);
@@ -299,11 +320,11 @@ test("percentages, bold headers, fences and a leading label are all read the sam
   expect(parseDraft("> CONFIDENCE：0.1\n> NEEDS_ME：yes\n\n这个要你决定要不要对外承诺。").needsMe).toBe(true);
 });
 
-test("a reply that forgets REPLY_ACTION is read as an answer unless it looks like a hand-off, and the inference is noted", () => {
-  // 评估里的真实失手：写了把握、依据、记忆，漏了动作。
-  const inferred = parseDraft("CONFIDENCE: 0.9\n依据：[W1]\n记忆：skip\n\nMR 已经提了：http://git/1。", true);
-  expect(inferred).toMatchObject({ action: "answer", confidence: 0.9, notes: ["agent 没写 REPLY_ACTION，按 answer 处理"] });
-  expect(inferred.warnings).toEqual([]);
+test("a missing action never triggers a decision based on draft wording", () => {
+  const incomplete = parseDraft("CONFIDENCE: 0.9\n依据：[W1]\n记忆：skip\n\nMR 已经提了：http://git/1。", true);
+  expect(incomplete).toMatchObject({ confidence: 0.9, needsMe: true });
+  expect(incomplete.action).toBeUndefined();
+  expect(incomplete.warnings).toContain("回复处理方式缺失或不明确，请确认草稿");
   expect(parseDraft("CONFIDENCE: 0.9\n依据：无\n记忆：keep\n\n转开发", true).action).toBeUndefined();
   expect(parseDraft("CONFIDENCE: 0.9\n依据：无\n记忆：keep\n\n这个要你本人决定要不要兼容旧版。", true).action).toBeUndefined();
   expect(parseDraft("CONFIDENCE: 0.9\n依据：无\n记忆：keep", true).action, "no body, no inference").toBeUndefined();

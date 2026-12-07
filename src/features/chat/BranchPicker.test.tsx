@@ -115,3 +115,35 @@ test("refreshes the current branch while the picker is closed and keeps worktree
   await render("/worktree");
   expect(trigger()?.textContent).toBe("worktree-branch");
 });
+
+test("creates a separate session at the requested Git ref and opens the checkout cwd", async () => {
+  const { workspaceTabs } = await import("../shell/use-workspace-tabs");
+  const opened = vi.spyOn(workspaceTabs, "openSession").mockResolvedValue();
+  const standard = native.getMockImplementation()!;
+  const tree = { id: "123", branch: "orbit/123", cwd: "/isolated/sub", project: "/repo", sessionPath: "/sessions/new.jsonl" };
+  native.mockImplementation(async (command, args) => {
+    if (command === "create_session_worktree") return tree;
+    if (command === "list_session_worktrees") return [];
+    return standard(command, args);
+  });
+  try {
+    useWorkspace.setState({ cwd: "/repo" });
+    await render();
+    const dialog = await openPicker();
+    const launch = [...dialog.querySelectorAll("button")].find(button => button.textContent?.includes("独立工作树会话"))!;
+    await act(async () => launch.click());
+    await act(async () => vi.advanceTimersByTimeAsync(10));
+    const form = document.body.querySelector("form")!;
+    const base = form.querySelector<HTMLInputElement>("input[list]")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(base, "release-1");
+      base.dispatchEvent(new Event("input", { bubbles: true }));
+      for (const checkbox of form.querySelectorAll<HTMLInputElement>("input[type=checkbox]")) checkbox.click();
+    });
+    await act(async () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(native).toHaveBeenCalledWith("create_session_worktree", { project: "/repo", cwd: "/repo", base: "release-1", includeChanges: true, fetchLatest: true });
+    expect(opened).toHaveBeenCalledWith({ cwd: tree.cwd, path: tree.sessionPath });
+  } finally {
+    opened.mockRestore();
+  }
+});

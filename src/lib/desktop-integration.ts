@@ -10,6 +10,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window"
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as autostartIsEnabled } from "@tauri-apps/plugin-autostart"
 import { isRegistered, register, unregister } from "@tauri-apps/plugin-global-shortcut"
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification"
+import { readLocalState, writeLocalState } from "./local-state"
 import { persistState } from "./persistent"
 
 /** Global hotkey that shows or hides the main window. */
@@ -40,11 +41,7 @@ export const NOTIFY_ON_COMPLETE_KEY = "pi-gui.notifyOnComplete"
 export const KEEP_AWAKE_KEY = "orbit.keepAwake"
 
 export function readKeepAwake(): boolean {
-  try {
-    return localStorage.getItem(KEEP_AWAKE_KEY) !== "false"
-  } catch {
-    return true
-  }
+  return readLocalState(KEEP_AWAKE_KEY) !== "false"
 }
 
 /**
@@ -56,11 +53,7 @@ export function readKeepAwake(): boolean {
  */
 export async function writeKeepAwake(enabled: boolean): Promise<boolean> {
   const value = String(enabled)
-  try {
-    localStorage.setItem(KEEP_AWAKE_KEY, value)
-  } catch {
-    // Storage unavailable; the preference applies to this run only.
-  }
+  writeLocalState(KEEP_AWAKE_KEY, value)
   persistState(KEEP_AWAKE_KEY, value)
   if (!isTauri()) return enabled
   return invoke<boolean>("set_keep_awake", { enabled })
@@ -92,20 +85,29 @@ export async function writeGlobalShortcut(enabled: boolean): Promise<void> {
   })
 }
 
-/** 注册唤起 quick composer 的全局快捷键；返回注销函数。 */
-export async function installQuickComposerShortcut(): Promise<() => void> {
-  if (!isTauri()) return () => {}
-  try {
-    if (await isRegistered(QUICK_COMPOSER_SHORTCUT)) await unregister(QUICK_COMPOSER_SHORTCUT)
+// Native registration and removal must finish in mount order, including StrictMode replays.
+let quickShortcutOperation = Promise.resolve();
+
+export function installQuickComposerShortcut(): () => void {
+  if (!isTauri()) return () => {};
+  let disposed = false;
+  let installed = false;
+  quickShortcutOperation = quickShortcutOperation.then(async () => {
+    if (disposed) return;
+    if (await isRegistered(QUICK_COMPOSER_SHORTCUT)) await unregister(QUICK_COMPOSER_SHORTCUT);
+    if (disposed) return;
     await register(QUICK_COMPOSER_SHORTCUT, event => {
-      if (event.state !== "Pressed") return
-      void invoke("quick_toggle")
-    })
-  } catch {
-    // 被别的应用占了就安静放弃：这个功能是便利，不是必需。
-    return () => {}
-  }
-  return () => void unregister(QUICK_COMPOSER_SHORTCUT).catch(() => {})
+      if (!disposed && event.state === "Pressed") void invoke("quick_toggle");
+    });
+    installed = true;
+  }).catch(() => {});
+  return () => {
+    if (disposed) return;
+    disposed = true;
+    quickShortcutOperation = quickShortcutOperation.then(async () => {
+      if (installed) await unregister(QUICK_COMPOSER_SHORTCUT);
+    }).catch(() => {});
+  };
 }
 
 /** Notify that a run finished. Silent while Orbit already has focus. */

@@ -1,3 +1,4 @@
+import { readLocalState, writeLocalState } from "./local-state"
 import { LazyStore } from "@tauri-apps/plugin-store"
 
 /**
@@ -77,29 +78,29 @@ function durableStore(): LazyStore | null {
   return store
 }
 
-/** Whether this runtime has a durable backend at all. */
+// A local change made while the native read is pending wins, including deletions.
+let restoring: Promise<void> | undefined
+const changedDuringRestore = new Set<string>()
 
-/**
- * Restore durable values into `localStorage`.
- *
- * Awaited once during bootstrap, before anything reads these keys. A key that is
- * already present locally wins: it is the more recent of the two only if the
- * durable write failed, and either way not overwriting it keeps this function
- * from ever losing data.
- */
-export async function restorePersistentState(): Promise<void> {
+export function restorePersistentState(): Promise<void> {
+  if (restoring) return restoring
   const target = durableStore()
-  if (!target) return
-  try {
+  if (!target) return Promise.resolve()
+  restoring = target.entries<unknown>().then(entries => {
+    const values = new Map(entries)
     for (const key of DURABLE_KEYS) {
-      const value = await target.get<string>(key)
-      if (value === undefined || value === null) continue
-      if (localStorage.getItem(key) === null) localStorage.setItem(key, value)
+      const value = values.get(key)
+      if (typeof value === "string" && !changedDuringRestore.has(key) && readLocalState(key) === null) {
+        writeLocalState(key, value)
+      }
     }
-  } catch {
-    // A corrupt or unreadable store must not block startup; the app runs on
-    // localStorage exactly as it did before this module existed.
-  }
+  }).catch(() => {
+    // The renderer can start with local defaults when durable storage is unavailable.
+  }).finally(() => {
+    changedDuringRestore.clear()
+    restoring = undefined
+  })
+  return restoring
 }
 
 /**
@@ -111,6 +112,7 @@ export async function restorePersistentState(): Promise<void> {
  */
 export function persistState(key: string, value: string | null): void {
   if (!(DURABLE_KEYS as readonly string[]).includes(key)) return
+  if (restoring) changedDuringRestore.add(key)
   const target = durableStore()
   if (!target) return
   void (value === null ? target.delete(key) : target.set(key, value)).catch(() => undefined)

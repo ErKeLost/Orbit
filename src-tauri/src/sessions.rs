@@ -657,6 +657,20 @@ fn fallback_mtime_ms(stamp: Option<FileStamp>) -> i64 {
 
 /// 列出某个项目的全部会话（与 SDK `SessionManager.list(cwd)` 同源同序）。
 pub(crate) fn list_project_sessions(cwd: &Path) -> Result<Vec<SessionSummary>, String> {
+    let mut list = list_checkout_sessions(cwd)?;
+    #[cfg(desktop)]
+    {
+        for record in crate::session_worktrees::project_worktrees(cwd)? {
+            if record.project == dunce::simplified(cwd) {
+                list.extend(list_checkout_sessions(&record.cwd)?);
+            }
+        }
+        list.sort_by_key(|summary| std::cmp::Reverse(summary.modified_ms));
+    }
+    Ok(list)
+}
+
+fn list_checkout_sessions(cwd: &Path) -> Result<Vec<SessionSummary>, String> {
     let dir = encoded_sessions_dir(cwd);
     let read_dir = match fs::read_dir(&dir) {
         Ok(read) => read,

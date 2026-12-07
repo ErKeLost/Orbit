@@ -157,7 +157,7 @@ describe("terminal dock ownership", () => {
     // Off by default, and the render is gated on it rather than on `true`.
     expect(chatPane).toMatch(/withTerminal = false/)
     expect(chatPane).toMatch(/terminalAvailable = withTerminal/)
-    expect(readFileSync("src/features/shell/rail/MobileShell.tsx", "utf8")).toContain("<ChatPane withTerminal />")
+    expect(readFileSync("src/features/shell/rail/MobileShell.tsx", "utf8")).toContain("<ChatPane withTerminal visible={showChat} />")
   })
 
   test("hiding the dock keeps its shells", () => {
@@ -179,7 +179,7 @@ describe("panel switches keep the work area alive", () => {
     const app = readFileSync("src/App.tsx", "utf8")
     const workArea = app.slice(app.indexOf("function WorkArea("), app.indexOf("export default function App("))
     expect(workArea).not.toMatch(/if \(panel === "(settings|inbox|search|automations)"\) return/)
-    expect(workArea).toContain('{panel === "settings" ? <SettingsView /> : null}')
+    expect(workArea).toContain('{fullPage?.view}')
     // The grid itself is conditional CSS, not a conditional render.
     expect(workArea).toMatch(/className=\{panel === "chat" \? "relative min-h-0 min-w-0 flex-1" : "hidden"\}/)
   })
@@ -191,10 +191,10 @@ describe("panel switches keep the work area alive", () => {
     // black while the panel was "open".
     const app = readFileSync("src/App.tsx", "utf8")
     const workArea = app.slice(app.indexOf("function WorkArea("), app.indexOf("export default function App("))
-    expect(workArea).toContain('const overlayPanel = panel === "settings" || panel === "inbox" || panel === "search" || panel === "automations"')
-    expect(workArea).toContain('className={overlayPanel ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}')
-    const panelAt = workArea.indexOf("{panel === \"chat\" ? null : <Panel />}")
-    expect(panelAt).toBeGreaterThan(workArea.indexOf("<section className={overlayPanel"))
+    expect(workArea).toContain('const fullPage = fullPagePanels[panel]')
+    expect(workArea).toContain('className={fullPage ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}')
+    const panelAt = workArea.indexOf("<Panel panel={panel} />")
+    expect(panelAt).toBeGreaterThan(workArea.indexOf("<section className={fullPage"))
   })
 
   test("a zero-sized browser stage hides the native view instead of leaving it floating", () => {

@@ -1,3 +1,4 @@
+import { readLocalState } from './local-state'
 import {emptyTelemetry,observe,type Telemetry} from './telemetry'
 import { create } from 'zustand'
 import { useStoreWithEqualityFn } from 'zustand/traditional'
@@ -23,14 +24,21 @@ export function isSessionBusy({ transcript }: Pick<Workspace, 'transcript'>): bo
   return transcript.running || transcript.submitted || transcript.compacting;
 }
 
-const initialMultiAgentMode=()=>typeof localStorage!=='undefined'&&localStorage.getItem('pi-gui.multiAgentEnabled')==='true'
-const initialComputerUseMode=()=>typeof localStorage!=='undefined'&&localStorage.getItem('pi-gui.computerUseEnabled')==='true'
+const initialMultiAgentMode=()=>readLocalState('pi-gui.multiAgentEnabled')==='true'
+const initialComputerUseMode=()=>readLocalState('pi-gui.computerUseEnabled')==='true'
 // Browser Use 默认开启：它只驱动自己那个 Chrome，不碰用户的桌面；关掉后扩展里的
 // /gui-browser-use-mode 才不会把 browser_* 工具放回工具集。
-const initialBrowserUseMode=()=>typeof localStorage!=='undefined'&&localStorage.getItem('pi-gui.browserUseEnabled')!=='false'
+const initialBrowserUseMode=()=>readLocalState('pi-gui.browserUseEnabled')!=='false'
+// Even selecting the already visible panel supersedes an unfinished launch or session switch.
+let panelRevision = 0
+export const currentPanelRevision = () => panelRevision
+
 export const workspaceStore=create<Workspace>((set)=>({
   telemetry:emptyTelemetry(),inspector:false,transcript:emptyTranscript(),state:null,connection:'offline',runtimeTarget:'unknown',runtimePlatform:'',remoteTheme:null,remoteMachineName:'',cwd:'',connectionId:'',homeDir:'',workspaceMode:'project',piVersion:'',panel:'chat',settingsPage:'general',error:null,draft:'',dialogs:[],notices:[],statuses:{},widgets:{},liveSessions:[],agents:null,multiAgentEnabled:initialMultiAgentMode(),computerUseEnabled:initialComputerUseMode(),browserUseEnabled:initialBrowserUseMode(),screenPip:false,screenExpanded:false,
-  set:(patch)=>set(patch),
+  set:(patch)=>{
+    if(patch.panel !== undefined) panelRevision += 1
+    set(patch)
+  },
   updateAgentSnapshot:(input)=>set(current=>{
     if(input==null||input==='')return {agents:null}
     const agents=parseAgentSnapshot(input)

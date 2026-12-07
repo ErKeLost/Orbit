@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { sameRemoteProjects, useRemoteWorkspace } from "../src/lib/remote-workspace"
 import {
   replaceProject,
   projectExtraRoots,
@@ -18,6 +19,21 @@ describe("multi-root projects", () => {
     const value: Project = { path: "/work/app/", name: "app", roots: ["/work/app", "/work/api/", "/work/api", "/work/web"] }
     expect(projectRoots(value)).toEqual(["/work/app", "/work/api", "/work/web"])
     expect(projectExtraRoots(value)).toEqual(["/work/api", "/work/web"])
+  })
+
+  test("remote snapshots notify on root-only edits and keep the same reference on an identical refresh", () => {
+    const { setProjects } = useRemoteWorkspace.getState()
+    const original = [project("/work/app", ["/api", "/web"])]
+    setProjects(original)
+    const first = useRemoteWorkspace.getState().projects
+    setProjects([project("/work/app", ["/api", "/web"])])
+    expect(useRemoteWorkspace.getState().projects).toBe(first)
+    const reordered = [project("/work/app", ["/web", "/api"])]
+    expect(sameRemoteProjects(original, reordered)).toBe(false)
+    setProjects(reordered)
+    expect(useRemoteWorkspace.getState().projects).toEqual(reordered)
+    setProjects([project("/work/app")])
+    expect(useRemoteWorkspace.getState().projects[0].roots).toBeUndefined()
   })
 
   test("只有一个目录时不写 roots（主目录已经是它了）", () => {

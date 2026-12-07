@@ -1,4 +1,4 @@
-import { Suspense, useEffect, useState } from "react";
+import { Suspense, useEffect, useLayoutEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useWorkspace } from "../../../lib/store";
 import { changeSession, report } from "../../../lib/rpc";
@@ -8,9 +8,9 @@ import { Plus, Settings, SlidersHorizontal, X, MessageMultiple, PanelLeft, AppWi
 import { Inbox as InboxIcon } from "../../../shared/ui/icons";
 import { ChatPane } from "../../chat/ChatPane";
 import { ScopedLinkedWorkItemNotice } from "../../inbox/ui/LinkedWorkItemUpdateNotice";
-import { FileView, InboxView, SettingsView, VoicePage } from "../lazySurfaces";
+import { FileView, VoicePage } from "../lazySurfaces";
 import { SettingsNav } from "../../settings/SettingsNav";
-import { Panel } from "../../../components/Panels";
+import { fullPagePanels, Panel } from "../../../components/Panels";
 import { MobileProjectList } from "./MobileProjectList";
 import { useInboxUnseenCount } from "../../inbox/model/inboxSeen";
 import { SessionSidebar } from "../sessions/SessionSidebar";
@@ -21,7 +21,7 @@ import { observeKeyboardInset } from "../../../lib/keyboard-inset";
 import { observeSystemBarInsets } from "../../../lib/system-insets";
 import { installBackGesture, registerBackHandler } from "../../../lib/back-gesture";
 import { installVoiceWake, onVoiceWake, openVoiceFromWake } from "../../../lib/voice-wake";
-import { mergeProjectSessions, useProjectSessions } from "../../../hooks/use-project-sessions";
+import { useProjectSession } from "../../../hooks/use-project-sessions";
 
 /**
  * Android / narrow layout. The same Orbit surfaces, stacked: a 44px title
@@ -34,41 +34,41 @@ export function MobileShell({ onSearch }: { onSearch: () => void }) {
   const online = useWorkspace((state) => state.connection === "online");
   const screenPip = useWorkspace((state) => state.screenPip);
   const sessionFile = useWorkspace((state) => state.state?.sessionFile);
-  const liveSessions = useWorkspace((state) => state.liveSessions);
   const [drawer, setDrawer] = useState(false);
   const [drawerTab, setDrawerTab] = useState<"sessions" | "projects">("sessions");
   // A phone has no room for the desktop's pane grid, so a file takes the whole
   // surface and the conversation waits behind it.
-  const [chatSurface, setChatSurface] = useState(true);
+  const [chatSurface, setChatSurface] = useState(() => panel !== "chat" || useShell.getState().fileOpenSeq === 0);
   const paneId = useActiveWorkspace((workspace) => workspace.activePane);
   const pane = useActiveWorkspace((workspace) => workspace.panes[workspace.activePane]);
-  const fileOpenSeq = useShell((state) => state.fileOpenSeq);
   const openFile = pane ? pane.files.find((file) => file.path === pane.activeFile) ?? pane.files[0] ?? null : null;
-  const showFile = openFile != null && !chatSurface;
-  const voiceVisible = panel === "voice" && !showFile;
+  const fullPage = fullPagePanels[panel];
+  const showFile = panel === "chat" && openFile != null && !chatSurface;
+  const showChat = panel === "chat" && !showFile;
+  const voiceVisible = panel === "voice";
+  const [chatVisited, setChatVisited] = useState(showChat);
+  const [fileVisited, setFileVisited] = useState(showFile);
+  if (showChat && !chatVisited) setChatVisited(true);
+  if (showFile && !fileVisited) setFileVisited(true);
   const [voiceMounted, setVoiceMounted] = useState(voiceVisible);
   useEffect(() => { if (voiceVisible) setVoiceMounted(true); }, [voiceVisible]);
-  const sessions = useProjectSessions(cwd);
-  const merged = mergeProjectSessions(cwd, sessions.data ?? [], liveSessions);
-  const session = merged.sessions.find((item) => item.path === sessionFile);
+  const session = useProjectSession(cwd, sessionFile);
   const title =
-    panel === "settings" ? "设置" : panel === "inbox" ? "收件箱" : compactTitle(session?.name || session?.firstMessage, "新会话", 28);
+    fullPage?.title ?? (voiceVisible ? "语音" : compactTitle(session?.name || session?.firstMessage, "新会话", 28));
   const inboxUnseen = useInboxUnseenCount();
 
   // A file opened anywhere — the tree, search, a diff — becomes what the phone
   // is looking at. `fileOpenSeq` rather than the open files themselves: asking
   // for a file that is already open behind the chat must bring it forward again.
-  useEffect(() => {
-    if (fileOpenSeq === 0) return;
+  useLayoutEffect(() => useShell.subscribe((next, previous) => {
+    if (next.fileOpenSeq === previous.fileOpenSeq) return;
     useWorkspace.getState().set({ panel: "chat" });
     setChatSurface(false);
-  }, [fileOpenSeq]);
+    setDrawer(false);
+  }), []);
 
   // Picking anything in the drawer closes it, like a native nav drawer.
-  useEffect(() => setDrawer(false), [sessionFile, cwd, panel, fileOpenSeq]);
-  useEffect(() => {
-    useShell.getState().setSidebarTab("sessions");
-  }, []);
+  useEffect(() => setDrawer(false), [sessionFile, cwd, panel]);
   // The keyboard covers the composer on Android unless something shrinks the
   // shell; `MainActivity` pads the WebView, and this publishes the same number
   // for the shells that resize the visual viewport instead. See
@@ -166,7 +166,7 @@ export function MobileShell({ onSearch }: { onSearch: () => void }) {
         >
           <AppWindow className="size-4" strokeWidth={1.75} />
         </TitleIconButton>
-        <TitleIconButton label="新会话" disabled={!online} onClick={() => { useWorkspace.getState().set({ panel: "chat" }); void changeSession({ type: "new_session" }).catch(report); }}>
+        <TitleIconButton label="新会话" disabled={!online} onClick={() => { setChatSurface(true); useWorkspace.getState().set({ panel: "chat" }); void changeSession({ type: "new_session" }).catch(report); }}>
           <Plus className="size-4" strokeWidth={1.75} />
         </TitleIconButton>
       </header>
@@ -179,19 +179,24 @@ export function MobileShell({ onSearch }: { onSearch: () => void }) {
             </Suspense>
           </div>
         )}
+        {chatVisited && (
+          <div className={showChat ? "mobile-composer-dock relative flex min-h-0 flex-1 flex-col" : "hidden"} inert={!showChat}>
+            <Suspense fallback={<div className="min-h-0 flex-1" />}>
+              <ChatPane withTerminal visible={showChat} />
+              <ScopedLinkedWorkItemNotice visible={showChat} />
+            </Suspense>
+          </div>
+        )}
+        {fileVisited && openFile && (
+          <div className={showFile ? "flex min-h-0 flex-1 flex-col" : "hidden"} inert={!showFile}>
+            <Suspense fallback={<div className="min-h-0 flex-1" />}>
+              <FileView paneId={paneId} cwd={cwd} showGrip={false} />
+            </Suspense>
+          </div>
+        )}
         <Suspense fallback={<div className="min-h-0 flex-1" />}>
-          {panel === "settings" ? <SettingsView /> : panel === "inbox" ? <InboxView /> : showFile ? (
-            <FileView paneId={paneId} cwd={cwd} showGrip={false} />
-          ) : panel === "voice" ? null : panel === "chat" ? (
-            <div className="mobile-composer-dock relative flex min-h-0 flex-1 flex-col">
-              <ChatPane withTerminal />
-              <ScopedLinkedWorkItemNotice visible={panel === "chat"} />
-            </div>
-          ) : (
-            <div className="min-h-0 flex-1 overflow-y-auto">
-              <Panel />
-            </div>
-          )}
+          {fullPage?.view}
+          {!fullPage && panel !== "chat" && panel !== "voice" && <Panel panel={panel} />}
         </Suspense>
       </main>
 

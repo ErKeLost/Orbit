@@ -32,6 +32,8 @@ pub struct Binding {
     pub enabled: bool,
     /// 空 = 继承全局模式。
     pub mode: String,
+    /// Independent of reply mode. Older clients may omit this field when saving.
+    pub allow_auto_develop: Option<bool>,
     /// `readonly`（默认，硬限制）或 `full`（与你自己的会话一样，只有你明确打开才会用）。
     pub permission: String,
     /// 允许触发的发送人 openDingTalkId；空 = 群里任何人 @ 你都行。
@@ -40,6 +42,12 @@ pub struct Binding {
     pub allow_code: bool,
     /// 只为这个群、它绑定的项目启用 Hindsight 语义记忆。
     pub hindsight: bool,
+    /// Only this verified account may request the bound project in Finder.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub owner_computer: String,
+    /// Present only when the settings form explicitly changes the grant.
+    #[serde(default, skip_serializing)]
+    pub expected_owner_computer: Option<String>,
     /// Optional context supplied by the owner of this group binding.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub task_instructions: String,
@@ -51,6 +59,9 @@ pub struct Binding {
     pub skills: Option<Vec<String>>,
     /// 这个群最近一次起草的会话文件，供界面定位。
     pub session_path: String,
+    /// Authenticated DingTalk account that populated session_path.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub session_owner: String,
 }
 
 impl Default for Binding {
@@ -62,14 +73,18 @@ impl Default for Binding {
             cwd: String::new(),
             enabled: true,
             mode: String::new(),
+            allow_auto_develop: None,
             permission: PERMISSION_READONLY.into(),
             allowed_senders: Vec::new(),
             allow_code: false,
             hindsight: false,
+            owner_computer: String::new(),
+            expected_owner_computer: None,
             task_instructions: String::new(),
             include_gitlab: false,
             skills: None,
             session_path: String::new(),
+            session_owner: String::new(),
         }
     }
 }
@@ -264,9 +279,33 @@ impl Config {
             if !matches!(binding.permission.as_str(), PERMISSION_READONLY | PERMISSION_FULL) {
                 return Err("会话权限只能是 readonly 或 full".into());
             }
-            if binding.id.is_empty() || !seen_ids.insert(binding.id.clone()) {
+            let old = if binding.id.is_empty() {
+                None
+            } else {
+                let old = previous.binding(&binding.id).ok_or("这个群绑定已删除，请刷新后重新添加")?;
+                if old.conversation_id != binding.conversation_id {
+                    return Err("不能更换已保存绑定的群，请删除后添加新群".into());
+                }
+                Some(old)
+            };
+            // A binding id also owns running tasks and saved employee schedules.
+            // A different workspace needs a new id even if the same group stays bound.
+            if old.is_none_or(|b| b.cwd != binding.cwd) {
                 binding.id = uuid::Uuid::new_v4().to_string();
-                seen_ids.insert(binding.id.clone());
+            }
+            let old_grant = old.map_or("", |old| old.owner_computer.as_str());
+            if let Some(expected) = binding.expected_owner_computer.take() {
+                if expected != old_grant {
+                    return Err("本群的电脑指令授权已变更，请刷新后重新选择".into());
+                }
+            } else {
+                binding.owner_computer = old_grant.to_owned();
+            }
+            if old.is_some_and(|old| old.cwd != binding.cwd) {
+                binding.owner_computer.clear();
+            }
+            if !seen_ids.insert(binding.id.clone()) {
+                return Err("群绑定重复，请刷新后重试".into());
             }
             binding.task_instructions = binding.task_instructions.trim().to_string();
             if binding.task_instructions.chars().count() > 4000 {
@@ -284,14 +323,20 @@ impl Config {
                 .collect();
             // 群名和会话文件都是运行时记下的：事件带来群名、首次起草带来会话。设置页保存的是
             // 它打开时看到的那份，不该把它们冲掉。
-            match previous.binding(&binding.id).filter(|old| old.cwd == binding.cwd && old.conversation_id == binding.conversation_id) {
+            let existing = previous.binding(&binding.id).filter(|old| old.cwd == binding.cwd && old.conversation_id == binding.conversation_id);
+            binding.allow_auto_develop.get_or_insert_with(|| existing.and_then(|old| old.allow_auto_develop).unwrap_or(false));
+            match existing {
                 Some(old) => {
                     if binding.title.is_empty() {
                         binding.title = old.title.clone();
                     }
                     binding.session_path = old.session_path.clone();
+                    binding.session_owner = old.session_owner.clone();
                 }
-                None => binding.session_path = String::new(),
+                None => {
+                    binding.session_path.clear();
+                    binding.session_owner.clear();
+                }
             }
         }
         Ok(self)
@@ -462,13 +507,10 @@ mod tests {
         // 生效规则（群没勾过 = 跟随默认；勾过哪怕是空 = 用群的）在网页端 `effectiveSkills`。
         let mut config = Config::default();
         config.default_skills = vec!["deliver-mr".into()];
-        let mut inherits = binding("cidA");
-        inherits.id = "b1".into();
+        let inherits = binding("cidA");
         let mut own = binding("cidB");
-        own.id = "b2".into();
         own.skills = Some(vec![" ide-agent-team ".into(), "ide-agent-team".into(), "".into()]);
         let mut none = binding("cidC");
-        none.id = "b3".into();
         none.skills = Some(Vec::new());
         config.bindings = vec![inherits, own, none];
         let config = config.normalized(&Config::default()).unwrap();

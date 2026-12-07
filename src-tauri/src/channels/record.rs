@@ -28,6 +28,12 @@ pub struct Record {
     pub title: String,
     pub sender: String,
     pub sender_id: String,
+    /// Reserved DingTalk commands are exclusively handled by the desktop.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub owner_command: bool,
+    /// Verified input provenance only. The desktop checks this open ID against the signed-in owner.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub owner_command_sender: String,
     pub text: String,
     pub quoted: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -52,12 +58,14 @@ pub struct Record {
     /// Ordinary Pi session in the bound project, independent of historical worktree sessions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) task_session: Option<crate::dingtalk::development::ProjectSession>,
-    /// 开发会话开工、收工时绑定项目的当前分支：群里问「在哪个分支做的」，答案在这里。
+    /// 旧版本记录的绑定目录分支，保留用于读取历史。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) task_branch: String,
     /// 开发会话开始的时间（毫秒）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) task_started_at: Option<i64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) development_completed: bool,
     /// 这条记录按群级数字员工的流程走时的进度；没有 = 普通起草。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) assignment: Option<crate::dingtalk::employee::Assignment>,
@@ -120,6 +128,8 @@ impl Default for Record {
             title: String::new(),
             sender: String::new(),
             sender_id: String::new(),
+            owner_command: false,
+            owner_command_sender: String::new(),
             text: String::new(),
             quoted: String::new(),
             quoted_message_id: String::new(),
@@ -136,6 +146,7 @@ impl Default for Record {
             task_session: None,
             task_branch: String::new(),
             task_started_at: None,
+            development_completed: false,
             assignment: None,
             memory_worth: None,
             draft_run: String::new(),

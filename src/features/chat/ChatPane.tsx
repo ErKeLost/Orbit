@@ -1,11 +1,11 @@
 import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { useWorkspace, useWorkspaceStore } from "../../lib/store";
+import { useWorkspace } from "../../lib/store";
 import { getSessionTurnDurations, persistedSessionFile, report } from "../../lib/rpc";
 import { useWorkspaceTabs } from "../shell/use-workspace-tabs";
 import type { AgentNode } from "../../lib/agents";
-import { groupDisplayMessages, reuseGroups, type Transcript } from "../../lib/protocol";
-import { readTurnDurations, saveTurnDurations, turnDurationId, turnElapsedMs } from "../../lib/turn-duration";
+import { transcriptLayout } from "../../lib/protocol";
+import { readTurnDurations, saveTurnDurations, turnDurationId } from "../../lib/turn-duration";
 import { useProjects } from "../../lib/projects";
 import { riseIntoAnchor, useConversationScroll } from "../../hooks/use-conversation-scroll";
 import { TranscriptJumpToBottom, useTranscriptJumpVisibility } from "./TranscriptJumpToBottom";
@@ -18,91 +18,17 @@ import { GalaxyDotBackground } from "../background/GalaxyDotBackground";
 import { TerminalDock } from "../terminal/TerminalDock";
 import { CHAT_PANE_ID, useShell } from "../shell/shellStore";
 import { useAppearance } from "../../lib/appearance";
-import { ErrorRow, InitialWorking, TranscriptGroupView, TranscriptSkeleton, type TranscriptGroup } from "./Transcript";
+import { ErrorRow, InitialWorking, TranscriptGroupView, TranscriptSkeleton } from "./Transcript";
 import { Composer } from "./Composer";
 import { DevelopmentSessionBar } from "../dingtalk/DevelopmentSessionBar";
 import { isDevelopmentSession } from "../dingtalk/model/development";
 import { PromptOutline } from "./PromptOutline";
-
-/**
- * 分组缓存按「连接」（SessionScope 的 facade store）缓存，而不是按这次挂载：
- * 切标签页/切项目会重挂 ChatPane，但同一个连接的 facade 是稳定的，重挂时直接
- * 命中上一次的分组结果（`reuseGroups` 还保证流式 tick 之间只重算最后一组），
- * 长会话回来时不再从头分组一遍。
- */
-const groupCache = new WeakMap<object, ReturnType<typeof groupDisplayMessages>>();
-
-/**
- * 渲染层的分组对象也按原始分组缓存：`memo(TranscriptGroupView)` 比的是 props
- * 引用，如果每帧都给所有分组新建一个 `{id, items, indexes, ...}` 包装对象，
- * 那 memo 就等于没写——一条 300 组的长会话会跟着每个流式帧整屏重渲染。
- * 值没变就交回同一个对象，只有真正在变的那一组（正在流式的那一组）换引用。
- */
-const groupViewCache = new WeakMap<object, TranscriptGroup & { indexes: number[] }>();
-
-/**
- * 一组的「基础时间」（提示段开始时间、从历史里读到的耗时）只跟这一组和
- * `savedDurations` 有关。流式时每帧都会重算整张表，但它们没变：按组对象缓存，
- * 每个流式帧就只剩正在变的那一组需要真算。
- */
-type GroupBaseTimes = { durations: Readonly<Record<string, number>>; startedAt?: number; elapsedMs?: number };
-const groupTimeCache = new WeakMap<object, GroupBaseTimes>();
-
-function groupBaseTimes(group: { items: TranscriptGroup["items"] }, durations: Readonly<Record<string, number>>): GroupBaseTimes {
-  const cached = groupTimeCache.get(group);
-  if (cached && cached.durations === durations) return cached;
-  // 整组从第一次运行开始计时（和 reducer 写在首条 assistant 上的墙钟时长同一个
-  // 口径），实时计时才不会在 worker 结果迟到、又起了一轮之后突然重新从 0 数。
-  const startedAt = group.items.find((item) => item.startedAt !== undefined)?.startedAt;
-  const elapsedMs = turnElapsedMs(group.items, durations);
-  const next = { durations, startedAt, elapsedMs };
-  groupTimeCache.set(group, next);
-  return next;
-}
-
-/**
- * Commits the streaming transcript to React once per animation frame while a
- * turn runs (Orbit's foreground cadence), and synchronously when idle.
- *
- * `visible=false` 是切走了但还挂着的会话面（`WorkspaceSurface` 保留最近几个标签页）：
- * 它不跟帧，否则后台跑着的几个会话各自按 60fps 重渲染；切回来的那一下提交一次到最新。
- */
-function useFrameStream(visible: boolean) {
-  // Per-frame streaming: read the store this pane is scoped to, so a background
-  // session pane keeps streaming its own transcript.
-  const store = useWorkspaceStore();
-  const [view, setView] = useState<Transcript>(() => store.getState().transcript);
-  useEffect(() => {
-    const read = () => store.getState().transcript;
-    let frame = 0;
-    const commit = () => {
-      frame = 0;
-      const next = read();
-      setView((current) => (current === next ? current : next));
-    };
-    const unsubscribe = store.subscribe((state, previous) => {
-      if (state.transcript === previous.transcript) return;
-      if (!visible) return;
-      if (!state.transcript.running) {
-        if (frame) cancelAnimationFrame(frame);
-        frame = 0;
-        commit();
-        return;
-      }
-      if (!frame) frame = requestAnimationFrame(() => startTransition(commit));
-    });
-    commit();
-    return () => {
-      unsubscribe();
-      if (frame) cancelAnimationFrame(frame);
-    };
-  }, [store, visible]);
-  return view;
-}
+import { transcriptGroup } from "./transcript-group";
+import { useFrameStream } from "./useFrameStream";
 
 /**
  * 长会话默认挂载的最后若干段，以及每点一次「显示更早」多放的段数。
- * 一段是 `groupDisplayMessages` 的一组（一条提问，或者一次连续回答），所以
+ * 一段是 `transcriptLayout` 的一组（一条提问，或者一次连续回答），所以
  * 40 段大约是 20 轮对话，够撑满一屏还多。
  */
 const TRANSCRIPT_WINDOW = 40;
@@ -139,7 +65,7 @@ function EmptySession({ cwd, onSubmitted, paneId, visible }: { cwd: string; onSu
     // plate is printed on dark paper with light ink, so it reads the same in
     // light and dark mode instead of turning into white-edged squares.
     <div ref={lockOverscroll} className="orbit-galaxy-surface relative flex h-full min-h-0 overflow-y-auto overscroll-none">
-      {wallpaper ? null : <GalaxyDotBackground />}
+      {wallpaper ? null : <GalaxyDotBackground visible={visible} />}
       <div className="pointer-events-none relative z-10 mx-auto flex w-full max-w-4xl flex-1 flex-col justify-center px-1.5 py-12">
         <div className="pointer-events-auto mb-4 px-2.5">
           <h1 className="truncate text-lg text-ink-1" title={project ? cwd : undefined}>{title}</h1>
@@ -173,11 +99,11 @@ export function ChatPane({
   // 会话面（transcript + composer）白重渲一遍。
   const extensionStatuses = useWorkspace((state) => extensionStatusLine(state.statuses));
   const connection = useWorkspace((state) => state.connection);
-  const transcript = useFrameStream(visible);
+  const { transcript, sessionFile: liveSessionFile } = useFrameStream(visible);
   const busy = transcript.running || transcript.submitted;
   // Orbit 的 `lastUserBlockId`：换了一条新提示就重新跟随、贴底。用户消息条数
   // 作键——乐观预览被真正投递的消息替换时 id 会变，但那还是同一条提示。
-  const userTurns = useMemo(() => transcript.messages.reduce((count, item) => (item.message.role === "user" ? count + 1 : count), 0), [transcript.messages]);
+  const { groups, userTurns, lastUser, lastResponse } = transcriptLayout(transcript.messages);
   const lastUserId = userTurns > 0 ? String(userTurns) : null;
   const jumpVisibility = useTranscriptJumpVisibility();
   const { scroller: ref, scrollerEl, setScroller, jumpToBottom, following } = useConversationScroll({
@@ -200,8 +126,6 @@ export function ChatPane({
     const timer = window.setTimeout(() => startTransition(() => setHeavyReady(true)), 0);
     return () => window.clearTimeout(timer);
   }, []);
-  // `null` = 默认窗口（最近 TRANSCRIPT_WINDOW 段）；展开后是一个绝对下标。
-  const [windowStart, setWindowStart] = useState<number | null>(null);
   const seenUserTurns = useRef(userTurns);
   if (userTurns !== seenUserTurns.current) {
     // 只有「多了一条提示」才是发送；切会话/重连 hydrate 一次换进整段历史不算。
@@ -214,7 +138,6 @@ export function ChatPane({
   useSelectionHighlight(ref);
   // 选中回答文字后弹出浮动复制条（Orbit 同款交互）。
   const { selection: textSelection, dismissSelection: dismissTextSelection } = useTranscriptSelection(scrollerEl, true);
-  const liveSessionFile = useWorkspace((state) => state.state?.sessionFile);
   const sessionFile = liveSessionFile ?? persistedSessionFile(project);
   const dockPosition = useShell((state) => state.terminalPosition);
   const dockOpen = useShell((state) => state.terminalOpen);
@@ -231,47 +154,17 @@ export function ChatPane({
     staleTime: Infinity,
   });
   const savedDurations = useMemo(() => ({ ...(historical.data ?? {}), ...readTurnDurations(sessionFile) }), [historical.data, sessionFile]);
-  // 和 useFrameStream 读的是同一个 facade：用它作分组缓存的键，跨重挂命中。
-  const store = useWorkspaceStore();
-  // 上一张分组表：整表没变时沿用它，下游（包括 effect）不会被无意义的引用变化叫醒。
-  const groupsRef = useRef<(TranscriptGroup & { indexes: number[] })[] | null>(null);
-
-  const groups = useMemo<(TranscriptGroup & { indexes: number[] })[]>(() => {
-    const raw = reuseGroups(groupCache.get(store) ?? [], groupDisplayMessages(transcript.messages));
-    groupCache.set(store, raw);
-    const claimed = new Set<number>();
-    const mapped = raw.map((group) => {
-      const base = groupBaseTimes(group, savedDurations);
-      let elapsedMs = base.elapsedMs;
-      if (elapsedMs !== undefined) {
-        if (claimed.has(elapsedMs)) elapsedMs = undefined;
-        else claimed.add(elapsedMs);
-      }
-      const startedAt = base.startedAt ?? (transcript.running && group.indexes.includes(transcript.active) ? transcript.turnStartedAt ?? undefined : undefined);
-      // 值没变就交回上一次的对象，否则 `memo(TranscriptGroupView)` 每帧都会失效。
-      const previous = groupViewCache.get(group);
-      if (previous && previous.startedAt === startedAt && previous.elapsedMs === elapsedMs) return previous;
-      const next = { id: group.id, items: group.items, indexes: group.indexes, startedAt, elapsedMs } as TranscriptGroup & { indexes: number[] };
-      groupViewCache.set(group, next);
-      return next;
-    });
-    // 整张表都没变就交回同一个数组：下游的 effect 与 map 不必再跑一遍。
-    const last = groupsRef.current;
-    if (last && last.length === mapped.length && mapped.every((group, index) => group === last[index])) return last;
-    groupsRef.current = mapped;
-    return mapped;
-  }, [store, transcript.messages, transcript.running, transcript.active, transcript.turnStartedAt, savedDurations]);
-
   useEffect(() => {
-    if (!sessionFile || transcript.running) return;
+    if (!sessionFile || transcript.loading || transcript.running || !visible) return;
     const completed = Object.fromEntries(
-      groups.flatMap((group) => {
+      groups.flatMap((range) => {
+        const group = transcriptGroup(transcript.messages, range, savedDurations);
         const id = turnDurationId(group.items);
         return id && group.elapsedMs !== undefined ? [[id, group.elapsedMs]] : [];
       }),
     );
     saveTurnDurations(sessionFile, completed);
-  }, [groups, sessionFile, transcript.running]);
+  }, [groups, sessionFile, transcript.loading, transcript.running, transcript.messages, savedDurations, visible]);
 
   const tabs = useWorkspaceTabs();
   const openAgent = useCallback((agent: AgentNode) => {
@@ -280,13 +173,7 @@ export function ChatPane({
   }, [tabs]);
   const activity = agents && (agents.active.length > 0 || agents.recent.length > 0) ? <AgentActivityFeed snapshot={agents} onOpenAgent={openAgent} /> : undefined;
 
-  const activeGroup = transcript.active < 0 ? -1 : groups.findLastIndex((group) => group.indexes.includes(transcript.active));
-  const lastAssistant = (() => {
-    for (let index = groups.length - 1; index >= 0; index -= 1) {
-      if (groups[index].items[0]?.message.role !== "user") return groups[index];
-    }
-    return undefined;
-  })();
+  const activeGroup = transcript.active < 0 ? -1 : groups.findLastIndex(group => group.start <= transcript.active && transcript.active < group.end);
   // 最后一条 assistant 消息自带的错误已由轮内（AssistantTurn）渲染；底部横幅
   // 只展示不属于任何轮的错误（如 extension_error），避免同一个错误出现两次。
   const lastMessageError = useMemo(() => {
@@ -297,12 +184,10 @@ export function ChatPane({
     }
     return undefined;
   }, [transcript.error, transcript.messages, transcript.running]);
-  const activeHasOutput = transcript.running && activeGroup >= 0 && groups[activeGroup]?.items[0]?.message.role !== "user";
+  const activeHasOutput = transcript.running && activeGroup >= 0 && transcript.messages[groups[activeGroup].start].message.role !== "user";
   const waiting = transcript.submitted || (transcript.running && !activeHasOutput) || transcript.compacting;
   // After a send, the turn owning the newest prompt is stretched to a pane.
-  const anchorFrom = anchorTurn
-    ? groups.findLastIndex(group => group.items[0]?.message.role === "user")
-    : -1;
+  const anchorFrom = anchorTurn ? lastUser : -1;
 
   /* ------------------------------------------------------------ windowing */
   // 长会话只挂载最近的一段。t3code 的 MessagesTimeline 用虚拟列表解决的是同
@@ -313,11 +198,16 @@ export function ChatPane({
   // 判定只做一次：这一次挂载既然已经按「全量」渲染，就一路全量到底——读到一半
   // 被抽掉上面几百行，阅读位置会跳。切换会话 / 重新打开时才重新判定，而历史
   // 会话本来就是在打开时就走窗口的那一类。
-  const windowRef = useRef<boolean | null>(null);
-  if (windowRef.current === null && groups.length > 0) {
-    windowRef.current = groups.length > TRANSCRIPT_WINDOW + TRANSCRIPT_PAGE;
+  const initialWindow = !transcript.loading && groups.length > 0 ? groups.length > TRANSCRIPT_WINDOW + TRANSCRIPT_PAGE : null;
+  const [paging, setPaging] = useState(() => ({ sessionFile, windowed: initialWindow, start: null as number | null }));
+  // Reset before committing the next session's DOM. A layout-effect reset can mount
+  // thousands of rows once with the previous session's window.
+  const sessionChanged = paging.sessionFile !== sessionFile;
+  if (sessionChanged || (paging.windowed === null && initialWindow !== null)) {
+    setPaging({ sessionFile, windowed: initialWindow, start: null });
   }
-  const windowed = windowRef.current === true;
+  const windowed = sessionChanged ? initialWindow : paging.windowed ?? initialWindow;
+  const windowStart = sessionChanged ? null : paging.start;
   const autoStart = Math.max(0, groups.length - TRANSCRIPT_WINDOW);
   // 展开之后窗口从展开点继续往后长，新消息不会把它推回去。
   const start = windowed ? Math.min(windowStart ?? autoStart, autoStart) : 0;
@@ -326,7 +216,7 @@ export function ChatPane({
     // 先记住展开前的总高度，DOM 提交后把差值补回 scrollTop：读者眼里内容
     // 一动不动，只是上面多出了几段。
     pendingScrollTop.current = scrollerEl?.scrollHeight ?? null;
-    setWindowStart(Math.max(0, start - TRANSCRIPT_PAGE));
+    setPaging(current => ({ ...current, start: Math.max(0, start - TRANSCRIPT_PAGE) }));
   }, [scrollerEl, start]);
   useLayoutEffect(() => {
     const el = scrollerEl;
@@ -337,16 +227,6 @@ export function ChatPane({
     if (following.current) return;
     el.scrollTop += el.scrollHeight - before;
   }, [start, scrollerEl, following]);
-  // 换会话时重新判定窗口，并清掉上一条会话的展开偏移。只认真正的切换：
-  // 挂载时再清一次会让第一次渲染的判定白做（并且多一帧全量渲染的可能）。
-  const lastSession = useRef(sessionFile);
-  useLayoutEffect(() => {
-    if (lastSession.current === sessionFile) return;
-    lastSession.current = sessionFile;
-    windowRef.current = null;
-    setWindowStart(null);
-  }, [sessionFile]);
-
   // A sent prompt rises from the upper screen into its anchored spot at the
   // top. On mount this only plays for a session's first send.
   const introducePrompt = useRef({ anchor: false });
@@ -409,15 +289,19 @@ export function ChatPane({
     return sheet(<EmptySession cwd={project} onSubmitted={onSubmitted ?? noop} paneId={paneId} visible={visible} />);
   }
 
-  const renderGroup = (group: (typeof groups)[number], index: number) => (
-    <TranscriptGroupView
-      key={group.id}
-      group={group}
-      tools={transcript.tools}
-      streaming={transcript.running && index === activeGroup}
-      activity={group === lastAssistant ? activity : undefined}
-    />
-  );
+  const renderGroup = (range: (typeof groups)[number], index: number) => {
+    const streaming = transcript.running && index === activeGroup;
+    const group = transcriptGroup(transcript.messages, range, savedDurations, streaming ? transcript.turnStartedAt ?? undefined : undefined);
+    return (
+      <TranscriptGroupView
+        key={group.id}
+        group={group}
+        tools={transcript.tools}
+        streaming={streaming}
+        activity={index === lastResponse ? activity : undefined}
+      />
+    );
+  };
   const earlier = start > 0 ? (
     <div className="flex justify-center px-4 pb-1 pt-2">
       <button

@@ -266,6 +266,32 @@ pub async fn pi_oneshot(app: AppHandle, cwd: String, prompt: String) -> Result<S
     }
 }
 
+pub(crate) fn review_from_evidence(app: &AppHandle, cwd: &str, system_prompt: &str, evidence: &str) -> Result<String, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, cwd, system_prompt, evidence);
+        Err("Skill 复盘需要桌面 Pi".into())
+    }
+    #[cfg(desktop)]
+    {
+        let path = project(cwd)?;
+        let runtime = RuntimePaths::resolve(app, &path)?;
+        let mut command = runtime.command();
+        command.current_dir(path).args([
+            "--print", "--no-session", "--no-extensions", "--no-skills", "--no-tools",
+            "--no-context-files", "--system-prompt", system_prompt, "--", evidence,
+        ]);
+        let output = crate::channels::cli_process::run_command(&mut command, Duration::from_secs(240))?;
+        if output.timed_out {
+            return Err("Pi 复盘超时".into());
+        }
+        if !output.success() {
+            return Err(format!("Pi 复盘进程退出，状态码 {:?}", output.code));
+        }
+        Ok(output.stdout)
+    }
+}
+
 /// 一行 JSON 里是否可能有内联图片。字节串扫描比先解析再递归找便宜得多，所以
 /// 大多数流式事件（没有图片）只付一次扫描的代价。
 #[cfg(desktop)]
@@ -465,6 +491,8 @@ pub async fn pi_connect(
             &runtime.pi_version,
             &runtime.node_modules,
         );
+        let checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
+        crate::session_worktrees::verify_worker_cwd(Path::new(&cwd), &path)?;
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -484,6 +512,7 @@ pub async fn pi_connect(
                 cwd: path.clone(),
             },
         );
+        drop(checkout);
         let output_channel = on_event.clone();
         let remote_app = app.clone();
         let remote_project = id.clone();

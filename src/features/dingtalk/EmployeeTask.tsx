@@ -10,7 +10,7 @@ import { stageLabel } from "./model/employee";
 
 const TRACE_LABEL: Record<string, string> = {
   routed: "路由", stage_done: "阶段完成", wait_confirm: "等确认", wait_input: "等补充", decided: "已处理",
-  finished: "完成", rejected: "已拒绝", stage_queued: "下一阶段", retried: "重试",
+  finished: "完成", rejected: "已拒绝", skipped: "已跳过", stage_queued: "阶段就绪", retried: "重试",
 };
 
 /** 收件箱里一件流程任务的详情：走到哪个阶段、上游结果、执行记录，以及此刻要你做的事。 */
@@ -60,7 +60,7 @@ export function EmployeeTask({ record }: { record: DingtalkRecord }) {
       ) : null}
       {desktop && waiting === "confirm" ? (
         <div className="flex flex-col gap-2">
-          <p className="text-ink-2">确认上面的上游结果后进入下一阶段；拒绝会结束这件任务（已发生的修改不会撤销）。</p>
+          <p className="text-ink-2">{work.history.length ? "确认上游结果后进入下一阶段。拒绝会结束这件任务（已发生的修改不会撤销）。" : "确认任务后开始执行，拒绝会结束这件任务。"}</p>
           <div className="flex flex-wrap gap-2">
             <SecondaryButton disabled={act.isPending} onClick={() => act.mutate({ op: "decide", id: record.id, cursor: work.cursor, answer: "", reject: false })}>确认继续</SecondaryButton>
             <SecondaryButton danger disabled={act.isPending} onClick={() => act.mutate({ op: "decide", id: record.id, cursor: work.cursor, answer: "", reject: true })}>拒绝并结束</SecondaryButton>

@@ -187,6 +187,7 @@ pub async fn search_files(cwd: String, query: String, limit: Option<usize>) -> R
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionHit {
+    pub cwd: Option<String>,
     pub path: String,
     pub title: String,
     pub snippet: Option<String>,
@@ -246,6 +247,7 @@ fn session_hit(path: &Path, query: &str) -> Option<SessionHit> {
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut raw = Vec::with_capacity(8192);
     let mut title = String::new();
+    let mut cwd = None;
     let mut title_match = false;
     let mut snippet = None;
     loop {
@@ -256,6 +258,9 @@ fn session_hit(path: &Path, query: &str) -> Option<SessionHit> {
             Err(_) => return None,
         }
         let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else { continue };
+        if value.get("type").and_then(|kind| kind.as_str()) == Some("session") {
+            cwd = value.get("cwd").and_then(|value| value.as_str()).map(str::to_owned);
+        }
         let message = value.get("message").unwrap_or(&value);
         let role = message.get("role").and_then(|v| v.as_str()).unwrap_or("");
         let text = message
@@ -297,6 +302,7 @@ fn session_hit(path: &Path, query: &str) -> Option<SessionHit> {
         .map(|since| since.as_secs().to_string())
         .unwrap_or_default();
     Some(SessionHit {
+        cwd,
         path: path.to_string_lossy().into_owned(),
         title: if title.is_empty() {
             path.file_stem().map(|v| v.to_string_lossy().into_owned()).unwrap_or_default()

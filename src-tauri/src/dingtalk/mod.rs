@@ -19,6 +19,7 @@ mod hindsight;
 pub(crate) mod learning;
 mod memory;
 mod model;
+mod persona;
 mod rates;
 pub(crate) mod skills;
 
@@ -99,6 +100,27 @@ pub fn dingtalk_config_save(host: State<'_, DingtalkHost>, config: Config) -> Re
     host.core()?.save_config(config)
 }
 
+#[tauri::command(async)]
+pub fn dingtalk_persona(host: State<'_, DingtalkHost>, owner: String, update: Option<persona::Persona>) -> Result<persona::Persona, String> {
+    host.core()?.persona(&owner, update)
+}
+
+#[tauri::command(async)]
+pub fn dingtalk_skill_evolution(host: State<'_, DingtalkHost>, owner: Option<String>, action: engine::evolution::Operation) -> Result<Value, String> {
+    use engine::evolution::Operation;
+    if matches!(action, Operation::Claim { .. } | Operation::Complete { .. } | Operation::Fail { .. }) {
+        return Err("复盘由桌面 Pi 进程执行".into());
+    }
+    host.core()?.skill_evolution(owner.as_deref(), action)
+}
+
+#[tauri::command(async)]
+pub fn dingtalk_skill_review(app: AppHandle, host: State<'_, DingtalkHost>, owner: Option<String>, task_id: Option<String>) -> Result<bool, String> {
+    host.core()?.review_skill(owner.as_deref(), task_id, |cwd, system_prompt, evidence| {
+        crate::pi_session::review_from_evidence(&app, cwd, system_prompt, evidence)
+    })
+}
+
 /// 群级数字员工：岗位、路由、流程、资料、计划，以及流程任务的推进 / 确认 / 重试。
 #[tauri::command(async)]
 pub fn dingtalk_employee(host: State<'_, DingtalkHost>, scope: employee::Scope, action: employee::Operation) -> Result<Value, String> {
@@ -139,7 +161,7 @@ pub fn dingtalk_inbox_update(host: State<'_, DingtalkHost>, id: String, patch: R
 
 #[tauri::command(async)]
 pub fn dingtalk_inbox_clear(host: State<'_, DingtalkHost>, all: Option<bool>) -> Result<usize, String> {
-    Ok(host.core()?.clear_inbox(all.unwrap_or(false)))
+    host.core()?.clear_inbox(all.unwrap_or(false))
 }
 
 /// 删掉一条记录。
@@ -169,6 +191,11 @@ pub fn dingtalk_context(
     exclude_message_id: Option<String>,
 ) -> Result<Vec<crate::channels::ContextMessage>, String> {
     host.core()?.context(&conversation_id, limit.unwrap_or(8), exclude_message_id.as_deref().unwrap_or(""))
+}
+
+#[tauri::command(async)]
+pub fn dingtalk_images(host: State<'_, DingtalkHost>, id: String, expected_draft_run: Option<String>) -> Result<engine::images::Images, String> {
+    host.core()?.message_images(&id, expected_draft_run.as_deref())
 }
 
 /// 仅钉钉起草会话会调用。账号、群和项目从原收件箱记录查。
@@ -210,6 +237,16 @@ pub fn dingtalk_task_prepare(host: State<'_, DingtalkHost>, id: String, expected
 }
 
 #[tauri::command(async)]
+pub fn dingtalk_task_context(host: State<'_, DingtalkHost>, id: String, expected_draft_run: Option<String>) -> Result<engine::task_context::TaskContext, String> {
+    host.core()?.task_context(&id, expected_draft_run.as_deref())
+}
+
+#[tauri::command(async)]
+pub fn dingtalk_task_retry_mr(app: AppHandle, host: State<'_, DingtalkHost>, id: String, expected_draft_run: String, roots: Vec<String>, task_id: String, target_branch: Option<String>) -> Result<Record, String> {
+    host.core()?.retry_project_mr(&id, &expected_draft_run, &task_id, target_branch.as_deref(), &roots, || crate::gitlab::require_config(&app)).map(reply_record)
+}
+
+#[tauri::command(async)]
 #[allow(clippy::too_many_arguments, reason = "the Tauri command mirrors the finish_draft arguments")]
 pub fn dingtalk_task_finish(host: State<'_, DingtalkHost>, id: String, expected_draft_run: String, session_path: String, reply: String, confidence: f64, basis: Option<String>, notes: Option<Vec<String>>) -> Result<Record, String> {
     host.core()?.finish_automatic_task(&id, &expected_draft_run, &session_path, &reply, confidence, basis.as_deref(), notes.unwrap_or_default()).map(reply_record)
@@ -238,6 +275,11 @@ pub async fn dingtalk_memory_entries(host: State<'_, DingtalkHost>, binding_id: 
 pub async fn dingtalk_memory_forget(host: State<'_, DingtalkHost>, binding_id: String, ids: Vec<String>) -> Result<usize, String> {
     let core = host.core()?.clone();
     tauri::async_runtime::spawn_blocking(move || core.forget_memory(&binding_id, &ids)).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command(async)]
+pub fn dingtalk_group_correction(host: State<'_, DingtalkHost>, id: String, binding_id: String, text: Option<String>) -> Result<Option<String>, String> {
+    host.core()?.group_correction(&id, &binding_id, text)
 }
 
 /// 读取或保存当前账号确认可跨群复用的一条经验。

@@ -1,3 +1,4 @@
+import { owningProject } from "../../lib/worktree-projects";
 import {
   firstLeafId,
   leaf,
@@ -205,7 +206,7 @@ function sameProjectCwd(left: string, right: string): boolean {
  */
 export function projectWorkspaceTabs(workspaces: WorkspaceTab[], cwd: string): WorkspaceTab[] {
   return workspaces.filter(
-    (workspace) => !isHomeWorkspace(workspace) && (!cwd || sameProjectCwd(workspace.cwd, cwd)),
+    (workspace) => !isHomeWorkspace(workspace) && (!cwd || sameProjectCwd(owningProject(workspace.cwd), owningProject(cwd))),
   );
 }
 

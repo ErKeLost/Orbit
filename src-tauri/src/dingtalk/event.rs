@@ -9,6 +9,7 @@
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::sync::OnceLock;
+use super::engine::owner_command::{is_open_project_command, is_owner_command};
 
 pub(crate) const EVENT_KEY: &str = "user_im_message_receive_at";
 
@@ -23,6 +24,8 @@ pub(crate) struct Incoming {
     pub title: String,
     pub sender: String,
     pub sender_id: String,
+    pub owner_command: bool,
+    pub owner_command_sender: String,
     pub text: String,
     pub quoted: String,
     pub quoted_message_id: String,
@@ -78,9 +81,19 @@ fn string_at(object: &Map<String, Value>, keys: &[&str]) -> String {
     String::new()
 }
 
+fn image_references() -> &'static Regex {
+    static IMAGE: OnceLock<Regex> = OnceLock::new();
+    regex(&IMAGE, r"\[图片消息\]\s*\(\s*mediaId\s*=\s*([^\s)]+)\s*\)|!\[[^\]\r\n]*\]\((?:mediaid:)?([$@][^\s)/\\]+)\)")
+}
+
+pub(super) fn image_media_ids(raw: &str) -> impl Iterator<Item = &str> {
+    image_references().captures_iter(raw).filter_map(|capture| {
+        capture.get(1).or_else(|| capture.get(2)).map(|id| id.as_str())
+    })
+}
+
 /// 清理一段消息正文：统一换行、去控制字符、把图片标记换成占位、去掉 dws 附带的下载提示。
 pub(crate) fn clean_text(raw: &str) -> String {
-    static IMAGE: OnceLock<Regex> = OnceLock::new();
     static HINT_A: OnceLock<Regex> = OnceLock::new();
     static HINT_B: OnceLock<Regex> = OnceLock::new();
     static BLANKS: OnceLock<Regex> = OnceLock::new();
@@ -89,7 +102,7 @@ pub(crate) fn clean_text(raw: &str) -> String {
         .chars()
         .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
         .collect();
-    let text = regex(&IMAGE, r"\[图片消息\]\s*\(\s*mediaId\s*=\s*[^\s)]+\s*\)").replace_all(&normalized, "[图片]");
+    let text = image_references().replace_all(&normalized, "[图片]");
     let text = regex(&HINT_A, r"(?s)注意[:：]\s*如需下载.*?命令下载").replace_all(&text, " ");
     let text = regex(&HINT_B, r"如需下载使用\s*dws[^\n]*?下载").replace_all(&text, " ");
     let text = regex(&BLANKS, r"\n{3,}").replace_all(&text, "\n\n");
@@ -304,7 +317,8 @@ pub(crate) fn parse_line(line: &str, now_ms: i64) -> Line {
         }
     };
 
-    let conversation_id = pick(&["conversation_id", "open_conversation_id", "openConversationId", "conversationId", "chat_id"]);
+    let group_keys = ["conversation_id", "open_conversation_id", "openConversationId", "conversationId", "chat_id"];
+    let conversation_id = pick(&group_keys);
     if conversation_id.is_empty() {
         return Line::Ignored;
     }
@@ -330,6 +344,23 @@ pub(crate) fn parse_line(line: &str, now_ms: i64) -> Line {
     }).unwrap_or_default();
 
     let at_all = at_all(payload, outer, &text);
+    // The regular chat parser accepts rich text, cleans/truncates it, and falls back to
+    // the envelope. A desktop action requires an intact direct message in a single payload.
+    let direct = payload.get("content").or_else(|| payload.get("text"));
+    let plain = direct.and_then(|v| match v {
+        Value::String(s) => Some(s.as_str()),
+        Value::Object(o) if o.len() == 1 => o.get("text").or_else(|| o.get("content")).and_then(Value::as_str),
+        _ => None,
+    });
+    let quoted_or_forwarded = [payload, outer].iter().any(|o|
+        ["quoted_message", "quotedMessage", "forward_messages", "forwardMessages"].iter().any(|key|
+            o.get(*key).is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty))));
+    let quoted_command = quoted_message.and_then(|o| o.get("content")).is_some_and(|v| is_owner_command(&extract_text(v)));
+    let owner_command = is_owner_command(&text) || plain.is_some_and(is_owner_command) || quoted_command;
+    let owner_command_sender = if owner_command && !quoted_or_forwarded && !at_all
+        && string_at(payload, &group_keys) == conversation_id && plain.is_some_and(is_open_project_command) {
+        payload.get("sender_open_dingtalk_id").and_then(Value::as_str).unwrap_or_default().to_owned()
+    } else { String::new() };
     let incoming = Incoming {
         event_id: pick(&["event_id", "eventId"]),
         message_id: pick(&["message_id", "messageId", "open_message_id", "openMessageId", "openMsgId", "msg_id"]),
@@ -337,6 +368,8 @@ pub(crate) fn parse_line(line: &str, now_ms: i64) -> Line {
         title: pick(&["conversation_title", "conversationTitle", "group_name", "chat_title", "title"]),
         sender,
         sender_id,
+        owner_command,
+        owner_command_sender,
         text,
         quoted: truncate_chars(quoted, MAX_QUOTED_CHARS),
         quoted_message_id,
@@ -457,6 +490,7 @@ mod tests {
     fn image_markers_and_download_hints_do_not_reach_the_model() {
         let text = clean_text("看这个 [图片消息](mediaId=@abc123) 注意：如需下载图片请使用 dws 命令下载");
         assert!(text.contains("[图片]"));
+        assert_eq!(clean_text("![截图](mediaid:$demo) 对比 ![截图](@other)"), "[图片] 对比 [图片]");
         assert!(!text.contains("mediaId"));
         assert!(!text.contains("如需下载"));
     }

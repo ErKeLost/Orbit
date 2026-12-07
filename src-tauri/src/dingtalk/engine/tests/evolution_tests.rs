@@ -1,0 +1,190 @@
+use super::*;
+use crate::dingtalk::engine::evolution::Operation;
+
+fn command(f: &Fixture, action: Value) -> Result<Value, String> {
+    let action: Operation = serde_json::from_value(action).unwrap();
+    f.core.skill_evolution(Some(OWNER), action)
+}
+
+fn deliver(f: &Fixture, message_id: &str, group: &str, completed: bool) -> String {
+    f.core.intake(incoming(message_id, group));
+    let row = f
+        .core
+        .inbox()
+        .into_iter()
+        .find(|row| row.message_id == message_id)
+        .unwrap();
+    if completed {
+        let mut inner = f.core.lock();
+        inner
+            .inbox
+            .iter_mut()
+            .find(|item| item.id == row.id)
+            .unwrap()
+            .development_completed = true;
+    }
+    f.core
+        .send(&row.id, "发布前已核对原任务分支，验证通过。", false)
+        .unwrap();
+    row.id
+}
+
+fn proposal(skill: Option<(&str, u64)>, instructions: &str) -> Value {
+    json!({
+        "skillId": skill.map(|(id, _)| id),
+        "baseVersion": skill.map(|(_, version)| version),
+        "reason": "原任务已核对分支并完成验证",
+        "content": {"name": "续接发布", "description": "继续已有发布任务时使用", "instructions": instructions},
+    })
+}
+
+#[test]
+fn reviewed_skills_are_versioned_scoped_and_loaded_only_after_adoption() {
+    let f = Fixture::new("evolved-skill");
+    let mut config = f.config();
+    config.bindings.push(model::Binding {
+        conversation_id: "cidOther".into(),
+        cwd: f.project.to_string_lossy().into_owned(),
+        ..Default::default()
+    });
+    f.core.save_config(config).unwrap();
+    let plain = deliver(&f, "plain", "cidBound", false);
+    let first = deliver(&f, "first", "cidBound", true);
+    assert!(command(&f, json!({"op":"claim","taskId":first}))
+        .unwrap()
+        .is_null());
+    command(&f, json!({"op":"setEnabled","enabled":true})).unwrap();
+    assert!(command(&f, json!({"op":"claim","taskId":plain}))
+        .unwrap()
+        .is_null());
+
+    let job = command(&f, json!({"op":"claim","taskId":first})).unwrap();
+    let token = job["token"].as_str().unwrap();
+    assert_eq!(job["evidence"]["humanConfirmedDelivery"], true);
+    assert!(
+        command(&f, json!({"op":"claim","taskId":first})).is_err(),
+        "only one review owns a task"
+    );
+    let draft = proposal(
+        None,
+        "## 执行\n- 核对原任务和远端分支。\n- 发布后核对回执。",
+    );
+    command(&f, json!({"op":"complete","token":token,"proposal":draft})).unwrap();
+    assert!(command(&f, json!({"op":"complete","token":token,"proposal":null})).is_err());
+    let record = f
+        .core
+        .inbox()
+        .into_iter()
+        .find(|row| row.id == first)
+        .unwrap();
+    assert!(f.core.evolved_skills(&record).is_empty());
+
+    let view = command(&f, json!({"op":"decide","taskId":first,"apply":true})).unwrap();
+    let id = view["skills"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(view["skills"][0]["revisions"][0]["version"], 1);
+    assert_eq!(f.core.evolved_skills(&record).len(), 1);
+    let other = deliver(&f, "other", "cidOther", true);
+    let foreign = f
+        .core
+        .inbox()
+        .into_iter()
+        .find(|row| row.id == other)
+        .unwrap();
+    assert!(f.core.evolved_skills(&foreign).is_empty());
+    let job = command(&f, json!({"op":"claim","taskId":other})).unwrap();
+    let token = job["token"].as_str().unwrap();
+    assert_eq!(job["catalog"], json!([]));
+    assert!(command(
+        &f,
+        json!({"op":"complete","token":token,"proposal":proposal(Some((&id,1)), "检查发布结果")})
+    )
+    .is_err());
+    command(&f, json!({"op":"complete","token":token,"proposal":null})).unwrap();
+
+    let second = deliver(&f, "second", "cidBound", true);
+    let job = command(&f, json!({"op":"claim","taskId":second})).unwrap();
+    let token = job["token"].as_str().unwrap();
+    assert_eq!(job["catalog"][0]["id"], id);
+    assert!(command(
+        &f,
+        json!({"op":"complete","token":token,"proposal":proposal(Some((&id,2)), "检查发布结果")})
+    )
+    .is_err());
+    command(&f, json!({"op":"complete","token":token,"proposal":proposal(Some((&id,1)), "检查发布结果并验证")})).unwrap();
+    command(
+        &f,
+        json!({"op":"configure","skillId":id,"enabled":true,"allowEvolution":false}),
+    )
+    .unwrap();
+    assert!(command(&f, json!({"op":"decide","taskId":second,"apply":true})).is_err());
+    command(
+        &f,
+        json!({"op":"configure","skillId":id,"enabled":true,"allowEvolution":true}),
+    )
+    .unwrap();
+    let view = command(&f, json!({"op":"decide","taskId":second,"apply":true})).unwrap();
+    assert_eq!(view["skills"][0]["revisions"][1]["version"], 2);
+    let view = command(
+        &f,
+        json!({"op":"restore","skillId":id,"version":1,"expectedVersion":2}),
+    )
+    .unwrap();
+    assert_eq!(
+        view["skills"][0]["revisions"][2]["content"],
+        draft["content"]
+    );
+    assert_eq!(view["skills"][0]["revisions"][2]["version"], 3);
+
+    command(&f, json!({"op":"setEnabled","enabled":false})).unwrap();
+    assert_eq!(
+        f.core.evolved_skills(&record).len(),
+        1,
+        "turning off reviews keeps adopted skills active"
+    );
+    assert!(f
+        .core
+        .skill_evolution(Some("another:account"), Operation::Get)
+        .is_err());
+    assert!(f.core.skill_evolution(None, Operation::Get).is_err());
+}
+
+#[test]
+fn changed_task_evidence_invalidates_a_pending_suggestion() {
+    let f = Fixture::new("evolution-correction");
+    f.core.save_config(f.config()).unwrap();
+    command(&f, json!({"op":"setEnabled","enabled":true})).unwrap();
+    let task = deliver(&f, "complete", "cidBound", true);
+    assert!(f
+        .core
+        .review_skill(None, None, |cwd, system, prompt| {
+            assert_eq!(cwd, f.project.to_string_lossy());
+            assert!(system.contains("已有 Skill 足够时输出 null"));
+            let input: Value = serde_json::from_str(prompt).unwrap();
+            assert_eq!(input["evidence"]["humanConfirmedDelivery"], true);
+            Ok(format!(
+                "```json\n{}\n```",
+                proposal(None, "先检查已有分支")
+            ))
+        })
+        .unwrap());
+    let record = f
+        .core
+        .inbox()
+        .into_iter()
+        .find(|row| row.id == task)
+        .unwrap();
+    f.core
+        .group_correction(
+            &task,
+            &record.binding_id,
+            Some("改用原任务的目标分支。".into()),
+        )
+        .unwrap();
+    assert!(
+        command(&f, json!({"op":"decide","taskId":task,"apply":true}))
+            .unwrap_err()
+            .contains("更正")
+    );
+    command(&f, json!({"op":"decide","taskId":task,"apply":false})).unwrap();
+    assert!(command(&f, json!({"op":"claim","taskId":task})).unwrap()["token"].is_string());
+}

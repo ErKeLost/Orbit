@@ -39,6 +39,10 @@ mod magpie;
 mod sessions;
 mod sessions_cmd;
 #[cfg(desktop)]
+mod session_worktrees;
+#[cfg(desktop)]
+mod session_worktree_remove;
+#[cfg(desktop)]
 mod usage;
 #[cfg(desktop)]
 mod pi_packages;
@@ -524,6 +528,14 @@ pub fn run() {
             git::git_range_context,
             git::git_pr_status,
             git::git_pr_create,
+            #[cfg(desktop)]
+            session_worktree_remove::remove_session_worktree,
+            #[cfg(desktop)]
+            session_worktrees::create_session_worktree,
+            #[cfg(desktop)]
+            session_worktrees::list_session_worktrees,
+            #[cfg(desktop)]
+            session_worktrees::restore_session_worktree,
             git::git_current_branch,
             git::git_branches,
             git::git_checkout,
@@ -635,6 +647,9 @@ pub fn run() {
             dingtalk::dingtalk_employee_tick,
             #[cfg(desktop)]
             dingtalk::dingtalk_config_save,
+            dingtalk::dingtalk_persona,
+            dingtalk::dingtalk_skill_evolution,
+            dingtalk::dingtalk_skill_review,
             #[cfg(desktop)]
             dingtalk::dingtalk_binding_mode,
             #[cfg(desktop)]
@@ -655,6 +670,7 @@ pub fn run() {
             dingtalk::dingtalk_skills,
             #[cfg(desktop)]
             dingtalk::dingtalk_context,
+            dingtalk::dingtalk_images,
             #[cfg(desktop)]
             dingtalk::dingtalk_memory_recall,
             #[cfg(desktop)]
@@ -663,6 +679,8 @@ pub fn run() {
             dingtalk::dingtalk_learned_method,
             #[cfg(desktop)]
             dingtalk::dingtalk_task_prepare,
+            dingtalk::dingtalk_task_context,
+            dingtalk::dingtalk_task_retry_mr,
             #[cfg(desktop)]
             dingtalk::dingtalk_task_finish,
             #[cfg(desktop)]
@@ -675,6 +693,8 @@ pub fn run() {
             dingtalk::dingtalk_memory_forget,
             #[cfg(desktop)]
             dingtalk::dingtalk_personal_memory,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_group_correction,
             #[cfg(desktop)]
             dingtalk::dingtalk_memory_clear,
             #[cfg(desktop)]

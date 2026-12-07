@@ -22,12 +22,11 @@ const MODEL_LABELS: Record<ComputerUseModel, string> = {
   "clef-flash": "Clef-flash · Cloudflare（9B）",
 };
 
-// Both are served by the same SystemOne endpoint and cost $0.042/M input tokens
-// with free output; `jev-latest` still resolves to 1.13.0, so 1.14.0 is the
-// newest release and the default here.
+// Both versions use the same SystemOne endpoint. Explicit IDs keep the selected
+// model stable when the provider moves an alias.
 const JEV_MODEL_LABELS: Record<ComputerUseJevModel, string> = {
   "jev-1.14.0": "Jev 1.14.0 · 最新（2026-10-14）",
-  "jev-1.13.0": "Jev 1.13.0 · 稳定（jev-latest 指向）",
+  "jev-1.13.0": "Jev 1.13.0 · 上一版本",
 };
 
 const DECISION_MODEL_OPTIONS = (Object.keys(MODEL_LABELS) as ComputerUseModel[]).map(id => ({ value: id, label: MODEL_LABELS[id] }));
@@ -138,7 +137,7 @@ export function ComputerUsePage() {
         <Select label="决策模型" value={model} disabled={busy !== null} options={DECISION_MODEL_OPTIONS} onChange={value => void patch({ decisionModel: value as ComputerUseModel }, "决策模型")} />
       </SettingRow>
       {jevSelected ? (
-        <SettingRow title="Jev 版本" description="别名 jev-latest 仍指向 1.13.0，这里按版本号固定；两个版本同价，输出 token 免费。">
+        <SettingRow title="Jev 版本" description="按版本号固定模型。两个版本均按输入 token 计费。">
           <Select label="Jev 版本" value={config?.jevModel ?? "jev-1.14.0"} disabled={busy !== null} options={(Object.keys(JEV_MODEL_LABELS) as ComputerUseJevModel[]).map(id => ({ value: id, label: JEV_MODEL_LABELS[id] }))} onChange={value => void patch({ jevModel: value as ComputerUseJevModel }, "Jev 版本")} />
         </SettingRow>
       ) : null}

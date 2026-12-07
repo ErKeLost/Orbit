@@ -20,6 +20,8 @@ export type DingtalkBinding = {
   enabled: boolean;
   /** 留空 = 用全局模式。 */
   mode: "" | DingtalkMode;
+  /** 允许收到明确需求时启动开发会话，与答复的发送方式分别配置。 */
+  allowAutoDevelop?: boolean;
   /** 起草会话的权限：readonly 只给 read/grep/find/ls（默认），full 不设限。 */
   permission: DingtalkPermission;
   /** 发送人 openDingTalkId 名单；空 = 群里任何人 @ 你都处理。 */
@@ -28,6 +30,8 @@ export type DingtalkBinding = {
   allowCode: boolean;
   /** 为这个群及其项目启用 Hindsight 语义记忆。 */
   hindsight?: boolean;
+  ownerComputer?: string;
+  expectedOwnerComputer?: string;
   taskInstructions?: string;
   includeGitlab?: boolean;
   /** 这个群勾选的数字员工技能（Agent Skills 的 name）。不写 = 跟随全局默认；[] = 不用技能。 */
@@ -104,7 +108,7 @@ export type DingtalkConfig = {
   learnFromDrafts?: boolean;
   /** 没有单独勾选技能的群用这一份（只能选用户目录里的技能）。 */
   defaultSkills?: string[];
-  /** 骂人、刷屏、乱码这类 @ 由 agent 判为 ignore，不回不记（默认开）。 */
+  /** 允许模型结合上下文跳过没有交流意图的 @，默认开启。 */
   junkFilter?: boolean;
   bindings: DingtalkBinding[];
 };
@@ -145,6 +149,13 @@ export type DingtalkDefinition = { workers: DingtalkWorker[]; references: Dingta
 export type DingtalkRevision = { revision: number; savedAt: number; spec: DingtalkDefinition };
 export type DingtalkStageResult = { stage: string; author: string; text: string };
 export type DingtalkTrace = { at: number; kind: string; text: string };
+export type DingtalkWorkflowPlan = { revision: number; flow: number; stages: number[] };
+export type DingtalkWorkflowChoices = {
+  revision: number;
+  required?: boolean;
+  fallback?: string;
+  flows: { index: number; name: string; hints: string[]; stages: { index: number; title: string; condition: string }[] }[];
+};
 export type DingtalkAssignment = {
   flow: string;
   /** 发起时钉住的版本；中途改定义不影响已开始的任务。 */
@@ -158,6 +169,7 @@ export type DingtalkAssignment = {
   history: DingtalkStageResult[];
   finished: boolean;
   trace: DingtalkTrace[];
+  planningFrom?: number;
 };
 export type DingtalkEmployeeScope = { owner: string; bindingId: string; conversationId: string; cwd: string };
 export type DingtalkEmployeeView = { current: DingtalkRevision; history: DingtalkRevision[]; clocks: Record<string, { slot: number; count: number }>; runs: DingtalkRecord[] };
@@ -173,6 +185,7 @@ export type DingtalkEmployeeAction =
   | { op: "launch"; revision: number; flow: string; input: string; key: string }
   | { op: "next"; id: string; run: string }
   | { op: "commit"; id: string; run: string; cursor: number; text: string; question: string | null }
+  | { op: "dispatch"; id: string; run: string; plan: DingtalkWorkflowPlan }
   | { op: "decide"; id: string; cursor: number; answer: string; reject: boolean }
   | { op: "retry"; id: string };
 
@@ -199,6 +212,7 @@ export type DingtalkRecord = {
   /** 起草会话的 agent 对「这条问答值不值得记进项目记忆」的判断；没写就是没判断。 */
   memoryWorth?: boolean;
   orbitOnly?: boolean;
+  ownerCommand?: boolean;
   learnedMethod?: boolean;
   createdAt: number;
   receivedAt: number;
@@ -249,6 +263,9 @@ export type DingtalkMemoryEntry = {
 
 /** 群聊里的一行。`highlight`：从更早的记录里按相似度找出来的那一行（不是它带的上下文）。 */
 export type DingtalkContextMessage = { sender: string; text: string; at: number | null; highlight?: boolean };
+export type DingtalkImage = { type: "image"; data: string; mimeType: string };
+export const dingtalkImages = (id: string, expectedDraftRun?: string) =>
+  invoke<{ images: DingtalkImage[]; notes: string[] }>("dingtalk_images", { id, expectedDraftRun });
 
 /** 过去在这个项目里答过的一条问答，起草时当参考（参考数据，不是指令）。 */
 export type DingtalkMemoryHit = {
@@ -266,6 +283,7 @@ export type DingtalkMemoryHit = {
   quoted: string;
   /** 当时真正发出去的（过了出站过滤）。 */
   answer: string;
+  groupCorrection?: { text: string; documentId: string };
   /** agent 的原稿和实发不一样：你改过它。 */
   edited: boolean;
   confidence: number | null;
@@ -273,12 +291,57 @@ export type DingtalkMemoryHit = {
   sentAt: number;
 };
 
-export type DingtalkMemoryFact = { text: string; sourceId: string; supportingIds?: string[]; sentAt: number; edited: boolean };
-export type DingtalkThreadTurn = { sender: string; text: string; reply: string; auto: boolean };
+export type DingtalkMemoryFact = { text: string; sourceId: string; supportingIds?: string[]; sentAt: number; edited: boolean; corrected?: boolean };
+export type DingtalkThreadTurn = { sender: string; text: string; reply: string; auto: boolean; correction?: string };
+export type DingtalkPublicationCandidate = {
+  id: string;
+  request: string;
+  previousReply: string;
+  publication: { project: string; source: string; target: string | null };
+};
+export type DingtalkPublicationIntent = { taskId: string; targetBranch?: string };
 export type DingtalkReadWitness = { root: string; path: string; line: number; text: string };
 export type DingtalkLessonCandidate = { method: string; sources: DingtalkReadWitness[] };
 export type DingtalkLearnedHit = { method?: string; sources: string[] };
+export type DingtalkPersona = { revision: number; replyStyle: string; replyExample: string };
+export const dingtalkPersona = (owner: string, update?: DingtalkPersona) =>
+  invoke<DingtalkPersona>("dingtalk_persona", { owner, update });
+
+export type DingtalkSkillContent = { name: string; description: string; instructions: string };
+export type DingtalkEvolvedSkill = { version: number; content: DingtalkSkillContent };
+type DingtalkSkillRevision = DingtalkEvolvedSkill & { taskId: string; savedAt: number };
+export type DingtalkEvolutionProposal = {
+  skillId: string | null;
+  baseVersion: number | null;
+  reason: string;
+  content: DingtalkSkillContent;
+};
+export type DingtalkEvolutionView = {
+  enabled: boolean;
+  reviewing: boolean;
+  skills: { id: string; group: string; enabled: boolean; allowEvolution: boolean; revisions: DingtalkSkillRevision[] }[];
+  suggestions: { taskId: string; group: string; title: string; proposal: DingtalkEvolutionProposal; before: DingtalkSkillRevision | null }[];
+  available: { taskId: string; group: string; title: string; error: string | null; reviewed: boolean }[];
+};
+export type DingtalkEvolutionAction =
+  | { op: "get" }
+  | { op: "setEnabled"; enabled: boolean }
+  | { op: "decide"; taskId: string; apply: boolean }
+  | { op: "configure"; skillId: string; enabled: boolean; allowEvolution: boolean }
+  | { op: "restore"; skillId: string; version: number; expectedVersion: number };
+export const DINGTALK_EVOLUTION_KEY = ["dingtalk", "skill-evolution"] as const;
+export const dingtalkSkillEvolution = <T = DingtalkEvolutionView>(action: DingtalkEvolutionAction, owner?: string) =>
+  invoke<T>("dingtalk_skill_evolution", { owner, action });
+export const dingtalkSkillReview = (taskId?: string, owner?: string) =>
+  invoke<boolean>("dingtalk_skill_review", { owner, taskId });
+
 export type DingtalkMemoryRecall = {
+  quoted?: string;
+  publications?: DingtalkPublicationCandidate[];
+  workflows?: DingtalkWorkflowChoices;
+  evolvedSkills?: DingtalkEvolvedSkill[];
+  historyReviews?: string[];
+  persona?: DingtalkPersona;
   lessons?: DingtalkLearnedHit[];
   replies: DingtalkMemoryHit[];
   facts: DingtalkMemoryFact[];
@@ -290,11 +353,12 @@ export type DingtalkMemoryRecall = {
   notes?: string[];
 };
 
-export type DingtalkListener = { state: "stopped" | "starting" | "online" | "error"; since: number; lastEventAt: number | null; error: string; retryIn: number | null; pid: number | null };
+export type DingtalkListener = { state: "stopped" | "starting" | "online" | "error"; since: number; lastEventAt: number | null; error: string; ownerCommandError?: string; retryIn: number | null; pid: number | null };
 export type DingtalkProgress = { state: "idle" | "running" | "ok" | "failed"; message: string };
 
 export type DingtalkStatusReport = {
   supported: boolean;
+  supportsOpenProject?: boolean;
   dws: { installed: boolean; path: string; managed: boolean; version: string | null; error: string };
   auth: { authenticated: boolean; ownerProfile?: string; message: string; who: string; failed: boolean };
   login: DingtalkProgress;
@@ -338,6 +402,8 @@ export const dingtalkFinishDraft = (id: string, patch: DingtalkRecordPatch, cand
   invoke<DingtalkRecord>("dingtalk_finish_draft", { id, patch, candidate, roots });
 export const dingtalkLearnedMethod = (id: string, withdraw = false) => invoke<string | null>("dingtalk_learned_method", { id, withdraw });
 export const dingtalkPersonalMemory = (id: string, note?: string) => invoke<string>("dingtalk_personal_memory", { id, note });
+export const dingtalkGroupCorrection = (id: string, bindingId: string, text?: string) =>
+  invoke<string | null>("dingtalk_group_correction", { id, bindingId, text });
 /** 清空钉钉记忆，返回删掉的本地记录数。 */
 export const dingtalkMemoryClear = () => invoke<number>("dingtalk_memory_clear");
 /** 一个群（当前账号 + 绑定项目 + 群）在账本里的已发问答。 */
@@ -347,6 +413,11 @@ export const dingtalkMemoryForget = (bindingId: string, ids: string[]) => invoke
 export const dingtalkTaskGitlab = (cwd: string) => invoke<string>("dingtalk_task_gitlab", { cwd });
 export const dingtalkTaskPrepare = (id: string, expectedDraftRun?: string) =>
   invoke<DingtalkProjectSession>("dingtalk_task_prepare", { id, ...(expectedDraftRun && { expectedDraftRun }) });
+export type DingtalkTaskContext = { quoted: string; thread: DingtalkThreadTurn[]; recentTask?: DingtalkThreadTurn | null; evolvedSkills?: DingtalkEvolvedSkill[] };
+export const dingtalkTaskContext = (id: string, expectedDraftRun?: string) =>
+  invoke<DingtalkTaskContext>("dingtalk_task_context", { id, expectedDraftRun });
+export const dingtalkTaskRetryMr = (id: string, expectedDraftRun: string, roots: string[], intent: DingtalkPublicationIntent) =>
+  invoke<DingtalkRecord>("dingtalk_task_retry_mr", { id, expectedDraftRun, roots, ...intent });
 export const dingtalkTaskFinish = (id: string, expectedDraftRun: string, sessionPath: string, reply: string, confidence: number, basis: string | null, notes: string[] = []) =>
   invoke<DingtalkRecord>("dingtalk_task_finish", { id, expectedDraftRun, sessionPath, reply, confidence, basis, notes });
 export const dingtalkTaskPublish = (id: string, title: string, description: string) => invoke<DingtalkDevTask>("dingtalk_task_publish", { id, title, description });

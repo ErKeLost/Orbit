@@ -3,6 +3,8 @@ export function sessionTitle(session: { name?: string; firstMessage: string }) {
   return (session.name || session.firstMessage || "新会话").replace(/\s+/g, " ").trim();
 }
 
+let absoluteDayFormat: Intl.DateTimeFormat | undefined;
+
 /** 列表右侧的短相对时间（now / 5m / 3h / 2d / 日期），会话侧栏和项目栏共用。 */
 export function sessionRelativeTime(iso: string) {
   const time = Date.parse(iso);
@@ -15,7 +17,8 @@ export function sessionRelativeTime(iso: string) {
   if (hours < 24) return `${hours}h`;
   const days = Math.round(hours / 24);
   if (days < 7) return `${days}d`;
-  return new Date(time).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  absoluteDayFormat ??= new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+  return absoluteDayFormat.format(time);
 }
 
 export function compactTitle(label?: string, fallback = "新会话", limit = 24) {

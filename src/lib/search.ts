@@ -11,6 +11,7 @@ export type SearchFileHit = {
 };
 
 export type SearchSessionHit = {
+  cwd?: string | null;
   path: string;
   title: string;
   snippet: string | null;

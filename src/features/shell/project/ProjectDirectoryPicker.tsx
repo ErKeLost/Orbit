@@ -26,8 +26,7 @@ export function ProjectDirectoryPicker({ open, onClose }: { open: boolean; onClo
   // The listing carries the folder it belongs to, so a slow answer for a folder
   // the user already left cannot replace the one on screen, and "still loading"
   // is a comparison rather than a second piece of state.
-  const [listing, setListing] = useState<{ path: string; entries: DirEntry[] } | null>(null)
-  const [failure, setFailure] = useState<{ path: string; message: string } | null>(null)
+  const [listing, setListing] = useState<{ path: string; entries?: DirEntry[]; error?: string } | null>(null)
   const [busy, setBusy] = useState<"add" | "forget" | null>(null)
 
   useEffect(() => {
@@ -38,13 +37,13 @@ export function ProjectDirectoryPicker({ open, onClose }: { open: boolean; onClo
         if (current) setListing({ path, entries: found.filter((entry) => entry.isDir) })
       })
       .catch((error) => {
-        if (current) setFailure({ path, message: String(error instanceof Error ? error.message : error) })
+        if (current) setListing({ path, error: String(error instanceof Error ? error.message : error) })
       })
     return () => { current = false }
   }, [open, path])
 
-  const entries = listing?.path === path ? listing.entries : null
-  const error = failure?.path === path ? failure.message : ""
+  const entries = listing?.path === path ? listing.entries ?? null : null
+  const error = listing?.path === path ? listing.error : undefined
 
   const parent = path === "~" || path === "/" ? null : path.split("/").slice(0, -1).join("/") || "/"
   const registered = projects.find((project) => project.path === path)

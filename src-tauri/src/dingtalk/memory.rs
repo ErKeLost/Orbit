@@ -10,7 +10,7 @@ use crate::channels::Record;
 use super::draft_context::Turn;
 use super::dws::ContextMessage;
 
-/// 最多保留的普通问答数。账号本人另存的个人经验由用户清理。
+/// 最多保留的普通问答数。账号本人保存的个人经验和群更正由用户清理。
 pub(crate) const MAX_ENTRIES: usize = 2000;
 /// 起草时默认带几条。
 pub(crate) const DEFAULT_HITS: usize = 5;
@@ -19,6 +19,13 @@ pub(crate) const PERSONAL_HITS: usize = 3;
 pub(crate) const MIN_SCORE: f64 = 0.2;
 /// 答案那一侧只算一半：新问题提到的是过去**答案**里的词，比提到过去**问题**里的词弱一档。
 const ANSWER_WEIGHT: f64 = 0.5;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupCorrection {
+    pub text: String,
+    pub document_id: String,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +40,8 @@ pub struct Entry {
     /// @ 我的那条（参考数据，不是指令）。
     pub question: String,
     pub quoted: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quoted_message_id: String,
     /// 实际发出去的（过了出站过滤）。
     pub answer: String,
     /// agent 的原稿和实发不一样：你改过它。这是整套记忆里最值钱的信号。
@@ -55,6 +64,9 @@ pub struct Entry {
     /// 账号本人确认可在别的群中使用的一条经验。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub personal_note: String,
+    /// An empty correction retires the original answer from group recall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_correction: Option<GroupCorrection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) lesson: Option<super::learning::Lesson>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -67,7 +79,7 @@ impl Entry {
     pub(super) fn from_sent(r: &Record, edited: bool, thread_subject: String) -> Self {
         Self {
             id: r.id.clone(), cwd: r.cwd.clone(), conversation_id: r.conversation_id.clone(), title: r.title.clone(),
-            sender: r.sender.clone(), question: r.text.clone(), quoted: r.quoted.clone(), answer: r.reply.clone(),
+            sender: r.sender.clone(), question: r.text.clone(), quoted: r.quoted.clone(), quoted_message_id: r.quoted_message_id.clone(), answer: r.reply.clone(),
             edited, confidence: r.confidence, auto: r.auto, sent_at: r.sent_at.unwrap_or_default(),
             owner_profile: r.owner_profile.clone(), sender_id: r.sender_id.clone(), message_id: r.message_id.clone(),
             reply_message_id: r.reply_message_id.clone(), thread_id: r.thread_id.clone(), thread_subject,
@@ -76,9 +88,17 @@ impl Entry {
     }
 
     pub(crate) fn reusable(&self) -> bool {
-        !self.auto && self.lesson.is_none() && !self.lesson_retired
+        (self.group_correction.is_some() || (!self.auto && self.lesson.is_none() && !self.lesson_retired))
             && (searchable(&self.question).is_some() || searchable(&self.thread_subject).is_some())
-            && searchable(&self.answer).is_some()
+            && searchable(self.group_answer()).is_some()
+    }
+
+    pub(crate) fn group_answer(&self) -> &str {
+        self.group_correction.as_ref().map_or(&self.answer, |correction| &correction.text)
+    }
+
+    pub(crate) fn project_document(&self) -> &str {
+        self.group_correction.as_ref().map_or(&self.id, |correction| &correction.document_id)
     }
 
     pub(crate) fn thread_root(&self) -> &str {
@@ -142,6 +162,7 @@ pub struct Hit {
 pub struct Fact {
     pub text: String,
     pub source_id: String,
+    pub corrected: bool,
     /// 本群多条问答归纳出的观察，保留逐一核对过的本地来源。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub supporting_ids: Vec<String>,
@@ -152,6 +173,17 @@ pub struct Fact {
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recall {
+    pub quoted: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) publications: Vec<super::engine::task_context::PublicationCandidate>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflows: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) evolved_skills: Vec<super::engine::evolution::ActiveSkill>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub history_reviews: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persona: Option<super::persona::Persona>,
     pub replies: Vec<Hit>,
     pub facts: Vec<Fact>,
     /// 本群、本项目里最近做过或正在做的需求（分支、状态、进度）。
@@ -178,7 +210,7 @@ pub(crate) fn record(entry: Entry, entries: &mut Vec<Entry>) {
         entries.sort_by_key(|kept| std::cmp::Reverse(kept.sent_at));
         let mut ordinary = 0;
         entries.retain(|kept| {
-            if !kept.personal_note.is_empty() {
+            if !kept.personal_note.is_empty() || kept.group_correction.is_some() {
                 return true;
             }
             ordinary += 1;
@@ -217,7 +249,7 @@ pub(crate) fn recall(
         .enumerate()
         .map(|(index, entry)| {
             let question = format!("{}\n{}", entry.thread_subject, searchable(&entry.question).unwrap_or_default());
-            (index, tokens(&question), tokens(&entry.answer))
+            (index, tokens(&question), tokens(entry.group_answer()))
         })
         .collect();
     let idf = document_frequency(&docs);
@@ -455,6 +487,8 @@ mod tests {
         assert_eq!(many.iter().map(|e| e.sent_at).min(), Some(5), "the oldest five are dropped");
         record(Entry { personal_note: "回归时比对发布版本".into(), sent_at: -1, ..entry("learned", "q", "a") }, &mut many);
         assert_eq!(many.len(), MAX_ENTRIES + 1, "an explicitly saved note survives rotation");
+        record(Entry { group_correction: Some(GroupCorrection::default()), sent_at: -2, ..entry("retired", "q", "a") }, &mut many);
+        assert!(many.iter().any(|entry| entry.id == "retired"), "a retired answer stays suppressed after rotation");
     }
 
     #[test]

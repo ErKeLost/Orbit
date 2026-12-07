@@ -59,6 +59,7 @@ test("a sent @ opens in its multi-root project while its earlier worktree and ex
       case "dingtalk_status": return status;
       case "dingtalk_inbox": return [other, stored];
       case "dingtalk_task_prepare": stored = { ...stored, taskSession: projectSession }; return projectSession;
+      case "dingtalk_task_context": return { quoted: record.quoted, thread: [] };
       case "gitlab_status": return { connected: true, url: "https://git.example" };
       case "git_github_status": return { connected: false };
       case "gitlab_repo": return mr.repo;

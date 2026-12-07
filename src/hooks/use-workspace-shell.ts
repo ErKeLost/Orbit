@@ -1,6 +1,8 @@
+import { owningProject, rememberWorktreeProjects } from "../lib/worktree-projects";
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { readKeepAwake, writeKeepAwake } from "../lib/desktop-integration";
 import { saveFileDraft } from "../lib/file-save";
+import { readLocalState } from "../lib/local-state";
 import { readStartupPanel } from "../lib/startup-panel";
 import { normalizeProjectPath, useProjects } from "../lib/projects";
 import { connect, connectRemoteConnection, dispatchRemoteEvent, reloadMessages, report, setDesktopScope, suspendRemoteConnection } from "../lib/rpc";
@@ -13,13 +15,13 @@ import { restoreRemoteHost } from "../lib/remote-host";
 import { restorePersistentState } from "../lib/persistent";
 import { toast as gooeyToast } from "../shared/ui/toast";
 import { findRemoteConnection, type RemoteConnection, type RemoteHostSnapshot } from "../lib/remote-protocol";
-import { useWorkspace, type WorkspaceMode } from "../lib/store";
+import { currentPanelRevision, useWorkspace, type WorkspaceMode } from "../lib/store";
 import { CHAT_PANE_ID, useShell } from "../features/shell/shellStore";
-import { useWorkspaceTabs } from "../features/shell/use-workspace-tabs";
+import { workspaceTabs } from "../features/shell/use-workspace-tabs";
 import { pressed } from "../lib/keybindings";
 import { togglePerfHud } from "../lib/perf-monitor";
 
-let runtimeStarted = false;
+
 
 type PairingState = { uri: string; required: boolean; connecting: boolean; error: string | null };
 
@@ -70,14 +72,23 @@ export function useWorkspaceBootstrap() {
   const [remoteRevision, setRemoteRevision] = useState(0);
   const remoteReady = useRef(false);
   const recoveringRemote = useRef(false);
+  const pairingAttempt = useRef(0);
   const discovery = useRuntimeDiscovery(runtimeTarget === "desktop");
 
   const recoverRemote = useCallback(async () => {
     if (recoveringRemote.current) return;
     recoveringRemote.current = true;
+    const attempt = pairingAttempt.current;
+    const workspace = useWorkspace.getState();
+    let expectedId: string | undefined = workspace.connectionId;
+    let expectedCwd = workspace.cwd;
+    const superseded = () => {
+      const current = useWorkspace.getState();
+      return attempt !== pairingAttempt.current || current.cwd !== expectedCwd || (expectedId !== undefined && current.connectionId !== expectedId);
+    };
     try {
-      const workspace = useWorkspace.getState();
       const snapshot = await remoteHostSnapshot();
+      if (superseded()) return;
       const home = adoptRemoteSnapshot(snapshot);
       // A live worker in the desktop's home directory is the home scope, not a
       // project: listing it would put 「erkelost」 in the rail as if the user had
@@ -88,22 +99,31 @@ export function useWorkspaceBootstrap() {
       // reconnect. Prefer the exact connection, then the project it was in (and
       // reopen it through `connect`, which asks the desktop), and only then give
       // up. "It connected but to the wrong project" was this fallback.
-      const savedId = localStorage.getItem("orbit.remote.connection.v1") ?? workspace.connectionId;
+      const savedId = workspace.connectionId || readLocalState("orbit.remote.connection.v1") || undefined;
       const connection = preferredRemoteConnection(snapshot, savedId, workspace.cwd, false);
       if (connection) {
         // A recovery, not a switch: if this is the connection already on screen,
         // `connectRemoteConnection` keeps its transcript instead of replacing it
         // with the skeleton. Coming back from another app is the most common
         // thing a phone does, and it must not look like a cold start.
+        expectedCwd = connection.cwd;
+        expectedId = connection.id;
         await connectRemoteConnection(connection, scopeFor(connection.cwd, home), { recovery: true });
       } else {
         const target = workspace.cwd || snapshot.projects?.[0]?.path || home;
         if (!target) throw new Error("电脑端当前没有可用的 Pi 连接，请先在电脑打开工作区");
+        expectedId = undefined;
+        expectedCwd = target;
         await connect(target, scopeFor(target, home));
       }
+      if (attempt !== pairingAttempt.current) return;
       setPairing(current => ({ ...current, connecting: false, required: false, error: null }));
       setRemoteRevision(value => value + 1);
     } catch (error) {
+      const current = useWorkspace.getState();
+      if (attempt !== pairingAttempt.current) return;
+      const stillAtOrigin = current.cwd === workspace.cwd && current.connectionId === workspace.connectionId;
+      if (!stillAtOrigin && superseded()) return;
       const message = String(error instanceof Error ? error.message : error);
       useWorkspace.getState().set({ connection: "offline", error: message });
       setPairing(current => ({ ...current, connecting: false, required: true, error: message }));
@@ -113,12 +133,14 @@ export function useWorkspaceBootstrap() {
   }, []);
 
   const attachRemote = useCallback(async (uri: string) => {
+    const attempt = ++pairingAttempt.current;
     remoteReady.current = false;
     setPairing(current => ({ ...current, uri, connecting: true, required: true, error: null }));
     try {
       const snapshot = await openRemoteRuntime(uri, {
-        onPiEvent: dispatchRemoteEvent,
+        onPiEvent: (project, event) => { if (attempt === pairingAttempt.current) dispatchRemoteEvent(project, event); },
         onEvent: event => {
+          if (attempt !== pairingAttempt.current) return;
           // Terminal frames are the one thing on this socket that the shape of
           // the app, rather than the transcript, decides what to do with.
           void deliverPtyEvent(event);
@@ -132,15 +154,16 @@ export function useWorkspaceBootstrap() {
             void recoverRemote();
           }
         },
-        onReconnected: () => { void recoverRemote() },
+        onReconnected: () => { if (attempt === pairingAttempt.current) void recoverRemote(); },
         onState: state => {
-          if (useWorkspace.getState().runtimeTarget !== "mobile" || !remoteReady.current) return;
+          if (attempt !== pairingAttempt.current || useWorkspace.getState().runtimeTarget !== "mobile" || !remoteReady.current) return;
           if (state === "online") { void recoverRemote(); return; }
           suspendRemoteConnection();
           setPairing(current => ({ ...current, required: false, connecting: true, error: null }));
         },
-        onError: error => { if (!remoteReady.current) useWorkspace.getState().set({ error: error.message }); },
+        onError: error => { if (attempt === pairingAttempt.current && !remoteReady.current) useWorkspace.getState().set({ error: error.message }); },
       });
+      if (attempt !== pairingAttempt.current) return;
       remoteReady.current = true;
       const home = adoptRemoteSnapshot(snapshot);
       // Pairing must not require the desktop to already have a project open.
@@ -148,7 +171,7 @@ export function useWorkspaceBootstrap() {
       // one the way a tap on the phone's rail would; the workspace pointer then
       // follows the same path as every later switch. With no project at all the
       // phone lands in 「主目录」, which is where a desktop without projects is.
-      const savedId = localStorage.getItem("orbit.remote.connection.v1");
+      const savedId = readLocalState("orbit.remote.connection.v1");
       const connection = preferredRemoteConnection(snapshot, savedId ?? undefined, useWorkspace.getState().cwd);
       const projects = [
         ...projectPaths(snapshot.connections.map(item => item.cwd), home),
@@ -166,37 +189,39 @@ export function useWorkspaceBootstrap() {
         useWorkspace.getState().set({ runtimeTarget: "mobile", cwd: target, connectionId: "", workspaceMode: mode, error: null });
         await connect(target, mode);
       }
+      if (attempt !== pairingAttempt.current) return;
       setPairing(current => ({ ...current, uri, connecting: false, required: false, error: null }));
       setRemoteRevision(value => value + 1);
     } catch (error) {
+      if (attempt !== pairingAttempt.current) return;
       setPairing(current => ({ ...current, connecting: false, required: true, error: String(error instanceof Error ? error.message : error) }));
     }
   }, [recoverRemote]);
 
+  const startup = useRef<Promise<[Awaited<ReturnType<typeof detectRuntimeEnvironment>>, void]> | null>(null);
   useEffect(() => {
-    if (runtimeStarted) return;
-    runtimeStarted = true;
-    void detectRuntimeEnvironment().then(environment => {
-      useWorkspace.getState().set({ runtimeTarget: environment.target, runtimePlatform: environment.platform, ...(environment.platform !== "macos" ? { computerUseEnabled: false } : {}) });
+    let mounted = true;
+    // Start the two reads together. Pairing, launch preferences and discovery
+    // consume the local mirror only after recovery has had a chance to fill it.
+    startup.current ??= Promise.all([detectRuntimeEnvironment(), restorePersistentState()]);
+    void startup.current.then(([environment]) => {
+      if (!mounted) return;
+      const workspace = useWorkspace.getState();
+      const firstDesktopLaunch = workspace.runtimeTarget === "unknown" && environment.target === "desktop";
+      workspace.set({
+        runtimeTarget: environment.target,
+        runtimePlatform: environment.platform,
+        ...(firstDesktopLaunch && currentPanelRevision() === 0 ? { panel: readStartupPanel() } : {}),
+        ...(environment.platform !== "macos" ? { computerUseEnabled: false } : {}),
+      });
       if (environment.target === "mobile") {
         const uri = storedPairingUri();
-        const preview = environment.platform === "preview";
-        if (uri && !preview) void attachRemote(uri);
-        else setPairing(current => ({ ...current, required: true }));
+        if (uri && environment.platform !== "preview") void attachRemote(uri);
+        else setPairing(current => ({ ...current, uri, required: true }));
       }
-    }).catch(report);
+    }).catch(error => { if (mounted) report(error); });
+    return () => { mounted = false; };
   }, [attachRemote]);
-
-  // Mobile access does not survive a quit on its own — the Host lives in this
-  // process. Granting screen recording requires exactly one restart (TCC is
-  // re-read at launch), which used to leave the phone retrying forever against
-  // a process that was no longer listening. Restoring the intent the user
-  // already expressed is what closes that loop.
-  // Restore the durable copy *before* the remote host is restored, because the
-  // host's own intent ("should mobile access come back") lives in it.
-  useEffect(() => {
-    void restorePersistentState();
-  }, []);
 
   const restoredHost = useRef(false);
   useEffect(() => {
@@ -207,31 +232,9 @@ export function useWorkspaceBootstrap() {
       .catch(() => gooeyToast.warning("移动访问未能自动恢复", { description: "请在「移动端」里重新启用", showTimestamp: false }));
   }, [runtimeTarget]);
 
-  // Launch defaults: where Orbit lands, and holding the machine awake.
-  //
-  // Neither is per-session state. The landing page is pinned before the project
-  // auto-restore settles (a connection does not move the panel), so a cold
-  // start opens — in the default configuration — on 「移动端」, with the QR code
-  // and the Host switch already on screen for the phone that is about to scan
-  // it. The wake assertion is process-wide and its only writer is this effect,
-  // which re-runs with the app: nothing else can toggle it behind the user's
-  // back, and the process exit releases it.
-  const appliedLaunchDefaults = useRef(false);
   useEffect(() => {
-    if (runtimeTarget !== "desktop" || appliedLaunchDefaults.current) return;
-    appliedLaunchDefaults.current = true;
-    // 旧版本遗留的「控制台」面板已删除；落地值若是它，回聊天页。
-    const landing = readStartupPanel();
-    useWorkspace.getState().set({ panel: (landing as string) === "console" ? "chat" : landing });
-    void writeKeepAwake(readKeepAwake()).catch(report);
+    if (runtimeTarget === "desktop") void writeKeepAwake(readKeepAwake()).catch(report);
   }, [runtimeTarget]);
-
-  // 同理：设置页里残留的 console 页签回落到 General。
-  useEffect(() => {
-    const state = useWorkspace.getState();
-    if ((state.settingsPage as string) === "console") state.set({ settingsPage: "general" });
-    if ((state.panel as string) === "console") state.set({ panel: "chat" });
-  }, []);
 
   useEffect(() => {
     if (runtimeTarget !== "mobile") return;
@@ -253,14 +256,21 @@ export function useWorkspaceBootstrap() {
     };
   }, [runtimeTarget]);
 
+  const restoredScope = useRef(false);
   useEffect(() => {
-    if (!discovery.data) return;
-    useWorkspace.getState().set({ homeDir: discovery.data.home, piVersion: discovery.data.piVersion });
-    if (localStorage.getItem("pi-gui.workspaceMode") === "home") {
+    if (runtimeTarget !== "desktop" || !discovery.data) return;
+    const workspace = useWorkspace.getState();
+    rememberWorktreeProjects(discovery.data.worktreeProjects ?? []);
+    workspace.set({ homeDir: discovery.data.home, piVersion: discovery.data.piVersion });
+    // Discovery can refetch when the window regains focus. Only the first
+    // result may supply a scope, and an explicit selection takes precedence.
+    if (restoredScope.current || workspace.cwd) return;
+    restoredScope.current = true;
+    if (readLocalState("pi-gui.workspaceMode") === "home") {
       setDesktopScope(discovery.data.home, "home");
       return;
     }
-    const storedPath = localStorage.getItem("pi-gui.cwd");
+    const storedPath = readLocalState("pi-gui.cwd");
     const savedProjects = useProjects.getState().projects;
     if (!storedPath && savedProjects.length === 0) {
       // 全新启动：没有项目也没有历史时，直接落在主目录对话（home 模式），
@@ -273,9 +283,9 @@ export function useWorkspaceBootstrap() {
       return;
     }
     const path = (storedPath ? normalizeProjectPath(storedPath) : "") || savedProjects[0]?.path || normalizeProjectPath(discovery.data.cwd);
-    useProjects.getState().add([path]);
+    useProjects.getState().add([owningProject(path)]);
     setDesktopScope(path, "project");
-  }, [discovery.data]);
+  }, [runtimeTarget, discovery.data]);
 
   useEffect(() => {
     if (discovery.error) useWorkspace.getState().set({ error: String(discovery.error) });
@@ -288,11 +298,6 @@ export function useWorkspaceShortcuts(
   online: boolean,
   setSidebarOpen: Dispatch<SetStateAction<boolean>>,
 ) {
-  const { splitSession, create } = useWorkspaceTabs();
-  const splitSessionRef = useRef(splitSession);
-  splitSessionRef.current = splitSession;
-  const createSessionRef = useRef(create);
-  createSessionRef.current = create;
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       // 输入法组合中不抢键，否则会打断中文输入。
@@ -305,7 +310,7 @@ export function useWorkspaceShortcuts(
       }
       if (pressed("Session: New", event)) {
         event.preventDefault();
-        if (online) void createSessionRef.current().catch(report);
+        if (online) void workspaceTabs.create().catch(report);
       }
       if (pressed("Pane: Close", event) || pressed("Pane: Close Editors", event)) {
         // Orbit's ⌘W closes the focused pane (⌘⇧W closes every editor pane).
@@ -326,9 +331,9 @@ export function useWorkspaceShortcuts(
         // Orbit's split-right / split-down: a new session beside this one.
         const shell = useShell.getState();
         const workspace = shell.workspaces.find((item) => item.id === shell.activeWorkspaceId) ?? shell.workspaces[0];
-        if (splitSessionRef.current && workspace?.sessions[workspace.activePane]) {
+        if (workspace?.sessions[workspace.activePane]) {
           event.preventDefault();
-          void splitSessionRef.current(workspace.activePane, pressed("Pane: Split Down", event) ? "down" : "right");
+          void workspaceTabs.splitSession(workspace.activePane, pressed("Pane: Split Down", event) ? "down" : "right").catch(report);
         }
       }
       if (pressed("App: Search", event)) {

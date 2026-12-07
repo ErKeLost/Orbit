@@ -33,6 +33,7 @@ import { FileTypeIcon } from "../shell/FileTypeIcon";
 import { SiteLogo } from "./site-logo";
 import { SourcesRow } from "./SourcesChip";
 import { turnSources } from "./turn-sources";
+import type { TranscriptGroup } from "./transcript-group";
 import { WebSearchTool } from "./web-search";
 import { useImageSrc } from "../../lib/media-src";
 import { resultSites, urlHost, urlOrigin } from "./web-search-site";
@@ -149,7 +150,8 @@ function InlineImage({ part }: { part: MessagePart }) {
 function messageTime(message?: PiMessage) {
   const raw = message?.timestamp;
   if (typeof raw !== "number" || !Number.isFinite(raw)) return undefined;
-  return raw < 1e12 ? raw * 1000 : raw;
+  const ms = raw < 1e12 ? raw * 1000 : raw;
+  return Math.abs(ms) <= 8.64e15 ? ms : undefined;
 }
 
 /* ---------------------------------------------------------------- fold rows */
@@ -774,6 +776,7 @@ function TurnFooter({
 
 /** Orbit `UserMessageBlock` in its chat layout. */
 const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }) {
+  const timestamp = messageTime(item.message);
   const split = splitQuote(userText(item.message));
   const text = split.body;
   const quote = split.quote;
@@ -842,9 +845,9 @@ const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }
             </button>
           ) : null}
           {text ? <CopyButton text={text} label="复制消息" /> : null}
-          {messageTime(item.message) ? (
-            <time className="shrink-0 whitespace-nowrap text-xs text-ink-3 tabular-nums" dateTime={new Date(messageTime(item.message)!).toISOString()}>
-              {clockFormatter.format(new Date(messageTime(item.message)!))}
+          {timestamp !== undefined ? (
+            <time className="shrink-0 whitespace-nowrap text-xs text-ink-3 tabular-nums" dateTime={new Date(timestamp).toISOString()}>
+              {clockFormatter.format(new Date(timestamp))}
             </time>
           ) : null}
         </div>
@@ -903,7 +906,6 @@ type AssistantTurnProps = {
   streaming: boolean;
   startedAt?: number;
   elapsedMs?: number;
-  modelName?: string;
   activity?: ReactNode;
 };
 
@@ -947,7 +949,7 @@ const AssistantTurn = memo(
     // What the turn read on the web. The work fold that used to hold these rows
     // is shut once the answer lands, so the sources are re-listed under it.
     const sources = useMemo(() => turnSources([...turn.work, ...turn.answer], tools), [turn.work, turn.answer, tools]);
-    const lastTime = messageTime(turn.last?.message) ?? (startedAt != null && duration != null ? startedAt + duration : undefined);
+    const lastTime = messageTime(turn.last?.message) ?? (startedAt != null && duration != null && Math.abs(startedAt + duration) <= 8.64e15 ? startedAt + duration : undefined);
 
     if (turn.specials.length && !turn.work.length && !turn.answer.length) {
       return (
@@ -1031,7 +1033,6 @@ const AssistantTurn = memo(
       previous.streaming !== next.streaming ||
       previous.elapsedMs !== next.elapsedMs ||
       previous.startedAt !== next.startedAt ||
-      previous.modelName !== next.modelName ||
       previous.activity !== next.activity ||
       previous.items.length !== next.items.length ||
       previous.items.some((item, index) => item !== next.items[index])
@@ -1048,24 +1049,15 @@ const AssistantTurn = memo(
   },
 );
 
-export type TranscriptGroup = {
-  id: string;
-  items: DisplayMessage[];
-  startedAt?: number;
-  elapsedMs?: number;
-};
-
 export const TranscriptGroupView = memo(function TranscriptGroupView({
   group,
   tools,
   streaming,
-  modelName,
   activity,
 }: {
   group: TranscriptGroup;
   tools: Record<string, Tool>;
   streaming: boolean;
-  modelName?: string;
   activity?: ReactNode;
 }) {
   const first = group.items[0];
@@ -1088,7 +1080,6 @@ export const TranscriptGroupView = memo(function TranscriptGroupView({
       streaming={streaming}
       startedAt={group.startedAt}
       elapsedMs={group.elapsedMs}
-      modelName={modelName}
       activity={activity}
     />
   );

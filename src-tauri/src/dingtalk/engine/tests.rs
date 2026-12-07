@@ -5,6 +5,9 @@
 use super::*;
 #[cfg(unix)]
 mod employee_tests;
+mod evolution_tests;
+#[cfg(unix)]
+mod owner_command_tests;
 #[cfg(unix)]
 mod learned_tests;
 #[cfg(unix)]
@@ -53,6 +56,9 @@ case "$*" in
     done
     printf '{"deliveryStatus":"delivered","conversationId":"%s","idempotencyKey":"%s","openMessageId":"sent-1"}\n' "$group" "$key" ;;
   *"chat +chat-messages"*) cat "$D/history.json" ;;
+  *"chat message list-by-ids"*) cat "$D/details.txt" >&2; echo '{}' ;;
+  *"contact user get-by-open-dingtalk-id --id self-open"*) echo '{"success":true,"user_id":"test-user"}' ;;
+  *"contact user get-by-open-dingtalk-id"*) echo '{"success":true,"user_id":"someone-else"}' ;;
   *"--profile test-corp:other-user auth status"*) echo '{"success":true,"authenticated":true,"corp_id":"test-corp","user_id":"other-user","userName":"我","corpName":"测试公司"}' ;;
   *"chat +my-groups"*) echo '{"groups":[{"conversationId":"cid","name":"group"}]}' ;;
   *"auth status"*)
@@ -162,6 +168,8 @@ fn incoming(message_id: &str, conversation: &str) -> Incoming {
         title: String::new(),
         sender: "张三".into(),
         sender_id: "u1".into(),
+        owner_command: false,
+        owner_command_sender: String::new(),
         text: "登录接口 500 了".into(),
         quoted: String::new(),
         quoted_message_id: String::new(),
@@ -375,7 +383,7 @@ fn mock_hindsight(responses: Vec<(u16, Value)>) -> (hindsight::Client, thread::J
     let addr = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
         responses.into_iter().map(|(code, response)| {
-            let deadline = Instant::now() + Duration::from_secs(4);
+            let deadline = Instant::now() + Duration::from_secs(30);
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
@@ -445,6 +453,7 @@ fn hindsight_sync_recall_and_fallback_are_scoped_to_the_group_and_project() {
     };
     {
         let mut inner = core.lock();
+        inner.config.dws_path = f.config().dws_path;
         inner.config.context_messages = 0;
         inner.config.bindings = ["cidBound", "cidOther"].into_iter().map(|group| model::Binding {
             id: format!("binding-{group}"), conversation_id: group.into(), cwd: cwd.clone(), hindsight: true,
@@ -515,6 +524,70 @@ fn hindsight_sync_recall_and_fallback_are_scoped_to_the_group_and_project() {
     assert_eq!(requests[9].0, endpoint(&moved_bank, "/recall"));
 }
 
+#[test]
+fn persona_follows_the_verified_owner_across_group_drafts() {
+    use crate::dingtalk::persona::Persona;
+    let f = Fixture::new("persona");
+    let mut cfg = f.config();
+    cfg.memory = false;
+    cfg.context_messages = 0;
+    cfg.context_before = 0;
+    cfg.context_after = 0;
+    cfg.context_recall = 0;
+    cfg.bindings.push(model::Binding { conversation_id: "cidOther".into(), cwd: f.project.to_string_lossy().into_owned(), ..Default::default() });
+    f.core.save_config(cfg).unwrap();
+    let update = Persona { reply_style: "  先写结论  ".into(), ..Default::default() };
+    let saved = f.core.persona(OWNER, Some(update.clone())).unwrap();
+    assert_eq!(saved.reply_style, "先写结论");
+    assert_eq!(saved.revision, 1);
+    assert!(f.core.persona(OWNER, Some(update)).is_err());
+    assert!(f.core.persona("test-corp:other-user", None).is_err());
+    for (idx, cid) in ["cidBound", "cidOther"].iter().enumerate() {
+        let record = claim(&f.core, incoming(&format!("persona-{idx}"), cid));
+        assert_eq!(f.core.recall_for_draft(&record.id).persona, Some(saved.clone()));
+    }
+    let mut foreign = incoming("foreign-persona", "cidOther");
+    foreign.owner_profile = "test-corp:other-user".into();
+    let own_config = f.core.config();
+    f.core.save_config(Config { profile: foreign.owner_profile.clone(), ..own_config.clone() }).unwrap();
+    assert!(f.core.recall_for_draft(&claim(&f.core, foreign).id).persona.is_none());
+    f.core.save_config(own_config).unwrap();
+    let reopened = Core::new(f.dir.clone(), f.sink.clone());
+    assert_eq!(reopened.persona(OWNER, None).unwrap(), saved);
+    let empty = reopened.persona(OWNER, Some(Persona { revision: saved.revision, ..Default::default() })).unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.revision, 2);
+}
+
+#[test]
+fn computer_grants_require_an_explicit_current_owner_edit_for_the_original_binding() {
+    let f = Fixture::new("computer-grants");
+    let mut base = f.config();
+    base.enabled = false;
+    let base = f.core.save_config(base).unwrap();
+    let mut enable = base.clone();
+    enable.bindings[0].expected_owner_computer = Some(String::new());
+    enable.bindings[0].owner_computer = "org:someone-else".into();
+    assert!(f.core.save_config(enable.clone()).is_err());
+    enable.bindings[0].owner_computer = OWNER.into();
+    let mut granted = f.core.save_config(enable).unwrap();
+    assert_eq!(granted.bindings[0].owner_computer, OWNER);
+    assert!(granted.bindings[0].expected_owner_computer.is_none());
+    // A client saving unrelated settings may not even know the grant exists.
+    assert_eq!(f.core.save_config(base.clone()).unwrap().bindings[0].owner_computer, OWNER);
+    let mut revoked = granted.clone();
+    revoked.bindings[0].expected_owner_computer = Some(OWNER.into());
+    revoked.bindings[0].owner_computer.clear();
+    let mut stale = revoked.clone();
+    assert!(f.core.save_config(revoked).unwrap().bindings[0].owner_computer.is_empty());
+    stale.bindings[0].owner_computer = OWNER.into();
+    assert!(f.core.save_config(stale).is_err());
+    granted.bindings[0].expected_owner_computer = Some(String::new());
+    let mut moved = f.core.save_config(granted).unwrap();
+    moved.bindings[0].cwd = f.dir.to_string_lossy().into_owned();
+    assert!(f.core.save_config(moved).unwrap().bindings[0].owner_computer.is_empty());
+}
+
 fn claim(core: &Arc<Core>, message: Incoming) -> Record {
     let (message_id, owner) = (message.message_id.clone(), message.owner_profile.clone());
     core.intake(message);
@@ -530,7 +603,7 @@ fn quotes_reconnect_original_requests_and_sibling_updates_even_after_clearing_th
     let request = claim(&f.core, incoming("original", "cidBound"));
     let sent = f.core.send(&request.id, "登录接口由 auth.ts 校验 token", false).unwrap();
     assert_eq!(sent.reply_message_id, "sent-1");
-    assert_eq!(f.core.clear_inbox(false), 1);
+    assert_eq!(f.core.clear_inbox(false).unwrap(), 1);
 
     let mut update = incoming("update", "cidBound");
     update.quoted_message_id = sent.reply_message_id;
@@ -551,9 +624,170 @@ fn quotes_reconnect_original_requests_and_sibling_updates_even_after_clearing_th
     assert!(f.calls().contains("+chat-messages"), "quoted follow-ups still get the latest group lines");
 
     followup.owner_profile = "test-corp:other-user".into();
+    f.core.save_config(Config { profile: followup.owner_profile.clone(), ..f.core.config() }).unwrap();
     let different_account = claim(&f.core, followup);
     assert!(different_account.thread_id.is_empty());
     assert!(f.core.recall_for_draft(&different_account.id).thread.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn switching_accounts_hides_old_drafts_and_restricts_actions_to_the_current_owner() {
+    let f = Fixture::new("inbox-account-scope");
+    f.core.save_config(Config { enabled: false, ..f.config() }).unwrap();
+    let old = claim(&f.core, incoming("original", "cidBound"));
+    f.core.update_record(&old.id, RecordPatch {
+        status: Some(status::DRAFTED.into()), draft: Some("owner A draft".into()),
+        session_path: Some("/sessions/owner-a.jsonl".into()), ..Default::default()
+    }).unwrap();
+    let mut legacy = old.clone();
+    legacy.id = "legacy".into();
+    legacy.owner_profile.clear();
+    legacy.session_path = "/sessions/legacy.jsonl".into();
+    f.core.lock().inbox.push(legacy.clone());
+    assert!(f.core.visible_inbox().iter().any(|r| r.id == old.id && !r.session_path.is_empty()));
+    let next_owner = "test-corp:other-user";
+    f.core.save_config(Config { profile: next_owner.into(), ..f.core.config() }).unwrap();
+    let visible = f.core.visible_inbox();
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].id, legacy.id);
+    assert!(visible[0].session_path.is_empty() && visible[0].draft_run.is_empty());
+    assert_eq!(f.core.status(false)["counts"]["waiting"], 0);
+    for id in [&legacy.id, &old.id] {
+        assert!(f.core.send(id, "stale action", false).is_err());
+        assert!(f.core.update_record(id, RecordPatch { status: Some(status::IGNORED.into()), ..Default::default() }).is_err());
+        assert!(f.core.remove_record(id).is_err());
+    }
+    assert!(!f.calls().contains("chat +messages-send"));
+    let current = claim(&f.core, Incoming { owner_profile: next_owner.into(), ..incoming("current", "cidBound") });
+    assert!(f.core.send(&current.id, "current owner's reply", false).is_ok());
+    assert_eq!(f.core.clear_inbox(true).unwrap(), 1);
+    assert_eq!(f.core.inbox().len(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn reviewed_answers_are_resolved_in_work_chat_current_quotes_and_historical_quotes() {
+    let f = Fixture::new("reviewed-context");
+    f.core.save_config(Config { enabled: false, ..f.config() }).unwrap();
+    let id = f.core.config().bindings[0].id.clone();
+    let request = claim(&f.core, incoming("original", "cidBound"));
+    let sent = f.core.send(&request.id, "legacy release complete", false).unwrap();
+    f.core.set_binding_session(&id, "/sessions/draft.jsonl").unwrap();
+    {
+        let mut inner = f.core.lock();
+        inner.inbox.iter_mut().find(|r| r.id == sent.id).unwrap().task_session = Some(super::super::development::ProjectSession {
+            cwd: sent.cwd.clone(), session_path: "/sessions/work.jsonl".into(),
+        });
+        // A platform ID from another scope must never be treated as the owner's own reply here.
+        for (owner, group, cwd) in [("another-user", "cidBound", sent.cwd.as_str()), (OWNER, "other", sent.cwd.as_str()), (OWNER, "cidBound", "/other")] {
+            let mut foreign = inner.memory[0].clone();
+            foreign.reply_message_id = "foreign".into();
+            foreign.owner_profile = owner.into();
+            foreign.conversation_id = group.into();
+            foreign.cwd = cwd.into();
+            foreign.group_correction = Some(memory::GroupCorrection { text: "foreign review".into(), ..Default::default() });
+            inner.memory.push(foreign);
+        }
+    }
+    std::fs::write(f.dir.join("history.json"), json!({"messages":[
+        {"open_message_id":sent.reply_message_id, "senderName":"张三", "content":sent.reply},
+        {"messageId":"foreign", "senderName":"其他人", "content":"独立消息"}
+    ]}).to_string()).unwrap();
+    let mut follow = incoming("follow", "cidBound");
+    follow.quoted_message_id = sent.reply_message_id.clone();
+    follow.quoted = sent.reply.clone();
+    let follow = claim(&f.core, follow);
+    for correction in ["awaiting QA", ""] {
+        f.core.group_correction(&request.id, &id, Some(correction.into())).unwrap();
+        let result = f.core.recall_for_draft(&follow.id);
+        let expected = draft_context::review_notice(correction);
+        assert_eq!(result.quoted, expected);
+        assert_eq!(result.context[0].text, expected);
+        assert_eq!(result.work[0].reply, expected);
+        assert!(result.thread[0].reply.is_empty());
+        assert_eq!(result.thread[0].correction.as_deref(), Some(correction));
+        assert!(result.history_reviews.iter().any(|note| note.contains(&expected) && note.contains(&sent.text)));
+        assert_eq!(result.context[1].sender, "其他人");
+        assert_eq!(result.context[1].text, "独立消息");
+        assert!(!serde_json::to_string(&result).unwrap().contains("legacy release complete"));
+        assert!(!serde_json::to_string(&result).unwrap().contains("foreign review"));
+    }
+
+    // A later, confirmed answer can still quote the retired one in its ledger entry.
+    let confirmation = f.core.send(&follow.id, "请核实发布进度", false).unwrap();
+    f.core.clear_inbox(false).unwrap();
+    let query = claim(&f.core, incoming("separate", "cidBound"));
+    let result = f.core.recall_for_draft(&query.id);
+    let recalled = result.replies.iter().find(|hit| hit.entry.id == confirmation.id).unwrap();
+    assert_eq!(recalled.entry.quoted, draft_context::review_notice(""));
+    assert!(result.history_reviews.iter().any(|note| note.contains("本人已停用")));
+    assert_eq!(f.core.lock().memory.iter().find(|entry| entry.id == confirmation.id).unwrap().quoted, sent.reply,
+        "the original ledger and sent conversation remain available for auditing");
+}
+
+#[cfg(unix)]
+#[test]
+fn group_corrections_replace_recall_and_retire_stale_semantic_documents() {
+    let f = Fixture::new("group-correction");
+    let (client, requests) = mock_hindsight(vec![
+        (200, json!({})), (200, json!({"success": true})), // original
+        (200, json!({})), // delete original
+        (200, json!({})), (200, json!({"success": true})), // correction
+        (200, json!({})), // retire correction
+    ]);
+    let core = Core::with_hindsight(f.dir.clone(), f.sink.clone(), client);
+    let _sync = core.hindsight_io.lock().unwrap();
+    let mut config = Config { enabled: false, ..f.config() };
+    config.bindings[0].hindsight = true;
+    core.save_config(config).unwrap();
+    let id = &core.config().bindings[0].id;
+    let request = claim(&core, incoming("question", "cidBound"));
+    let sent = core.send(&request.id, "用旧流程", false).unwrap();
+    assert!(core.sync_hindsight_batch(OWNER).unwrap());
+    assert!(core.group_correction(&request.id, "another-binding", Some("other".into())).is_err());
+    let correct = "请先核对客户端版本";
+    core.group_correction(&request.id, id, Some(correct.into())).unwrap();
+    let doc = core.lock().memory[0].project_document().to_owned();
+    core.group_correction(&request.id, id, Some(correct.into())).unwrap();
+    assert_eq!(doc, core.lock().memory[0].project_document(), "retry preserves the version");
+    let entry = core.lock().memory[0].clone();
+    assert_eq!(entry.answer, "用旧流程");
+    assert_eq!(entry.group_answer(), correct);
+    assert!(entry.personal_note.is_empty());
+    let scope = memory::Scope::from(&sent);
+    let bank = hindsight::bank_id(OWNER, scope.cwd, scope.group);
+    let hits = |doc: &str| serde_json::from_value::<hindsight::RecallResponse>(json!({"results":[{
+        "document_id": doc, "text":"stale rendering", "type":"world", "scores":{"semantic":0.99}
+    }]})).unwrap();
+    let facts = |doc: &str| {
+        let inner = core.lock();
+        hits(doc).project_facts(scope, &inner.memory, inner.hindsight_index.get(&bank), &[], "future")
+    };
+    assert!(facts(&request.id).is_empty(), "obsolete server content is rejected before purge");
+    assert!(core.sync_hindsight_batch(OWNER).unwrap());
+    assert!(core.sync_hindsight_batch(OWNER).unwrap());
+    assert_eq!(facts(&doc)[0].text, correct);
+    let recalled = core.recall(&entry.question, &entry.cwd, "cidBound", 3);
+    assert_eq!(recalled[0].entry.group_answer(), correct);
+    assert!(core.recall(&entry.question, &entry.cwd, "other-group", 3).is_empty());
+    let mut quoted = incoming("follow", "cidBound");
+    quoted.quoted_message_id = sent.reply_message_id.clone();
+    let follow = claim(&core, quoted);
+    let ledger = [entry];
+    assert_eq!(draft_context::turns(&follow, &core.inbox(), &ledger, &draft_context::ReviewedReplies::new(&follow, &ledger, true))[0].correction.as_deref(), Some(correct));
+    core.group_correction(&request.id, id, Some(String::new())).unwrap();
+    assert!(facts(&doc).is_empty());
+    assert!(core.recall(&request.text, scope.cwd, scope.group, 3).is_empty());
+    assert!(core.sync_hindsight_batch(OWNER).unwrap());
+    let calls = requests.join().unwrap();
+    assert!(calls[2].0.contains(&format!("/documents/{}", request.id)));
+    assert_eq!(calls[4].1["items"][0]["document_id"], doc);
+    assert!(calls[5].0.contains(&format!("/documents/{doc}")));
+    let reopened = Core::new(f.dir.clone(), f.sink.clone());
+    assert_eq!(reopened.group_correction(&request.id, id, None).unwrap().as_deref(), Some(""));
+    reopened.save_config(Config { profile: "test-corp:other-user".into(), ..reopened.config() }).unwrap();
+    assert!(reopened.group_correction(&request.id, id, Some("跨账号".into())).is_err());
 }
 
 #[cfg(unix)]
@@ -624,9 +858,12 @@ fn semantic_personal_memory_follows_its_owner_and_rejects_stale_or_unrelated_hit
     assert!(result.replies.is_empty() && result.facts.is_empty());
     assert!(core.recall_for_draft(&question.id).personal.is_empty(), "weak first place with a perfect RRF rank");
 
-    message.owner_profile = "other:account".into();
+    let previous = core.config();
+    message.owner_profile = "test-corp:other-user".into();
+    core.save_config(Config { profile: message.owner_profile.clone(), ..previous.clone() }).unwrap();
     let other = claim(&core, message);
     assert!(core.recall_for_draft(&other.id).personal.is_empty());
+    core.save_config(previous).unwrap();
     core.personal_note("source", Some(updated.into())).unwrap();
     assert!(core.recall_for_draft(&question.id).personal.is_empty(), "local edit wins before replacement is indexed");
     core.sync_hindsight_personal(OWNER).unwrap();
@@ -841,6 +1078,26 @@ fn automatic_sending_has_its_own_gates_enforced_here_not_in_the_ui() {
     f.core.set_binding_mode("cidBound", model::MODE_AUTO).unwrap();
     // 重新打开直接发送后，只有自动回复限额会拦下这条。
     assert!(f.core.send(&ids[3], "第三条", true).unwrap_err().contains("上限"));
+}
+
+#[test]
+fn group_sessions_stay_with_their_group_and_authenticated_account() {
+    let f = Fixture::new("owned-group-session");
+    let mut config = Config { enabled: false, ..f.config() };
+    config.bindings.push(model::Binding { conversation_id: "cidOther".into(), cwd: f.project.to_string_lossy().into_owned(), ..Default::default() });
+    let config = f.core.save_config(config).unwrap();
+    let first = &config.bindings[0].id;
+    let second = &config.bindings[1].id;
+    let session = "/sessions/group-a.jsonl";
+    f.core.set_binding_session(first, session).unwrap();
+    assert_eq!(f.core.status(true)["config"]["bindings"][0]["sessionPath"], session);
+    assert!(f.core.set_binding_session(second, session).is_err());
+    f.core.intake(incoming("old", "cidBound"));
+    let id = f.core.inbox()[0].id.clone();
+    f.core.save_config(Config { profile: "test-corp:other-user".into(), ..f.core.config() }).unwrap();
+    assert_eq!(f.core.status(true)["config"]["bindings"][0]["sessionPath"], "");
+    assert!(f.core.set_binding_session(first, session).is_err());
+    assert!(f.core.update_record(&id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).is_err());
 }
 
 #[test]
@@ -1091,7 +1348,7 @@ fn concurrent_sends_reserve_the_hourly_slot_and_protect_the_receipt() {
     let reserved = f.core.send(&other, "答复", true);
     let remove = f.core.remove_record(&first);
     let ignore = f.core.update_record(&first, RecordPatch { status: Some(status::IGNORED.into()), ..Default::default() });
-    let cleared = f.core.clear_inbox(true);
+    let cleared = f.core.clear_inbox(true).unwrap();
     f.flag("hold-send", false);
     let sent = sending.join().unwrap().unwrap();
     assert!(reserved.unwrap_err().contains("上限"));
@@ -1099,7 +1356,7 @@ fn concurrent_sends_reserve_the_hourly_slot_and_protect_the_receipt() {
     assert_eq!(cleared, 1);
     assert_eq!(sent.status, status::SENT);
     assert_eq!(f.calls().matches("+messages-send").count(), 1);
-    f.core.clear_inbox(true);
+    f.core.clear_inbox(true).unwrap();
     let reopened = Core::new(f.dir.clone(), f.sink.clone());
     for replay in ["m1", &sent.reply_message_id] { reopened.intake(incoming(replay, "cidBound")); }
     assert!(reopened.inbox().is_empty(), "a replay and our own echo are recognized from the ledger after restart");
@@ -1116,7 +1373,7 @@ fn clearing_the_inbox_with_memory_off_preserves_hourly_limits_after_restart() {
     };
     let row = ready(&f.core, "first");
     f.core.send(&row, "答复", true).unwrap();
-    assert_eq!(f.core.clear_inbox(true), 1);
+    assert_eq!(f.core.clear_inbox(true).unwrap(), 1);
     let reopened = Core::new(f.dir.clone(), f.sink.clone());
     let next = ready(&reopened, "next");
     assert!(reopened.send(&next, "答复", true).unwrap_err().contains("上限"));

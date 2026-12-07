@@ -9,23 +9,27 @@ import { DingtalkSettingsPage } from "./DingtalkSettingsPage";
 const native = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("../../../lib/native", () => native);
 
+const legacyConfig: DingtalkConfig = {
+  enabled: false, dwsPath: "", profile: "", mode: "draft", replyStyle: "plain", aiTag: "auto", atSender: true,
+  contextMessages: 8, maxRunsPerHour: 20, maxRepliesPerHour: 12, maxMessageAgeSecs: 600, maxReplyChars: 1200,
+  minConfidence: 0.7, turnTimeoutSecs: 600, unbound: "inbox", memory: true,
+  bindings: [{ id: "bound", conversationId: "cid", title: "测试群", cwd: "/project", enabled: true, mode: "",
+    permission: "readonly", allowedSenders: [], allowCode: false, hindsight: false, sessionPath: "" }],
+};
+
 test("the desktop can enable personal semantic recall independently of group indexing", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const { runtimeTarget } = useWorkspace.getState();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   const host = document.body.appendChild(document.createElement("div"));
   const root = createRoot(host);
-  const initial: DingtalkConfig = {
-    enabled: false, dwsPath: "", profile: "", mode: "draft", replyStyle: "plain", aiTag: "auto", atSender: true,
-    contextMessages: 8, maxRunsPerHour: 20, maxRepliesPerHour: 12, maxMessageAgeSecs: 600, maxReplyChars: 1200,
-    minConfidence: 0.7, turnTimeoutSecs: 600, unbound: "inbox", memory: true,
-    bindings: [{ id: "bound", conversationId: "cid", title: "测试群", cwd: "/project", enabled: true, mode: "",
-      permission: "readonly", allowedSenders: [], allowCode: false, hindsight: false, sessionPath: "" }],
-  };
-  let saved = initial;
+  let saved = legacyConfig;
   let account = "org:first";
   native.invoke.mockImplementation(async (command, args) => {
-    if (command === "dingtalk_status") return { dws: { installed: true }, auth: { authenticated: true, ownerProfile: account, who: "同名用户" }, login: {}, install: {}, listener: {}, config: saved };
+    if (command === "dingtalk_status") return { supportsOpenProject: true, dws: { installed: true }, auth: { authenticated: true, ownerProfile: account, who: "同名用户" }, login: {}, install: {}, listener: {}, config: saved };
+    if (command === "dingtalk_persona") return args.update
+      ? { ...args.update, revision: args.update.revision + 1 }
+      : { revision: 0, replyStyle: args.owner, replyExample: "" };
     if (command === "dingtalk_groups") return [{ conversationId: `group-${args.owner}`, title: `群-${args.owner}` }];
     if (command === "dingtalk_inbox") return [];
     if (command === "dingtalk_skills") return [];
@@ -40,6 +44,18 @@ test("the desktop can enable personal semantic recall independently of group ind
     useWorkspace.getState().set({ runtimeTarget: "desktop" });
     await act(async () => mount());
     await vi.waitFor(() => expect(personal()?.getAttribute("aria-checked")).toBe("false"));
+    expect(toggle("本人电脑指令 · 测试群")?.getAttribute("aria-checked")).toBe("false");
+    const styleField = () => host.querySelector<HTMLTextAreaElement>('textarea[aria-label="表达偏好"]');
+    await vi.waitFor(() => expect(styleField()?.value).toBe(account));
+    await act(async () => {
+      const input = styleField()!;
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "先说结论");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const savePersona = [...host.querySelectorAll("button")].find(button => button.textContent === "保存分身偏好")!;
+    await act(async () => savePersona.click());
+    await vi.waitFor(() => expect(native.invoke).toHaveBeenCalledWith("dingtalk_persona",
+      { owner: account, update: { revision: 0, replyStyle: "先说结论", replyExample: "" } }));
     expect(toggle("自动学习排查方法")?.getAttribute("aria-checked")).toBe("true");
     await act(async () => personal()!.click());
     saved = { ...saved, bindings: [{ ...saved.bindings[0], sessionPath: "/sessions/background.jsonl", mode: "auto" }] };
@@ -65,6 +81,51 @@ test("the desktop can enable personal semantic recall independently of group ind
     account = "org:second";
     await act(async () => { await client.invalidateQueries({ queryKey: ["dingtalk", "status"] }); });
     await vi.waitFor(() => expect(native.invoke).toHaveBeenCalledWith("dingtalk_groups", { owner: account }));
+    await vi.waitFor(() => expect(styleField()?.value).toBe("org:second"));
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    host.remove();
+    useWorkspace.getState().set({ runtimeTarget });
+    native.invoke.mockReset();
+    vi.unstubAllGlobals();
+  }
+});
+
+test("a group can allow automatic development independently of its effective reply mode", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const { runtimeTarget } = useWorkspace.getState();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  let saved = legacyConfig;
+  native.invoke.mockImplementation(async (command, args) => {
+    if (command === "dingtalk_status") return { dws: { installed: false }, auth: {}, login: {}, install: {}, listener: {}, config: saved };
+    if (command === "dingtalk_config_save") return (saved = args.config);
+    if (command === "dingtalk_inbox" || command === "dingtalk_skills") return [];
+    throw new Error(`Unexpected command: ${command}`);
+  });
+  const radio = (group: string, label: string) => [...host.querySelectorAll<HTMLButtonElement>(`[role="radiogroup"][aria-label="${group}"] [role="radio"]`)].find(button => button.textContent === label)!;
+  const allow = (name: string) => host.querySelector<HTMLButtonElement>(`[role="switch"][aria-label="允许自动开发 · ${name}"]`)!;
+  const button = (label: string) => [...host.querySelectorAll("button")].find(item => item.textContent?.trim() === label)!;
+  try {
+    useWorkspace.getState().set({ runtimeTarget: "desktop" });
+    await act(async () => root.render(<QueryClientProvider client={client}><DingtalkSettingsPage /></QueryClientProvider>));
+    await vi.waitFor(() => expect(allow("测试群")?.getAttribute("aria-checked")).toBe("false"));
+    expect(host.textContent).toContain("继承全局设置，确认后发送");
+    await act(async () => radio("默认回复方式", "直接发送").click());
+    expect(host.textContent).toContain("继承全局设置，直接发送");
+    expect(allow("测试群").getAttribute("aria-checked")).toBe("false");
+    await act(async () => radio("测试群的回复方式", "确认后发送").click());
+    await act(async () => allow("测试群").click());
+    expect(host.textContent).toContain("本群单独设置，确认后发送");
+    await act(async () => button("手动添加").click());
+    expect(allow("这个群").getAttribute("aria-checked")).toBe("false");
+    await act(async () => button("保存").click());
+    await vi.waitFor(() => expect(saved.bindings).toHaveLength(2));
+    expect(saved.mode).toBe("auto");
+    expect(saved.bindings[0]).toMatchObject({ mode: "draft", allowAutoDevelop: true });
+    expect(saved.bindings[1]).toMatchObject({ mode: "", allowAutoDevelop: false });
   } finally {
     await act(async () => root.unmount());
     client.clear();
@@ -121,6 +182,83 @@ test("default skills are picked once and a group can replace them with its own c
     await act(async () => radio("跟随默认")!.click());
     await act(async () => save.click());
     await vi.waitFor(() => expect(saved.bindings[0]!.skills).toBeUndefined());
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    host.remove();
+    useWorkspace.getState().set({ runtimeTarget });
+    native.invoke.mockReset();
+    vi.unstubAllGlobals();
+  }
+});
+
+test("group search, drafts and employee data stay separate for groups sharing a project", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const { runtimeTarget } = useWorkspace.getState();
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const owner = "org:me";
+  let saved = { ...legacyConfig, bindings: [legacyConfig.bindings[0], { ...legacyConfig.bindings[0], id: "delivery", title: "交付群", conversationId: "cid2" }] };
+  const loaded: string[] = [];
+  native.invoke.mockImplementation(async (command, args) => {
+    if (command === "dingtalk_status") return { dws: { installed: true }, auth: { authenticated: true, ownerProfile: owner }, login: {}, install: {}, listener: {}, config: saved };
+    if (command === "dingtalk_employee") {
+      loaded.push(args.scope.bindingId);
+      return { current: { revision: 1, savedAt: 0, spec: { workers: [], references: [], flows: [], fallback: "", schedules: [] } }, history: [], clocks: {}, runs: [] };
+    }
+    if (command === "dingtalk_config_save") {
+      const config = args.config as DingtalkConfig;
+      saved = { ...config, bindings: config.bindings.map(binding => binding.id ? binding : { ...binding, id: "saved-" + binding.conversationId }) };
+      return saved;
+    }
+    if (command === "dingtalk_inbox" || command === "dingtalk_skills" || command === "dingtalk_groups") return [];
+    throw new Error(`Unexpected command: ${command}`);
+  });
+  const click = (label: string) => act(async () => {
+    const button = [...host.querySelectorAll("button")].find(el => el.getAttribute("aria-label") === label || el.textContent?.trim() === label);
+    expect(button, label).toBeTruthy();
+    button!.click();
+  });
+  const field = (label: string) => host.querySelector<HTMLInputElement>(`input[aria-label="${label}"]`)!;
+  const input = (label: string, value: string) => act(async () => {
+    const el = field(label);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(el, value);
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  try {
+    useWorkspace.getState().set({ runtimeTarget: "desktop" });
+    await act(async () => root.render(<QueryClientProvider client={client}><DingtalkSettingsPage /></QueryClientProvider>));
+    await vi.waitFor(() => expect(loaded).toEqual(["bound"]));
+    expect(field("openConversationId").readOnly).toBe(true);
+    await click("数字员工 · 岗位 / 路由 / 流程 · 测试群");
+    await click("添加岗位");
+    await input("群名", "研发群");
+    await input("搜索绑定群", "交付");
+    await vi.waitFor(() => expect(loaded).toEqual(["bound", "delivery"]));
+    expect(field("群名").value).toBe("交付群");
+    await input("搜索绑定群", "/project");
+    await click("选择群 · 研发群");
+    expect(field("群名").value).toBe("研发群");
+    await click("数字员工 · 岗位 / 路由 / 流程 · 测试群");
+    expect(host.querySelector('input[aria-label="岗位名称"]')).toBeTruthy();
+
+    await click("手动添加");
+    expect(field("openConversationId").readOnly).toBe(false);
+    await input("openConversationId", "cid3");
+    await input("群名", "售前群");
+    await click("手动添加");
+    await input("openConversationId", "cid4");
+    await click("选择群 · 售前群");
+    saved = { ...saved, profile: "default" };
+    await act(async () => { await client.invalidateQueries({ queryKey: ["dingtalk", "status"] }); });
+    expect(field("openConversationId").value).toBe("cid3");
+    expect(loaded).toEqual(["bound", "delivery"]);
+    await click("保存");
+    await vi.waitFor(() => expect(field("openConversationId").readOnly).toBe(true));
+    expect(saved.bindings.map(({ title, conversationId }) => [title, conversationId])).toEqual([["研发群", "cid"], ["交付群", "cid2"], ["售前群", "cid3"], ["", "cid4"]]);
+    expect(field("群名").value).toBe("售前群");
+    expect(loaded).toContain("saved-cid3");
   } finally {
     await act(async () => root.unmount());
     client.clear();

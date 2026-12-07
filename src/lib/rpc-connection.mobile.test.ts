@@ -31,7 +31,8 @@ vi.mock("@tauri-apps/api/core", () => ({
   Channel: class {},
 }));
 
-import { resolveWorkspaceConnection } from "./rpc-connection";
+import { useWorkspace } from "./store";
+import { connect, openWorkspaceConnection, resolveWorkspaceConnection } from "./rpc-connection";
 
 const lan = { id: "desk-1", cwd: "/work/pi-gui" };
 
@@ -49,6 +50,32 @@ describe("resolveWorkspaceConnection", () => {
     await expect(resolveWorkspaceConnection("/work/pi-gui")).resolves.toEqual(lan);
     expect(resolveRemoteConnection).not.toHaveBeenCalled();
     expect(runRemoteHostOperation).not.toHaveBeenCalled();
+  });
+
+  it("ignores a slow host lookup after another connection becomes current", async () => {
+    useWorkspace.getState().set({ runtimeTarget: "mobile", cwd: "/old", connectionId: "old" });
+    let finish!: (value: { connections: typeof lan[] }) => void;
+    remoteHostSnapshot.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const pending = connect(lan.cwd);
+    useWorkspace.getState().set({ cwd: "/new", connectionId: "new" });
+    finish({ connections: [lan] });
+    await pending;
+    expect(useWorkspace.getState().connectionId).toBe("new");
+    expect(useWorkspace.getState().cwd).toBe("/new");
+    expect(localStorage.getItem("orbit.remote.connection.v1")).toBeNull();
+  });
+
+  it("does not attach a superseded tab after resolving its host connection", async () => {
+    useWorkspace.getState().set({ runtimeTarget: "mobile" });
+    let selected = true;
+    let finish!: (value: { connections: typeof lan[] }) => void;
+    remoteHostSnapshot.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const pending = openWorkspaceConnection(lan.cwd, "pending", undefined, () => selected);
+    selected = false;
+    finish({ connections: [lan] });
+    await expect(pending).resolves.toBe("pending");
+    const { attachRemoteConnection } = await import("./remote-runtime");
+    expect(attachRemoteConnection).not.toHaveBeenCalled();
   });
 
   it("路径写法不同（符号链接 / 尾斜杠）时问 Host，拿它的规范答案", async () => {

@@ -1,7 +1,7 @@
 import { emptyTranscript } from './types'
 import type { DisplayMessage, Event, Part, PendingModel, PiMessage, Tool, Transcript } from './types'
 import { toolImageInfo, toolResultImages, toolResultText } from './images'
-import { isQueuedPreview, visibleTurnStart } from './grouping'
+import { copyStreamingMessages, isQueuedPreview, visibleTurnStart } from './grouping'
 import { isStaleExtensionContextError } from '../extension-errors'
 
 /** 会话切换期间先上骨架屏，别让上一个会话的消息停在原地再突然换掉。 */
@@ -146,25 +146,23 @@ export function hydrate(messages: PiMessage[]): Transcript {
 }
 type MessageDelta = NonNullable<Event['assistantMessageEvent']>
 
-function applyMessageDelta(content: Part[], delta: MessageDelta) {
+function nextMessagePart(content: Part[], delta: MessageDelta): Part | undefined {
   const index = delta.contentIndex
-  // Lifecycle notifications have no content index. A missed start must not create
-  // holes that later renderers treat as Parts. message_end supplies the full snapshot.
+  // Ignore lifecycle and out-of-order events before allocating a new snapshot.
   if (!Number.isInteger(index) || index < 0 || index > content.length) return
-  let part = { ...content[index] }
-  switch(delta.type) {
-    case 'text_start': part = {type:'text', text:''}; break
-    case 'text_delta': part = { ...part, type:'text', text:(part.text ?? '')+(delta.delta ?? '') }; break
-    case 'text_end': if (delta.content === undefined) return; part = {...part, type:'text', text:delta.content}; break
-    case 'thinking_start': part = {type:'thinking', thinking:''}; break
-    case 'thinking_delta': part = { ...part, type:'thinking', thinking:(part.thinking ?? '')+(delta.delta ?? '') }; break
-    case 'thinking_end': part = {...part,type:'thinking',thinking:delta.content ?? part.thinking,thinkingComplete:true}; break
-    case 'toolcall_start': part = {type:'toolCall', id:delta.id, name:delta.toolName,argsText:''}; break
-    case 'toolcall_delta': part = {...part,type:'toolCall',argsText:(part.argsText ?? '')+(delta.delta ?? '')}; break
-    case 'toolcall_end': if (!delta.toolCall) return; part = delta.toolCall; break
-    default: return
+  const part = content[index]
+  switch (delta.type) {
+    case 'text_start': return {type: 'text', text: ''}
+    case 'text_delta': return {...part, type: 'text', text: (part?.text ?? '') + (delta.delta ?? '')}
+    case 'text_end': return delta.content === undefined || (part?.type === 'text' && part.text === delta.content)
+      ? undefined : {...part, type: 'text', text: delta.content}
+    case 'thinking_start': return {type: 'thinking', thinking: ''}
+    case 'thinking_delta': return {...part, type: 'thinking', thinking: (part?.thinking ?? '') + (delta.delta ?? '')}
+    case 'thinking_end': return {...part, type: 'thinking', thinking: delta.content ?? part?.thinking, thinkingComplete: true}
+    case 'toolcall_start': return {type: 'toolCall', id: delta.id, name: delta.toolName, argsText: ''}
+    case 'toolcall_delta': return {...part, type: 'toolCall', argsText: (part?.argsText ?? '') + (delta.delta ?? '')}
+    case 'toolcall_end': return delta.toolCall
   }
-  content[index] = part
 }
 
 function copyTools(tools: Transcript['tools']): Transcript['tools'] {
@@ -212,13 +210,16 @@ export function reduceEventBatch(previous: Transcript, events: readonly Event[])
     const delta = event.assistantMessageEvent
     const active = state.messages[state.active]
     if (!delta || active?.message.role !== 'assistant') continue
+    const current = Array.isArray(active.message.content) ? active.message.content : []
+    const next = nextMessagePart(current, delta)
+    if (!next) continue
     if (!content) {
-      content = Array.isArray(active.message.content) ? [...active.message.content] : []
-      const messages = [...state.messages]
+      content = current.slice()
+      const messages = copyStreamingMessages(state.messages)
       messages[state.active] = { ...active, message: { ...active.message, content } }
       state = { ...state, messages }
     }
-    applyMessageDelta(content, delta)
+    content[delta.contentIndex] = next
   }
   return state
 }
@@ -245,7 +246,7 @@ export function reduceEvent(state: Transcript, event: Event): Transcript {
     case 'agent_start': return { ...state, active: -1, running: true, submitted: false, phase: '正在思考', error: null, aborted: false, turnStartedAt: state.turnStartedAt ?? Date.now() }
     case 'agent_settled': {
       // 一次可见的轮里可能有多次运行（worker 的 `custom` 结果并入同一组，见
-      // `groupDisplayMessages`）。耗时写在**这一组**的首条 assistant 上、从这一组的
+      // `transcriptLayout`）。耗时写在**这一组**的首条 assistant 上、从这一组的
       // 第一次运行起算，并覆盖上一次 settle 写下的值：写“本次运行自己的耗时”会让
       // 整轮只剩最后一小段（真实遇到过 11m45s 的一轮被写成 2s），累加则会把历史
       // 算出来的墙钟时间换算成另一个数。这样实时和重载都按同一个口径：从提问到
@@ -310,9 +311,12 @@ export function reduceEvent(state: Transcript, event: Event): Transcript {
       const delta = event.assistantMessageEvent
       const original = state.messages[state.active]
       if (!delta || !original || original.message.role !== 'assistant') return state
-      const content = Array.isArray(original.message.content) ? [...original.message.content] : []
-      applyMessageDelta(content, delta)
-      const messages = [...state.messages]
+      const current = Array.isArray(original.message.content) ? original.message.content : []
+      const next = nextMessagePart(current, delta)
+      if (!next) return state
+      const content = current.slice()
+      content[delta.contentIndex] = next
+      const messages = copyStreamingMessages(state.messages)
       messages[state.active] = { ...original, message: { ...original.message, content } }
       return { ...state, messages }
     }

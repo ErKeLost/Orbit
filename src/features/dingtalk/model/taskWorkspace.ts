@@ -1,7 +1,9 @@
 import { configuredExtraRoots } from "../../../lib/projects";
-import { dingtalkSkills, dingtalkTaskGitlab, type DingtalkBinding, type DingtalkConfig, type DingtalkRecord } from "../../../lib/dingtalk";
+import { dingtalkSkills, dingtalkTaskContext, dingtalkTaskGitlab, type DingtalkBinding, type DingtalkConfig, type DingtalkImage, type DingtalkRecord, type DingtalkTaskContext } from "../../../lib/dingtalk";
 import { connectionSnapshot, setSessionRoots } from "../../../lib/rpc";
 import { buildDevelopmentMessage, buildDevelopmentSystemPrompt, effectiveSkills, resolveSkills } from "./draft";
+import { withEvolvedSkills } from "./skillEvolution";
+import { loadMessageImages } from "./messageImages";
 
 export const taskRoots = (record: DingtalkRecord) => configuredExtraRoots(record.cwd);
 
@@ -21,16 +23,12 @@ export async function attachTaskRoots(connection: string, roots: string[]): Prom
   if (!rootsAttached(connection, roots)) throw new Error("开发会话未加载群绑定项目的目录");
 }
 
-/** 群启用的技能：全局默认或群自己勾的，按这台电脑上的技能目录解析成路径；目录里没有的跳过。 */
-export async function bindingSkills(binding: DingtalkBinding, config: Pick<DingtalkConfig, "defaultSkills">, roots: string[], cwd = binding.cwd) {
-  const names = effectiveSkills(config, binding);
-  if (!names.length) return { names, skills: [] as ReturnType<typeof resolveSkills> };
-  const catalog = await dingtalkSkills(cwd, roots).catch(() => []);
-  return { names, skills: resolveSkills(names, catalog) };
-}
-
-/** 开发回合的两层：规范（技能清单、开工顺序、输出格式）进系统提示；用户消息只有需求和补充说明。 */
-export async function taskParts(record: DingtalkRecord, binding: DingtalkBinding, config: Pick<DingtalkConfig, "defaultSkills">, roots: string[]): Promise<{ systemPrompt: string; message: string; skillPaths: string[] }> {
+/** 只将宿主已关联的任务上下文交给开发会话。 */
+export async function taskParts(record: DingtalkRecord, binding: DingtalkBinding, config: Pick<DingtalkConfig, "defaultSkills">, roots: string[], savedContext?: DingtalkTaskContext): Promise<{ systemPrompt: string; message: string; images?: DingtalkImage[]; skillPaths: string[] }> {
+  const [context, attachments] = await Promise.all([
+    savedContext ?? dingtalkTaskContext(record.id),
+    loadMessageImages(record),
+  ]);
   const projects: string[] = [];
   if (binding.includeGitlab) {
     // Supplementary metadata only. A non-Git root or an offline instance still has its local files.
@@ -38,6 +36,13 @@ export async function taskParts(record: DingtalkRecord, binding: DingtalkBinding
     const repos = await Promise.all(directories.map(cwd => dingtalkTaskGitlab(cwd).catch(() => undefined)));
     repos.forEach((repo, index) => { if (repo) projects.push(`${directories[index]} → ${repo}`); });
   }
-  const { skills } = await bindingSkills(binding, config, roots);
-  return { systemPrompt: buildDevelopmentSystemPrompt(skills), message: buildDevelopmentMessage(record, binding.taskInstructions, projects), skillPaths: skills.map((skill) => skill.path) };
+  const names = effectiveSkills(config, binding);
+  const catalog = names.length ? await dingtalkSkills(binding.cwd, roots).catch(() => []) : [];
+  const skills = resolveSkills(names, catalog);
+  return {
+    systemPrompt: withEvolvedSkills(buildDevelopmentSystemPrompt(skills), context.evolvedSkills),
+    message: [buildDevelopmentMessage({ ...record, quoted: context.quoted }, binding.taskInstructions, projects, context.thread, context.recentTask), attachments?.notice].filter(Boolean).join("\n\n"),
+    images: attachments?.images,
+    skillPaths: skills.map((skill) => skill.path),
+  };
 }

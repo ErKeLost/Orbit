@@ -1,3 +1,4 @@
+import { readLocalState, writeLocalState } from "./local-state"
 import { create } from "zustand"
 
 export type Project = {
@@ -171,13 +172,13 @@ export function reorderProjects(projects: Project[], paths: string[]): Project[]
 }
 
 function persist(projects: Project[]): Project[] {
-  localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects))
+  writeLocalState(PROJECTS_KEY, JSON.stringify(projects))
   return projects
 }
 
 function load(): Project[] {
   try {
-    const value = JSON.parse(localStorage.getItem(PROJECTS_KEY) ?? localStorage.getItem(LEGACY_PROJECTS_KEY) ?? "[]")
+    const value = JSON.parse(readLocalState(PROJECTS_KEY) ?? readLocalState(LEGACY_PROJECTS_KEY) ?? "[]")
     if (!Array.isArray(value)) return []
     return value
       .filter((item): item is Project => Boolean(item && typeof item.path === "string" && typeof item.name === "string"))

@@ -205,6 +205,10 @@ fn truncate(text: String, max_chars: usize) -> (String, bool) {
     (cut, true)
 }
 
+pub(crate) fn has_sensitive_content(text: &str, cwd: &str) -> bool {
+    redact_secrets(text).1 > 0 || mask_paths(text, cwd).1 > 0 || mask_internal_addresses(text).1 > 0
+}
+
 pub(crate) fn sanitize(text: &str, options: &GuardOptions) -> Sanitized {
     static BLANKS: OnceLock<Regex> = OnceLock::new();
     let mut notes = Vec::new();

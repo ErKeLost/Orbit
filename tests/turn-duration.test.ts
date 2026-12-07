@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { groupDisplayMessages, type DisplayMessage } from "../src/lib/protocol";
+import { transcriptLayout, type DisplayMessage } from "../src/lib/protocol";
 import { turnDurationId, turnElapsedMs } from "../src/lib/turn-duration";
 
 const assistant = (timestamp: number, extra: Partial<DisplayMessage> = {}): DisplayMessage => ({
@@ -32,13 +32,14 @@ describe("turn duration", () => {
   // 分组规则本身就是这个 bug 的一半：`custom`（worker 的结果）并进当前这一组，
   // 所以两次运行落在同一个可见的轮里——耗时在这一层算。
   test("a worker delivery stays in the same group", () => {
-    const groups = groupDisplayMessages([
+    const messages = [
       assistant(1_000, { startedAt: 1_000, elapsedMs: 705_000 }),
       custom("delivery"),
       assistant(900_000, { startedAt: 899_000, elapsedMs: 2_000 }),
-    ]);
+    ];
+    const groups = transcriptLayout(messages).groups;
     expect(groups).toHaveLength(1);
-    expect(turnElapsedMs(groups[0]!.items)).toBe(707_000);
+    expect(turnElapsedMs(messages.slice(groups[0]!.start, groups[0]!.end))).toBe(707_000);
   });
 
   test("a run with no assistant reply yet does not erase an earlier one", () => {

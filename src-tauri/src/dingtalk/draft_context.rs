@@ -10,6 +10,60 @@ use super::model::{status, Record};
 
 const MAX_THREAD_TURNS: usize = 4;
 
+/// Apply owner reviews by source ID, never by matching the wording of a group message.
+pub(crate) struct ReviewedReplies<'a> {
+    entries: Vec<&'a Entry>,
+    memory_enabled: bool,
+}
+
+impl<'a> ReviewedReplies<'a> {
+    pub(crate) fn new(record: &Record, ledger: &'a [Entry], memory_enabled: bool) -> Self {
+        let scope = Scope::from(record);
+        Self { entries: ledger.iter().filter(|e| scope.contains(e) && e.group_correction.is_some()).collect(), memory_enabled }
+    }
+
+    fn text(&self, entry: &'a Entry) -> &'a str {
+        if self.memory_enabled { entry.group_answer() } else { "" }
+    }
+
+    fn by_record(&self, id: &str) -> Option<&'a str> {
+        self.entries.iter().find(|entry| entry.id == id).map(|entry| self.text(entry))
+    }
+
+    pub(crate) fn by_message(&self, id: &str) -> Option<&'a str> {
+        if id.is_empty() { return None; }
+        self.entries.iter().find(|entry| entry.reply_message_id == id).map(|entry| self.text(entry))
+    }
+
+    pub(crate) fn update_work(&self, work: &mut [WorkItem]) {
+        for item in work {
+            if let Some(text) = self.by_record(&item.id) {
+                item.reply = review_notice(text);
+            }
+        }
+    }
+
+    /// A long-running Pi session may still contain an earlier answer. Refer to the
+    /// original question so that a relevant invalidation also reaches an unquoted follow-up.
+    pub(crate) fn history_notices(&self, query: &str) -> Vec<String> {
+        if !self.memory_enabled || query.is_empty() { return Vec::new(); }
+        let relevance = memory::relevance_to(query);
+        let mut matches: Vec<_> = self.entries.iter().filter_map(|entry| {
+            let score = relevance(&entry.question).max(relevance(&entry.answer)).max(relevance(entry.group_answer()));
+            (score >= memory::MIN_SCORE).then_some((score, *entry))
+        }).collect();
+        matches.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.sent_at.cmp(&a.1.sent_at)));
+        matches.into_iter().take(memory::DEFAULT_HITS).map(|(_, entry)| {
+            format!("关于「{}」的旧回复：{}", chars(&entry.question, 120), review_notice(self.text(entry)))
+        }).collect()
+    }
+}
+
+pub(crate) fn review_notice(text: &str) -> String {
+    if text.is_empty() { "本人已停用当时的回复作为参考".to_owned() }
+    else { format!("本人更正：{text}") }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Turn {
@@ -17,6 +71,8 @@ pub(crate) struct Turn {
     pub text: String,
     pub reply: String,
     pub auto: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub correction: Option<String>,
 }
 
 pub(crate) fn root(record: &Record) -> &str {
@@ -48,7 +104,7 @@ pub(crate) fn linked_root(record: &Record, inbox: &[Record], ledger: &[Entry]) -
         .map(|entry| entry.thread_root().to_string()).unwrap_or_default()
 }
 
-pub(crate) fn turns(record: &Record, inbox: &[Record], ledger: &[Entry]) -> Vec<Turn> {
+pub(crate) fn turns(record: &Record, inbox: &[Record], ledger: &[Entry], reviews: &ReviewedReplies<'_>) -> Vec<Turn> {
     let topic = &record.thread_id;
     if topic.is_empty() {
         return Vec::new();
@@ -74,18 +130,20 @@ pub(crate) fn turns(record: &Record, inbox: &[Record], ledger: &[Entry]) -> Vec<
     if eligible.len() > MAX_THREAD_TURNS {
         eligible.drain(1..eligible.len() - (MAX_THREAD_TURNS - 1));
     }
-    eligible.into_iter().map(|(_, _, sender, text, reply, auto)| Turn {
-        sender: sender.chars().take(80).collect(),
-        text: text.chars().take(500).collect(),
-        reply: reply.chars().take(350).collect(),
-        auto,
+    eligible.into_iter().map(|(id, _, sender, text, reply, auto)| {
+        let correction = reviews.by_record(id).map(str::to_owned);
+        Turn {
+            sender: chars(sender, 80), text: chars(text, 500),
+            reply: if correction.is_some() { String::new() } else { chars(reply, 350) },
+            auto, correction,
+        }
     }).collect()
 }
 
-pub(crate) fn query(record: &Record, thread: &[Turn]) -> String {
+pub(crate) fn query(record: &Record, thread: &[Turn], quoted: &str) -> String {
     let mut parts = Vec::new();
     let subject = thread.iter().find_map(|turn| memory::searchable(&turn.text));
-    for text in [memory::searchable(&record.text), subject, memory::searchable(&record.quoted)].into_iter().flatten() {
+    for text in [memory::searchable(&record.text), subject, memory::searchable(quoted)].into_iter().flatten() {
         let text: String = text.chars().take(500).collect();
         if !parts.contains(&text) {
             parts.push(text);
@@ -231,7 +289,7 @@ pub(crate) fn work(record: &Record, inbox: &[Record]) -> Vec<WorkItem> {
                 ask: chars(other.text.trim(), 160),
                 sender: chars(&other.sender, 80),
                 state: state.into(),
-                branch: other.task_branch.clone(),
+                branch: other.dev_task.as_ref().map(|task| task.branch.clone()).unwrap_or_default(),
                 session,
                 session_path,
                 progress: String::new(),
