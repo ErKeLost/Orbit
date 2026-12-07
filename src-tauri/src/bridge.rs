@@ -249,11 +249,17 @@ fn pi_path() -> Result<PathBuf, String> {
             let script =
                 parent.join("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
             if script.is_file() {
-                return script.canonicalize().map_err(|error| error.to_string());
+                return script
+                    .canonicalize()
+                    .map(|path| native_path(&path))
+                    .map_err(|error| error.to_string());
             }
         }
     }
-    launcher.canonicalize().map_err(|error| error.to_string())
+    launcher
+        .canonicalize()
+        .map(|path| native_path(&path))
+        .map_err(|error| error.to_string())
 }
 
 /// Resolve the Pi CLI that belongs to a project before consulting PATH.
@@ -272,7 +278,7 @@ fn bundled_pi_path(cwd: &std::path::Path) -> Option<PathBuf> {
         ] {
             let candidate = directory.join(relative);
             if candidate.is_file() {
-                return candidate.canonicalize().ok().or(Some(candidate));
+                return Some(native_path(&candidate.canonicalize().unwrap_or(candidate)));
             }
         }
         current = directory.parent();
@@ -284,6 +290,7 @@ fn app_pi_path(app: &AppHandle) -> Option<PathBuf> {
     app.path()
         .resolve("resources/pi-runtime/cli.js", BaseDirectory::Resource)
         .ok()
+        .map(|path| native_path(&path))
         .filter(|path| path.is_file())
 }
 
@@ -573,7 +580,7 @@ fn bundled_node_path(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|error| format!("无法定位 Orbit 内置 Node：{error}"))
         .and_then(|path| {
             path.is_file()
-                .then_some(path)
+                .then_some(native_path(&path))
                 .ok_or_else(|| "Orbit 内置 Node 缺失，请重新安装应用".into())
         })
 }
@@ -692,6 +699,8 @@ impl RuntimePaths {
             .resolve("resources", BaseDirectory::Resource)
             .or_else(|_| app.path().resource_dir().map(|path| path.join("resources")))
             .map_err(|error| format!("无法定位 Orbit resources：{error}"))?;
+        // 下面所有 Pi/Node 参数都从这里派生，先去掉 Windows 的 `\\?\` 前缀。
+        let resources_dir = native_path(&resources_dir);
         let host_node = bundled_node_path(app)?;
         let node_version = node_version(&host_node)?;
         let node = orbit_process_node(host_node.clone(), app, &node_version)?;
@@ -1087,6 +1096,24 @@ pub(crate) fn home_dir() -> Result<PathBuf, String> {
         .map(PathBuf::from)
         .ok_or_else(|| "找不到用户目录".into())
 }
+/// Windows 上 `canonicalize` 和 Tauri 的资源解析都会返回 `\\?\` 扩展长度路径。
+/// Node 解析入口脚本和 `--extension` 时不认这个前缀：`node "\\?\D:\…\cli.js"`
+/// 会崩在 `EISDIR: lstat 'D:'`（macOS 没有这个概念，所以只在 Windows 出现）。
+/// 传给子进程之前统一换成普通形式。
+pub(crate) fn native_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
+        if let Some(rest) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 pub(crate) fn project(cwd: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(cwd)
         .canonicalize()
@@ -1094,7 +1121,7 @@ pub(crate) fn project(cwd: &str) -> Result<PathBuf, String> {
     if !path.is_dir() {
         return Err("请选择文件夹".into());
     }
-    Ok(path)
+    Ok(native_path(&path))
 }
 
 pub(crate) fn read_json_file(path: PathBuf, label: &str) -> Result<Value, String> {
