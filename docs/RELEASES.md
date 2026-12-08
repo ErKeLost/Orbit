@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.97
+
+- **「我的分身」的保存状态说清楚**：「回复示例」一直是可选的——保存前只比较两个框和磁盘上的是否一致，Rust 侧只 trim 和限字数，示例留空照样存。但按钮只在有未保存改动时才亮，旁边的提示又是固定的一句「偏好保存后，从下一次普通群聊起草开始生效」，于是存过一次之后按钮灰掉，看起来像是因为没填示例不让存。现在提示跟随状态：有改动时写「有没保存的修改」，和已保存的一致时写「偏好已保存，从下一次普通群聊起草开始生效」，两个框都空时才是原来那句；和设置页其余部分的「所有修改都已保存」一致。补了测试：只填表达偏好、示例留空能保存，存完后提示变成已保存、按钮变灰。
+
 ## v1.0.96
 
 - **输入框的模型位即时显示**：Pi 进程冷启动到 `get_state` 回来要一两秒，之前这段时间只能写「选择模型」。现在把 Pi 上一次确认的模型（含 Effort 档位）记在本机，连接还在建立时先画出来，真实状态一到再换上；预览期间按钮仍是禁用态。首次升级后的第一次启动还没有记录，从第二次起即时。

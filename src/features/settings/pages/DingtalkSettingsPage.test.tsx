@@ -52,10 +52,15 @@ test("the desktop can enable personal semantic recall independently of group ind
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, "先说结论");
       input.dispatchEvent(new Event("input", { bubbles: true }));
     });
+    // 只填表达偏好、回复示例留空也能存；存完后按钮变灰，但旁边的提示要说清楚是「已保存」而不是不让存。
+    expect(host.textContent).toContain("有没保存的修改");
     const savePersona = [...host.querySelectorAll("button")].find(button => button.textContent === "保存分身偏好")!;
+    expect(savePersona.disabled).toBe(false);
     await act(async () => savePersona.click());
     await vi.waitFor(() => expect(native.invoke).toHaveBeenCalledWith("dingtalk_persona",
       { owner: account, update: { revision: 0, replyStyle: "先说结论", replyExample: "" } }));
+    await vi.waitFor(() => expect(host.textContent).toContain("偏好已保存，从下一次普通群聊起草开始生效。"));
+    expect(savePersona.disabled).toBe(true);
     expect(toggle("自动学习排查方法")?.getAttribute("aria-checked")).toBe("true");
     await act(async () => personal()!.click());
     saved = { ...saved, bindings: [{ ...saved.bindings[0], sessionPath: "/sessions/background.jsonl", mode: "auto" }] };

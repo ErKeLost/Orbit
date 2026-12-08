@@ -48,7 +48,12 @@ function PersonaEditor({ owner }: { owner: string }) {
     ? <Row label="读取分身偏好失败" description={String(profile.error)}><Button onClick={reload}>重新读取</Button></Row>
     : <Notice>正在读取分身偏好…</Notice>;
 
-  const dirty = edited && (edited.replyStyle !== profile.data?.replyStyle || edited.replyExample !== profile.data?.replyExample);
+  const saved = profile.data;
+  const dirty = Boolean(edited && (edited.replyStyle !== saved?.replyStyle || edited.replyExample !== saved?.replyExample));
+  // 两个框都空时没什么可「已保存」的；只要有一个有字且和磁盘一致，就说清楚，免得灰按钮被当成不让存。
+  const hint = dirty ? "有没保存的修改"
+    : saved?.replyStyle || saved?.replyExample ? "偏好已保存，从下一次普通群聊起草开始生效。"
+    : "偏好保存后，从下一次普通群聊起草开始生效。";
   return (
     <form onSubmit={(event) => { event.preventDefault(); if (dirty) void save(); }} className="px-4 pt-4 pb-3">
       <div className="grid gap-4 @min-[680px]/settings:grid-cols-2">
@@ -69,7 +74,7 @@ function PersonaEditor({ owner }: { owner: string }) {
       </div>
       <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
         {error ? <p role="alert" className="min-w-0 flex-1 basis-52 break-words text-xs text-negative">{error}</p>
-          : <p className="text-xs text-ink-3">偏好保存后，从下一次普通群聊起草开始生效。</p>}
+          : <p className="text-xs text-ink-3">{hint}</p>}
         <div className="ml-auto flex flex-wrap justify-end gap-2">
           {error && <Button disabled={saving} onClick={reload}>重新载入已保存的偏好</Button>}
           <Button type="submit" variant="default" disabled={!dirty || saving}>{saving ? "正在保存…" : "保存分身偏好"}</Button>
