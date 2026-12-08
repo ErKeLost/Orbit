@@ -35,6 +35,7 @@ pub(super) mod owner_command;
 mod owner_history;
 mod tasks;
 pub(super) mod task_context;
+pub(super) mod task_route;
 
 const READY_MARKER: &str = "[event] ready";
 const HEALTH_EVERY: Duration = Duration::from_secs(300);
@@ -807,7 +808,11 @@ impl Core {
     /// 本群最近的工作，正在开发的那几条补上当前分支和开发会话的最新进度。读文件、跑 git
     /// 都在锁外：开发会话的文件可能不小。
     fn work_ledger(&self, record: &Record) -> Vec<draft_context::WorkItem> {
-        let items = draft_context::work(record, &self.lock().inbox);
+        let items = {
+            let inner = self.lock();
+            let quoted_task = task_route::quoted_development(record, &inner.inbox).map(Record::development_id);
+            draft_context::work(record, &inner.inbox, quoted_task)
+        };
         items
             .into_iter()
             .map(|mut item| {

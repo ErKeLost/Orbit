@@ -62,6 +62,9 @@ pub struct Record {
     /// 旧记录没有这个字段，会话仍在群绑定的目录里。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) task_workspaces: Option<Vec<crate::dingtalk::development::TaskWorkspace>>,
+    /// Original inbox record for a verified continuation of a development task.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub(crate) task_origin_id: String,
     /// 旧版本记录的绑定目录分支，保留用于读取历史。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) task_branch: String,
@@ -152,6 +155,7 @@ impl Default for Record {
             dev_task: None,
             task_session: None,
             task_workspaces: None,
+            task_origin_id: String::new(),
             task_branch: String::new(),
             task_started_at: None,
             development_completed: false,
@@ -197,6 +201,10 @@ pub struct RecordPatch {
 }
 
 impl Record {
+    pub(crate) fn development_id(&self) -> &str {
+        if self.task_origin_id.is_empty() { &self.id } else { &self.task_origin_id }
+    }
+
     pub(crate) fn has_development(&self) -> bool {
         self.task_session.is_some() || self.task_workspaces.is_some() || self.dev_task.is_some()
     }

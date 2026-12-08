@@ -6,6 +6,14 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.101
+
+- 钉钉用 Jev 判断引用开发任务的消息。追加需求接着原会话和工作树处理，进度询问从原任务台账起草回复。
+
+- 独立工作树弹窗直接显示本地分支、远端跟踪分支和标签，可搜索并选择，也可手动输入提交 SHA。`HEAD` 是默认起始版本。分支读取失败时可在弹窗内重试。
+- 调整钉钉「起草上下文与记忆」里的滑块、默认技能和项目记忆布局。数值跟随各自的滑块，记忆统计和操作各有独立区域，窄窗口会自动换列。
+- 钉钉群内引用开发任务时，可区分询问进度和继续修改。通过原群、绑定和发起人校验的续做请求会沿用原开发会话和工作树。
+
 ## v1.0.100
 
 - **钉钉开发会话各用各的工作树**：群里 @ 三次修三个 bug，就是三份独立检出、三条 `orbit/<uuid>` 分支、三个开发会话，并行干活互不干扰，也不再动你正在用的目录。基线分支按群绑定配置（设置 → 群 → 「开发基线分支」，每个 root 可分别指定，默认 dev），创建时先拉远端最新，拉不到就用本地分支并在收件箱注明。多目录项目的每个 Git root 各开一份工作树，非 Git 目录原样挂载；提示词明确告诉 agent 它已在专属分支上，跳过技能里「从 base 切分支」那一步，MR 回到配置的基线分支。会话仍归在原项目下，收件箱显示「独立工作树 · 分支」。实现在 `src-tauri/src/dingtalk/engine/tasks.rs`（`prepare_project_session`），对照 `docs/SESSION_WORKTREES.md`。

@@ -2,6 +2,8 @@ import { useWorkspace } from "../../../lib/store";
 import { connectionCwd, connectionOwningSession, connectionSnapshot, request, sendPrompt } from "../../../lib/rpc";
 import { attachTaskRoots, rootsAttached, taskParts, workspaceBelongsTo, workspaceRoots } from "./taskWorkspace";
 import { armContext } from "../../channels/channelContext";
+import { updateComposerDraft } from "../../chat/composerDrafts";
+import { sessionComposerKey, type ImageAttachment } from "../../chat/composerModel";
 import type { RpcSessionState } from "../../../lib/protocol";
 import type { DingtalkDevTask, DingtalkPreparedTask, DingtalkRecord, DingtalkStatusReport } from "../../../lib/dingtalk";
 import { linkInboxSession } from "../../inbox/model/inboxLinks";
@@ -48,9 +50,10 @@ export function openDevelopmentSession(record: DingtalkRecord, task: DingtalkPre
     const state = await request<RpcSessionState>({ type: "get_state" }, 15_000, id);
     if (state.sessionFile !== task.sessionPath) throw new Error("Pi 未打开选定的开发会话");
     useWorkspace.getState().set({ panel: "chat" });
-    if (state.isStreaming || (record.orbitOnly && record.status === "running")) return;
+    if (state.isStreaming || state.isCompacting || (record.orbitOnly && record.status === "running")) return;
     await attachTaskRoots(id, roots);
-    if (state.messageCount !== 0) return;
+    const continuation = !!record.taskOriginId && record.status === "needs_you";
+    if (!continuation && state.messageCount !== 0) return;
     const config = getStatus()?.config;
     const binding = config?.bindings.find(item => item.id === record.bindingId);
     if (!binding || !config || !inScope()) throw new Error("群绑定已变更");
@@ -60,9 +63,24 @@ export function openDevelopmentSession(record: DingtalkRecord, task: DingtalkPre
     }
     // 规范进系统提示，用户消息只有需求；装不上就不开工。
     if (!(await armContext(id, systemPrompt))) throw new Error("开发回合的规范没有装进系统提示，已停止这次开发");
-    await sendPrompt({ type: "prompt", message, ...(images?.length && { images }) }, id, false, () => {
+    const check = () => {
       if (!inScope() || !owns() || !rootsAttached(id, roots)) throw new Error("任务会话或群绑定已变更");
-    });
+    };
+    if (continuation) {
+      check();
+      const key = sessionComposerKey(task.sessionPath);
+      if (!key) return;
+      const attachments: ImageAttachment[] = (images ?? []).map((image, index) => ({
+        kind: "image",
+        id: crypto.randomUUID(),
+        name: `钉钉图片 ${index + 1}`,
+        mimeType: image.mimeType,
+        blob: new Blob([Uint8Array.from(atob(image.data), char => char.charCodeAt(0))], { type: image.mimeType }),
+      }));
+      updateComposerDraft(key, (draft) => draft.text || draft.attachments.length ? draft : { text: message, attachments });
+      return;
+    }
+    await sendPrompt({ type: "prompt", message, ...(images?.length && { images }) }, id, false, check);
   };
   const operation = run().finally(() => opening.delete(task.sessionPath));
   opening.set(task.sessionPath, operation);

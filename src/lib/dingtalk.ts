@@ -59,6 +59,7 @@ export type DingtalkSkill = {
 /** 本群、本项目里最近做过或正在做的需求：新开的起草会话靠它知道「上一条在干什么」。 */
 export type DingtalkWorkItem = {
   id: string;
+  quoted?: boolean;
   /** 对方当时 @ 过来的原话。 */
   ask: string;
   sender: string;
@@ -159,6 +160,10 @@ export type DingtalkTaskWorkspace = {
 
 /** `dingtalk_task_prepare` 的结果：主 root 的会话，以及每个 root 的工作目录（第一项是主 root）。 */
 export type DingtalkPreparedTask = DingtalkProjectSession & { workspaces: DingtalkTaskWorkspace[] };
+export type DingtalkTaskRoute =
+  | { action: "standard" | "progress" }
+  | { action: "continue"; taskId: string }
+  | { action: "review"; reason: string };
 
 /* ------------------------------------------------------------ 群级数字员工 */
 
@@ -223,6 +228,7 @@ export type DingtalkRecord = {
   senderId: string;
   text: string;
   quoted: string;
+  quotedMessageId?: string;
   /** 钉钉授权识别的账号，与该次收发绑定。 */
   ownerProfile?: string;
   draftRun?: string;
@@ -230,6 +236,7 @@ export type DingtalkRecord = {
   taskSession?: DingtalkProjectSession;
   /** 开发会话每个 root 的工作目录（独立工作树），第一项对应 taskSession。旧记录没有。 */
   taskWorkspaces?: DingtalkTaskWorkspace[];
+  taskOriginId?: string;
   /** 开发会话开工、收工时项目所在的分支。 */
   taskBranch?: string;
   taskStartedAt?: number;
@@ -449,6 +456,8 @@ export const dingtalkMemoryEntries = (bindingId: string) => invoke<DingtalkMemor
 /** 按 agent 的判断删掉这个群账本里的问答；返回删了几条。 */
 export const dingtalkMemoryForget = (bindingId: string, ids: string[]) => invoke<number>("dingtalk_memory_forget", { bindingId, ids });
 export const dingtalkTaskGitlab = (cwd: string) => invoke<string>("dingtalk_task_gitlab", { cwd });
+export const dingtalkTaskRoute = (id: string, expectedDraftRun: string) =>
+  invoke<DingtalkTaskRoute>("dingtalk_task_route", { id, expectedDraftRun });
 export const dingtalkTaskPrepare = (id: string, expectedDraftRun?: string, extraRoots?: string[]) =>
   invoke<DingtalkPreparedTask>("dingtalk_task_prepare", { id, ...(expectedDraftRun && { expectedDraftRun }), extraRoots: extraRoots ?? [] });
 export type DingtalkTaskContext = { quoted: string; thread: DingtalkThreadTurn[]; recentTask?: DingtalkThreadTurn | null; evolvedSkills?: DingtalkEvolvedSkill[] };

@@ -292,7 +292,7 @@ export function workLines(work: DingtalkWorkItem[], now = Date.now()): string {
         item.state === "开发中"
           ? [item.branch ? `分支 ${item.branch}` : "", item.progress ? `进度：${clip(item.progress, 160)}` : ""]
           : [item.branch ? `分支 ${item.branch}` : "", item.reply ? `${item.state === "已回复" ? "回复" : "草稿"}：${clip(item.reply, 160)}` : ""];
-      return `[W${index + 1}] ${item.state}「${clip(item.ask, 120)}」${clip(item.sender, 40)} · ${when}${details.filter(Boolean).map((part) => ` · ${part}`).join("")}`;
+      return `[W${index + 1}] ${item.quoted ? "被引用任务 · " : ""}${item.state}「${clip(item.ask, 120)}」${clip(item.sender, 40)} · ${when}${details.filter(Boolean).map((part) => ` · ${part}`).join("")}`;
     })
     .join("\n");
 }
@@ -351,7 +351,7 @@ export type DevelopmentSkill = Pick<DingtalkSkill, "name" | "description" | "pat
  * 文件为准；代码风格以仓库自己的 AGENTS.md 为准（它已经在系统提示里）。
  * 宿主已经为每个 root 准备了独立工作树时，分支和 MR 目标已定，技能里「从 base 切分支」那一步跳过。
  */
-export function buildDevelopmentSystemPrompt(skills: DevelopmentSkill[], workspaces?: readonly DingtalkTaskWorkspace[]): string {
+export function buildDevelopmentSystemPrompt(skills: DevelopmentSkill[], workspaces?: readonly DingtalkTaskWorkspace[], continuation = false): string {
   const listed = skills.map((skill, index) => `${index + 1}. ${skill.name} — ${skill.description}\n   ${skill.path}`);
   const isolated = workspaces?.some((workspace) => workspace.worktree);
   return [
@@ -359,6 +359,7 @@ export function buildDevelopmentSystemPrompt(skills: DevelopmentSkill[], workspa
     "",
     "你在群绑定的项目里处理一条来自钉钉的需求。用户消息包含原话、引用和与它关联的历史。",
     "续接已有任务时，先核对原任务的仓库与源分支、目标分支和已完成步骤。当前检出的分支不能代表这项任务的目标。目标无法确认时输出 owner_review，停在推送和发布前。",
+    ...(continuation ? ["宿主已打开原任务的开发会话。先核对现有改动、分支和 MR，再把本次补充应用到原任务。已有可更新的 MR 时继续使用它。原 MR 已合并、关闭或无法确认时，输出 owner_review 请本人决定后续交付。"] : []),
     "",
     "## 开工前（顺序固定）",
     "",

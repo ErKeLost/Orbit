@@ -14,7 +14,7 @@ import { answerDialog, connectionOwningSession, connectionSnapshot, report, requ
 import { sendPrompt } from "../../lib/rpc-session";
 import { messagePlainText, type Event, type PiMessage, type RpcSessionState } from "../../lib/protocol";
 import { configuredExtraRoots } from "../../lib/projects";
-import type { DingtalkImage, DingtalkPublicationIntent, DingtalkRecord, DingtalkRecordPatch, DingtalkWorkflowPlan } from "../../lib/dingtalk";
+import type { DingtalkImage, DingtalkPublicationIntent, DingtalkRecord, DingtalkRecordPatch, DingtalkTaskRoute, DingtalkWorkflowPlan } from "../../lib/dingtalk";
 import { workspaceTabs } from "../shell/use-workspace-tabs";
 import { toast } from "../../shared/ui/toast";
 import { parseDraft, draftSummary } from "../dingtalk/model/draft";
@@ -50,7 +50,8 @@ export type ChannelAdapter = {
   /** 记下某个绑定的专属会话文件。 */
   bindingSession: (bindingId: string, sessionPath: string) => Promise<unknown>;
   /** 起草前的准备：取上下文和配置，定在哪个目录开 会话、规范（系统提示）和这一条的数据（用户消息）各是什么。`timeoutSecs` 只对抖音有意义。 */
-  prepare: (record: DingtalkRecord) => Promise<{ target: DraftTarget; systemPrompt?: string; prompt: string; images?: DingtalkImage[]; notes?: string[]; timeoutSecs?: number; capture?: DraftCapture; allowIgnore?: boolean }>;
+  routeTask?: (record: DingtalkRecord) => Promise<DingtalkTaskRoute>;
+  prepare: (record: DingtalkRecord, route?: DingtalkTaskRoute) => Promise<{ target: DraftTarget; systemPrompt?: string; prompt: string; images?: DingtalkImage[]; notes?: string[]; timeoutSecs?: number; capture?: DraftCapture; allowIgnore?: boolean }>;
   /** 能不能自动发；null = 能，否则是原因（真正的闸在 Rust）。 */
   autoSendBlocker: (record: DingtalkRecord) => Promise<string | null>;
   /** 一条回复发出去之后的事（比如让 agent 整理这个群的记忆）；`run` 开一个只读的一次性会话。 */
@@ -88,7 +89,7 @@ export async function deliverReply(
   return { sentText: Boolean(body), sentFiles };
 }
 
-type InFlight = { record: DingtalkRecord; connectionId: string; timeoutSecs: number; stop: () => void; capture?: DraftCapture; allowIgnore?: boolean };
+type InFlight = { record: DingtalkRecord; connectionId: string; timeoutSecs: number; stop: () => void; capture?: DraftCapture; allowIgnore?: boolean; route?: DingtalkTaskRoute };
 
 /** Pi 进程退出或连接被关后快照就没了；只要快照还在且在线，这一轮就还可能收尾。 */
 function gone(snapshot: ReturnType<typeof connectionSnapshot>): string | null {
@@ -150,9 +151,9 @@ export class ChannelRuntime {
     this.adapter = adapter;
   }
 
-  private async start(claimed: DingtalkRecord) {
+  private async start(claimed: DingtalkRecord, route?: DingtalkTaskRoute) {
     const { adapter } = this;
-    const { target, systemPrompt, prompt, images, notes: preparedNotes = [], timeoutSecs = 600, capture, allowIgnore } = await adapter.prepare(claimed);
+    const { target, systemPrompt, prompt, images, notes: preparedNotes = [], timeoutSecs = 600, capture, allowIgnore } = await adapter.prepare(claimed, route);
     if (!target.cwd) throw new Error("这条来话还没有可起草的目录");
     const notes = [...claimed.notes, ...preparedNotes];
     const bindingKey = claimed.bindingId || claimed.id;
@@ -201,6 +202,7 @@ export class ChannelRuntime {
       connectionId,
       timeoutSecs,
       allowIgnore,
+      route,
       capture: file ? capture : undefined,
       stop: () => {
         window.clearTimeout(timer);
@@ -271,7 +273,19 @@ export class ChannelRuntime {
           continue;
         }
         try {
-          await this.start(claimed);
+          const route = await adapter.routeTask?.(claimed);
+          if (route?.action === "continue") {
+            this.finishing++;
+            void this.runDevelopment({ ...claimed, taskOriginId: route.taskId }, { notes: claimed.notes }).catch(async (error) => {
+              report(error);
+              await adapter.update(claimed.id, workerPatch(claimed, failedTurn(adapter.source, describe(error)))).catch(() => undefined);
+            }).finally(() => {
+              this.finishing--;
+              void this.pump();
+            });
+          } else {
+            await this.start(claimed, route);
+          }
         } catch (error) {
           report(error);
           await adapter.update(next.id, workerPatch(claimed, failedTurn(adapter.source, describe(error)))).catch(() => undefined);
@@ -344,6 +358,12 @@ export class ChannelRuntime {
       return;
     }
     const memoryWorth = parsed.memoryWorth ?? undefined;
+    if ((entry.route?.action === "progress" && parsed.action === "retry_mr") ||
+      ((entry.route?.action === "progress" || entry.route?.action === "review") && (parsed.action === "develop" || parsed.action === "workflow"))) {
+      const error = entry.route.action === "review" ? entry.route.reason : "这条消息询问原任务的进度，需要核对后回复";
+      await update(failedTurn(adapter.source, error));
+      return;
+    }
     if (planning && parsed.action !== "workflow" && parsed.action !== "owner_review") {
       parsed.warnings.push("这件流程任务仍需决定适用阶段");
     }

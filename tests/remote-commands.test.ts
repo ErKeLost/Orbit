@@ -61,6 +61,7 @@ function dispatchedCommands(): string[] {
  */
 const EXCLUDED: Record<string, string> = {
   create_session_worktree: "session checkout management is available in the desktop branch picker",
+  list_session_worktree_refs: "offers baseline revisions in the desktop-only independent session dialog",
   list_session_worktrees: "session checkout management is available in the desktop branch picker",
   remove_session_worktree: "session checkout management is available in the desktop branch picker",
   restore_session_worktree: "session checkout management is available in the desktop branch picker",
@@ -183,6 +184,7 @@ const EXCLUDED: Record<string, string> = {
   dingtalk_group_correction: "edits a reply memory scoped to the desktop's current account and bound project and group",
   dingtalk_memory_entries: "lists the desktop's local reply ledger for one bound group so a desktop session can judge what to keep",
   dingtalk_memory_forget: "removes ledger entries the desktop's curation session judged worthless; local file on this machine",
+  dingtalk_task_route: "classifies a claimed desktop message and links it to its verified original task",
   dingtalk_task_prepare: "reserves a project session for the desktop's authenticated group binding",
   dingtalk_task_context: "selects the prior task's context for an authenticated desktop session",
   dingtalk_images: "loads pictures from the original DingTalk message using the bound desktop account",

@@ -27,6 +27,8 @@ beforeEach(() => {
     switch (command) {
       case "git_current_branch": return branches[cwd];
       case "git_branches": return { branches: ["main", "feature"].map(name => ({ name, current: branches[cwd] === name, remote: null })) };
+      case "list_session_worktree_refs": return { hasHead: true, refs: ["refs/heads/main", "refs/remotes/origin/main", "refs/tags/main", "refs/tags/v1"] };
+      case "list_session_worktrees": return [];
       case "git_checkout":
       case "git_create_branch":
         branches[cwd] = String(args?.name);
@@ -116,34 +118,79 @@ test("refreshes the current branch while the picker is closed and keeps worktree
   expect(trigger()?.textContent).toBe("worktree-branch");
 });
 
-test("creates a separate session at the requested Git ref and opens the checkout cwd", async () => {
+async function openWorktreePicker() {
+  const picker = await openPicker();
+  const launch = [...picker.querySelectorAll("button")].find(button => button.textContent?.includes("独立工作树会话"))!;
+  await act(async () => launch.click());
+  await act(async () => vi.advanceTimersByTimeAsync(10));
+  return document.body.querySelector<HTMLDivElement>('[role="dialog"][aria-modal="true"]')!;
+}
+
+test("offers local, remote and tag choices before searching and creates from the exact chosen ref", async () => {
   const { workspaceTabs } = await import("../shell/use-workspace-tabs");
   const opened = vi.spyOn(workspaceTabs, "openSession").mockResolvedValue();
   const standard = native.getMockImplementation()!;
   const tree = { id: "123", branch: "orbit/123", cwd: "/isolated/sub", project: "/repo", sessionPath: "/sessions/new.jsonl" };
   native.mockImplementation(async (command, args) => {
     if (command === "create_session_worktree") return tree;
-    if (command === "list_session_worktrees") return [];
     return standard(command, args);
   });
   try {
     useWorkspace.setState({ cwd: "/repo" });
-    await render();
-    const dialog = await openPicker();
-    const launch = [...dialog.querySelectorAll("button")].find(button => button.textContent?.includes("独立工作树会话"))!;
-    await act(async () => launch.click());
-    await act(async () => vi.advanceTimersByTimeAsync(10));
-    const form = document.body.querySelector("form")!;
-    const base = form.querySelector<HTMLInputElement>("input[list]")!;
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(base, "release-1");
-      base.dispatchEvent(new Event("input", { bubbles: true }));
-      for (const checkbox of form.querySelectorAll<HTMLInputElement>("input[type=checkbox]")) checkbox.click();
-    });
+    await render("/worktree");
+    const modal = await openWorktreePicker();
+    const search = modal.querySelector<HTMLInputElement>('input[aria-label="搜索起始版本"]')!;
+    const option = (value: string) => modal.querySelector<HTMLButtonElement>(`button[title="${value}"]`)!;
+    expect(search.value).toBe("");
+    expect(option("HEAD").getAttribute("aria-pressed")).toBe("true");
+    expect(option("refs/heads/main").textContent).toBe("main");
+    expect(option("refs/remotes/origin/main").textContent).toBe("origin/main");
+    expect(option("refs/tags/main").textContent).toBe("main");
+    expect(native).toHaveBeenCalledWith("list_session_worktree_refs", { cwd: "/worktree" });
+    expect(native).toHaveBeenCalledWith("list_session_worktrees", { project: "/repo" });
+
+    const form = modal.querySelector("form")!;
+    const [includeChanges, fetchLatest] = form.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    await act(async () => { option("refs/remotes/origin/main").click(); fetchLatest.click(); });
+    expect(fetchLatest.checked).toBe(true);
+    await act(async () => option("refs/tags/main").click());
+    expect(fetchLatest.disabled).toBe(true);
+    expect(fetchLatest.checked).toBe(false);
+    await act(async () => option("refs/remotes/origin/main").click());
+    await act(async () => { includeChanges.click(); fetchLatest.click(); });
     await act(async () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
-    expect(native).toHaveBeenCalledWith("create_session_worktree", { project: "/repo", cwd: "/repo", base: "release-1", includeChanges: true, fetchLatest: true });
+    expect(native).toHaveBeenCalledWith("create_session_worktree", {
+      project: "/repo", cwd: "/worktree", base: "refs/remotes/origin/main", includeChanges: true, fetchLatest: true,
+    });
     expect(opened).toHaveBeenCalledWith({ cwd: tree.cwd, path: tree.sessionPath });
   } finally {
     opened.mockRestore();
   }
+});
+
+test("shows a failed catalog, retries and accepts a manually entered commit without submitting the form", async () => {
+  const standard = native.getMockImplementation()!;
+  let fail = true;
+  native.mockImplementation(async (command, args) => {
+    if (command === "list_session_worktree_refs" && fail) throw new Error("无法读取仓库");
+    return standard(command, args);
+  });
+  await render();
+  const modal = await openWorktreePicker();
+  expect(modal.querySelector('[role="alert"]')?.textContent).toContain("无法读取仓库");
+  fail = false;
+  await act(async () => [...modal.querySelectorAll("button")].find(button => button.textContent === "重试")!.click());
+  await act(async () => vi.advanceTimersByTimeAsync(10));
+  expect(modal.querySelector('button[title="refs/heads/main"]')).toBeTruthy();
+  const search = modal.querySelector<HTMLInputElement>('input[aria-label="搜索起始版本"]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(search, "d9b2abb");
+    search.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  expect(modal.querySelector('button[title="refs/heads/main"]')).toBeNull();
+  const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+  await act(async () => search.dispatchEvent(enter));
+  expect(enter.defaultPrevented).toBe(true);
+  expect(modal.querySelector('button[title="d9b2abb"]')?.getAttribute("aria-pressed")).toBe("true");
+  expect(native).not.toHaveBeenCalledWith("create_session_worktree", expect.anything());
 });

@@ -245,6 +245,8 @@ const MAX_WORK_ITEMS: usize = 5;
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorkItem {
     pub id: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub quoted: bool,
     /// 对方当时 @ 过来的原话。
     pub ask: String,
     pub sender: String,
@@ -269,11 +271,12 @@ fn chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
-pub(crate) fn work(record: &Record, inbox: &[Record]) -> Vec<WorkItem> {
+pub(crate) fn work(record: &Record, inbox: &[Record], quoted_task: Option<&str>) -> Vec<WorkItem> {
     let scope = Scope::from(record);
-    let mut items: Vec<WorkItem> = inbox
+    let mut items: Vec<_> = inbox
         .iter()
-        .filter(|other| other.id != record.id && other.has_development() && scope.matches(&other.owner_profile, &other.cwd, &other.conversation_id))
+        .filter(|other| other.id != record.id && other.binding_id == record.binding_id && other.has_development()
+            && scope.matches(&other.owner_profile, &other.cwd, &other.conversation_id))
         .filter_map(|other| {
             let state = match other.status.as_str() {
                 status::RUNNING => "开发中",
@@ -284,24 +287,29 @@ pub(crate) fn work(record: &Record, inbox: &[Record]) -> Vec<WorkItem> {
             };
             let session_path = other.task_session.as_ref().map(|s| s.session_path.clone()).unwrap_or_default();
             let session = session_path.rsplit('/').next().unwrap_or("").to_string();
-            Some(WorkItem {
+            let task_id = other.development_id();
+            let branch = other.task_workspaces.as_ref()
+                .and_then(|roots| roots.iter().find_map(|root| root.worktree.as_ref().map(|tree| &tree.branch)))
+                .or_else(|| other.dev_task.as_ref().map(|task| &task.branch));
+            Some((task_id, WorkItem {
                 id: other.id.clone(),
+                quoted: quoted_task == Some(task_id),
                 ask: chars(other.text.trim(), 160),
                 sender: chars(&other.sender, 80),
                 state: state.into(),
-                branch: other.dev_task.as_ref().map(|task| task.branch.clone()).unwrap_or_default(),
+                branch: branch.cloned().unwrap_or_default(),
                 session,
                 session_path,
                 progress: String::new(),
                 reply: chars(if other.status == status::SENT { other.reply.trim() } else { other.draft.trim() }, 200),
                 received_at: other.received_at,
                 started_at: other.task_started_at,
-            })
+            }))
         })
         .collect();
-    items.sort_by_key(|item| std::cmp::Reverse(item.received_at));
-    items.truncate(MAX_WORK_ITEMS);
-    items
+    items.sort_by_key(|(_, item)| (std::cmp::Reverse(item.quoted), std::cmp::Reverse(item.received_at)));
+    let mut seen = HashSet::new();
+    items.into_iter().filter_map(|(id, item)| seen.insert(id).then_some(item)).take(MAX_WORK_ITEMS).collect()
 }
 
 #[cfg(test)]
@@ -361,11 +369,11 @@ mod tests {
             other_group,
             dev_record("now", status::RUNNING, 100),
         ];
-        let items = work(&current, &inbox);
+        let items = work(&current, &inbox, None);
         assert_eq!(items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["running", "old"], "newest first, failures and other groups excluded, the current message excluded");
         assert_eq!(items[0].state, "开发中");
         assert_eq!(items[0].session, "orbit-abc.jsonl");
         let plain = Record::default();
-        assert!(work(&plain, &inbox).is_empty(), "a message without an account, project or group has no scope");
+        assert!(work(&plain, &inbox, None).is_empty(), "a message without an account, project or group has no scope");
     }
 }

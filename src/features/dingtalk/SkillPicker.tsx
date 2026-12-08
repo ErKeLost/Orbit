@@ -32,12 +32,12 @@ export function SkillPicker({ skills, selected, onChange, label }: Props) {
   const row = "flex items-center gap-3 border-b border-line px-3 py-2 last:border-b-0";
 
   return (
-    <div className="w-full min-w-[18rem] max-w-md" data-skill-picker>
+    <div className="w-full min-w-0 max-w-md justify-self-end" data-skill-picker>
       <div className="flex items-center gap-2">
-        <Input aria-label={`${label}筛选`} placeholder="筛选技能…" value={query} onChange={(event) => setQuery(event.target.value)} className="h-7 flex-1 text-xs" />
-        <span className="shrink-0 text-2xs tabular-nums text-ink-3">已选 {selected.length}/{MAX_SKILLS}</span>
+        <Input aria-label={`${label}筛选`} placeholder="筛选技能…" value={query} onChange={(event) => setQuery(event.target.value)} className="h-8 min-w-0 flex-1 text-xs" />
+        <span className="shrink-0 text-xs tabular-nums text-ink-3">已选 {selected.length}/{MAX_SKILLS}</span>
       </div>
-      <div className="mt-2 max-h-44 overflow-y-auto rounded-lg border border-line bg-fill-weak">
+      <div className="mt-2 max-h-44 overflow-y-auto rounded-lg border border-line bg-background-base/35">
         {missing.map((name) => (
           <div key={name} className={row}>
             <div className="min-w-0 flex-1">
@@ -54,7 +54,7 @@ export function SkillPicker({ skills, selected, onChange, label }: Props) {
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 text-xs text-ink-1">
                   <span className="truncate font-mono">{skill.name}</span>
-                  <span className="shrink-0 rounded-md bg-fill-strong px-1.5 py-0.5 text-2xs font-semibold tracking-wide text-ink-2">{skill.scope === "project" ? "项目" : "用户"}</span>
+                  <span className="shrink-0 text-2xs text-ink-3">{skill.scope === "project" ? "项目" : "用户"}</span>
                 </div>
                 <p className="line-clamp-2 text-2xs leading-relaxed text-ink-3">{skill.description}</p>
               </div>

@@ -324,31 +324,62 @@ export function DingtalkSettingsPage() {
       </Group>
 
       <Group title="起草上下文与记忆" description="管理 Orbit 起草回复时参考的群聊、技能和已确认问答。">
-        <Row
-          label="默认技能"
-          anchorId="dingtalk-default-skills"
-          description="这里可选用户目录中的技能。项目内的技能可以在对应群的绑定里选择。"
-        >
+        <div data-setting-id="dingtalk-default-skills" className="grid items-start gap-3 border-b border-line px-4 py-4 @min-[640px]/settings:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+          <div>
+            <h3 className="text-ui font-medium text-ink-1">默认技能</h3>
+            <p className="mt-1 max-w-md text-xs leading-relaxed text-ink-3">在这里选用户技能。项目技能在对应的群绑定中设置。</p>
+          </div>
           <SkillPicker skills={skills.data ?? []} selected={draft.defaultSkills ?? []} onChange={(defaultSkills) => patch({ defaultSkills })} label="默认技能" />
-        </Row>
-        <Row
-          label="群聊记录"
-          anchorId="dingtalk-context"
-          description="可带入最近消息、这条 @ 前后的对话，以及较早的相关片段。数量设为 0 可关闭对应项。"
-        >
-          <Slider label="最近几条" value={draft.contextMessages} display={`最近 ${draft.contextMessages} 条`} min={0} max={30} onChange={(contextMessages) => patch({ contextMessages })} />
-          <Slider label="@ 之前几句" value={draft.contextBefore ?? 3} display={`@ 前 ${draft.contextBefore ?? 3} 句`} min={0} max={20} onChange={(contextBefore) => patch({ contextBefore })} />
-          <Slider label="@ 之后几句" value={draft.contextAfter ?? 1} display={`@ 后 ${draft.contextAfter ?? 1} 句`} min={0} max={10} onChange={(contextAfter) => patch({ contextAfter })} />
-          <Slider label="相关片段" value={draft.contextRecall ?? 3} display={`相关 ${draft.contextRecall ?? 3} 条`} min={0} max={10} onChange={(contextRecall) => patch({ contextRecall })} />
-          <Slider label="往前翻多少条" value={draft.contextWindow ?? 80} display={`往前翻 ${draft.contextWindow ?? 80} 条`} min={10} max={200} step={10} onChange={(contextWindow) => patch({ contextWindow })} />
-        </Row>
-        <Row label="项目记忆" description="按钉钉账号保留值得参考的已发送问答。起草时参考同群同项目的人工确认问答，以及你保存的可跨群个人经验。「整理记忆」会按内容清理无参考价值的条目，账本每增加 20 条也会自动整理一次。">
-          <Toggle label="项目记忆" on={draft.memory} onChange={(memory) => patch({ memory })} />
-          <Button variant="outline" disabled={busy !== "" || !draft.memory} onClick={curate}>{busy === "memory-curate" ? "整理中…" : "整理记忆"}</Button>
-          <Button variant="outline" disabled={busy !== ""} onClick={() => act("memory-clear", dingtalkMemoryClear, "记忆已清空")}>清空记忆</Button>
-          {memoryStatus ? <span className="text-xs text-ink-3">本机 {memoryStatus.local} 条 · 排查方法 {memoryStatus.learned ?? 0} 条 · 已索引 {memoryStatus.indexed} 条</span> : null}
-          {memoryStatus?.error && draft.memory && (draft.hindsightPersonal || draft.bindings.some((binding) => binding.hindsight)) ? <span className="text-xs text-ink-3">{memoryStatus.error}</span> : null}
-        </Row>
+        </div>
+        <section data-setting-id="dingtalk-context" className="border-b border-line px-4 py-4">
+          <h3 className="text-ui font-medium text-ink-1">群聊记录</h3>
+          <p className="mt-1 text-xs leading-relaxed text-ink-2">控制起草时带入的消息。将消息或片段数量设为 0 可关闭对应项。</p>
+          <div className="mt-3 grid gap-3 @min-[740px]/settings:grid-cols-[minmax(0,3fr)_minmax(0,2fr)]">
+            <div role="group" aria-label="最近对话" className="min-w-0 rounded-lg border border-line bg-background-base/35 p-3">
+              <p className="text-xs text-ink-3">最近对话</p>
+              <div className="mt-3 grid gap-x-4 gap-y-3 @min-[420px]/settings:grid-cols-3">
+                <Slider layout="stacked" label="最近消息" value={draft.contextMessages} display={`${draft.contextMessages} 条`} min={0} max={30} onChange={(contextMessages) => patch({ contextMessages })} />
+                <Slider layout="stacked" label="@ 前" value={draft.contextBefore ?? 3} display={`${draft.contextBefore ?? 3} 句`} min={0} max={20} onChange={(contextBefore) => patch({ contextBefore })} />
+                <Slider layout="stacked" label="@ 后" value={draft.contextAfter ?? 1} display={`${draft.contextAfter ?? 1} 句`} min={0} max={10} onChange={(contextAfter) => patch({ contextAfter })} />
+              </div>
+            </div>
+            <div role="group" aria-label="相关片段" className="min-w-0 rounded-lg border border-line bg-background-base/35 p-3">
+              <p className="text-xs text-ink-3">较早的相关片段</p>
+              <div className="mt-3 grid gap-x-4 gap-y-3 @min-[420px]/settings:grid-cols-2">
+                <Slider layout="stacked" label="片段数量" value={draft.contextRecall ?? 3} display={`${draft.contextRecall ?? 3} 条`} min={0} max={10} onChange={(contextRecall) => patch({ contextRecall })} />
+                <Slider layout="stacked" label="回溯范围" value={draft.contextWindow ?? 80} display={`${draft.contextWindow ?? 80} 条`} min={10} max={200} step={10} onChange={(contextWindow) => patch({ contextWindow })} />
+              </div>
+            </div>
+          </div>
+        </section>
+        <section className="border-b border-line px-4 py-4">
+          <div className="flex items-start gap-4">
+            <div className="min-w-0 flex-1">
+              <h3 className="text-ui font-medium text-ink-1">项目记忆</h3>
+              <p className="mt-1 max-w-2xl text-xs leading-relaxed text-ink-2">按钉钉账号保存已发送问答。起草时参考同群同项目的人工确认问答，以及可跨群使用的个人经验。记忆每新增 20 条会自动整理，也可以手动整理。</p>
+            </div>
+            <Toggle label="项目记忆" on={draft.memory} onChange={(memory) => patch({ memory })} />
+          </div>
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-t border-line pt-3">
+            {memoryStatus ? (
+              <dl className="flex min-w-0 flex-wrap items-baseline gap-x-4 gap-y-2 text-xs">
+                {[["本机问答", memoryStatus.local], ["排查方法", memoryStatus.learned ?? 0], ["已索引", memoryStatus.indexed]].map(([label, count]) => (
+                  <div key={label} className="flex items-baseline gap-1.5">
+                    <dt className="text-ink-3">{label}</dt>
+                    <dd className="whitespace-nowrap tabular-nums text-ink-1">{count} 条</dd>
+                  </div>
+                ))}
+              </dl>
+            ) : null}
+            <div className="flex flex-wrap gap-2">
+              <Button className="h-8" variant="outline" disabled={busy !== "" || !draft.memory} onClick={curate}>{busy === "memory-curate" ? "整理中…" : "整理记忆"}</Button>
+              <Button className="h-8" variant="destructive" disabled={busy !== ""} onClick={() => act("memory-clear", dingtalkMemoryClear, "记忆已清空")}>清空记忆</Button>
+            </div>
+          </div>
+          {memoryStatus?.error && draft.memory && (draft.hindsightPersonal || draft.bindings.some((binding) => binding.hindsight)) ? (
+            <p role="status" className="mt-2 break-words text-xs text-ink-3">{memoryStatus.error}</p>
+          ) : null}
+        </section>
         <Row label="自动学习排查方法" description="钉钉起草时记录实际读过的依据，发送成功后保存。跨群只带入本次工作区能核对的源码位置和原文。">
           <Toggle label="自动学习排查方法" on={draft.learnFromDrafts !== false} disabled={!draft.memory} onChange={(learnFromDrafts) => patch({ learnFromDrafts })} />
         </Row>

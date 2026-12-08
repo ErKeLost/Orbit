@@ -32,7 +32,7 @@ export function DevelopmentTask({ record }: { record: DingtalkRecord }) {
   if (!desktop && !task?.mr) return null;
   return <div className="flex flex-wrap items-center gap-2">
     {desktop && <SecondaryButton disabled={open.isPending || ((record.status === "queued" || record.status === "running") && !record.taskSession)} onClick={() => open.mutate(false)}>
-      {open.isPending && !open.variables ? "正在打开…" : record.taskSession ? "打开开发会话" : "交给 agent"}
+      {open.isPending && !open.variables ? "正在打开…" : record.taskOriginId && record.status === "needs_you" ? "继续原开发会话" : record.taskSession ? "打开开发会话" : "交给 agent"}
     </SecondaryButton>}
     {desktop && task && <SecondaryButton disabled={open.isPending} onClick={() => open.mutate(true)}>历史工作树会话</SecondaryButton>}
     {task?.mr && <>

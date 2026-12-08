@@ -1,3 +1,4 @@
+use super::task_route::continuation_origin;
 use super::*;
 use crate::dingtalk::development::{PreparedTask, ProjectSession, PublicationDraft, Task, TaskWorkspace};
 use crate::gitlab::{task_mr::Repository, GitlabConfig};
@@ -64,8 +65,13 @@ impl Claim<'_> {
     }
 
     pub(super) fn save(&self, update: impl FnOnce(&mut Record)) -> Result<Record, String> {
+        self.save_checked(|_| Ok(()), update)
+    }
+
+    fn save_checked(&self, check: impl FnOnce(&Inner) -> Result<(), String>, update: impl FnOnce(&mut Record)) -> Result<Record, String> {
         let mut inner = self.core.lock();
         self.check(&inner)?;
+        check(&inner)?;
         // Preserve concurrent reply/receipt changes. Only publish the in-memory
         // value after the rename succeeds so a disk failure remains retryable.
         let mut inbox = inner.inbox.clone();
@@ -95,11 +101,13 @@ impl Core {
                 record.dev_task = None;
                 record.task_session = None;
                 record.task_workspaces = None;
+                record.task_origin_id.clear();
                 record.assignment = None;
             } else if record.has_development() && scoped_record(&inner, &record.id, owner).is_err() {
                 record.dev_task = None;
                 record.task_session = None;
                 record.task_workspaces = None;
+                record.task_origin_id.clear();
             }
         }
         records.sort_by_key(|record| std::cmp::Reverse(record.received_at));
@@ -185,25 +193,44 @@ impl Core {
     pub(super) fn prepare_project_session_in(&self, storage: &Path, id: &str, run: Option<&str>, extra_roots: &[String]) -> Result<PreparedTask, String> {
         let claim = self.claim_task(id, run)?;
         let roots = Self::task_roots(&claim.record.cwd, extra_roots)?;
-        let branches: Vec<String> = {
+        let (branches, continuation) = {
             let inner = self.lock();
             let binding = inner.config.binding(&claim.record.binding_id).ok_or("找不到群绑定")?;
-            if run.is_some() && binding.allow_auto_develop != Some(true) {
-                return Err("本群需要手动开始开发。请在桌面收件箱点「交给 agent」处理这条需求。".into());
+            if run.is_some() {
+                if binding.allow_auto_develop != Some(true) {
+                    return Err("本群需要手动开始开发。请在桌面收件箱打开开发会话。".into());
+                }
+                if !claim.record.task_origin_id.is_empty() && claim.record.task_session.is_some() {
+                    return Err("这条续做消息已经开始准备，请打开原开发会话确认进度后继续".into());
+                }
             }
-            roots.iter().map(|root| binding.base_branch_for(root)).collect()
+            let branches: Vec<_> = roots.iter().map(|root| binding.base_branch_for(root)).collect();
+            let continuation = if claim.record.task_origin_id.is_empty() {
+                None
+            } else {
+                let origin = continuation_origin(&claim.record, &inner.inbox, &claim.record.task_origin_id)?;
+                Some(PreparedTask {
+                    session: origin.task_session.clone().ok_or("找不到原开发会话")?,
+                    workspaces: origin.task_workspaces.clone().ok_or("找不到原开发工作目录")?,
+                })
+            };
+            (branches, continuation)
         };
         let mut notes = Vec::new();
         let _checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
+        let saved = continuation.as_ref().map(|task| &task.workspaces).or(claim.record.task_workspaces.as_ref());
         // Records from before per-root checkouts keep their session in the bound directory.
-        let legacy = claim.record.task_session.is_some() && claim.record.task_workspaces.is_none();
+        let legacy = claim.record.task_session.is_some() && saved.is_none();
         let workspaces = if legacy {
             roots.iter().zip(&branches).map(|(root, branch)| TaskWorkspace { root: root.clone(), base_branch: branch.clone(), worktree: None }).collect()
         } else {
-            match &claim.record.task_workspaces {
+            match saved {
                 Some(saved) if saved.iter().map(|w| w.root.as_str()).eq(roots.iter().map(String::as_str)) => {
                     for worktree in saved.iter().filter_map(|w| w.worktree.as_ref()) {
                         crate::session_worktrees::ensure_present(worktree)?;
+                        if continuation.is_some() {
+                            crate::session_worktree_remove::verify_checkout(worktree)?;
+                        }
                     }
                     saved.clone()
                 }
@@ -217,7 +244,12 @@ impl Core {
                 }
             }
         };
-        let session = if legacy {
+        let session = if let Some(original) = &continuation {
+            if !Path::new(&original.session.session_path).symlink_metadata().is_ok_and(|meta| meta.is_file()) {
+                return Err("原开发会话文件不可用，请在 Orbit 中检查".into());
+            }
+            original.session.clone()
+        } else if legacy {
             claim.record.task_session.clone().ok_or("找不到开发会话")?
         } else {
             match &workspaces[0].worktree {
@@ -228,12 +260,25 @@ impl Core {
                 None => ProjectSession::reserve(&claim.record.cwd, id)?,
             }
         };
+        let check_session = |inner: &Inner| {
+            if continuation.is_some() {
+                continuation_origin(&claim.record, &inner.inbox, &claim.record.task_origin_id)?;
+            }
+            // A running inbox row holds the write slot for the shared Pi session.
+            if run.is_some() && inner.inbox.iter().any(|row| {
+                row.id != id && row.status == status::RUNNING && row.orbit_only && !row.draft_run.is_empty()
+                    && row.task_session.as_ref() == Some(&session)
+            }) {
+                return Err("原开发会话正在处理另一条消息，请等它完成后重试".into());
+            }
+            Ok(())
+        };
         claim.check_account()?;
         match &claim.record.task_session {
             Some(saved) if !legacy && saved != &session => return Err("开发会话的项目或归属已变更".into()),
-            Some(_) => {},
+            Some(_) => check_session(&self.lock())?,
             None => {
-                claim.save(|row| {
+                claim.save_checked(check_session, |row| {
                     row.task_session = Some(session.clone());
                     row.task_workspaces = Some(workspaces.clone());
                     row.task_started_at = Some(now_ms());

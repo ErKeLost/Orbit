@@ -4,7 +4,7 @@ mod changes;
 mod fetch;
 mod include;
 
-use crate::git::{git_checked, git_stdout};
+use crate::git::{git_checked, git_run, git_stdout};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -279,6 +279,50 @@ pub(crate) fn create(
     setup
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorktreeRefs {
+    has_head: bool,
+    refs: Vec<String>,
+}
+
+fn worktree_refs(cwd: &Path) -> Result<WorktreeRefs, String> {
+    let cwd = canonical(cwd)?;
+    if git_stdout(&cwd, &["rev-parse", "--is-inside-work-tree"]).as_deref() != Some("true") {
+        return Err("无法读取当前目录的 Git 仓库，请检查项目目录和 Git 安装。".into());
+    }
+    let listing = git_run(
+        &cwd,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname)%09%(symref)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    )
+    .ok_or("无法列出当前仓库的分支和标签。")?;
+    let refs = listing
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        // Ignore aliases like origin/HEAD. The branch they point to has its own row.
+        .filter(|(_, target)| target.is_empty())
+        .map(|(reference, _)| reference.to_owned())
+        .collect();
+    Ok(WorktreeRefs {
+        has_head: git_stdout(&cwd, &["rev-parse", "--verify", "HEAD^{commit}"]).is_some(),
+        refs,
+    })
+}
+
+#[tauri::command]
+pub(crate) async fn list_session_worktree_refs(cwd: PathBuf) -> Result<WorktreeRefs, String> {
+    tauri::async_runtime::spawn_blocking(move || worktree_refs(&cwd))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 pub(crate) async fn create_session_worktree(
     project: PathBuf,
@@ -419,6 +463,33 @@ mod tests {
         git_checked(&repo, &["commit", "-am", "second"]).unwrap();
         fs::write(repo.join("sub/file"), "working").unwrap();
         (dir, repo, storage)
+    }
+
+    #[test]
+    fn lists_full_refs_from_the_checkout_even_when_names_overlap() {
+        let (_dir, repo, _storage) = fixture();
+        git_checked(&repo, &["branch", "v1"]).unwrap();
+        git_checked(&repo, &["update-ref", "refs/remotes/origin/main", "HEAD"]).unwrap();
+        git_checked(&repo, &["update-ref", "refs/remotes/other/topic", "HEAD"]).unwrap();
+        git_checked(&repo, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]).unwrap();
+
+        let mut catalog = worktree_refs(&repo.join("sub")).unwrap();
+        catalog.refs.sort();
+        assert!(catalog.has_head);
+        assert_eq!(catalog.refs, [
+            "refs/heads/main", "refs/heads/v1", "refs/remotes/origin/main",
+            "refs/remotes/other/topic", "refs/tags/v1",
+        ]);
+    }
+
+    #[test]
+    fn distinguishes_an_unborn_checkout_from_a_directory_without_git() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(worktree_refs(dir.path()).is_err());
+        git_checked(dir.path(), &["init", "-b", "main"]).unwrap();
+        let catalog = worktree_refs(dir.path()).unwrap();
+        assert!(!catalog.has_head);
+        assert!(catalog.refs.is_empty());
     }
 
     #[test]

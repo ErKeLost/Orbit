@@ -533,6 +533,8 @@ pub fn run() {
             #[cfg(desktop)]
             session_worktrees::create_session_worktree,
             #[cfg(desktop)]
+            session_worktrees::list_session_worktree_refs,
+            #[cfg(desktop)]
             session_worktrees::list_session_worktrees,
             #[cfg(desktop)]
             session_worktrees::restore_session_worktree,
@@ -685,6 +687,8 @@ pub fn run() {
             dingtalk::dingtalk_finish_draft,
             #[cfg(desktop)]
             dingtalk::dingtalk_learned_method,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_task_route,
             #[cfg(desktop)]
             dingtalk::dingtalk_task_prepare,
             #[cfg(desktop)]

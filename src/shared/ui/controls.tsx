@@ -255,6 +255,7 @@ export function Slider({
   step = 1,
   onChange,
   disabled = false,
+  layout = "inline",
 }: {
   label: string;
   value: number;
@@ -264,9 +265,12 @@ export function Slider({
   step?: number;
   onChange: (value: number) => void;
   disabled?: boolean;
+  layout?: "inline" | "stacked";
 }) {
+  const stacked = layout === "stacked";
   return (
-    <div className={`flex w-56 max-w-full items-center gap-3 ${disabled ? "opacity-40" : ""}`}>
+    <label className={`${stacked ? "grid min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 gap-y-2" : "flex w-56 max-w-full items-center gap-3"} ${disabled ? "opacity-40" : ""}`}>
+      {stacked ? <span className="text-xs font-medium text-ink-2">{label}</span> : null}
       <input
         type="range"
         min={min}
@@ -274,12 +278,13 @@ export function Slider({
         step={step}
         value={value}
         aria-label={label}
+        aria-valuetext={display}
         disabled={disabled}
-        className="sidebar-opacity-slider min-w-0 flex-1 disabled:cursor-not-allowed"
+        className={`sidebar-opacity-slider min-w-0 focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-4 focus-visible:ring-offset-background-base disabled:cursor-not-allowed ${stacked ? "col-span-2 row-start-2 my-1 w-full" : "flex-1"}`}
         onChange={(event) => onChange(Number(event.target.value))}
       />
-      <span className="w-10 shrink-0 text-right text-xs tabular-nums text-ink-1">{display}</span>
-    </div>
+      <span aria-hidden="true" className={`whitespace-nowrap text-right text-xs tabular-nums text-ink-1 ${stacked ? "col-start-2 row-start-1" : "min-w-10 shrink-0"}`}>{display}</span>
+    </label>
   );
 }
 

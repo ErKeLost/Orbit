@@ -47,7 +47,7 @@ export async function taskParts(record: DingtalkRecord, binding: DingtalkBinding
   const catalog = names.length ? await dingtalkSkills(binding.cwd, roots).catch(() => []) : [];
   const skills = resolveSkills(names, catalog);
   return {
-    systemPrompt: withEvolvedSkills(buildDevelopmentSystemPrompt(skills, workspaces), context.evolvedSkills),
+    systemPrompt: withEvolvedSkills(buildDevelopmentSystemPrompt(skills, workspaces, Boolean(record.taskOriginId)), context.evolvedSkills),
     message: [
       buildDevelopmentMessage({ ...record, quoted: context.quoted }, binding.taskInstructions, projects, context.thread, context.recentTask, workspaces),
       ...(attachments?.lines ?? []),

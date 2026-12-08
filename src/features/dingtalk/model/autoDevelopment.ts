@@ -13,7 +13,20 @@ import { armContext } from "../../channels/channelContext";
  * 开发轮不设时限：做多久由会话决定，这里只看它的状态。等 `agent_settled`；Pi 进程退出或连接被关，
  * 这一轮就不会再有 `agent_settled`，按失败收尾。会话本身留着，产物都在里面。
  */
-export async function developRequest(record: DingtalkRecord, publication?: DingtalkPublicationIntent): Promise<DingtalkRecord> {
+const developing = new Map<string, Promise<DingtalkRecord>>();
+
+export function developRequest(record: DingtalkRecord, publication?: DingtalkPublicationIntent): Promise<DingtalkRecord> {
+  if (publication) return runDevelopment(record, publication);
+  const taskId = record.taskOriginId ?? record.id;
+  const last = developing.get(taskId);
+  const next = (last ? last.catch(() => undefined) : Promise.resolve()).then(() => runDevelopment(record));
+  developing.set(taskId, next);
+  const release = () => { if (developing.get(taskId) === next) developing.delete(taskId); };
+  void next.then(release, release);
+  return next;
+}
+
+async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPublicationIntent): Promise<DingtalkRecord> {
   const run = record.draftRun;
   if (!run || !record.ownerProfile) throw new Error("找不到这次需求所属的账号或处理轮次");
   const extraRoots = taskRoots(record);
@@ -29,7 +42,7 @@ export async function developRequest(record: DingtalkRecord, publication?: Dingt
   const id = connectionOwningSession(file) || await workspaceTabs.openBackground(cwd, { sessionPath: file });
   const ownsSession = () => connectionCwd(id) === cwd && connectionOwningSession(file) === id && connectionSnapshot(id)?.state?.sessionFile === file;
   const state = await request<RpcSessionState>({ type: "get_state" }, 15_000, id);
-  if (!ownsSession() || state.sessionFile !== file || state.isStreaming || state.messageCount !== 0) {
+  if (!ownsSession() || state.sessionFile !== file || state.isStreaming || state.isCompacting || (!record.taskOriginId && state.messageCount !== 0)) {
     throw new Error("这条需求的开发会话已有活动或已切换，请在 Orbit 中查看");
   }
   await attachTaskRoots(id, roots);
@@ -39,7 +52,7 @@ export async function developRequest(record: DingtalkRecord, publication?: Dingt
     const live = rows.find(row => row.id === record.id);
     const binding = status.config.bindings.find(item => item.id === record.bindingId);
     if (!ready() || !status.config.enabled || !live || !binding || live.status !== "running" || !live.orbitOnly || live.draftRun !== run || live.taskSession?.sessionPath !== file ||
-        live.ownerProfile !== record.ownerProfile || live.bindingId !== record.bindingId || live.cwd !== record.cwd || !taskInScope(live, status) ||
+        live.taskOriginId !== record.taskOriginId || live.ownerProfile !== record.ownerProfile || live.bindingId !== record.bindingId || live.cwd !== record.cwd || !taskInScope(live, status) ||
         (binding.allowedSenders?.length && !binding.allowedSenders.includes(live.senderId))) throw new Error("开发会话或群绑定已变更");
     if (!binding.allowAutoDevelop) throw new Error("本群需要手动开始开发。请在桌面收件箱打开开发会话。");
     return { binding, config: status.config };
@@ -53,6 +66,12 @@ export async function developRequest(record: DingtalkRecord, publication?: Dingt
   if (!(await armContext(id, systemPrompt))) throw new Error("开发回合的规范没有装进系统提示，已停止这次开发");
   // Settings may have changed during skill discovery, repository lookup or session setup.
   await liveBinding();
+  if (record.taskOriginId) {
+    const current = await request<RpcSessionState>({ type: "get_state" }, 15_000, id);
+    if (!ready() || current.sessionFile !== file || current.isStreaming || current.isCompacting) {
+      throw new Error("开发会话正在使用或已切换，请在 Orbit 中查看");
+    }
+  }
   let unsubscribe = () => {};
   let unsubscribeSnapshot = () => {};
   const reads = new Set<string>();
@@ -77,7 +96,10 @@ export async function developRequest(record: DingtalkRecord, publication?: Dingt
       unsubscribeSnapshot = subscribeSnapshot(id, check);
       check();
       void sendPrompt({ type: "prompt", message, ...(images?.length && { images }) }, id, false, () => {
-        if (!ready()) throw new Error("开发会话或项目目录已变更");
+        const view = connectionSnapshot(id);
+        if (!ready() || view?.state?.isStreaming || view?.state?.isCompacting || view?.transcript?.running) {
+          throw new Error("开发会话正在使用或项目目录已变更");
+        }
       }).then(result => {
         if (result?.disposition && result.disposition !== "started") reject(new Error("开发会话未开始本轮任务"));
       }, reject);

@@ -21,6 +21,7 @@ import {
   type DingtalkConfig,
   type DingtalkRecord,
   type DingtalkStageBrief,
+  dingtalkTaskRoute,
 } from "../../lib/dingtalk";
 import { ChannelRuntime, extraRootsOf, useChannelBridge, type ChannelAdapter, type DraftCapture } from "../channels/channelRuntime";
 import { messagePlainText, type PiMessage } from "../../lib/protocol";
@@ -69,11 +70,15 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   send: dingtalkSend,
   sendFiles: dingtalkSendFiles,
   develop: developRequest,
+  async routeTask(record) {
+    if (!record.draftRun || record.assignment || (!record.quotedMessageId && !record.taskOriginId)) return { action: "standard" };
+    return dingtalkTaskRoute(record.id, record.draftRun);
+  },
   async dispatch(record, plan) {
     return dingtalkEmployee<DingtalkRecord>(await employeeScope(record), { op: "dispatch", id: record.id, run: record.draftRun ?? "", plan });
   },
   bindingSession: dingtalkBindingSession,
-  async prepare(record) {
+  async prepare(record, route) {
     const status = await dingtalkStatus();
     if (!status.auth.authenticated || !record.ownerProfile || status.auth.ownerProfile !== record.ownerProfile) {
       throw new Error("这条消息不属于当前钉钉账号");
@@ -101,11 +106,13 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
         return candidate && patch.sessionPath ? dingtalkFinishDraft(id, patch, candidate, roots) : dingtalkInboxUpdate(id, patch);
       },
     };
-    const readonly = planning || binding.permission !== "full";
+    const progressOnly = route?.action === "progress";
+    const statusOnly = progressOnly || route?.action === "review";
+    const readonly = statusOnly || planning || binding.permission !== "full";
     const work = memory?.work ?? [];
     const allowIgnore = config.junkFilter !== false;
     // 规范进系统提示；用户消息只有这一条 @ 的数据。
-    const systemPrompt = buildDraftSystemPrompt({ group: record.title, readonly, maxChars: config.maxReplyChars, learn, ignore: allowIgnore, persona: memory?.persona, workflows: memory?.workflows });
+    const systemPrompt = buildDraftSystemPrompt({ group: record.title, readonly, maxChars: config.maxReplyChars, learn, ignore: allowIgnore, persona: memory?.persona, workflows: statusOnly ? undefined : memory?.workflows });
     const prompt = buildDraftMessage({
       sender: record.sender,
       text: record.text,
@@ -118,19 +125,23 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       memories: memory?.replies,
       facts: memory?.facts,
       work,
-      publications: memory?.publications,
-      workflows: memory?.workflows,
+      publications: progressOnly ? undefined : memory?.publications,
+      workflows: statusOnly ? undefined : memory?.workflows,
     });
+    const guidance = route?.action === "progress"
+      ? "本轮是查询已引用开发任务的进展。只根据台账中标为「被引用任务」的条目回答。缺少对应证据时说明无法确认。"
+      : route?.action === "review" ? "本轮先回答能核实的问题。要求继续开发、数据不全或目标有歧义时，输出 owner_review。" : "";
     return {
       // 一个群一个长期会话：每条 @ 都接着它起草，所以数字员工记得之前群里让它做过什么。
       // 本群最近的工作（分支、状态、进度）由 Rust 按作用域选取，补上会话里没有的开发进度。
       target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", readonly, bindingId: binding.id },
       allowIgnore,
-      systemPrompt: planning ? systemPrompt : withEvolvedSkills(systemPrompt, memory?.evolvedSkills),
+      systemPrompt: planning ? systemPrompt : withEvolvedSkills([systemPrompt, guidance].filter(Boolean).join("\n\n"), memory?.evolvedSkills),
       prompt: [prompt, ...(attachments?.lines ?? []), attachmentSection(attachments?.files), attachments?.notice].filter(Boolean).join("\n\n"),
       images: attachments?.images,
       capture,
       notes: [
+        ...(route?.action === "review" ? [route.reason] : []),
         ...(work.length ? [`带入本群最近 ${work.length} 项工作（分支、状态、进度）`] : []),
         ...(memory?.notes ?? []),
         ...(attachments?.notes ?? []),

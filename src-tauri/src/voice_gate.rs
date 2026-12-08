@@ -15,6 +15,13 @@ fn client() -> &'static reqwest::Client {
 /// One SystemOne call for the voice desk. The key stays here.
 #[tauri::command]
 pub async fn voice_classify(request: Value) -> Result<Value, String> {
+    if !request.is_object() {
+        return Err("语音分类必须是一个对象".into());
+    }
+    systemone_classify(request).await
+}
+
+pub(crate) async fn systemone_classify(mut body: Value) -> Result<Value, String> {
     let key = crate::computer_use::typesafe_api_key().ok_or_else(|| "没有 Jev Key".to_string())?;
     let config = crate::computer_use::read_computer_use_config();
     let base = config
@@ -25,10 +32,6 @@ pub async fn voice_classify(request: Value) -> Result<Value, String> {
         .unwrap_or("https://api.typesafe.ai")
         .trim_end_matches('/')
         .to_string();
-    let mut body = request;
-    if !body.is_object() {
-        return Err("语音分类必须是一个对象".into());
-    }
     body["model"] = json!(crate::computer_use::computer_use_jev_model(&config));
     let response = client()
         .post(format!("{base}/v1/systemone"))

@@ -234,6 +234,7 @@ fn reply_record(mut record: Record) -> Record {
     record.dev_task = None;
     record.task_session = None;
     record.task_workspaces = None;
+    record.task_origin_id.clear();
     record
 }
 
@@ -241,6 +242,12 @@ fn reply_record(mut record: Record) -> Record {
 #[tauri::command(async)]
 pub fn dingtalk_learned_method(host: State<'_, DingtalkHost>, id: String, withdraw: bool) -> Result<Option<String>, String> {
     host.core()?.learned_method(&id, withdraw)
+}
+
+#[tauri::command]
+pub(crate) async fn dingtalk_task_route(host: State<'_, DingtalkHost>, id: String, expected_draft_run: String) -> Result<engine::task_route::TaskRoute, String> {
+    let core = host.core()?.clone();
+    core.route_task(id, expected_draft_run).await
 }
 
 /// Reserve one Pi session per attributed task. Every Git root of the bound project
