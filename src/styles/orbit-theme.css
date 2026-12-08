@@ -1806,6 +1806,50 @@ header[data-tauri-drag-region] button {
   cursor: default !important;
 }
 
+/* Windows：原生标题栏去掉后，最小化 / 最大化 / 关闭由页面自己画（WindowControls.tsx），
+   固定在窗口右上角。各页面的顶部标题条用 `data-window-controls-pad` 让出 3 × 46px。 */
+[data-window-controls="caption"] [data-window-controls-pad] {
+  padding-right: 138px;
+}
+
+.window-controls {
+  position: fixed;
+  top: 0;
+  right: 0;
+  z-index: 1000;
+  display: flex;
+  height: 40px;
+  user-select: none;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+.window-controls button {
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink-2);
+  cursor: default;
+}
+
+.window-controls button:hover {
+  background: var(--color-fill-strong);
+  color: var(--color-ink-1);
+}
+
+.window-controls button:active {
+  background: color-mix(in srgb, var(--color-fill-strong) 70%, var(--color-ink-1));
+}
+
+.window-controls .window-controls-close:hover,
+.window-controls .window-controls-close:active {
+  background: #c42b1c;
+  color: #fff;
+}
+
 .material-icon svg {
   display: block;
   width: 100%;

@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.99
+
+- **Windows 的窗口和 macOS 一样融为一体**：去掉那条白色原生标题栏，标签栏一直顶到窗口上沿，最小化 / 最大化 / 关闭由 Orbit 自己画在右上角（Windows 11 保留圆角和阴影），拖动标签栏空白处移动窗口、双击最大化、拖到屏幕边缘贴靠照旧。设置、搜索、收件箱、自动化、钉钉 / 抖音各页的顶部标题条都给这三个按钮让了位，浮在窗口上的浏览器 / 屏幕画中画也不会再盖住它们。只在 Windows 生效，macOS 和 Linux 不变。
+- 修 CI：上两版新加的两个本机缓存键（上次模型、模型目录）补进了「localStorage 键要么镜像要么声明可丢」的守卫名单。
+
 ## v1.0.98
 
 - **Pi 还在启动时就能选模型、切模式**：首页出现的那一两秒里，模型菜单可以直接打开——目录是上一次 `get_available_models` 存在本机的那份（`lib/model-catalog.ts`），搜索、分组和在线时一样；现在选的模型先记下（chip 立刻就是它），连接拿到 `get_state` 后、放行之前先 `set_model`，Pi 确认了才写默认模型，所以第一条消息用的就是选的那个；Pi 不认这个模型就回滚并提示，连接照常在线。多 agent / 浏览器操作 / 电脑操作三个开关同样在启动中可点：开关值先落本地，连上后由 `ensureSessionModes` 推给 Pi。发送仍然要等 Pi 在线。

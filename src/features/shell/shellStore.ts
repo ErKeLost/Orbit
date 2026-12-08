@@ -1,5 +1,6 @@
 import { owningProject } from "../../lib/worktree-projects";
 import { readLocalState } from "../../lib/local-state";
+import { CAPTION_HEIGHT, captionControls } from "../../lib/platform";
 import { create } from "zustand";
 import { normalizeProjectPath } from "../../lib/projects";
 import {
@@ -442,6 +443,9 @@ export const useShell = create<ShellState>((set, get) => {
       const pip = state.browserPip;
       if (!pip) return;
       const next = { ...pip, ...patch };
+      // Windows 的窗口按钮浮在右上角：画中画是原生子视图，永远在页面之上，不能让它盖住那三个按钮。
+      const top = captionControls() ? CAPTION_HEIGHT : 0;
+      if (next.y < top) next.y = top;
       // 记住它停在哪：下次弹出还是这个角落。
       writePipRect(next);
       set({ browserPip: next });

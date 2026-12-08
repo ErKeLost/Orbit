@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "windows-caption",
+  "description": "Windows has no native title bar (tauri.windows.conf.json decorations: false); the page draws its own minimize / maximize / close buttons",
+  "platforms": ["windows"],
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close"
+  ]
+}

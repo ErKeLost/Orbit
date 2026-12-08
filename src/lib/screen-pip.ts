@@ -8,6 +8,7 @@
  */
 
 import { persistState } from "./persistent"
+import { CAPTION_HEIGHT, captionControls } from "./platform"
 
 const STORAGE_KEY = "orbit.screen.pip.v2"
 const MARGIN = 10
@@ -223,7 +224,8 @@ function pipBounds(viewport: PipViewport, width: number, height: number) {
   const right = Math.max(left, viewport.left + viewport.width - width - MARGIN)
   // Clearance for the home indicator and the composer dock, both measured.
   const clear = safeAreaBottom() + dockClearance(viewport)
-  const top = viewport.top + MARGIN
+  // Windows 的窗口按钮浮在右上角：画中画是原生子视图，永远在页面之上，上边给它让出那条。
+  const top = viewport.top + MARGIN + (captionControls() ? CAPTION_HEIGHT : 0)
   const bottom = Math.max(top, viewport.top + viewport.height - height - MARGIN - clear)
   return { left, right, top, bottom }
 }

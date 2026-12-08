@@ -184,7 +184,7 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
   };
 
   return (
-    <header className="tab-strip relative flex h-10 shrink-0 select-none items-end bg-surface-sunken" data-tauri-drag-region="deep">
+    <header className="tab-strip relative flex h-10 shrink-0 select-none items-end bg-surface-sunken" data-tauri-drag-region="deep" data-window-controls-pad>
       {railsHidden ? (
         <>
           {IS_MAC ? <div className="w-[78px] shrink-0" /> : null}

@@ -24,6 +24,7 @@ import { TitleBar } from "./features/shell/tabs/TitleBar";
 import { MobileShell } from "./features/shell/rail/MobileShell";
 import { useShell } from "./features/shell/shellStore";
 import { WindowWallpaper } from "./features/shell/WindowWallpaper";
+import { WindowControls } from "./features/shell/WindowControls";
 import { TerminalDock } from "./features/terminal/TerminalDock";
 import { BrowserDock } from "./features/browser/BrowserDock";
 import { BrowserPip } from "./features/browser/BrowserPip";
@@ -384,6 +385,8 @@ export default function App() {
         <QuickOpen />
       </div>
       <ScreenOverlay />
+      {/* Windows 没有系统标题栏，窗口按钮浮在右上角；其他平台渲染为空。 */}
+      <WindowControls />
       <PerfHud />
     </div>
     </>

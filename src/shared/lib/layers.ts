@@ -15,4 +15,9 @@ export const LAYER = {
   dialogPopover: 91,
   /** Toasts, which outrank whatever they interrupt. */
   toast: 100,
+  /**
+   * The window buttons Windows lacks a native title bar for (`WindowControls`):
+   * minimize / maximize / close sit above every page layer, like the system's own.
+   */
+  caption: 1000,
 } as const;

@@ -1,0 +1,20 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Orbit",
+        "visible": true,
+        "width": 1280,
+        "height": 840,
+        "resizable": true,
+        "fullscreen": false,
+        "minWidth": 900,
+        "minHeight": 640,
+        "transparent": false,
+        "decorations": false,
+        "shadow": true
+      }
+    ]
+  }
+}

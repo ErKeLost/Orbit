@@ -70,6 +70,8 @@ describe("durable state", () => {
       "orbit.inboxLinks": "device-local links to pi session files; the sessions themselves are stored separately",
       "orbit.inboxSeen": "device-local unread markers, seeded from the Inbox on first use",
       "orbit.linkedSessionSeen": "device-local acknowledgement of the last provider update shown in a session",
+      "pi-gui.lastModel.v1": "acceleration cache: the model Pi last confirmed, painted while Pi cold-starts and re-learned on first connect (lib/last-model.ts)",
+      "pi-gui.modelCatalog.v1": "acceleration cache: the last get_available_models, shown before Pi is up and refetched once it is (lib/model-catalog.ts)",
     }
 
     const written = new Set<string>()

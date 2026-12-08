@@ -241,7 +241,7 @@ export function AutomationsView() {
 
   return (
     <div role="region" aria-label="Automations" className="flex min-h-0 min-w-0 flex-1 flex-col text-ink-1">
-      <div className="flex h-10 shrink-0 select-none items-center gap-2 border-b border-stroke px-3" data-tauri-drag-region="deep">
+      <div className="flex h-10 shrink-0 select-none items-center gap-2 border-b border-stroke px-3" data-tauri-drag-region="deep" data-window-controls-pad>
         <TrafficLightSpacer />
         <Zap className="size-4 shrink-0 text-ink-2" strokeWidth={1.75} />
         <span className="text-ui font-medium">自动化</span>

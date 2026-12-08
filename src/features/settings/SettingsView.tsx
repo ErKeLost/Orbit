@@ -123,7 +123,7 @@ export function SettingsView() {
 
   return (
     <div role="region" aria-label="设置" data-app-settings className="flex min-h-0 min-w-0 flex-1 flex-col text-ink-1">
-      <div className="flex h-10 shrink-0 select-none items-center border-b border-stroke" data-tauri-drag-region="deep">
+      <div className="flex h-10 shrink-0 select-none items-center border-b border-stroke" data-tauri-drag-region="deep" data-window-controls-pad>
         <TrafficLightSpacer />
         <div className="flex min-w-0 flex-1 items-center gap-2 px-3 text-ui">
           <span className="shrink-0 text-ink-3">设置</span>
