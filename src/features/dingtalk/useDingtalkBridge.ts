@@ -13,6 +13,7 @@ import {
   dingtalkInboxUpdate,
   dingtalkMemoryRecall,
   dingtalkSend,
+  dingtalkSendFiles,
   dingtalkStatus,
   subscribeDingtalkChanged,
   subscribeDingtalkMessage,
@@ -29,7 +30,7 @@ import { DraftReads } from "./model/learning";
 import { autoSendBlocker, bindingOf, buildDraftMessage, buildDraftSystemPrompt } from "./model/draft";
 import { buildStagePrompt, buildStageSystemPrompt, stageQuestion } from "./model/employee";
 import { curateBindingMemory } from "./model/curateMemory";
-import { loadMessageImages } from "./model/messageImages";
+import { attachmentSection, loadInboundAttachments } from "./model/inboundAttachments";
 import { reviewDingtalkSkill, withEvolvedSkills } from "./model/skillEvolution";
 
 async function loadConfig(): Promise<DingtalkConfig> {
@@ -42,13 +43,13 @@ async function prepareStage(record: DingtalkRecord, binding: DingtalkBinding, co
   const readonly = binding.permission !== "full";
   const [memory, attachments] = await Promise.all([
     dingtalkMemoryRecall(record.id, extraRootsOf(record.cwd)).catch(() => null),
-    loadMessageImages(record),
+    loadInboundAttachments(record),
   ]);
   return {
     // 每个阶段一个新会话：隔离上游上下文，资料和上游结果由提示显式带入。
     target: { cwd: record.cwd, sessionPath: "", readonly, bindingId: binding.id },
     systemPrompt: withEvolvedSkills(buildStageSystemPrompt(brief, record.title, { readonly, maxChars: config.maxReplyChars }), memory?.evolvedSkills),
-    prompt: [buildStagePrompt(brief, memory?.context), attachments?.notice].filter(Boolean).join("\n\n"),
+    prompt: [buildStagePrompt(brief, memory?.context), ...(attachments?.lines ?? []), attachmentSection(attachments?.files), attachments?.notice].filter(Boolean).join("\n\n"),
     images: attachments?.images,
     notes: [
       `流程「${brief.flow}」阶段 ${brief.cursor + 1}/${brief.total}「${brief.stage.title}」· 岗位「${brief.worker.name}」`,
@@ -66,6 +67,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   inbox: dingtalkInbox,
   update: dingtalkInboxUpdate,
   send: dingtalkSend,
+  sendFiles: dingtalkSendFiles,
   develop: developRequest,
   async dispatch(record, plan) {
     return dingtalkEmployee<DingtalkRecord>(await employeeScope(record), { op: "dispatch", id: record.id, run: record.draftRun ?? "", plan });
@@ -87,7 +89,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
     const roots = extraRootsOf(record.cwd);
     const [memory, attachments] = await Promise.all([
       dingtalkMemoryRecall(record.id, roots).catch(() => null),
-      loadMessageImages(record),
+      loadInboundAttachments(record),
     ]);
     if (planning && !memory?.workflows?.required) throw new Error("无法读取这件任务的阶段条件，请在收件箱重试");
     const learn = config.memory && config.learnFromDrafts !== false && Boolean(record.ownerProfile);
@@ -125,7 +127,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", readonly, bindingId: binding.id },
       allowIgnore,
       systemPrompt: planning ? systemPrompt : withEvolvedSkills(systemPrompt, memory?.evolvedSkills),
-      prompt: [prompt, attachments?.notice].filter(Boolean).join("\n\n"),
+      prompt: [prompt, ...(attachments?.lines ?? []), attachmentSection(attachments?.files), attachments?.notice].filter(Boolean).join("\n\n"),
       images: attachments?.images,
       capture,
       notes: [

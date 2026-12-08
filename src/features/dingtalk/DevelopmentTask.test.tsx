@@ -3,7 +3,7 @@ import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, test, vi } from "vitest";
 import { useWorkspace } from "../../lib/store";
-import type { DingtalkDevTask, DingtalkRecord, DingtalkStatusReport } from "../../lib/dingtalk";
+import type { DingtalkDevTask, DingtalkPreparedTask, DingtalkRecord, DingtalkStatusReport } from "../../lib/dingtalk";
 import { useProjects } from "../../lib/projects";
 import { DingtalkView } from "./DingtalkView";
 import { DevelopmentSessionBar } from "./DevelopmentSessionBar";
@@ -29,7 +29,11 @@ const record: DingtalkRecord = { id: "r", conversationId: "cid", bindingId: "b",
   ownerProfile: "org:me", senderId: "sender", sender: "同事", title: "测试群", text: "加载一直转圈", quoted: "旧版正常", status: "sent",
   createdAt: Date.now() - 15 * 3600000, receivedAt: 1, reply: "收到", auto: false, attempts: 1, notes: [], confidence: null, needsHuman: false,
   draft: "收到", error: "", sentAt: 2, eventKey: "e", messageId: "m" };
-const projectSession = { cwd: "/repo", sessionPath: "/sessions/direct-project.jsonl" };
+// 宿主把 /repo 检出到独立工作树，会话在那里开；/plugin 不是 Git 仓库，原样挂载。
+const projectSession: DingtalkPreparedTask = { cwd: "/tasks/direct/project", sessionPath: "/tasks/direct/sessions/task.jsonl", workspaces: [
+  { root: "/repo", baseBranch: "dev", worktree: { id: "direct", project: "/repo", source: "/repo", tree: "/tasks/direct", cwd: "/tasks/direct/project", branch: "orbit/direct", base: "ab1234", sessionPath: "/tasks/direct/sessions/task.jsonl" } },
+  { root: "/plugin", baseBranch: "dev" },
+] };
 const mr = { repo: "qa/chat", number: 9, url: "https://git.example/qa/chat/-/merge_requests/9" };
 
 function Panels() {
@@ -58,7 +62,7 @@ test("a sent @ opens in its multi-root project while its earlier worktree and ex
     switch (op) {
       case "dingtalk_status": return status;
       case "dingtalk_inbox": return [other, stored];
-      case "dingtalk_task_prepare": stored = { ...stored, taskSession: projectSession }; return projectSession;
+      case "dingtalk_task_prepare": stored = { ...stored, taskSession: { cwd: projectSession.cwd, sessionPath: projectSession.sessionPath }, taskWorkspaces: projectSession.workspaces }; return projectSession;
       case "dingtalk_task_context": return { quoted: record.quoted, thread: [] };
       case "gitlab_status": return { connected: true, url: "https://git.example" };
       case "git_github_status": return { connected: false };
@@ -72,7 +76,7 @@ test("a sent @ opens in its multi-root project while its earlier worktree and ex
     }
   });
   useProjects.setState({ projects: [{ path: record.cwd, name: "绑定项目", roots: ["/plugin"] }] });
-  api.cwd.mockReturnValue(record.cwd);
+  api.cwd.mockReturnValue(projectSession.cwd);
   api.state.mockResolvedValue({ sessionFile: projectSession.sessionPath, messageCount: 0, isStreaming: false });
   api.send.mockImplementation(async (_cmd, _id, _running, check) => check());
   const scroll = HTMLElement.prototype.scrollIntoView;
@@ -92,10 +96,12 @@ test("a sent @ opens in its multi-root project while its earlier worktree and ex
     expect(host.textContent).not.toContain("MR 目标分支");
     await click("交给 agent");
     await vi.waitFor(() => expect(api.send).toHaveBeenCalledOnce());
-    expect(api.invoke).toHaveBeenCalledWith("dingtalk_task_prepare", {id:record.id});
-    expect(api.open).toHaveBeenCalledWith({path:projectSession.sessionPath,cwd:record.cwd});
+    expect(api.invoke).toHaveBeenCalledWith("dingtalk_task_prepare", {id:record.id, extraRoots:["/plugin"]});
+    expect(api.open).toHaveBeenCalledWith({path:projectSession.sessionPath,cwd:projectSession.cwd});
     expect(api.roots).toHaveBeenCalledWith(["/plugin"], "dev-connection");
     expect(api.send.mock.calls[0][0].message).toContain(record.text);
+    expect(api.send.mock.calls[0][0].message).toContain("/repo → /tasks/direct/project：分支 orbit/direct，基于 dev，MR 目标 dev");
+    expect(api.cwd).toHaveReturnedWith(projectSession.cwd);
     expect(api.invoke.mock.calls.some(([op]) => op === "dingtalk_task_publish")).toBe(false);
     await click("钉钉原消息 · 测试群");
     await vi.waitFor(() => expect(row()?.getAttribute("aria-current")).toBe("true"));
@@ -116,7 +122,9 @@ test("a sent @ opens in its multi-root project while its earlier worktree and ex
 test("a reopened task reuses its conversation and a fallback Pi session never receives the group message", async () => {
   useProjects.setState({ projects: [{ path: record.cwd, name: "绑定项目", roots: ["/plugin"] }] });
   const status = () => ({ auth: { authenticated: true, ownerProfile: record.ownerProfile }, config: { bindings: [{ id: record.bindingId, conversationId: record.conversationId, cwd: record.cwd, enabled: true }] } } as DingtalkStatusReport);
-  api.cwd.mockReturnValue(record.cwd);
+  api.cwd.mockReturnValue(projectSession.cwd);
+  await expect(openDevelopmentSession(record, { ...projectSession, workspaces: [{ ...projectSession.workspaces[0], root: "/elsewhere" }] }, api.open, status)).rejects.toThrow("项目绑定已变更");
+  expect(api.open).not.toHaveBeenCalled();
   api.state.mockResolvedValue({sessionFile:projectSession.sessionPath,messageCount:2,isStreaming:false});
   await openDevelopmentSession(record, projectSession, api.open, status);
   expect(api.send).not.toHaveBeenCalled();

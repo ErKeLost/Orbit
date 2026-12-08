@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import type { DingtalkRecord } from "../../../lib/dingtalk";
+import type { DingtalkPreparedTask, DingtalkRecord } from "../../../lib/dingtalk";
 import type { Event } from "../../../lib/protocol";
 import { useProjects } from "../../../lib/projects";
+import { owningProject, useWorktreeProjects } from "../../../lib/worktree-projects";
 import { developRequest } from "./autoDevelopment";
 
 const f = vi.hoisted(() => ({ prepare: vi.fn(), finish: vi.fn(), context: vi.fn(), retryMr: vi.fn(), inbox: vi.fn(), status: vi.fn(), open: vi.fn(), gitlab: vi.fn(), skills: vi.fn(),
@@ -12,7 +13,17 @@ vi.mock("../../../lib/rpc-session", () => ({ sendPrompt: f.prompt }));
 vi.mock("../../shell/use-workspace-tabs", () => ({ workspaceTabs: { openBackground: f.open } }));
 
 const record = { id: "blue", text: "给插件页面加个蓝色背景块", quoted: "插件里的卡片", ownerProfile: "org:me", senderId: "sender", bindingId: "bind", conversationId: "group", cwd: "/project", draftRun: "claim" } as DingtalkRecord;
-const task = { cwd: record.cwd, sessionPath: "/sessions/task" };
+// 宿主已经为每个 Git root 开好了独立工作树；/design 不是仓库，原样挂载。
+const checkout = (id: string, root: string, cwd: string, sessionPath = `/worktrees/${id}/sessions/task`) => ({ id, project: root, source: root, tree: `/worktrees/${id}`, cwd, branch: `orbit/${id}`, base: "sha", sessionPath });
+const task: DingtalkPreparedTask = {
+  cwd: "/worktrees/blue/project", sessionPath: "/worktrees/blue/sessions/task",
+  workspaces: [
+    { root: record.cwd, baseBranch: "dev", worktree: checkout("blue", record.cwd, "/worktrees/blue/project") },
+    { root: "/plugin", baseBranch: "release/1", worktree: checkout("plugin", "/plugin", "/worktrees/plugin") },
+    { root: "/design", baseBranch: "dev" },
+  ],
+};
+const roots = ["/worktrees/plugin", "/design"];
 const binding = { id: record.bindingId, conversationId: record.conversationId, cwd: record.cwd, enabled: true, allowAutoDevelop: true, allowedSenders: [] };
 const status = { auth: { ownerProfile: record.ownerProfile, authenticated: true }, config: { enabled: true, bindings: [binding] } };
 let state: { sessionFile: string; messageCount: number; isStreaming: boolean };
@@ -28,7 +39,7 @@ beforeEach(() => {
   f.prepare.mockResolvedValue(task);
   f.context.mockResolvedValue({ quoted: record.quoted, thread: [] });
   f.open.mockImplementation(async () => { owner = "project-connection"; return owner; });
-  f.cwd.mockReturnValue(record.cwd);
+  f.cwd.mockReturnValue(task.cwd);
   // 规范走 /gui-channel-context 装进系统提示：request 收到它就把状态置为已装上。
   let contextArmed = false;
   f.request.mockImplementation(async (cmd: { type?: string; message?: string }) => {
@@ -51,22 +62,34 @@ beforeEach(() => {
   });
 });
 
-test("a group task runs once in its ordinary project session with all configured roots", async () => {
+test("a group task runs once in its own checkout with every root attached where the host put it", async () => {
   await developRequest(record);
-  expect(f.prepare).toHaveBeenCalledExactlyOnceWith(record.id, record.draftRun);
-  expect(f.open).toHaveBeenCalledExactlyOnceWith(record.cwd, { sessionPath: task.sessionPath });
-  expect(f.roots).toHaveBeenCalledExactlyOnceWith(["/plugin", "/design"], "project-connection");
+  expect(f.prepare).toHaveBeenCalledExactlyOnceWith(record.id, record.draftRun, ["/plugin", "/design"]);
+  expect(f.open).toHaveBeenCalledExactlyOnceWith(task.cwd, { sessionPath: task.sessionPath });
+  expect(f.roots).toHaveBeenCalledExactlyOnceWith(roots, "project-connection");
   expect(f.request.mock.calls.map(([cmd]) => cmd.message ?? cmd.type)).toEqual(["get_state", expect.stringContaining("/gui-channel-context")]);
   expect(f.prompt).toHaveBeenCalledOnce();
   const message = f.prompt.mock.calls[0][0].message;
   expect(message).toContain(record.text);
   expect(message).toContain(record.quoted);
-  expect(message).not.toMatch(/TASK_RESULT|工作树|MR|验收目标|GitLab|\/other|CONFIDENCE/);
+  expect(message).not.toMatch(/TASK_RESULT|验收目标|GitLab|\/other|CONFIDENCE/);
+  // 用户消息告诉 agent 它已经在哪条分支上、MR 回哪里；非 Git 目录说明是原目录。
+  expect(message).toContain(`【独立工作树】（已经在这些分支上，不要切换；只在列出的目录里改）
+${record.cwd} → /worktrees/blue/project：分支 orbit/blue，基于 dev，MR 目标 dev
+/plugin → /worktrees/plugin：分支 orbit/plugin，基于 release/1，MR 目标 release/1
+/design → 原目录（不是 Git 仓库，直接在里面改）`);
   // 规范在系统提示里：先读本群技能（没勾选时按 AGENTS.md）、不是需求就不建分支、结束时的输出格式。
   const context = JSON.parse(f.request.mock.calls[1][0].message.replace("/gui-channel-context ", "")).text as string;
   expect(context).toContain("这个群没有勾选技能");
   expect(context).toContain("不建分支");
   expect(context).toContain("第一行写 CONFIDENCE: 0 到 1 的把握值");
+  // 有了独立工作树，技能里「从 base 切分支」那一步明确跳过。
+  expect(context).toContain("## 独立工作树（宿主已经准备好）");
+  expect(context).toContain("不要 git switch、checkout、stash，不要新建或重命名分支");
+  expect(context).toContain("MR 的目标分支以【独立工作树】为准");
+  // 侧栏按原项目归集这个会话。
+  expect(owningProject(task.cwd)).toBe(record.cwd);
+  expect(owningProject("/worktrees/plugin")).toBe("/plugin");
   expect(f.gitlab).not.toHaveBeenCalled();
   expect(f.finish).toHaveBeenCalledExactlyOnceWith(record.id, record.draftRun, task.sessionPath, "插件卡片已使用项目主题色。", 0.81, null, []);
 });
@@ -91,10 +114,10 @@ test("whether the development session actually read the listed skills is checked
 
 test("only selected group context is included and an offline repo does not block the task", async () => {
   f.status.mockResolvedValue({ ...status, config: { enabled: true, bindings: [{...binding, includeGitlab: true, taskInstructions: "沿用 qa 分支的主题"}] } });
-  f.gitlab.mockImplementation(async root => { if (root === "/plugin") return "https://git.example/tools/plugin"; throw Error("offline"); });
+  f.gitlab.mockImplementation(async root => { if (root === "/worktrees/plugin") return "https://git.example/tools/plugin"; throw Error("offline"); });
   await developRequest(record);
-  expect(f.gitlab.mock.calls.map(([cwd]) => cwd)).toEqual([record.cwd, "/plugin", "/design"]);
-  expect(f.prompt.mock.calls[0][0].message).toContain("【项目目录对应的 GitLab 仓库】\n/plugin → https://git.example/tools/plugin");
+  expect(f.gitlab.mock.calls.map(([cwd]) => cwd)).toEqual([record.cwd, ...roots]);
+  expect(f.prompt.mock.calls[0][0].message).toContain("【项目目录对应的 GitLab 仓库】\n/worktrees/plugin → https://git.example/tools/plugin");
   expect(f.prompt.mock.calls[0][0].message).toContain("【群绑定的补充说明】\n沿用 qa 分支的主题");
 });
 
@@ -105,7 +128,7 @@ test("the group's skills are resolved in the project's catalog and listed by pat
     { name: "ide-agent-team", description: "IDE 组规范", path: "/project/.agents/skills/ide-agent-team/SKILL.md", dir: "/project/.agents/skills/ide-agent-team", scope: "project", triage: "- 要改代码的算需求。" },
   ]);
   await developRequest(record);
-  expect(f.skills).toHaveBeenCalledExactlyOnceWith(record.cwd, ["/plugin", "/design"]);
+  expect(f.skills).toHaveBeenCalledExactlyOnceWith(record.cwd, roots);
   const context = JSON.parse(f.request.mock.calls[1][0].message.replace("/gui-channel-context ", "")).text as string;
   expect(context).toContain("/project/.agents/skills/ide-agent-team/SKILL.md");
   expect(context).not.toContain("deliver-mr", "the group's own choice replaces the default");
@@ -192,4 +215,24 @@ test("a Pi process that exits mid-task fails the turn instead of leaving it wait
   expect(f.finish).not.toHaveBeenCalled();
 });
 
-afterEach(() => vi.useRealTimers());
+test("a checkout that does not belong to the bound project never receives the prompt", async () => {
+  const elsewhere = { ...task, workspaces: [{ ...task.workspaces[0], root: "/someone-else/project" }] };
+  f.prepare.mockResolvedValue(elsewhere);
+  await expect(developRequest(record)).rejects.toThrow("开发会话与群绑定的项目不一致");
+  expect(f.open).not.toHaveBeenCalled();
+  expect(f.prompt).not.toHaveBeenCalled();
+});
+
+test("a project outside Git keeps working in its own directory without the worktree section", async () => {
+  const plain = { cwd: record.cwd, sessionPath: task.sessionPath, workspaces: [{ root: record.cwd, baseBranch: "dev" }] };
+  f.prepare.mockResolvedValue(plain);
+  f.cwd.mockReturnValue(record.cwd);
+  await developRequest(record);
+  expect(f.open).toHaveBeenCalledExactlyOnceWith(record.cwd, { sessionPath: plain.sessionPath });
+  expect(f.roots).toHaveBeenCalledExactlyOnceWith([], "project-connection");
+  const context = JSON.parse(f.request.mock.calls[1][0].message.replace("/gui-channel-context ", "")).text as string;
+  expect(context).not.toContain("独立工作树");
+  expect(f.prompt.mock.calls[0][0].message).toContain("/project → 原目录（不是 Git 仓库，直接在里面改）");
+});
+
+afterEach(() => { vi.useRealTimers(); useWorktreeProjects.setState(new Map(), true); });

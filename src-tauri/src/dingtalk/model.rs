@@ -4,7 +4,7 @@
 //! 哪些数值合法）可以被单测逐条钉住。
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 pub(crate) use crate::channels::record::{trim_inbox_keeping, Record, RecordPatch};
@@ -16,6 +16,9 @@ pub(crate) const MAX_BINDINGS: usize = 100;
 
 pub(crate) const PERMISSION_READONLY: &str = "readonly";
 pub(crate) const PERMISSION_FULL: &str = "full";
+
+/// 开发会话没有为某个 root 指定基线分支时使用的分支。
+pub(crate) const DEFAULT_BASE_BRANCH: &str = "dev";
 
 /// 钉钉里一个群对应 Orbit 里的一个项目（approot）：这个群里 @ 你的消息，会在这个项目
 /// 的会话里回答——agent 才知道问题属于哪个项目、能读哪份代码。
@@ -57,6 +60,10 @@ pub struct Binding {
     /// 空列表 = 这个群不用技能。起草和开发会话开工前都会先读它们。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
+    /// 开发会话为每个项目 root 检出独立工作树时的基线分支，键是 root 路径。
+    /// 没写的 root 用 `DEFAULT_BASE_BRANCH`。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_branches: Option<BTreeMap<String, String>>,
     /// 这个群最近一次起草的会话文件，供界面定位。
     pub session_path: String,
     /// Authenticated DingTalk account that populated session_path.
@@ -83,10 +90,56 @@ impl Default for Binding {
             task_instructions: String::new(),
             include_gitlab: false,
             skills: None,
+            base_branches: None,
             session_path: String::new(),
             session_owner: String::new(),
         }
     }
+}
+
+impl Binding {
+    /// 这个 root 的开发会话从哪个分支切出独立工作树。
+    pub(crate) fn base_branch_for(&self, root: &str) -> String {
+        let branches = self.base_branches.as_ref();
+        let trimmed = root.trim_end_matches('/');
+        branches
+            .and_then(|map| map.get(root).or_else(|| map.get(trimmed)))
+            .filter(|branch| !branch.is_empty())
+            .cloned()
+            .unwrap_or_else(|| DEFAULT_BASE_BRANCH.into())
+    }
+}
+
+/// Mirrors `git check-ref-format --branch` closely enough to refuse names Git
+/// would reject at checkout time. Keeps the data layer free of processes.
+fn valid_branch_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 200 || name.starts_with('-') || name.starts_with('/') || name.ends_with('/') || name.ends_with('.') {
+        return false;
+    }
+    if name == "@" || name.contains("..") || name.contains("@{") || name.contains("\\") {
+        return false;
+    }
+    if name.chars().any(|c| c.is_ascii_control() || c.is_whitespace() || "~^:?*[".contains(c)) {
+        return false;
+    }
+    name.split('/').all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
+fn clean_base_branches(branches: Option<BTreeMap<String, String>>) -> Result<Option<BTreeMap<String, String>>, String> {
+    let Some(branches) = branches else { return Ok(None) };
+    let mut cleaned = BTreeMap::new();
+    for (root, branch) in branches {
+        let root = root.trim().trim_end_matches('/').to_owned();
+        let branch = branch.trim().to_owned();
+        if root.is_empty() || branch.is_empty() {
+            continue;
+        }
+        if !valid_branch_name(&branch) {
+            return Err(format!("基线分支名无效：{branch}"));
+        }
+        cleaned.insert(root, branch);
+    }
+    Ok((!cleaned.is_empty()).then_some(cleaned))
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -314,6 +367,7 @@ impl Config {
             if let Some(skills) = binding.skills.as_mut() {
                 *skills = clean_skills(std::mem::take(skills), "群勾选的技能")?;
             }
+            binding.base_branches = clean_base_branches(binding.base_branches.take())?;
             let mut senders = HashSet::new();
             binding.allowed_senders = binding
                 .allowed_senders

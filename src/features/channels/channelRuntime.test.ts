@@ -2,7 +2,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import type { DingtalkRecord, DingtalkRecordPatch } from "../../lib/dingtalk";
 import type { Event, RpcSessionState } from "../../lib/protocol";
 import { connections, dispatchRemoteEvent, fresh, patch, queryClient, snapshots } from "../../lib/rpc-core";
-import { ChannelRuntime, type ChannelAdapter } from "./channelRuntime";
+import { ChannelRuntime, deliverReply, type ChannelAdapter } from "./channelRuntime";
 import * as dingtalkTabs from "../shell/use-workspace-tabs";
 import { dingtalkDraftAdapter } from "../dingtalk/useDingtalkBridge";
 import * as dingtalk from "../../lib/dingtalk";
@@ -562,4 +562,26 @@ test("a finished flow never auto-sends even in an auto group, and a worker's que
   emit({ type: "agent_settled", aborted: false });
   await vi.waitFor(() => expect(employee).toHaveBeenLastCalledWith(expect.anything(), { op: "commit", id: "record-1", run: "claimed-run", cursor: 0, text: "", question: "哪个分支？" }));
   expect(asked.send).not.toHaveBeenCalled();
+});
+
+test("回复先发正文再补附件，正文失败就不发附件", async () => {
+  const order: string[] = [];
+  const adapter = {
+    send: vi.fn(async (_id: string, text: string) => { order.push(`text:${text}`); return {} as DingtalkRecord; }),
+    sendFiles: vi.fn(async (_id: string, paths: string[]) => { order.push(`files:${paths.join(",")}`); return {} as DingtalkRecord; }),
+  };
+  await expect(deliverReply(adapter, "r1", "  报告在附件里  ", ["/tmp/报告.pdf"])).resolves.toEqual({ sentText: true, sentFiles: 1 });
+  expect(order).toEqual(["text:报告在附件里", "files:/tmp/报告.pdf"]);
+
+  // 只有附件：不硬发一个空正文。
+  order.length = 0;
+  await expect(deliverReply(adapter, "r1", "   ", ["/tmp/a.zip", "/tmp/b.zip"])).resolves.toEqual({ sentText: false, sentFiles: 2 });
+  expect(order).toEqual(["files:/tmp/a.zip,/tmp/b.zip"]);
+
+  // 正文发失败：附件一个都不能出去。
+  order.length = 0;
+  adapter.send.mockRejectedValueOnce(new Error("群不存在"));
+  await expect(deliverReply(adapter, "r1", "在吗", ["/tmp/c.pdf"])).rejects.toThrow("群不存在");
+  expect(order).toEqual([]);
+  expect(adapter.sendFiles).toHaveBeenCalledTimes(2);
 });

@@ -1,13 +1,20 @@
-import { configuredExtraRoots } from "../../../lib/projects";
-import { dingtalkSkills, dingtalkTaskContext, dingtalkTaskGitlab, type DingtalkBinding, type DingtalkConfig, type DingtalkImage, type DingtalkRecord, type DingtalkTaskContext } from "../../../lib/dingtalk";
+import { configuredExtraRoots, normalizeProjectPath } from "../../../lib/projects";
+import { dingtalkSkills, dingtalkTaskContext, dingtalkTaskGitlab, type DingtalkBinding, type DingtalkConfig, type DingtalkImage, type DingtalkRecord, type DingtalkTaskContext, type DingtalkTaskWorkspace } from "../../../lib/dingtalk";
 import { connectionSnapshot, setSessionRoots } from "../../../lib/rpc";
 import { buildDevelopmentMessage, buildDevelopmentSystemPrompt, effectiveSkills, resolveSkills } from "./draft";
 import { withEvolvedSkills } from "./skillEvolution";
-import { loadMessageImages } from "./messageImages";
+import { attachmentSection, loadInboundAttachments } from "./inboundAttachments";
 
+/** 项目配置里的附加 root（原路径）。准备任务前交给宿主，宿主为每个 Git root 各开一份独立工作树。 */
 export const taskRoots = (record: DingtalkRecord) => configuredExtraRoots(record.cwd);
 
-export function sameRoots(first: readonly string[], second: readonly string[]): boolean {
+/** 开发会话里每个附加 root 实际使用的目录：独立工作树，或非 Git 目录本身。 */
+export const workspaceRoots = (workspaces: readonly DingtalkTaskWorkspace[]) => workspaces.slice(1).map((workspace) => workspace.worktree?.cwd ?? workspace.root);
+
+/** 某个工作目录对应的原项目目录：宿主放进来的 root 路径，第一项就是群绑定的 cwd。 */
+const workspaceOwner = (workspace: DingtalkTaskWorkspace) => workspace.root;
+
+function sameRoots(first: readonly string[], second: readonly string[]): boolean {
   return first.length === second.length && first.every((root, index) => root === second[index]);
 }
 
@@ -24,10 +31,10 @@ export async function attachTaskRoots(connection: string, roots: string[]): Prom
 }
 
 /** 只将宿主已关联的任务上下文交给开发会话。 */
-export async function taskParts(record: DingtalkRecord, binding: DingtalkBinding, config: Pick<DingtalkConfig, "defaultSkills">, roots: string[], savedContext?: DingtalkTaskContext): Promise<{ systemPrompt: string; message: string; images?: DingtalkImage[]; skillPaths: string[] }> {
+export async function taskParts(record: DingtalkRecord, binding: DingtalkBinding, config: Pick<DingtalkConfig, "defaultSkills">, roots: string[], savedContext?: DingtalkTaskContext, workspaces?: readonly DingtalkTaskWorkspace[]): Promise<{ systemPrompt: string; message: string; images?: DingtalkImage[]; skillPaths: string[] }> {
   const [context, attachments] = await Promise.all([
     savedContext ?? dingtalkTaskContext(record.id),
-    loadMessageImages(record),
+    loadInboundAttachments(record),
   ]);
   const projects: string[] = [];
   if (binding.includeGitlab) {
@@ -40,9 +47,19 @@ export async function taskParts(record: DingtalkRecord, binding: DingtalkBinding
   const catalog = names.length ? await dingtalkSkills(binding.cwd, roots).catch(() => []) : [];
   const skills = resolveSkills(names, catalog);
   return {
-    systemPrompt: withEvolvedSkills(buildDevelopmentSystemPrompt(skills), context.evolvedSkills),
-    message: [buildDevelopmentMessage({ ...record, quoted: context.quoted }, binding.taskInstructions, projects, context.thread, context.recentTask), attachments?.notice].filter(Boolean).join("\n\n"),
+    systemPrompt: withEvolvedSkills(buildDevelopmentSystemPrompt(skills, workspaces), context.evolvedSkills),
+    message: [
+      buildDevelopmentMessage({ ...record, quoted: context.quoted }, binding.taskInstructions, projects, context.thread, context.recentTask, workspaces),
+      ...(attachments?.lines ?? []),
+      attachmentSection(attachments?.files),
+      attachments?.notice,
+    ].filter(Boolean).join("\n\n"),
     images: attachments?.images,
     skillPaths: skills.map((skill) => skill.path),
   };
+}
+
+/** 主 root 的工作目录必须仍属于群绑定的项目；路径写法（尾斜杠、符号链接）可以不同。 */
+export function workspaceBelongsTo(workspace: DingtalkTaskWorkspace | undefined, project: string): boolean {
+  return Boolean(workspace && normalizeProjectPath(workspaceOwner(workspace)) === normalizeProjectPath(project));
 }

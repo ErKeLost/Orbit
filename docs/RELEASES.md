@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.100
+
+- **钉钉开发会话各用各的工作树**：群里 @ 三次修三个 bug，就是三份独立检出、三条 `orbit/<uuid>` 分支、三个开发会话，并行干活互不干扰，也不再动你正在用的目录。基线分支按群绑定配置（设置 → 群 → 「开发基线分支」，每个 root 可分别指定，默认 dev），创建时先拉远端最新，拉不到就用本地分支并在收件箱注明。多目录项目的每个 Git root 各开一份工作树，非 Git 目录原样挂载；提示词明确告诉 agent 它已在专属分支上，跳过技能里「从 base 切分支」那一步，MR 回到配置的基线分支。会话仍归在原项目下，收件箱显示「独立工作树 · 分支」。实现在 `src-tauri/src/dingtalk/engine/tasks.rs`（`prepare_project_session`），对照 `docs/SESSION_WORKTREES.md`。
+
+- 钉钉消息中的文件、视频和语音可供起草和开发会话读取。在收件箱确认回复时，可以手动附上本机文件，Orbit 会在正文发送成功后逐个发送附件。
+- 修复标题栏堆积空会话标签的问题。后台任务开始对话后才会显示为标签，接回已有对话时复用原标签。打开已失效的标签会将它移除，并回到可用页面。
+
 ## v1.0.99
 
 - **Windows 的窗口和 macOS 一样融为一体**：去掉那条白色原生标题栏，标签栏一直顶到窗口上沿，最小化 / 最大化 / 关闭由 Orbit 自己画在右上角（Windows 11 保留圆角和阴影），拖动标签栏空白处移动窗口、双击最大化、拖到屏幕边缘贴靠照旧。设置、搜索、收件箱、自动化、钉钉 / 抖音各页的顶部标题条都给这三个按钮让了位，浮在窗口上的浏览器 / 屏幕画中画也不会再盖住它们。只在 Windows 生效，macOS 和 Linux 不变。

@@ -218,7 +218,10 @@ REPLY_ACTION: develop
 | `src-tauri/src/channels/guard.rs` | 出站过滤 `sanitize`：去代码块、去开头 @、Markdown 拉平、遮密钥 / 路径 / 内网地址、截断 |
 | `scripts/eval-dingtalk-draft.mjs` + `scripts/eval/dingtalk-eval-extension.ts` | 起草提示的消融评估：真实 Pi 会话、三个条件、预注册规则、自动打分与泄漏审计 |
 | `src-tauri/src/dingtalk/dws.rs` | 找 dws、各子命令的参数、跑子进程（超时整组杀、读线程不等人、优雅停）、解析 history / groups / auth / version |
-| `src-tauri/src/dingtalk/engine.rs` | 状态、收件箱、`intake` 流水线、`send` 的闸、监听循环与退避重连、登录 / 安装；发送成功后把问答记进项目记忆 |
+| `src-tauri/src/dingtalk/engine.rs` | 状态、收件箱、`intake` 流水线、`send` / `send_files` 的闸、监听循环与退避重连、登录 / 安装；发送成功后把问答记进项目记忆 |
+| `src-tauri/src/dingtalk/engine/images.rs` | 群消息里的图片：按 `mediaId` 下载成 base64 交给模型 |
+| `src-tauri/src/dingtalk/engine/files.rs` | 群消息里的文件 / 视频 / 语音：落到数据目录，把绝对路径交给 Pi |
+| `src/features/dingtalk/model/inboundAttachments.ts` | 起草 / 开发会话里「把附件交给这一轮」：图片进模型输入，文件进提示 |
 | `src-tauri/src/dingtalk/rates.rs` | 独立于收件箱和记忆的每小时计数 |
 | `src-tauri/src/dingtalk/draft_context.rs` | 用钉钉引用 ID 续接同一需求；群聊记录的三层取法 `chat_window`（最近几条 / @ 前后 / 相关片段 ▶，照 Mastra Memory）；本群的工作台账（进过开发会话的最近五条：状态、分支、进度） |
 | `src-tauri/src/dingtalk/learning.rs` | 本轮源码证据、文件版本核对与跨群可见内容 |
@@ -247,11 +250,21 @@ REPLY_ACTION: develop
 
 测试命令为 `cargo test --lib dingtalk`、`vitest run src/features/dingtalk`、`vitest run src/features/channels`、`vitest run src/features/settings/pages/DingtalkSettingsPage.test.tsx`、`bun test tests/remote-commands.test.ts tests/channel-context.test.ts`。
 
+## 附件
+
+群消息里带过来的东西分两路，都是在这台电脑上处理：
+
+- **图片**（`engine/images.rs`）：按原消息的 `mediaId` 下载成 base64 塞进模型输入，最多 4 张、单张 5 MB、合计 12 MB。图片类型的模型才收，其它模型只拿到「有一条图片消息」的说明。
+- **其它附件**（`engine/files.rs`）：文件、视频、语音落到 `<数据目录>/dingtalk/attachments/<收件箱记录 id>/`，提示里给的是**绝对路径**（`[文件] /…/报告.pdf`），Pi 需要时自己读——和用户在输入框里挂文件卡片是同一件事。最多 4 份、单份 20 MB、合计 40 MB；下载回执要能对上原消息、资源 ID 和磁盘大小，对不上就不收。
+
+两件互不影响：图片下载失败不影响文件，反之亦然；结果都会写进收件箱的备注，并告诉模型「本轮只收到部分附件」。
+
+发出去的方向：收件箱里编辑回复时点「附件」选本机文件，先发正文、再逐个补发文件消息（`dws chat +messages-send --msg-type file`，一份附件一条，各带自己的幂等键）。钉钉的文件消息与正文互斥，@ 也挂不上去，所以顺序不能反；正文发失败时附件不会出去。已发出的附件列在这条记录的回复下面。这一路**只由人触发**：agent 不会自己往群里发文件。
+
 ## 已知限制
 
 - 需要你自己用钉钉授权一次 `dws auth login`（浏览器扫码）；授权过期后监听会报鉴权错误并退避等待，重新登录即可。
 - 只有群聊里的 `@你本人`（`user_im_message_receive_at`）；单聊不订阅。`@所有人` 的消息会进收件箱，但不自动起草——多半是通知，要回就点「重新起草」。开启「跳过无意义消息」后，其他普通 @ 会由起草模型结合可用上下文判断是否需要回应。
-- 附件（图片、文件）在起草时只告诉 agent「有一条图片/文件消息」，不下载。
 - 起草会话是一次真正的 Pi 会话，耗 token；每群每小时上限是防一波 @ 把模型和你自己的会话都挤掉。
 - 本地召回按字面重叠排序。启用 Hindsight 后，换一种说法的问题也可以查找同一范围内的已索引事实。
 - 起草召回、个人经验编辑与清空记忆在桌面执行。配对手机可以查看对应的收件箱和回复。

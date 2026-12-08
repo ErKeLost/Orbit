@@ -14,7 +14,7 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionWorktree {
     pub id: String,
@@ -31,7 +31,7 @@ fn canonical(path: &Path) -> Result<PathBuf, String> {
     dunce::canonicalize(path).map_err(|error| format!("无法打开目录 {}：{error}", path.display()))
 }
 
-fn storage() -> Result<PathBuf, String> {
+pub(crate) fn storage() -> Result<PathBuf, String> {
     Ok(crate::sessions::agent_dir()?.join("worktrees"))
 }
 
@@ -124,7 +124,7 @@ pub(crate) fn project_owners() -> Result<Vec<serde_json::Value>, String> {
     Ok(owners)
 }
 
-fn records_in(storage: &Path, project: &Path) -> Result<Vec<SessionWorktree>, String> {
+pub(crate) fn records_in(storage: &Path, project: &Path) -> Result<Vec<SessionWorktree>, String> {
     // A newly installed app has no index yet.
     if !storage.exists() {
         return Ok(vec![]);
@@ -161,12 +161,12 @@ fn write_new(path: &Path, value: &impl Serialize) -> Result<(), String> {
 }
 
 #[derive(Default)]
-struct SetupOptions {
-    include_changes: bool,
-    fetch_latest: bool,
+pub(crate) struct SetupOptions {
+    pub(crate) include_changes: bool,
+    pub(crate) fetch_latest: bool,
 }
 
-fn create(
+pub(crate) fn create(
     storage: &Path,
     project: &Path,
     cwd: &Path,
@@ -334,7 +334,16 @@ pub(crate) async fn list_session_worktrees(
     .map_err(|e| e.to_string())?
 }
 
-fn restore(record: &SessionWorktree) -> Result<(), String> {
+/// Reuse a checkout that another caller already registered for this task. A removed
+/// directory comes back from its retained branch; anything else is reported as-is.
+pub(crate) fn ensure_present(record: &SessionWorktree) -> Result<(), String> {
+    if record.tree.symlink_metadata().is_err() {
+        return restore(record);
+    }
+    crate::session_worktree_remove::verify_checkout_location(record).map(|_| ())
+}
+
+pub(crate) fn restore(record: &SessionWorktree) -> Result<(), String> {
     if record.tree.symlink_metadata().is_ok() {
         return Err("工作树路径已存在，请重新打开列表".into());
     }

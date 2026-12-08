@@ -1,14 +1,15 @@
 import { useWorkspace } from "../../../lib/store";
 import { connectionCwd, connectionOwningSession, connectionSnapshot, request, sendPrompt } from "../../../lib/rpc";
-import { attachTaskRoots, rootsAttached, sameRoots, taskParts, taskRoots } from "./taskWorkspace";
+import { attachTaskRoots, rootsAttached, taskParts, workspaceBelongsTo, workspaceRoots } from "./taskWorkspace";
 import { armContext } from "../../channels/channelContext";
 import type { RpcSessionState } from "../../../lib/protocol";
-import type { DingtalkDevTask, DingtalkProjectSession, DingtalkRecord, DingtalkStatusReport } from "../../../lib/dingtalk";
+import type { DingtalkDevTask, DingtalkPreparedTask, DingtalkRecord, DingtalkStatusReport } from "../../../lib/dingtalk";
 import { linkInboxSession } from "../../inbox/model/inboxLinks";
 import { requestOpenInboxItem } from "../../inbox/model/inboxNavigation";
 
+/** 钉钉开发会话的文件：旧版按记录哈希命名，现在每个 root 的独立工作树各有一份按 UUID 命名的。 */
 export function isDevelopmentSession(file?: string): file is string {
-  return Boolean(file && /(?:^|[/\\])orbit-[a-f0-9]{20}\.jsonl$/.test(file));
+  return Boolean(file && /(?:^|[/\\])orbit-(?:[a-f0-9]{20}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/.test(file));
 }
 
 export function taskInScope(record: DingtalkRecord, status?: DingtalkStatusReport): boolean {
@@ -31,14 +32,15 @@ export function openTaskMr(task: DingtalkDevTask) {
 // state before handing any message data to the connection. Reopening a task
 // with conversation history only focuses the existing session.
 const opening = new Map<string, Promise<void>>();
-export function openDevelopmentSession(record: DingtalkRecord, task: DingtalkProjectSession,
+export function openDevelopmentSession(record: DingtalkRecord, task: DingtalkPreparedTask,
   open: (session: { path: string; cwd: string }) => Promise<void>, getStatus: () => DingtalkStatusReport | undefined): Promise<void> {
   const pending = opening.get(task.sessionPath);
   if (pending) return pending;
   const run = async () => {
     const inScope = () => taskInScope(record, getStatus());
-    if (!inScope() || task.cwd !== record.cwd) throw new Error("钉钉账号或项目绑定已变更");
+    if (!inScope() || !workspaceBelongsTo(task.workspaces[0], record.cwd)) throw new Error("钉钉账号或项目绑定已变更");
     const cwd = task.cwd;
+    const roots = workspaceRoots(task.workspaces);
     await open({ cwd, path: task.sessionPath });
     const id = connectionOwningSession(task.sessionPath);
     const owns = () => Boolean(id && connectionOwningSession(task.sessionPath) === id && connectionCwd(id) === cwd && connectionSnapshot(id)?.state?.sessionFile === task.sessionPath);
@@ -47,20 +49,19 @@ export function openDevelopmentSession(record: DingtalkRecord, task: DingtalkPro
     if (state.sessionFile !== task.sessionPath) throw new Error("Pi 未打开选定的开发会话");
     useWorkspace.getState().set({ panel: "chat" });
     if (state.isStreaming || (record.orbitOnly && record.status === "running")) return;
-    const roots = taskRoots(record);
     await attachTaskRoots(id, roots);
     if (state.messageCount !== 0) return;
     const config = getStatus()?.config;
     const binding = config?.bindings.find(item => item.id === record.bindingId);
     if (!binding || !config || !inScope()) throw new Error("群绑定已变更");
-    const { systemPrompt, message, images } = await taskParts(record, binding, config, roots);
+    const { systemPrompt, message, images } = await taskParts(record, binding, config, roots, undefined, task.workspaces);
     if (images?.length && state.model?.input && !state.model.input.includes("image")) {
       throw new Error("当前开发模型不支持图片输入");
     }
     // 规范进系统提示，用户消息只有需求；装不上就不开工。
     if (!(await armContext(id, systemPrompt))) throw new Error("开发回合的规范没有装进系统提示，已停止这次开发");
     await sendPrompt({ type: "prompt", message, ...(images?.length && { images }) }, id, false, () => {
-      if (!inScope() || !owns() || !sameRoots(roots, taskRoots(record)) || !rootsAttached(id, roots)) throw new Error("任务会话或群绑定已变更");
+      if (!inScope() || !owns() || !rootsAttached(id, roots)) throw new Error("任务会话或群绑定已变更");
     });
   };
   const operation = run().finally(() => opening.delete(task.sessionPath));

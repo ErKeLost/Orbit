@@ -187,6 +187,70 @@ pub(crate) fn send_args(request: &SendRequest) -> Vec<String> {
     with_profile(request.profile, args)
 }
 
+/// 发一份附件（`--msg-type file`）。
+///
+/// dws 只收**工作目录内的相对路径**，所以调用方把 dws 的 cwd 设成文件所在目录，这里
+/// 只传文件名。文件消息与正文互斥（一份附件一条消息），@ 也挂不上去：要说话就先发
+/// 正文，再发附件。
+pub(crate) struct SendFileRequest<'a> {
+    pub conversation_id: &'a str,
+    /// 工作目录内的文件名。
+    pub name: &'a str,
+    pub ai_tag: bool,
+    pub idempotency_key: &'a str,
+    pub profile: &'a str,
+}
+
+pub(crate) fn send_file_args(request: &SendFileRequest) -> Vec<String> {
+    let mut args: Vec<String> = vec![
+        "chat".into(),
+        "+messages-send".into(),
+        "--as".into(),
+        "user".into(),
+        "--group".into(),
+        request.conversation_id.into(),
+        "--msg-type".into(),
+        "file".into(),
+        format!("--file={}", request.name),
+        "--idempotency-key".into(),
+        request.idempotency_key.into(),
+        "-f".into(),
+        "json".into(),
+        // dws 只对文本与引用回复给投递回执，文件消息用返回的 messageId 作依据。
+        "--yes".into(),
+    ];
+    if !request.ai_tag {
+        args.push("--ai-tag=false".into());
+    }
+    with_profile(request.profile, args)
+}
+
+/// 文件消息的 messageId：`{"messageId":"…"}`，或在 `data` / `result` 里。
+///
+/// 拿不到就返回 None——调用方要把它当成「已提交但回执待核对」，不能当失败重发。
+pub(crate) fn sent_file_id(stdout: &str, conversation: &str) -> Option<String> {
+    let value = loose_object(stdout)?;
+    if value.get("success") == Some(&Value::Bool(false)) || value.get("ok") == Some(&Value::Bool(false)) {
+        return None;
+    }
+    let envelopes = [Some(&value), value.get("data"), value.get("result")];
+    for receipt in envelopes.into_iter().flatten() {
+        if receipt
+            .get("conversationId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| id != conversation)
+        {
+            return None;
+        }
+        let Some(object) = receipt.as_object() else { continue };
+        let id = string_of(object, &["messageId", "openMessageId", "msgId"]);
+        if !id.is_empty() {
+            return Some(id);
+        }
+    }
+    None
+}
+
 pub(crate) fn context_args(conversation_id: &str, limit: u32, profile: &str) -> Vec<String> {
     with_profile(
         profile,

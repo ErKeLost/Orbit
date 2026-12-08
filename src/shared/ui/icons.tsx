@@ -7,6 +7,7 @@ import {
 import Add01Icon from "@hugeicons/core-free-icons/Add01Icon";
 import AddSquareIcon from "@hugeicons/core-free-icons/AddSquareIcon";
 import AlertCircleIcon from "@hugeicons/core-free-icons/AlertCircleIcon";
+import AttachmentIcon from "@hugeicons/core-free-icons/AttachmentIcon";
 import AppWindowIcon from "@hugeicons/core-free-icons/AppWindowIcon";
 import Archive02Icon from "@hugeicons/core-free-icons/Archive02Icon";
 import ArrowDown01Icon from "@hugeicons/core-free-icons/ArrowDown01Icon";
@@ -197,6 +198,7 @@ export const ChevronRight = wrap(ArrowRight01Icon, "ChevronRight");
 export const CornerDownRight = wrap(ArrowTurnForwardIcon, "CornerDownRight");
 export const ChevronUp = wrap(ArrowUp01Icon, "ChevronUp");
 export const ChevronsUpDown = wrap(UnfoldMoreIcon, "ChevronsUpDown");
+export const Paperclip = wrap(AttachmentIcon, "Paperclip");
 export const CircleAlert = wrap(AlertCircleIcon, "CircleAlert");
 export const CircleDashed = wrap(CircleDashedIcon, "CircleDashed");
 export const CircleDot = wrap(CircleDotIcon, "CircleDot");

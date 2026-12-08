@@ -46,6 +46,30 @@ pub struct PublicationDraft {
     pub description: String,
 }
 
+/// 开发会话里每个项目 root 实际使用的目录。Git 仓库 root 有一份基于群绑定基线分支的
+/// 独立检出，各会话因此可以同时修改同一个相对路径；非 Git 目录原样交给会话。
+/// 第一项总是群绑定的项目目录，其余按附加 root 的顺序。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskWorkspace {
+    /// 群绑定的项目目录或附加 root 的原路径。
+    pub root: String,
+    /// 群绑定为这个 root 配置的基线分支（没配就是 dev）；独立分支从这里切出，MR 也回到这里。
+    pub base_branch: String,
+    /// 独立工作树；None 表示这个 root 不是 Git 仓库，会话直接在 root 里工作。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<crate::session_worktrees::SessionWorktree>,
+}
+
+/// 一次开发任务的落点：主 root 的会话文件，以及所有 root 的工作目录。
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreparedTask {
+    #[serde(flatten)]
+    pub session: ProjectSession,
+    pub workspaces: Vec<TaskWorkspace>,
+}
+
 /// Historical task records can still open their session and publish their existing commits.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

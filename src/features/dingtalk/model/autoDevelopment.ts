@@ -3,9 +3,10 @@ import { messagePlainText, type PiMessage, type RpcSessionState } from "../../..
 import { connectionCwd, connectionOwningSession, connectionSnapshot, request, subscribeSessionEvents, subscribeSnapshot } from "../../../lib/rpc";
 import { sendPrompt } from "../../../lib/rpc-session";
 import { workspaceTabs } from "../../shell/use-workspace-tabs";
+import { rememberWorktreeProjects } from "../../../lib/worktree-projects";
 import { taskInScope } from "./development";
 import { parseDraft } from "./draft";
-import { attachTaskRoots, rootsAttached, sameRoots, taskParts, taskRoots } from "./taskWorkspace";
+import { attachTaskRoots, rootsAttached, taskParts, taskRoots, workspaceBelongsTo, workspaceRoots } from "./taskWorkspace";
 import { armContext } from "../../channels/channelContext";
 
 /**
@@ -15,11 +16,16 @@ import { armContext } from "../../channels/channelContext";
 export async function developRequest(record: DingtalkRecord, publication?: DingtalkPublicationIntent): Promise<DingtalkRecord> {
   const run = record.draftRun;
   if (!run || !record.ownerProfile) throw new Error("找不到这次需求所属的账号或处理轮次");
-  const roots = taskRoots(record);
-  if (publication) return dingtalkTaskRetryMr(record.id, run, roots, publication);
+  const extraRoots = taskRoots(record);
+  if (publication) return dingtalkTaskRetryMr(record.id, run, extraRoots, publication);
   const context = await dingtalkTaskContext(record.id, run);
-  const { cwd, sessionPath: file } = await dingtalkTaskPrepare(record.id, run);
-  if (cwd !== record.cwd) throw new Error("开发会话与群绑定的项目不一致");
+  // 宿主为每个 Git root 开一份独立工作树（基于群绑定的基线分支），会话在自己的检出里改，不碰用户正在用的目录。
+  const task = await dingtalkTaskPrepare(record.id, run, extraRoots);
+  const { cwd, sessionPath: file } = task;
+  if (!workspaceBelongsTo(task.workspaces[0], record.cwd)) throw new Error("开发会话与群绑定的项目不一致");
+  const roots = workspaceRoots(task.workspaces);
+  // 侧栏、标签页和分支标签按原项目归集这个会话。
+  rememberWorktreeProjects(task.workspaces.flatMap((workspace) => workspace.worktree ? [{ cwd: workspace.worktree.cwd, project: workspace.root }] : []));
   const id = connectionOwningSession(file) || await workspaceTabs.openBackground(cwd, { sessionPath: file });
   const ownsSession = () => connectionCwd(id) === cwd && connectionOwningSession(file) === id && connectionSnapshot(id)?.state?.sessionFile === file;
   const state = await request<RpcSessionState>({ type: "get_state" }, 15_000, id);
@@ -27,7 +33,7 @@ export async function developRequest(record: DingtalkRecord, publication?: Dingt
     throw new Error("这条需求的开发会话已有活动或已切换，请在 Orbit 中查看");
   }
   await attachTaskRoots(id, roots);
-  const ready = () => ownsSession() && rootsAttached(id, roots) && sameRoots(taskRoots(record), roots);
+  const ready = () => ownsSession() && rootsAttached(id, roots);
   const liveBinding = async () => {
     const [rows, status] = await Promise.all([dingtalkInbox(), dingtalkStatus()]);
     const live = rows.find(row => row.id === record.id);
@@ -39,7 +45,7 @@ export async function developRequest(record: DingtalkRecord, publication?: Dingt
     return { binding, config: status.config };
   };
   const { binding, config } = await liveBinding();
-  const { systemPrompt, message, images, skillPaths } = await taskParts(record, binding, config, roots, context);
+  const { systemPrompt, message, images, skillPaths } = await taskParts(record, binding, config, roots, context, task.workspaces);
   if (images?.length && state.model?.input && !state.model.input.includes("image")) {
     throw new Error("当前开发模型不支持图片输入");
   }

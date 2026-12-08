@@ -467,8 +467,13 @@ export const useShell = create<ShellState>((set, get) => {
 
     updateWorkspace: (id, patch) => {
       const state = get();
-      const workspaces = state.workspaces.map((workspace) =>
-        workspace.id === id ? { ...workspace, ...patch } : workspace);
+      const workspaces = state.workspaces.map((workspace) => {
+        if (workspace.id !== id) return workspace;
+        const chat = workspace.sessions[CHAT_PANE_ID];
+        if (patch.connectionId === undefined || !chat || patch.connectionId === chat.connectionId) return { ...workspace, ...patch };
+        const sessions = { ...workspace.sessions, [CHAT_PANE_ID]: { connectionId: patch.connectionId } };
+        return { ...workspace, ...patch, sessions };
+      });
       set({ workspaces });
     },
 
@@ -616,12 +621,7 @@ export const useShell = create<ShellState>((set, get) => {
       set({ workspaces: next });
     },
 
-    bindWorkspaceConnection: (id, connectionId) => {
-      const state = get();
-      const workspaces = state.workspaces.map((workspace) =>
-        workspace.id === id ? { ...workspace, connectionId } : workspace);
-      set({ workspaces });
-    },
+    bindWorkspaceConnection: (id, connectionId) => get().updateWorkspace(id, { connectionId }),
 
     setWorkspaceCwd: (id, cwd) => {
       const state = get();

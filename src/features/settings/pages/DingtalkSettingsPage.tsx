@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Disclosure, Group, Input, Row, Segmented, Select, Slider, TextArea, Toggle } from "../../../shared/ui/controls";
 import { useWorkspace } from "../../../lib/store";
-import { useProjects, activeProjects, projectRoots } from "../../../lib/projects";
+import { useProjects, activeProjects, pathFolderName, projectRoots } from "../../../lib/projects";
 import { ProjectPicker } from "../../channels/ProjectPicker";
 import { SkillPicker } from "../../dingtalk/SkillPicker";
 import { EmployeePanel, type EmployeeDraftCache } from "../../dingtalk/EmployeePanel";
@@ -470,6 +470,22 @@ export function DingtalkSettingsPage() {
                     />
                     <span className="text-ink-3">开启后，明确的开发需求可以在绑定项目里自动启动开发会话。关闭时由你在收件箱里发起。</span>
                   </div>
+                  <Disclosure title="开发基线分支" className="mt-3" defaultOpen={false}>
+                    <div className="grid max-w-lg gap-2 pl-5 text-xs text-ink-2">
+                      <p className="text-ink-3">每个开发会话在自己的工作树和 orbit/* 分支上干活，互不影响，也不动你正在用的目录。独立分支从这里指定的分支切出（默认 dev），MR 也回到这里。多目录项目可以给每个 root 分别指定。</p>
+                      {projectRoots(activeProjects(projects).find((item) => item.path === binding.cwd) ?? { path: binding.cwd, name: "" }).map((root) => (
+                        <label key={root} className="grid gap-1">
+                          <span className="truncate" title={root}>{pathFolderName(root)} <span className="text-ink-3">{root}</span></span>
+                          <Input aria-label={`${root} 的基线分支`} value={binding.baseBranches?.[root] ?? ""} placeholder="dev" maxLength={200}
+                            onChange={(event) => {
+                              const baseBranches = { ...binding.baseBranches };
+                              if (event.target.value.trim()) baseBranches[root] = event.target.value; else delete baseBranches[root];
+                              patchBinding({ baseBranches });
+                            }} />
+                        </label>
+                      ))}
+                    </div>
+                  </Disclosure>
                   {status.data?.supportsOpenProject && <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
                     <span>本人电脑指令</span>
                     <Toggle label={`本人电脑指令 · ${binding.title || "这个群"}`}

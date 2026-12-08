@@ -1525,3 +1525,69 @@ fn a_self_mention_is_answered_like_any_other_but_never_echoes_back() {
     let call = f.calls().lines().filter(|line| line.contains("chat +messages-send")).last().unwrap().to_string();
     assert!(call.contains("--at-open-dingtalk-ids u1") && call.contains("<@u1>"), "{call}");
 }
+
+#[cfg(unix)]
+#[test]
+fn attachments_are_sent_as_their_own_file_messages_after_the_text() {
+    let f = Fixture::new("attach");
+    f.core.save_config(Config { enabled: false, ..f.config() }).unwrap();
+    f.core.intake(incoming("m1", "cidBound"));
+    let id = f.core.inbox()[0].id.clone();
+    f.core.send(&id, "报告在附件里", false).unwrap();
+
+    let report = f.project.join("报告.pdf");
+    std::fs::write(&report, b"%PDF-1.7 fixture").unwrap();
+    let sent = f.core.send_files(&id, &[report.to_string_lossy().into_owned()]).unwrap();
+    assert_eq!(sent.attachments, vec!["报告.pdf".to_string()]);
+    assert!(sent.notes.iter().any(|note| note.contains("已发送附件：报告.pdf")), "notes: {:?}", sent.notes);
+    assert_eq!(sent.reply, "报告在附件里", "the text reply is untouched");
+
+    let calls = f.calls();
+    let file_call = calls
+        .lines()
+        .find(|line| line.contains("+messages-send") && line.contains("--msg-type file"))
+        .expect("dws was asked to send a file");
+    assert!(file_call.contains("--file=报告.pdf"), "only the name: dws rejects paths outside its cwd: {file_call}");
+    assert!(!file_call.contains(&*f.project.to_string_lossy()), "no absolute path reaches dws: {file_call}");
+    assert!(file_call.contains("--group cidBound") && file_call.contains("--as user"), "{file_call}");
+    assert!(file_call.contains(&format!("--idempotency-key orbit-dingtalk-{id}-file1")), "{file_call}");
+    assert!(!file_call.contains("--wait-delivery"), "files have no delivery receipt: {file_call}");
+    // 文件消息与正文互斥：文本那条不能把文件塞进去，附件也不能重复发一遍正文。
+    assert_eq!(calls.matches("--msg-type file").count(), 1);
+    assert_eq!(calls.matches("--markdown=").count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_attachment_that_cannot_be_shared_is_refused_before_dws_sees_it() {
+    let f = Fixture::new("attach-reject");
+    f.core.save_config(Config { enabled: false, ..f.config() }).unwrap();
+    f.core.intake(incoming("m1", "cidBound"));
+    let id = f.core.inbox()[0].id.clone();
+    f.core.send(&id, "先把正文发出去", false).unwrap();
+
+    assert!(f.core.send_files(&id, &[]).unwrap_err().contains("没有选择附件"));
+    assert!(f.core.send_files(&id, &["/no/such/report.pdf".into()]).unwrap_err().contains("附件不可读"));
+    let directory = f.project.join("folder");
+    std::fs::create_dir_all(&directory).unwrap();
+    assert!(f.core.send_files(&id, &[directory.to_string_lossy().into_owned()]).unwrap_err().contains("不是可以发送的文件"));
+
+    let many = (1..=6)
+        .map(|index| {
+            let path = f.project.join(format!("part-{index}.txt"));
+            std::fs::write(&path, b"x").unwrap();
+            path.to_string_lossy().into_owned()
+        })
+        .collect::<Vec<_>>();
+    assert!(f.core.send_files(&id, &many).unwrap_err().contains("最多附带 5 个附件"));
+    assert!(!f.calls().contains("--msg-type file"), "nothing was sent: {}", f.calls());
+
+    // 群里发不出去时记下失败，但不假装成功。
+    std::fs::write(f.project.join("ok.txt"), b"hello").unwrap();
+    f.flag("send-fails", true);
+    let error = f.core.send_files(&id, &[f.project.join("ok.txt").to_string_lossy().into_owned()]).unwrap_err();
+    assert!(error.contains("附件发送失败"), "{error}");
+    let record = f.core.inbox()[0].clone();
+    assert!(record.attachments.is_empty(), "nothing was delivered: {record:#?}");
+    assert!(record.error.contains("附件发送失败"), "{}", record.error);
+}

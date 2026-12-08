@@ -18,4 +18,6 @@
 
 上游入口见 [会话生命周期](../references/kimi-code/packages/kap-server/src/services/worktrees/sessionWorktreeService.ts)、[检出和复制](../references/kimi-code/packages/kap-server/src/services/worktrees/worktreeSetup.ts) 和 [工作树清单](../references/kimi-code/packages/kap-server/src/services/worktrees/worktreeInventory.ts)。Orbit 对应实现见 [创建与恢复](../src-tauri/src/session_worktrees.rs)、[本地改动快照](../src-tauri/src/session_worktrees/changes.rs)、[清理](../src-tauri/src/session_worktree_remove.rs) 和 [桌面对话框](../src/features/chat/SessionWorktreesDialog.tsx)。
 
-后续接入钉钉开发任务时，可以在任务记录上保存所属项目、工作树 ID 和 Pi 会话路径。群绑定继续标识原项目，执行器以工作树的实际 cwd 启动，重试按任务记录恢复同一份检出。多仓项目需要为每个允许写入的仓库分别确定基线和检出路径。
+## 钉钉开发任务
+
+钉钉群里的每条开发需求（一次 @）现在都走这里：`prepare_project_session`（`src-tauri/src/dingtalk/engine/tasks.rs`）为群绑定项目的每个 root 调 `create`，Git 仓库各得一份 `orbit/<uuid>` 检出，非 Git 目录原样挂载并在收件箱注明。基线分支来自群绑定的 `baseBranches`（按 root 配置，默认 dev）；先拉远端最新提交，拉不到就退回本地分支。任务记录的 `taskSession` 指向主 root 工作树里的 Pi 会话，`taskWorkspaces` 记下每个 root 的目录和分支，重试复用同一份检出，目录被移除则从保留的分支恢复。前端放开「开发会话 cwd 必须等于绑定目录」的校验，改为核对工作树归属原项目；系统提示和用户消息都告诉 agent 它已在专属分支上，跳过技能里的切分支步骤，MR 目标是配置的基线分支。设置页群绑定的「开发基线分支」可按 root 分别填写。

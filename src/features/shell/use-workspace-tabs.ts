@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import type { Session } from "../../lib/protocol";
+import { isQueuedPreview } from "../../lib/protocol/grouping";
 import { isSessionBusy, useWorkspace, type WorkspaceMode } from "../../lib/store";
 import { normalizeProjectPath } from "../../lib/projects";
 import {
@@ -14,6 +15,7 @@ import {
   hasWorkspaceConnection,
   isConnectionHandoff,
   isClosingConnection,
+  isSessionReplacing,
   mobileRuntime,
   openWorkspaceConnection,
   patchConnectionSnapshot,
@@ -24,9 +26,12 @@ import {
   whenConnectionClosed,
   sendPrompt,
   retireSession,
+  sessionStamp,
   syncConfiguredProjectRoots,
+  transcriptOwner,
   firstUserTitle,
   workspaceConnectionIds,
+  type Snapshot,
 } from "../../lib/rpc";
 import { CHAT_PANE_ID, HOME_WORKSPACE_ID, isHomeWorkspace, projectWorkspaceTabs, useShell, type WorkspaceTab } from "./shellStore";
 import { createTabTransitions } from "./tab-transitions";
@@ -82,14 +87,37 @@ export function tabMayFollowScope(workspace: Pick<WorkspaceTab, "connectionId">,
 function connectionHasWork(id: string): boolean {
   const snapshot = connectionSnapshot(id);
   if (!snapshot) return false;
-  return isSessionBusy(snapshot) || snapshot.dialogs.length > 0 || snapshot.transcript.messages.length > 0;
+  return isSessionBusy(snapshot) || snapshot.dialogs.length > 0
+    || snapshot.transcript.messages.length > 0 || (snapshot.state?.messageCount ?? 0) > 0;
+}
+
+function sessionHasConversation(snapshot: Snapshot): boolean {
+  return (snapshot.state?.messageCount ?? 0) > 0 || snapshot.transcript.messages.some(item =>
+    (item.message.role === "user" || item.message.role === "assistant") && !isQueuedPreview(item));
+}
+
+/** Pi assigns a sessionFile before it writes the first message to disk. */
+function sessionPathWithHistory(snapshot: Snapshot | null): string | undefined {
+  return snapshot?.state?.sessionFile && sessionHasConversation(snapshot) ? snapshot.state.sessionFile : undefined;
+}
+
+function isSingleChatTab(workspace: WorkspaceTab): boolean {
+  return workspace.layout.type === "leaf" && workspace.layout.id === CHAT_PANE_ID
+    && !useShell.getState().browserTabs.some(tab => tab.session === workspace.id);
+}
+
+function isDetachedEmptyTab(workspace: WorkspaceTab): boolean {
+  const { connectionId, sessionPath } = workspace;
+  return !isHomeWorkspace(workspace) && isSingleChatTab(workspace) && !sessionPath
+    && !hasWorkspaceConnection(connectionId) && !transitions.isStarting(connectionId)
+    && !sessionPathWithHistory(connectionSnapshot(connectionId));
 }
 
 /**
  * 除了 `exceptWorkspaceId` 之外，还有没有别的标签页 / 会话面板引用这条连接。
  * 被引用就说明它仍是某个在屏幕上（或后台标签里）的会话，不能关。
  */
-function connectionInUseElsewhere(id: string, exceptWorkspaceId: string): boolean {
+function connectionInUseElsewhere(id: string, exceptWorkspaceId?: string): boolean {
   if (!id) return false;
   return useShell.getState().workspaces.some((workspace) =>
     workspace.id !== exceptWorkspaceId
@@ -130,6 +158,10 @@ async function show(id: string) {
   const workspace = shell.workspaces.find((item) => item.id === id);
   // 范围还没确定（bootstrap 之前）时不启动进程，否则会拿空 cwd 去连。
   if (!workspace || !workspace.cwd) return;
+  if (isDetachedEmptyTab(workspace)) {
+    await close(id);
+    return;
+  }
   // Select on every click, including a return to a tab whose worker is still starting.
   // 离开首页前先把首页处理掉：它已经是某个真实会话（有正文或正在工作）就把它
   // 升格成标签页，让那个会话继续留在后台；只有完全空着的首页才收掉连接。
@@ -201,7 +233,8 @@ async function runShow(id: string, cwd: string, requestedTarget: string) {
   // 那个项目的会话文件（pi 只检查目录存在）。给这个标签页一条全新的连接，旧的留给对账收养。
   const foreignLive = live;
   // 它记的 sessionPath 若就是那条外来连接的会话，也不是这个范围的，不能拿来复活。
-  const revivePath = foreignLive && connectionSnapshot(bound)?.state?.sessionFile === workspace.sessionPath ? undefined : workspace.sessionPath;
+  const rememberedPath = workspace.sessionPath ?? sessionPathWithHistory(connectionSnapshot(bound));
+  const revivePath = foreignLive && connectionSnapshot(bound)?.state?.sessionFile === rememberedPath ? undefined : rememberedPath;
   // 它记的会话此刻已经活在别的连接上（swap 的进程没起来、标签页还指着死掉的 id；或别的入口
   // 刚把它打开）：直接用那条连接，别再起一个进程去写同一个会话文件。
   const reviveOwner = revivePath ? connectionOwningSession(revivePath) : "";
@@ -260,11 +293,22 @@ async function runShow(id: string, cwd: string, requestedTarget: string) {
   if (surfaceStillCurrent(id, workspace.cwd)) focusWorkspaceConnection(target, workspace.cwd);
   // settle（不论成败）后 `transitions` 自动注销这条 target。
   await tracked;
+  const unavailable = revivePath && await sessionOpenFellBack(connectionId, revivePath);
+  const selected = useShell.getState().workspaces.find(item => item.id === id);
+  if (selected?.connectionId !== connectionId) return;
+  if (unavailable) {
+    // The worker is online, but the requested file was never opened.
+    if (isSingleChatTab(selected)) await close(id).catch(report);
+    else {
+      useShell.getState().bindWorkspaceConnection(id, "");
+      if (useWorkspace.getState().connectionId === connectionId) useWorkspace.getState().set({ connectionId: "" });
+      await retireConnection(connectionId, "无法打开原会话");
+    }
+    throw new Error("无法打开原会话，请从侧栏重新选择。");
+  }
   // 连接起来时用户可能已经点开了别的会话，或者首页范围已经变了。这次结果只能留在
   // 这个面自己的连接上，不能再把全局投影写回去——写回去就是被弹回首页。
   if (!surfaceStillCurrent(id, workspace.cwd)) return;
-  const selected = useShell.getState().workspaces.find(item => item.id === id);
-  if (selected?.connectionId !== connectionId) return;
   // bootstrap 不再预先建项目连接，附加 roots 跟着面上层后台同步，不挡首次渲染。
   if (useWorkspace.getState().workspaceMode === "project") {
     void syncConfiguredProjectRoots(workspace.cwd, connectionId).catch(() => undefined);
@@ -329,7 +373,7 @@ async function selectProject(path: string, mode: WorkspaceMode = "project") {
   const key = normalizeProjectPath(path);
   // 这个项目的标签页（header 是挂项目的）：优先上次用的那个，没有就回到最后一个
   // 已经开着的会话，而不是把用户丢到一个空首页。
-  const projectTabs = projectWorkspaceTabs(shell.workspaces, path);
+  const projectTabs = projectWorkspaceTabs(shell.workspaces, path).filter(item => !isDetachedEmptyTab(item));
   const remembered = shell.activeByProject[key] ?? shell.activeByProject[path];
   const existing = projectTabs.find((item) => item.id === remembered) ?? projectTabs.at(-1);
   if (existing) {
@@ -391,7 +435,7 @@ async function close(id: string) {
   const wasActive = shell.activeWorkspaceId === id;
   // 先标记再切面：`show` 会改全局投影并触发一次对账，那一次对账必须已经知道这条
   // 连接被放弃了，否则它会被当成孤儿再收养回一个新标签页。
-  const connection = workspace.connectionId;
+  const connection = connectionInUseElsewhere(workspace.connectionId, id) ? "" : workspace.connectionId;
   // 这个项目的最后一个标签关掉时，首页要落在**这个项目**上，不能被带到别的项目。
   const closedCwd = workspace.cwd;
   const closedMode: WorkspaceMode = closedCwd && closedCwd === useWorkspace.getState().homeDir ? "home" : "project";
@@ -410,6 +454,16 @@ async function close(id: string) {
 
 const deletingSessions = new Map<string, Promise<void>>();
 const openingSessions = new Map<string, Promise<void>>();
+
+async function sessionOpenFellBack(id: string, path: string): Promise<boolean> {
+  const snapshot = connectionSnapshot(id);
+  if (mobileRuntime() || snapshot?.connection !== "online") return false;
+  if (!sameProject(snapshot.state?.sessionFile, path)) return true;
+  if (sessionHasConversation(snapshot)) return false;
+  // Pi can also open a missing path as a new session under that same name.
+  // An explicitly opened empty worktree session already has a file on disk.
+  return !await sessionStamp(path).catch(() => undefined);
+}
 
 function deleteSession(path: string): Promise<void> {
   const pending = deletingSessions.get(path);
@@ -573,12 +627,10 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string }
   // settle（不论成败）后 `transitions` 自动注销这条 target。
   try {
     await tracked;
+    if (await sessionOpenFellBack(connectionId, session.path)) throw new Error("无法打开原会话，请从侧栏重新选择。");
   } catch (error) {
-    // 这个标签页是为这条会话开的，进程没起来（`startConnection` 已把连接收掉、快照离线）：
-    // 标签页不能留在一条空的、离线的会话上。关掉它，落回相邻的标签页 / 这个范围的新会话面。
-    const wasActive = useShell.getState().activeWorkspaceId === workspace.id;
-    useShell.getState().closeWorkspace(workspace.id);
-    if (wasActive) await show(useShell.getState().activeWorkspaceId).catch(() => undefined);
+    const current = useShell.getState().workspaces.find(item => item.id === workspace.id);
+    if (current?.connectionId === connectionId) await close(workspace.id).catch(report);
     throw error;
   }
   if (mode === "project") void syncConfiguredProjectRoots(cwd, connectionId).catch(() => undefined);
@@ -620,30 +672,36 @@ async function splitSession(paneId: string, dir: "right" | "down") {
 /* ------------------------------------------------------------------ *
  * 会话运行时治理：孤儿收养、连接预算。
  *
- * 不变量：每条活着的 pi 连接都必须被一个标签页持有；持有不下的按 LRU
- * 休眠（记住 sessionPath，激活时复活）。这样「多会话同时跑」才有边界：
- * 后台会话既不会丢，也不会把进程数拖到无上限。
+ * 后台连接有了对话或在处理请求时才出现在标签栏。后台的空闲会话可按预算
+ * 休眠；标签保留原会话文件，激活时重新连接。
  * ------------------------------------------------------------------ */
 
-/** 同时活着的 pi 进程上限。超出的空闲后台连接休眠（标签页保留，可复活）。性能 HUD 据此显示 N/上限。 */
+/** 同时活着的 pi 进程上限。性能 HUD 据此显示 N/上限。 */
 export const MAX_LIVE_CONNECTIONS = 8;
 
-/** 收养一条无人持有的连接：给它一个后台标签页，会话继续跑且可见。 */
-function adoptConnection(id: string, cwd: string) {
+/** 收养一条无人持有的连接，优先接回这条会话原来的休眠标签页。 */
+function adoptConnection(id: string, cwd: string, started = false) {
+  const snapshot = connectionSnapshot(id);
+  // A preloaded transcript can land before Pi confirms its sessionFile.
+  if (!snapshot || transcriptOwner(id)?.pending) return;
+  const conversation = sessionHasConversation(snapshot);
+  const { running, compacting } = snapshot.transcript;
+  if (!conversation && !started && !running && !compacting && !snapshot.dialogs.length) return;
+  const sessionPath = conversation ? snapshot.state?.sessionFile : undefined;
+  const title = snapshot.state?.sessionName?.trim() || firstUserTitle(snapshot.transcript) || undefined;
   const shell = useShell.getState();
-  const sessionPath = connectionSnapshot(id)?.state?.sessionFile ?? undefined;
-  const transcript = connectionSnapshot(id)?.transcript;
-  const title = transcript ? firstUserTitle(transcript) || undefined : undefined;
-  const workspace = shell.newWorkspace(cwd, id, { background: true });
-  if (sessionPath || title) {
-    useShell.getState().updateWorkspace(workspace.id, { sessionPath, title });
+  const dormant = sessionPath && shell.workspaces.find(tab => !isHomeWorkspace(tab)
+    && sameProject(tab.cwd, cwd) && sameProject(tab.sessionPath, sessionPath)
+    && !hasWorkspaceConnection(tab.connectionId) && !transitions.isStarting(tab.connectionId));
+  if (dormant) {
+    shell.updateWorkspace(dormant.id, { connectionId: id, sessionPath, title: title ?? dormant.title });
+  } else {
+    const workspace = shell.newWorkspace(cwd, id, { background: true });
+    if (sessionPath || title) shell.updateWorkspace(workspace.id, { sessionPath, title });
   }
 }
 
-/**
- * 对账：任何不在任何标签页（含分屏面板）上的活连接都被收养。幂等，可频繁调。
- * 典型来源：changeSession 在跑时 swap 出来的新连接、自动化开的连接。
- */
+/** 对账：让后台运行或已有对话的连接可见，比如 changeSession 交接后的旧会话。 */
 function reconcileOrphans() {
   if (useWorkspace.getState().runtimeTarget === "mobile") return;
   const shell = useShell.getState();
@@ -665,76 +723,73 @@ function reconcileOrphans() {
   enforceConnectionBudget();
 }
 
-/** 活跃度：被聚焦/正在跑的连接不算「可休眠」。 */
-function lastActiveAt(id: string): number {
-  const snapshot = connectionSnapshot(id);
-  // 快照还没建的（刚收养/正在启动）按「忙」处理：绝不休眠看不清状态的东西。
-  if (!snapshot) return Number.MAX_SAFE_INTEGER;
-  if (isSessionBusy(snapshot)) return Number.MAX_SAFE_INTEGER;
-  if (snapshot.dialogs.length > 0) return Number.MAX_SAFE_INTEGER;
-  return 0;
-}
-
-/**
- * 连接预算：活进程超过上限时，把最久没有产出的后台连接休眠（关进程，标签页
- * 保留 sessionPath，激活时用同一条会话文件复活）。正在跑/等审批的绝不休眠。
- */
+/** 只让空闲会话休眠。空的单会话标签随连接移除，已有历史的标签保留原会话。 */
 function enforceConnectionBudget(protectedConnection?: string) {
   const shell = useShell.getState();
-  // 正在关的连接不占预算，也不能被休眠逻辑再算一遍。
-  const live = workspaceConnectionIds().filter((id) => !transitions.isClosing(id));
-  if (live.length <= MAX_LIVE_CONNECTIONS) return;
+  const live = workspaceConnectionIds().filter(id => !transitions.isClosing(id) && !isClosingConnection(id));
+  let excess = live.length - MAX_LIVE_CONNECTIONS;
+  if (excess <= 0) return;
   const active = useWorkspace.getState().connectionId;
-  const scored = live
-    .map((id) => ({ id, pinned: lastActiveAt(id) === Number.MAX_SAFE_INTEGER || id === active || id === protectedConnection }))
-    .filter((item) => !item.pinned)
-    .map((item) => ({ ...item, messages: connectionSnapshot(item.id)?.transcript.messages.length ?? 0 }));
-  const excess = live.length - MAX_LIVE_CONNECTIONS;
-  const byConnection = new Map(shell.workspaces.map((workspace) => [workspace.connectionId, workspace]));
-  for (const item of scored.slice(0, excess)) {
-    const workspace = byConnection.get(item.id);
+  const byConnection = new Map(shell.workspaces.map(workspace => [workspace.connectionId, workspace]));
+  // Split panes don't track a sessionPath of their own, so they cannot be revived by the tab.
+  const splitConnections = new Set(shell.workspaces.flatMap(workspace => Object.values(workspace.sessions)
+    .map(pane => pane.connectionId).filter(id => id !== workspace.connectionId)));
+  for (const id of live) {
+    if (excess <= 0) break;
+    if (id === active || id === protectedConnection || splitConnections.has(id)
+      || transitions.isStarting(id) || isConnectionHandoff(id) || isSessionReplacing(id)) continue;
+    const snapshot = connectionSnapshot(id);
+    if (!snapshot || snapshot.connection !== "online" || snapshot.transcript.loading
+      || isSessionBusy(snapshot) || snapshot.dialogs.length > 0) continue;
+    const workspace = byConnection.get(id);
     if (workspace) {
-      const sessionPath = connectionSnapshot(item.id)?.state?.sessionFile;
-      useShell.getState().updateWorkspace(workspace.id, {
-        sessionPath: sessionPath ?? workspace.sessionPath,
-        connectionId: "",
-      });
+      if (workspace.id === shell.activeWorkspaceId) continue;
+      const sessionPath = sessionPathWithHistory(snapshot) ?? workspace.sessionPath;
+      if (sessionPath) {
+        useShell.getState().updateWorkspace(workspace.id, {
+          sessionPath,
+          title: snapshot.state?.sessionName?.trim() || firstUserTitle(snapshot.transcript) || workspace.title,
+          connectionId: "",
+        });
+      } else {
+        if (isHomeWorkspace(workspace) || !isSingleChatTab(workspace) || connectionHasWork(id)) continue;
+        useShell.getState().closeWorkspace(workspace.id);
+      }
     }
-    void retireConnection(item.id, "连接预算：后台会话已休眠");
+    excess -= 1;
+    void retireConnection(id, "连接预算：后台会话已休眠");
   }
 }
 
-/**
- * 「后台新会话」：自动化、批量任务的入口。开一个独立连接 + 后台标签页，
- * 不抢当前焦点，跑完留在侧栏（Working.../完成），可随时点开看。
- * `sessionPath` 时接着一个已有会话跑（钉钉桥接按群续会话）；读不了就退回新会话。
- */
+/** 启动供后台任务使用的连接。开始对话后才把它加入标签栏。 */
 async function openBackground(cwd: string, options?: { prompt?: string; sessionPath?: string }): Promise<string> {
-  const shell = useShell.getState();
   const target = `${cwd}#${crypto.randomUUID()}`;
-  const workspace = shell.newWorkspace(cwd, target, { background: true });
-  primeConnectionSnapshot(target);
-  let connectionId = target;
+  const connectionId = await openWorkspaceConnection(cwd, target, {
+    keepTranscript: true,
+    background: true,
+    ...(options?.sessionPath ? { sessionPath: options.sessionPath } : {}),
+  }) || target;
+  const active = useWorkspace.getState().connectionId;
+  // 路由还给同项目中用户正在看的会话。
+  if (active && active !== connectionId && sameProject(connectionCwd(active), cwd)) restoreProjectRoute(cwd, active);
+  let started = false;
   try {
-    const actual = await openWorkspaceConnection(cwd, target, {
-      keepTranscript: true,
-      background: true,
-      ...(options?.sessionPath ? { sessionPath: options.sessionPath } : {}),
-    });
-    if (actual && actual !== target) {
-      connectionId = actual;
-      primeConnectionSnapshot(actual);
-      useShell.getState().bindWorkspaceConnection(workspace.id, actual);
+    if (options?.prompt) {
+      const result = await sendPrompt({ type: "prompt", message: options.prompt }, connectionId, false);
+      started = result?.disposition === "started";
     }
   } catch (error) {
-    useShell.getState().closeWorkspace(workspace.id);
+    if (!mobileRuntime() && !connectionHasWork(connectionId) && !connectionInUseElsewhere(connectionId)
+      && useWorkspace.getState().connectionId !== connectionId) {
+      await retireConnection(connectionId, "后台会话未开始");
+    }
     throw error;
+  } finally {
+    if (hasWorkspaceConnection(connectionId) && !isClosingConnection(connectionId) && !connectionInUseElsewhere(connectionId)) {
+      adoptConnection(connectionId, connectionCwd(connectionId) ?? cwd, started);
+    }
+    enforceConnectionBudget(connectionId);
   }
-  const started = useWorkspace.getState().connectionId;
-  // 路由还给「这个范围里用户正在看的那条」；全局投影若是别的项目的连接，写进来就是错路由。
-  if (started && started !== connectionId && sameProject(connectionCwd(started), cwd)) restoreProjectRoute(cwd, started);
-  enforceConnectionBudget(connectionId);
-  if (options?.prompt) await sendPrompt({ type: "prompt", message: options.prompt }, connectionId, false);
   return connectionId;
 }
 
@@ -769,21 +824,31 @@ export function useWorkspaceTabsEffects() {
   const connectionId = useWorkspace((state) => state.connectionId);
   const cwd = useWorkspace((state) => state.cwd);
   const activeWorkspaceId = useShell((state) => state.activeWorkspaceId);
-  const liveConnections = useWorkspace((state) => state.liveSessions.length);
   // 首页是否还有会话面板。关掉/恢复它时要重跑首页那条 effect。
   const homeHasSession = useShell((state) => Boolean(state.workspaces.find((item) => item.id === HOME_WORKSPACE_ID)?.sessions[CHAT_PANE_ID]));
 
-  // 对账：任何一条活连接都必须有标签页持有（changeSession swap、后台任务开的
-  // 连接都会落在这里被收养成后台标签页）。挂在 liveSessions 上，跑起来/结束都会触发。
+  // 一批更新可能同时移除和加入会话。直接订阅列表变化，避免漏掉条数不变的新会话。
   useEffect(() => {
-    reconcileOrphans();
-  }, [liveConnections, connectionId]);
-  // swap 结束（成功或新进程没起来）时它名下的连接不再处于「交接中」，马上对账一次：
-  // 成功时旧会话被收养成后台标签页，失败时投影已经还给它，不会被收走。
-  useEffect(() => {
-    const reconcile = () => reconcileOrphans();
+    let pending = false;
+    let disposed = false;
+    const reconcile = () => {
+      if (pending) return;
+      pending = true;
+      queueMicrotask(() => {
+        pending = false;
+        if (!disposed) reconcileOrphans();
+      });
+    };
+    const stop = useWorkspace.subscribe((next, previous) => {
+      if (next.liveSessions !== previous.liveSessions || next.connectionId !== previous.connectionId) reconcile();
+    });
     window.addEventListener("orbit-connection-handoff", reconcile);
-    return () => window.removeEventListener("orbit-connection-handoff", reconcile);
+    reconcile();
+    return () => {
+      disposed = true;
+      stop();
+      window.removeEventListener("orbit-connection-handoff", reconcile);
+    };
   }, []);
 
   // 活动标签页的 scope 跟随全局投影（切范围、切会话时会变）；首页自己管连接。

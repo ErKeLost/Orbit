@@ -45,6 +45,8 @@ export type ChannelAdapter = {
   inbox: () => Promise<DingtalkRecord[]>;
   update: (id: string, patch: DingtalkRecordPatch) => Promise<DingtalkRecord>;
   send: (id: string, text: string, auto: boolean) => Promise<DingtalkRecord>;
+  /** 正文之外补发附件（一份附件一条文件消息）；频道不支持就不给。 */
+  sendFiles?: (id: string, paths: string[]) => Promise<DingtalkRecord>;
   /** 记下某个绑定的专属会话文件。 */
   bindingSession: (bindingId: string, sessionPath: string) => Promise<unknown>;
   /** 起草前的准备：取上下文和配置，定在哪个目录开 会话、规范（系统提示）和这一条的数据（用户消息）各是什么。`timeoutSecs` 只对抖音有意义。 */
@@ -62,6 +64,29 @@ export type ChannelAdapter = {
   /** 通知文案里的「哪里」：群名 / 作品名。 */
   placeOf: (record: DingtalkRecord) => string;
 };
+
+/**
+ * 一条回复真正发出去：正文在前，附件跟在后面。
+ *
+ * 钉钉的文件消息和正文互斥（一份附件一条消息，@ 挂不上去），所以顺序不能反——
+ * 先发附件，群里就先飘出一个没人解释的文件；正文发失败了也不能接着发附件。
+ * 没有正文时（只想把文件交出去）就直接发附件。
+ */
+export async function deliverReply(
+  adapter: Pick<ChannelAdapter, "send" | "sendFiles">,
+  id: string,
+  text: string,
+  files: readonly string[] = [],
+): Promise<{ sentText: boolean; sentFiles: number }> {
+  const body = text.trim();
+  let sentFiles = 0;
+  if (body) await adapter.send(id, body, false);
+  if (adapter.sendFiles && files.length) {
+    await adapter.sendFiles(id, [...files]);
+    sentFiles = files.length;
+  }
+  return { sentText: Boolean(body), sentFiles };
+}
 
 type InFlight = { record: DingtalkRecord; connectionId: string; timeoutSecs: number; stop: () => void; capture?: DraftCapture; allowIgnore?: boolean };
 

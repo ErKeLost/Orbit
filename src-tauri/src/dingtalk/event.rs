@@ -92,6 +92,17 @@ pub(super) fn image_media_ids(raw: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// 消息里的文件标记：`[文件消息](mediaId=@x)`、`[文件]报告.pdf(mediaId=@x)`，以及钉钉
+/// 把附件渲染成的 `[报价单.pdf](mediaid:@x)` 链接。图片已经先一步换掉了，碰不到这些。
+/// 三种写法都认，但只认带 mediaId / fileId 的那些——正文里普通的 markdown 链接不是附件。
+fn file_references() -> &'static Regex {
+    static FILE: OnceLock<Regex> = OnceLock::new();
+    regex(
+        &FILE,
+        r"\[(?:文件消息|文件|附件)\][^()\r\n]{0,120}\([^)]*\b(?:mediaId|fileId)\s*=\s*[^)]*\)|\[[^\]\r\n]{1,120}\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|tar|gz|txt|md|csv|json|mp4|mov|mp3|m4a|wav)\]\((?:mediaid|fileid):[@$][^\s)]+\)|\[(?:文件消息|文件|附件)\]",
+    )
+}
+
 /// 清理一段消息正文：统一换行、去控制字符、把图片标记换成占位、去掉 dws 附带的下载提示。
 pub(crate) fn clean_text(raw: &str) -> String {
     static HINT_A: OnceLock<Regex> = OnceLock::new();
@@ -103,6 +114,8 @@ pub(crate) fn clean_text(raw: &str) -> String {
         .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
         .collect();
     let text = image_references().replace_all(&normalized, "[图片]");
+    // 附件保留一个占位：模型要知道「这条消息带了文件」，正文里的 mediaId 链接没有意义。
+    let text = file_references().replace_all(&text, "[附件]");
     let text = regex(&HINT_A, r"(?s)注意[:：]\s*如需下载.*?命令下载").replace_all(&text, " ");
     let text = regex(&HINT_B, r"如需下载使用\s*dws[^\n]*?下载").replace_all(&text, " ");
     let text = regex(&BLANKS, r"\n{3,}").replace_all(&text, "\n\n");
@@ -493,6 +506,15 @@ mod tests {
         assert_eq!(clean_text("![截图](mediaid:$demo) 对比 ![截图](@other)"), "[图片] 对比 [图片]");
         assert!(!text.contains("mediaId"));
         assert!(!text.contains("如需下载"));
+    }
+
+    #[test]
+    fn file_markers_become_one_placeholder_but_ordinary_links_survive() {
+        assert_eq!(clean_text("[文件消息](mediaId=@pdf1) 麻烦看一下"), "[附件] 麻烦看一下");
+        assert_eq!(clean_text("[文件]报价单.xlsx(mediaId=@x)"), "[附件]");
+        assert_eq!(clean_text("[报价单.pdf](mediaid:@y) 第二页"), "[附件] 第二页");
+        // 普通链接（没有 mediaId/fileId）不是附件，不能动。
+        assert_eq!(clean_text("[文档](https://example.com/a.pdf) 在这里"), "[文档](https://example.com/a.pdf) 在这里");
     }
 
     #[test]

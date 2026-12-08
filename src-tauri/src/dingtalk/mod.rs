@@ -198,6 +198,18 @@ pub fn dingtalk_images(host: State<'_, DingtalkHost>, id: String, expected_draft
     host.core()?.message_images(&id, expected_draft_run.as_deref())
 }
 
+/// 这条记录某个起草轮次里的附件（文件、视频、语音）：落盘后给起草会话绝对路径。
+#[tauri::command(async)]
+pub fn dingtalk_files(host: State<'_, DingtalkHost>, id: String, expected_draft_run: Option<String>) -> Result<engine::files::Files, String> {
+    host.core()?.message_files(&id, expected_draft_run.as_deref())
+}
+
+/// 正文发完之后补发附件（一份附件一条文件消息）。
+#[tauri::command(async)]
+pub fn dingtalk_send_files(host: State<'_, DingtalkHost>, id: String, paths: Vec<String>) -> Result<Record, String> {
+    host.core()?.send_files(&id, &paths)
+}
+
 /// 仅钉钉起草会话会调用。账号、群和项目从原收件箱记录查。
 #[tauri::command]
 pub async fn dingtalk_memory_recall(
@@ -221,6 +233,7 @@ pub fn dingtalk_finish_draft(host: State<'_, DingtalkHost>, id: String, patch: R
 fn reply_record(mut record: Record) -> Record {
     record.dev_task = None;
     record.task_session = None;
+    record.task_workspaces = None;
     record
 }
 
@@ -230,10 +243,11 @@ pub fn dingtalk_learned_method(host: State<'_, DingtalkHost>, id: String, withdr
     host.core()?.learned_method(&id, withdraw)
 }
 
-/// Open one ordinary Pi session per attributed task, in the existing bound project.
+/// Reserve one Pi session per attributed task. Every Git root of the bound project
+/// gets its own checkout and branch so concurrent tasks never share a working tree.
 #[tauri::command(async)]
-pub fn dingtalk_task_prepare(host: State<'_, DingtalkHost>, id: String, expected_draft_run: Option<String>) -> Result<development::ProjectSession, String> {
-    host.core()?.prepare_project_session(&id, expected_draft_run.as_deref())
+pub fn dingtalk_task_prepare(host: State<'_, DingtalkHost>, id: String, expected_draft_run: Option<String>, extra_roots: Option<Vec<String>>) -> Result<development::PreparedTask, String> {
+    host.core()?.prepare_project_session(&id, expected_draft_run.as_deref(), extra_roots.as_deref().unwrap_or(&[]))
 }
 
 #[tauri::command(async)]

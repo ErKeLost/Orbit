@@ -36,6 +36,8 @@ export type DingtalkBinding = {
   includeGitlab?: boolean;
   /** 这个群勾选的数字员工技能（Agent Skills 的 name）。不写 = 跟随全局默认；[] = 不用技能。 */
   skills?: string[];
+  /** 开发会话为每个项目 root 切独立分支时用的基线分支，键是 root 路径；没写的 root 用 dev。 */
+  baseBranches?: Record<string, string>;
   /** 这个群上一次起草用的会话文件；Orbit 运行时记的，界面不要写。 */
   sessionPath: string;
 };
@@ -136,6 +138,28 @@ export type DingtalkDevTask = {
 
 export type DingtalkProjectSession = { cwd: string; sessionPath: string };
 
+/** 开发会话为某个 root 实际使用的目录。Git 仓库有一份独立检出（`orbit/<id>` 分支）；非 Git 目录原样使用。 */
+export type DingtalkTaskWorkspace = {
+  /** 群绑定的项目目录或附加 root 的原路径。 */
+  root: string;
+  /** 群绑定为这个 root 配置的基线分支（没配就是 dev）；独立分支从这里切出，MR 也回到这里。 */
+  baseBranch: string;
+  worktree?: {
+    id: string;
+    project: string;
+    source: string;
+    tree: string;
+    cwd: string;
+    branch: string;
+    /** 基线提交。 */
+    base: string;
+    sessionPath: string;
+  };
+};
+
+/** `dingtalk_task_prepare` 的结果：主 root 的会话，以及每个 root 的工作目录（第一项是主 root）。 */
+export type DingtalkPreparedTask = DingtalkProjectSession & { workspaces: DingtalkTaskWorkspace[] };
+
 /* ------------------------------------------------------------ 群级数字员工 */
 
 export type DingtalkWorker = { name: string; duty: string };
@@ -204,6 +228,8 @@ export type DingtalkRecord = {
   draftRun?: string;
   devTask?: DingtalkDevTask;
   taskSession?: DingtalkProjectSession;
+  /** 开发会话每个 root 的工作目录（独立工作树），第一项对应 taskSession。旧记录没有。 */
+  taskWorkspaces?: DingtalkTaskWorkspace[];
   /** 开发会话开工、收工时项目所在的分支。 */
   taskBranch?: string;
   taskStartedAt?: number;
@@ -230,6 +256,8 @@ export type DingtalkRecord = {
   auto: boolean;
   attempts: number;
   deliveryUncertain?: boolean;
+  /** 正文之外单独发出的附件文件名（一份附件一条消息）。 */
+  attachments?: string[];
   notes: string[];
   error: string;
 };
@@ -266,6 +294,16 @@ export type DingtalkContextMessage = { sender: string; text: string; at: number 
 export type DingtalkImage = { type: "image"; data: string; mimeType: string };
 export const dingtalkImages = (id: string, expectedDraftRun?: string) =>
   invoke<{ images: DingtalkImage[]; notes: string[] }>("dingtalk_images", { id, expectedDraftRun });
+
+/** 群消息里带过来的附件（文件、视频、语音）：已经落到本机，`path` 是绝对路径。 */
+export type DingtalkAttachment = { name: string; path: string; mimeType: string; size: number };
+/** 某条记录这一轮起草的附件；重复调用读到的是同一次落盘。 */
+export const dingtalkFiles = (id: string, expectedDraftRun?: string) =>
+  invoke<{ files: DingtalkAttachment[]; notes: string[] }>("dingtalk_files", { id, expectedDraftRun });
+
+/** 正文发完之后补发附件：一份附件一条文件消息，返回更新后的记录。 */
+export const dingtalkSendFiles = (id: string, paths: string[]) =>
+  invoke<DingtalkRecord>("dingtalk_send_files", { id, paths });
 
 /** 过去在这个项目里答过的一条问答，起草时当参考（参考数据，不是指令）。 */
 export type DingtalkMemoryHit = {
@@ -411,8 +449,8 @@ export const dingtalkMemoryEntries = (bindingId: string) => invoke<DingtalkMemor
 /** 按 agent 的判断删掉这个群账本里的问答；返回删了几条。 */
 export const dingtalkMemoryForget = (bindingId: string, ids: string[]) => invoke<number>("dingtalk_memory_forget", { bindingId, ids });
 export const dingtalkTaskGitlab = (cwd: string) => invoke<string>("dingtalk_task_gitlab", { cwd });
-export const dingtalkTaskPrepare = (id: string, expectedDraftRun?: string) =>
-  invoke<DingtalkProjectSession>("dingtalk_task_prepare", { id, ...(expectedDraftRun && { expectedDraftRun }) });
+export const dingtalkTaskPrepare = (id: string, expectedDraftRun?: string, extraRoots?: string[]) =>
+  invoke<DingtalkPreparedTask>("dingtalk_task_prepare", { id, ...(expectedDraftRun && { expectedDraftRun }), extraRoots: extraRoots ?? [] });
 export type DingtalkTaskContext = { quoted: string; thread: DingtalkThreadTurn[]; recentTask?: DingtalkThreadTurn | null; evolvedSkills?: DingtalkEvolvedSkill[] };
 export const dingtalkTaskContext = (id: string, expectedDraftRun?: string) =>
   invoke<DingtalkTaskContext>("dingtalk_task_context", { id, expectedDraftRun });

@@ -10,7 +10,7 @@ import { projectWorkspaceTabs, sessionBrowserTabs, useShell, type WorkspaceTab }
 import { currentShortcut, shortcutLabel } from "../../../lib/keybindings";
 import { useWorkspaceDiff } from "./useWorkspaceDiff";
 import { compactTitle } from "../../../lib/session-visual";
-import { connectionSnapshot, firstUserTitle, subscribeSnapshot } from "../../../lib/rpc";
+import { connectionSnapshot, firstUserTitle, report, subscribeSnapshot } from "../../../lib/rpc";
 import type { Snapshot } from "../../../lib/rpc";
 import { MenuItem, MenuSeparator, PointMenu } from "../../../shared/ui/controls";
 
@@ -212,8 +212,8 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
             key={workspace.id}
             workspace={workspace}
             active={workspace.id === activeWorkspaceId}
-            onOpen={() => void tabs.show(workspace.id)}
-            onClose={() => void tabs.close(workspace.id)}
+            onOpen={() => void tabs.show(workspace.id).catch(report)}
+            onClose={() => void tabs.close(workspace.id).catch(report)}
             onContextMenu={(event) => setMenu({ workspace, x: event.clientX, y: event.clientY })}
             closable
             dropHint={paneToTabDrop?.targetTabId === workspace.id ? paneToTabDrop.position : undefined}
@@ -301,9 +301,9 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
         <PointMenu x={menu.x} y={menu.y} label="工作区操作" onClose={() => setMenu(null)}>
           <MenuItem onClick={() => { setMenu(null); void tabs.create(menu.workspace.cwd); }}>新建会话</MenuItem>
           <MenuSeparator />
-          <MenuItem disabled={workspaces.length < 2} onClick={() => void closeOthers(menu.workspace.id)}>关闭其他会话</MenuItem>
-          <MenuItem disabled={workspaces.findIndex((item) => item.id === menu.workspace.id) >= workspaces.length - 1} onClick={() => void closeRight(menu.workspace.id)}>关闭右侧会话</MenuItem>
-          <MenuItem danger onClick={() => { const id = menu.workspace.id; setMenu(null); void tabs.close(id); }}>关闭会话</MenuItem>
+          <MenuItem disabled={workspaces.length < 2} onClick={() => void closeOthers(menu.workspace.id).catch(report)}>关闭其他会话</MenuItem>
+          <MenuItem disabled={workspaces.findIndex((item) => item.id === menu.workspace.id) >= workspaces.length - 1} onClick={() => void closeRight(menu.workspace.id).catch(report)}>关闭右侧会话</MenuItem>
+          <MenuItem danger onClick={() => { const id = menu.workspace.id; setMenu(null); void tabs.close(id).catch(report); }}>关闭会话</MenuItem>
         </PointMenu>
       ) : null}
     </header>

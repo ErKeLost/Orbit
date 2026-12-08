@@ -676,6 +676,10 @@ pub fn run() {
             #[cfg(desktop)]
             dingtalk::dingtalk_images,
             #[cfg(desktop)]
+            dingtalk::dingtalk_files,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_send_files,
+            #[cfg(desktop)]
             dingtalk::dingtalk_memory_recall,
             #[cfg(desktop)]
             dingtalk::dingtalk_finish_draft,

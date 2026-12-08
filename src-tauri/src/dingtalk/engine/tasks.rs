@@ -1,6 +1,7 @@
 use super::*;
-use crate::dingtalk::development::{ProjectSession, PublicationDraft, Task};
+use crate::dingtalk::development::{PreparedTask, ProjectSession, PublicationDraft, Task, TaskWorkspace};
 use crate::gitlab::{task_mr::Repository, GitlabConfig};
+use std::path::Path;
 
 pub(super) fn scoped_record<'a>(inner: &'a Inner, id: &str, owner: &str) -> Result<&'a Record, String> {
     let record = inner
@@ -93,10 +94,12 @@ impl Core {
                 record.draft_run.clear();
                 record.dev_task = None;
                 record.task_session = None;
+                record.task_workspaces = None;
                 record.assignment = None;
             } else if record.has_development() && scoped_record(&inner, &record.id, owner).is_err() {
                 record.dev_task = None;
                 record.task_session = None;
+                record.task_workspaces = None;
             }
         }
         records.sort_by_key(|record| std::cmp::Reverse(record.received_at));
@@ -116,28 +119,129 @@ impl Core {
         Ok(claim)
     }
 
-    pub(crate) fn prepare_project_session(&self, id: &str, run: Option<&str>) -> Result<ProjectSession, String> {
+    /// The bound directory followed by the project's additional roots, deduplicated.
+    /// Each Git root gets its own checkout so concurrent tasks never share a working tree.
+    fn task_roots(cwd: &str, extra_roots: &[String]) -> Result<Vec<String>, String> {
+        let mut roots = vec![cwd.to_owned()];
+        for extra in extra_roots {
+            if extra.trim().is_empty() {
+                continue;
+            }
+            let key = extra.trim_end_matches(['/', '\\']);
+            if roots.iter().any(|root| root.trim_end_matches(['/', '\\']) == key) {
+                continue;
+            }
+            if !crate::git::expand_home(extra).is_dir() {
+                return Err(format!("项目的附加目录不存在：{extra}"));
+            }
+            roots.push(extra.clone());
+        }
+        Ok(roots)
+    }
+
+    /// A Git root gets a checkout on its own `orbit/<id>` branch cut from the group's
+    /// base branch (the remote's tip when reachable, otherwise the local branch).
+    /// A directory outside Git is handed to the session as-is and noted in the inbox.
+    fn open_task_workspace(storage: &Path, root: &str, branch: &str, notes: &mut Vec<String>) -> Result<TaskWorkspace, String> {
+        let path = crate::git::expand_home(root);
+        if !path.is_dir() {
+            return Err(format!("项目目录不存在：{root}"));
+        }
+        if crate::git::git_stdout(&path, &["rev-parse", "--show-toplevel"]).is_none() {
+            notes.push(format!("{root} 不是 Git 仓库，开发会话直接在该目录工作"));
+            return Ok(TaskWorkspace { root: root.into(), base_branch: branch.into(), worktree: None });
+        }
+        let worktree = match crate::session_worktrees::create(
+            storage,
+            &path,
+            &path,
+            branch,
+            crate::session_worktrees::SetupOptions { fetch_latest: true, ..Default::default() },
+            crate::sessions::encoded_sessions_dir,
+        ) {
+            Ok(worktree) => worktree,
+            Err(_) => {
+                // An offline Mac or a repo without the remote still starts from the local
+                // branch. If that fails too, the local error is the one worth showing.
+                let local = crate::session_worktrees::create(
+                    storage,
+                    &path,
+                    &path,
+                    branch,
+                    crate::session_worktrees::SetupOptions::default(),
+                    crate::sessions::encoded_sessions_dir,
+                )?;
+                notes.push(format!("未能拉取 {branch} 的最新远端提交，{root} 基于本地分支"));
+                local
+            }
+        };
+        Ok(TaskWorkspace { root: root.into(), base_branch: branch.into(), worktree: Some(worktree) })
+    }
+
+    pub(crate) fn prepare_project_session(&self, id: &str, run: Option<&str>, extra_roots: &[String]) -> Result<PreparedTask, String> {
+        self.prepare_project_session_in(&crate::session_worktrees::storage()?, id, run, extra_roots)
+    }
+
+    pub(super) fn prepare_project_session_in(&self, storage: &Path, id: &str, run: Option<&str>, extra_roots: &[String]) -> Result<PreparedTask, String> {
         let claim = self.claim_task(id, run)?;
-        if run.is_some() {
+        let roots = Self::task_roots(&claim.record.cwd, extra_roots)?;
+        let branches: Vec<String> = {
             let inner = self.lock();
             let binding = inner.config.binding(&claim.record.binding_id).ok_or("找不到群绑定")?;
-            if binding.allow_auto_develop != Some(true) {
+            if run.is_some() && binding.allow_auto_develop != Some(true) {
                 return Err("本群需要手动开始开发。请在桌面收件箱点「交给 agent」处理这条需求。".into());
             }
-        }
-        let session = ProjectSession::reserve(&claim.record.cwd, id)?;
+            roots.iter().map(|root| binding.base_branch_for(root)).collect()
+        };
+        let mut notes = Vec::new();
+        let _checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
+        // Records from before per-root checkouts keep their session in the bound directory.
+        let legacy = claim.record.task_session.is_some() && claim.record.task_workspaces.is_none();
+        let workspaces = if legacy {
+            roots.iter().zip(&branches).map(|(root, branch)| TaskWorkspace { root: root.clone(), base_branch: branch.clone(), worktree: None }).collect()
+        } else {
+            match &claim.record.task_workspaces {
+                Some(saved) if saved.iter().map(|w| w.root.as_str()).eq(roots.iter().map(String::as_str)) => {
+                    for worktree in saved.iter().filter_map(|w| w.worktree.as_ref()) {
+                        crate::session_worktrees::ensure_present(worktree)?;
+                    }
+                    saved.clone()
+                }
+                Some(_) => return Err("开发会话的项目目录已变更，请在原项目中检查独立会话".into()),
+                None => {
+                    let mut workspaces = Vec::with_capacity(roots.len());
+                    for (root, branch) in roots.iter().zip(&branches) {
+                        workspaces.push(Self::open_task_workspace(storage, root, branch, &mut notes)?);
+                    }
+                    workspaces
+                }
+            }
+        };
+        let session = if legacy {
+            claim.record.task_session.clone().ok_or("找不到开发会话")?
+        } else {
+            match &workspaces[0].worktree {
+                Some(worktree) => ProjectSession {
+                    cwd: worktree.cwd.to_string_lossy().into_owned(),
+                    session_path: worktree.session_path.to_string_lossy().into_owned(),
+                },
+                None => ProjectSession::reserve(&claim.record.cwd, id)?,
+            }
+        };
         claim.check_account()?;
         match &claim.record.task_session {
-            Some(saved) if saved != &session => return Err("开发会话的项目或归属已变更".into()),
+            Some(saved) if !legacy && saved != &session => return Err("开发会话的项目或归属已变更".into()),
             Some(_) => {},
             None => {
                 claim.save(|row| {
                     row.task_session = Some(session.clone());
+                    row.task_workspaces = Some(workspaces.clone());
                     row.task_started_at = Some(now_ms());
+                    row.notes.extend(notes);
                 })?;
             }
         }
-        Ok(session)
+        Ok(PreparedTask { session, workspaces })
     }
 
     #[allow(clippy::too_many_arguments, reason = "one field per column the finish writes")]

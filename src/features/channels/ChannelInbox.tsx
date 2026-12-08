@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, CircleAlert, CircleX, Clock, FolderOpen, FolderPlus, Loader, Minus, PenLine, Settings, Trash, type IconComponent } from "../../shared/ui/icons";
+import { Check, CircleAlert, CircleX, Clock, FolderOpen, FolderPlus, Loader, Minus, Paperclip, PenLine, Settings, Trash, type IconComponent } from "../../shared/ui/icons";
+import { open } from "@tauri-apps/plugin-dialog";
 import { useWorkspace, type SettingsPage } from "../../lib/store";
 import { ProjectPicker } from "./ProjectPicker";
+import { deliverReply } from "./channelRuntime";
 import { report } from "../../lib/rpc";
+import { desktopRuntime } from "../../lib/runtime";
 import type { DingtalkRecord, DingtalkRecordPatch, DingtalkStatus } from "../../lib/dingtalk";
 import { Button, Disclosure, Segmented, TextArea } from "../../shared/ui/controls";
 import { TrafficLightSpacer } from "../shell/chrome";
@@ -49,6 +52,11 @@ export type InboxAdapter = {
   /** 删掉一条记录（不管什么状态）。 */
   remove: (id: string) => Promise<unknown>;
   send: (id: string, text: string, auto: boolean) => Promise<DingtalkRecord>;
+  /**
+   * 正文之外补发附件（一份附件一条文件消息）。频道不支持就不给这个方法——
+   * 按钮也不会出现。
+   */
+  sendFiles?: (id: string, paths: string[]) => Promise<DingtalkRecord>;
   settingsPage: SettingsPage;
   /** 空态与说明。 */
   emptyList: (filter: Filter) => string;
@@ -158,6 +166,25 @@ function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel:
     useWorkspace.getState().set({ panel: "chat" });
     void tabs.openSession({ path: record.sessionPath, cwd: record.cwd }).catch(report);
   };
+  // 这次要随回复一起发出去的附件（本机路径）。正文发出后逐个补发文件消息。
+  const [files, setFiles] = useState<string[]>([]);
+  const pickFiles = async () => {
+    try {
+      const selected = await open({ multiple: true, title: "选择要发到群里的附件", directory: false });
+      if (!selected) return;
+      const paths = (Array.isArray(selected) ? selected : [selected]).filter(Boolean);
+      setFiles((current) => [...current, ...paths.filter((path) => !current.includes(path))]);
+    } catch (error) {
+      report(error);
+    }
+  };
+  // 附件只在这台电脑上有意义：文件在本机、dws 也在本机。配对手机可以回文字，但没有这两样。
+  const attach = desktopRuntime() ? adapter.sendFiles : undefined;
+  const send = () => void run("发送", async () => {
+    const sent = await deliverReply(adapter, record.id, draft, attach ? files : []);
+    setFiles([]);
+    toast.success(sent.sentFiles ? `回复已发送，附带 ${sent.sentFiles} 个附件` : "已发送");
+  });
   const localOnly = adapter.source === "dingtalk" && record.orbitOnly;
   const editable = !localOnly && (record.status === "drafted" || record.status === "needs_you" || record.status === "failed");
   const ignore = () => void run("忽略", () => adapter.update(record.id, { status: "ignored" }));
@@ -236,6 +263,16 @@ function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel:
               已{record.auto ? "自动" : "由你确认"}发送 · {record.sentAt ? relativeFromNow(record.sentAt) : ""}
             </span>
             <p className="whitespace-pre-wrap rounded-lg border border-line bg-fill-weak px-3 py-2.5 text-sm leading-relaxed">{record.reply}</p>
+            {record.attachments?.length ? (
+              <ul className="flex flex-col gap-1 text-xs text-ink-2">
+                {record.attachments.map((name) => (
+                  <li key={name} className="inline-flex items-center gap-1.5">
+                    <Paperclip className="size-3 shrink-0 text-ink-3" strokeWidth={1.75} />
+                    {name}
+                  </li>
+                ))}
+              </ul>
+            ) : null}
           </section>
         ) : null}
 
@@ -273,17 +310,48 @@ function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel:
               回复
             </label>
             <TextArea id="channel-draft" rows={6} value={draft} onChange={(event) => setEdited(event.target.value)} className="text-sm leading-relaxed" />
+            {files.length ? (
+              <ul className="flex flex-wrap gap-1.5">
+                {files.map((path) => (
+                  <li key={path} className="inline-flex max-w-full items-center gap-1 rounded-md bg-fill px-1.5 py-0.5 text-2xs text-ink-2">
+                    <Paperclip className="size-3 shrink-0 text-ink-3" strokeWidth={1.75} />
+                    <span className="min-w-0 truncate" title={path}>{path.split(/[\\/]/).at(-1)}</span>
+                    <button
+                      type="button"
+                      aria-label={`移除 ${path}`}
+                      disabled={busy}
+                      onClick={() => setFiles((current) => current.filter((item) => item !== path))}
+                      className="shrink-0 text-ink-3 hover:text-ink-1 disabled:opacity-40"
+                    >
+                      <Minus className="size-3" strokeWidth={1.75} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
             <p className="text-2xs text-ink-3">{adapter.filterNote(record, config)}</p>
             <div className="mt-1 flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                disabled={busy || !draft.trim()}
-                onClick={() => void run("发送", async () => { await adapter.send(record.id, draft, false); toast.success("已发送"); })}
+                disabled={busy || (!draft.trim() && !files.length) || (record.deliveryUncertain && !draft.trim())}
+                onClick={send}
                 className="inline-flex h-7 items-center gap-1.5 rounded-md bg-ink-1 px-3 text-xs font-medium text-background-base hover:bg-ink-1/70 disabled:opacity-40"
               >
                 <Check className="size-3" strokeWidth={1.75} />
-                {record.deliveryUncertain ? "已核对原群，重新发送" : "发送"}
+                {record.deliveryUncertain ? "已核对原群，重新发送" : files.length ? `发送（含 ${files.length} 个附件）` : "发送"}
               </button>
+              {attach ? (
+                <button
+                  type="button"
+                  disabled={busy}
+                  title="附件会作为单独的文件消息发到这个群"
+                  onClick={() => void pickFiles()}
+                  className={`${OUTLINE} text-ink-2 hover:bg-fill hover:text-ink-1 disabled:opacity-40`}
+                >
+                  <Paperclip className="size-3" strokeWidth={1.75} />
+                  附件
+                </button>
+              ) : null}
               {!record.ownerCommand && <button
                 type="button"
                 disabled={busy}

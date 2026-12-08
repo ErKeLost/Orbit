@@ -11,7 +11,7 @@ import { useWorkspace } from "../src/lib/store"
  * 关键断言：打开/切换会话永远不会关掉另一条已经有内容的连接。
  */
 
-type Snap = { connection: string; transcript: { messages: unknown[]; running: boolean; compacting: boolean }; dialogs: { id: string }[]; state: { sessionFile: string } | null }
+type Snap = { connection: string; transcript: { messages: unknown[]; running: boolean; compacting: boolean }; dialogs: { id: string }[]; state: { sessionFile: string; messageCount?: number } | null }
 type Model = {
   connections: Map<string, { cwd: string }>
   snapshots: Map<string, Snap>
@@ -28,6 +28,11 @@ type Model = {
   openGates: Array<() => void>
   /** 模拟进程起不来：真实实现里 `startConnection` 先登记连接、失败再摘掉并标 offline。 */
   failOpen: boolean
+  unreadableSession?: string
+  emptySession?: string
+  missingFile?: string
+  unconfirmedPreview?: string
+  failPrompt?: boolean
   /** 正在关闭的连接（closeConnection 从发起到收尾）。 */
   closing: Map<string, Promise<void>>
 }
@@ -70,7 +75,7 @@ mock.module("../src/lib/rpc", () => ({
     model.snapshots.set(active, s)
   },
   async closeWorkspaceConnection(id: string) {
-    if (!id) return
+    if (!model.connections.has(id)) return
     model.closed.push(id)
     const task = (async () => {
       // 真实实现里会话还在跑时会先 abort（最长 60s）才从 `connections` 里摘掉。
@@ -101,7 +106,12 @@ mock.module("../src/lib/rpc", () => ({
     }
     const s = snap(id)
     s.connection = "online"
-    if (options?.sessionPath) { s.state = { sessionFile: options.sessionPath }; model.sessionOwners.set(options.sessionPath, id) }
+    if (options?.sessionPath) {
+      const sessionFile = model.unreadableSession === options.sessionPath ? `${cwd}/new-unused.jsonl` : options.sessionPath
+      const hasMessages = sessionFile === options.sessionPath && model.emptySession !== sessionFile
+      s.state = { sessionFile, messageCount: hasMessages ? 1 : 0 }
+      model.sessionOwners.set(sessionFile, id)
+    }
     model.snapshots.set(id, s)
     if (model.returnHostId) {
       const actual = `host:${id}`
@@ -115,10 +125,15 @@ mock.module("../src/lib/rpc", () => ({
   primeConnectionSnapshot: (id: string) => { if (!model.snapshots.has(id)) model.snapshots.set(id, fresh()) },
   restoreProjectRoute(cwd: string, id: string) { if (model.connections.has(id)) model.projectActive.set(cwd, id) },
   isConnectionHandoff: () => false,
+  isSessionReplacing: () => false,
   // 真实实现里 closeConnection 从发起就登记在 closingConnections 里，收尾才摘。
   isClosingConnection: (id: string) => model.closing.has(id),
   whenConnectionClosed: (id: string) => model.closing.get(id),
   retireSession: mock(async (_path: string) => {}),
+  async sessionStamp(path: string) {
+    if (model.missingFile === path) throw new Error("会话文件不存在")
+    return { size: 100, mtimeMs: 0 }
+  },
   setDesktopScope(cwd: string, mode: string) {
     currentCwd = cwd
     useWorkspace.getState().set({ cwd, workspaceMode: mode })
@@ -126,14 +141,17 @@ mock.module("../src/lib/rpc", () => ({
   async closeConnection() {},
   async listSessions() { return [] },
   async sendPrompt(command: { type: string; message: string }, target: string) {
+    if (model.failPrompt) throw new Error("发送失败")
     // 模拟一次真实投递：把这条用户消息写进该连接的 transcript。
     const s = snap(target)
-    s.transcript.messages = [...s.transcript.messages, { message: { role: "user", content: command.message } }]
+    s.transcript.messages = [...s.transcript.messages, { id: "live-user", message: { role: "user", content: command.message } }]
     model.snapshots.set(target, s)
+    return { disposition: "started" }
   },
   firstUserTitle: (transcript?: { messages: { message: { role: string; content?: unknown } }[] }) =>
     transcript?.messages.find(item => item.message.role === "user")?.message.content as string | undefined,
   workspaceConnectionIds: () => [...model.connections.keys()],
+  transcriptOwner: (id: string) => model.unconfirmedPreview === id ? { pending: true } : undefined,
   report() {},
   async connect() {},
   async syncConfiguredProjectRoots() {},
@@ -141,16 +159,18 @@ mock.module("../src/lib/rpc", () => ({
 }))
 
 const { useWorkspaceTabs } = await import("../src/features/shell/use-workspace-tabs")
-const { useShell, HOME_WORKSPACE_ID } = await import("../src/features/shell/shellStore")
+const { useShell, HOME_WORKSPACE_ID, newHomeWorkspace } = await import("../src/features/shell/shellStore")
 
 function reset(cwd = "/p") {
   model.connections.clear(); model.snapshots.clear(); model.projectActive.clear(); model.sessionOwners.clear(); model.closing.clear(); model.closed.length = 0; model.opened.length = 0
   model.deferClose = false; model.releaseClose = null; model.deferOpen = false; model.openGates = []; model.failOpen = false; model.returnHostId = false
+  model.unreadableSession = undefined; model.emptySession = undefined; model.missingFile = undefined; model.failPrompt = false; model.unconfirmedPreview = undefined
   currentCwd = cwd
   useShell.setState({
-    workspaces: [{ id: HOME_WORKSPACE_ID, cwd, connectionId: "", layout: { kind: "leaf", id: "chat" }, panes: {}, sessions: { chat: { connectionId: "" } }, activePane: "chat" } as never],
+    workspaces: [newHomeWorkspace(cwd)],
     activeWorkspaceId: HOME_WORKSPACE_ID,
     activeByProject: {},
+    browserTabs: [],
   })
   useWorkspace.getState().set({ cwd, connectionId: "", connection: "online", workspaceMode: "project", state: null } as never)
 }
@@ -199,6 +219,8 @@ describe("多 session 后台运行", () => {
     const tabs = useWorkspaceTabs()
     const slow = useShell.getState().newWorkspace("/slow", "", { background: true })
     const other = useShell.getState().newWorkspace("/other", "", { background: true })
+    useShell.getState().updateWorkspace(slow.id, { sessionPath: "/slow/slow.jsonl" })
+    useShell.getState().updateWorkspace(other.id, { sessionPath: "/other/other.jsonl" })
     model.deferOpen = true
     const first = tabs.show(slow.id)
     model.deferOpen = false
@@ -231,7 +253,8 @@ describe("多 session 后台运行", () => {
 
   test("旧项目的连接收尾时保留用户随后选中的项目", async () => {
     const tabs = useWorkspaceTabs()
-    useShell.getState().newWorkspace("/slow", "", { background: true })
+    const tab = useShell.getState().newWorkspace("/slow", "", { background: true })
+    useShell.getState().updateWorkspace(tab.id, { sessionPath: "/slow/slow.jsonl" })
     model.deferOpen = true
     const slow = tabs.selectProject("/slow")
     model.deferOpen = false
@@ -243,13 +266,11 @@ describe("多 session 后台运行", () => {
 
   test("分屏会话启动过程中切到另一个标签，连接就绪后保留新标签的焦点", async () => {
     const tabs = useWorkspaceTabs()
-    const source = useShell.getState().newWorkspace("/source")
-    await tabs.show(source.id)
+    await tabs.openSession({ path: "/source/source.jsonl", cwd: "/source" })
     model.deferOpen = true
     const split = tabs.splitSession("chat", "right")
     model.deferOpen = false
-    const next = useShell.getState().newWorkspace("/next")
-    await tabs.show(next.id)
+    await tabs.openSession({ path: "/next/next.jsonl", cwd: "/next" })
     const projected = useWorkspace.getState().connectionId
     model.openGates[0]()
     await split
@@ -340,7 +361,7 @@ describe("多 session 后台运行", () => {
     // 模拟 changeSession swap 出来的新连接：活着，但没有任何标签页持有它。
     const orphan = "/p#orphan-1"
     model.connections.set(orphan, { cwd: "/p" })
-    patch(orphan, { connection: "online", state: { sessionFile: "/p/orphan.jsonl" }, transcript: { messages: [{ message: { role: "user" } }], running: true } as never })
+    patch(orphan, { connection: "online", state: { sessionFile: "/p/orphan.jsonl" }, transcript: { messages: [{ id: "user", message: { role: "user" } }], running: true } as never })
 
     // liveSessions 变化会触发 effects 里的 reconcileOrphans；测试里直接调控制器入口。
     tabs.reconcile()
@@ -348,6 +369,104 @@ describe("多 session 后台运行", () => {
     // 它不该被 close，也不影响 A
     expect(model.closed).not.toContain(orphan)
     expect(alive()).toContain(aConn)
+  })
+
+  test("对账跳过空连接分配的 JSONL 路径，开始对话后才加一个标签页", async () => {
+    const tabs = useWorkspaceTabs()
+    await tabs.openSession({ path: "/p/current.jsonl", cwd: "/p" })
+    const active = useShell.getState().activeWorkspaceId
+    const ids = ["/p#unused-ask", "/p#unused-task", "/p#loading-history"]
+    for (const id of ids) {
+      model.connections.set(id, { cwd: "/p" })
+      patch(id, { connection: "online", state: { sessionFile: `${id}.jsonl`, messageCount: 0 } })
+    }
+    patch(ids[1], { transcript: { messages: [{ id: "queued-preview", message: { role: "user", content: "尚未提交" } }], running: false, compacting: false } })
+    model.unconfirmedPreview = ids[2]
+    patch(ids[2], { transcript: { messages: [{ id: "history-preview", message: { role: "user", content: "预读的旧会话" } }], running: false, compacting: false } })
+    tabs.reconcile()
+    expect(useShell.getState().workspaces.map(w => w.id)).toEqual([active, HOME_WORKSPACE_ID])
+    expect(alive()).toEqual(expect.arrayContaining(ids))
+
+    patch(ids[0], { transcript: { messages: [{ id: "user", message: { role: "user", content: "分析一下" } }], running: true, compacting: false } })
+    tabs.reconcile()
+    tabs.reconcile()
+    expect(tabsFor(ids[0])).toHaveLength(1)
+    expect(tabsFor(ids[1])).toHaveLength(0)
+    expect(tabsFor(ids[2])).toHaveLength(0)
+    expect(useShell.getState().activeWorkspaceId).toBe(active)
+  })
+
+  test("后台任务准备期间不占标签，首条消息发送失败时回收空连接", async () => {
+    const tabs = useWorkspaceTabs()
+    const id = await tabs.openBackground("/p")
+    expect(alive()).toContain(id)
+    expect(tabsFor(id)).toHaveLength(0)
+
+    model.failPrompt = true
+    await expect(tabs.openBackground("/p", { prompt: "开始任务" })).rejects.toThrow("发送失败")
+    expect(model.closed).toContain(model.opened.at(-1)!)
+    expect(useShell.getState().workspaces.map(w => w.id)).toEqual([HOME_WORKSPACE_ID])
+  })
+
+  test("点到已断开且没有会话文件的旧标签，移除它并保留当前对话", async () => {
+    const tabs = useWorkspaceTabs()
+    await tabs.openSession({ path: "/p/current.jsonl", cwd: "/p" })
+    const active = useShell.getState().activeWorkspaceId
+    const connectionId = useWorkspace.getState().connectionId
+    const stale = useShell.getState().newWorkspace("/p", "/p#gone", { background: true })
+
+    await tabs.show(stale.id)
+
+    expect(useShell.getState().workspaces.some(w => w.id === stale.id)).toBe(false)
+    expect(useShell.getState().activeWorkspaceId).toBe(active)
+    expect(useWorkspace.getState().connectionId).toBe(connectionId)
+    expect(model.opened).toEqual([connectionId])
+  })
+
+  test.each(["退回新路径", "原路径已不存在"])("休眠标签无法恢复时移除空页（%s）", async (mode) => {
+    const tabs = useWorkspaceTabs()
+    await tabs.openSession({ path: "/p/current.jsonl", cwd: "/p" })
+    const active = useShell.getState().activeWorkspaceId
+    const connectionId = useWorkspace.getState().connectionId
+    const stale = useShell.getState().newWorkspace("/p", "", { background: true })
+    const missing = "/p/missing.jsonl"
+    if (mode === "退回新路径") model.unreadableSession = missing
+    else {
+      model.emptySession = missing
+      model.missingFile = missing
+    }
+    useShell.getState().updateWorkspace(stale.id, { sessionPath: missing })
+
+    await expect(tabs.show(stale.id)).rejects.toThrow("无法打开原会话")
+
+    expect(useShell.getState().workspaces.some(w => w.id === stale.id)).toBe(false)
+    expect(useShell.getState().activeWorkspaceId).toBe(active)
+    expect(useWorkspace.getState().connectionId).toBe(connectionId)
+    expect(alive()).toEqual([connectionId])
+  })
+
+  test("可以打开已落盘但尚未发消息的独立工作树会话", async () => {
+    const tabs = useWorkspaceTabs()
+    const path = "/sessions/empty-worktree.jsonl"
+    model.emptySession = path
+    await tabs.openSession({ path, cwd: "/worktree" })
+    const active = useShell.getState().workspaces.find(w => w.id === useShell.getState().activeWorkspaceId)!
+    expect(active.sessionPath).toBe(path)
+    expect(snap(active.connectionId).state).toEqual({ sessionFile: path, messageCount: 0 })
+  })
+
+  test("后台接回已有历史时复用休眠标签页，不创建重复标签", async () => {
+    const tabs = useWorkspaceTabs()
+    const path = "/p/earlier.jsonl"
+    const dormant = useShell.getState().newWorkspace("/p", "", { background: true })
+    useShell.getState().updateWorkspace(dormant.id, { sessionPath: path })
+
+    const connectionId = await tabs.openBackground("/p", { sessionPath: path })
+    tabs.reconcile()
+
+    expect(tabsFor(connectionId)).toEqual([dormant.id])
+    expect(useShell.getState().workspaces.find(w => w.id === dormant.id)?.sessions.chat.connectionId).toBe(connectionId)
+    expect(useShell.getState().activeWorkspaceId).toBe(HOME_WORKSPACE_ID)
   })
 
   test("关掉的标签页不会被对账当成孤儿再收养回来（连接还在 abort 时也一样）", async () => {
@@ -385,7 +504,7 @@ describe("多 session 后台运行", () => {
     for (let i = 0; i < 10; i += 1) {
       const id = `/p#idle-${i}`
       model.connections.set(id, { cwd: "/p" })
-      patch(id, { connection: "online", state: { sessionFile: `/p/idle-${i}.jsonl` }, transcript: { messages: [{ message: { role: "user" } }], running: false } as never })
+      patch(id, { connection: "online", state: { sessionFile: `/p/idle-${i}.jsonl` }, transcript: { messages: [{ id: "user", message: { role: "user" } }], running: false } as never })
       const w = useShell.getState().newWorkspace("/p", id, { background: true })
       ids.push(id); void w
     }
@@ -400,6 +519,26 @@ describe("多 session 后台运行", () => {
     // 休眠后：标签页还在（连接已摘除），sessionPath 留着以便复活
     const dormantTabs = useShell.getState().workspaces.filter(w => !w.connectionId && w.sessionPath)
     expect(dormantTabs.length).toBeGreaterThanOrEqual(dormant.length)
+  })
+
+  test("连接预算回收空白标签时不把预分配的路径存成历史会话", async () => {
+    const tabs = useWorkspaceTabs()
+    await tabs.openSession({ path: "/p/current.jsonl", cwd: "/p" })
+    const active = useShell.getState().activeWorkspaceId
+    const blankId = "/p#unused"
+    model.connections.set(blankId, { cwd: "/p" })
+    patch(blankId, { connection: "online", state: { sessionFile: "/p/unused.jsonl", messageCount: 0 } })
+    const blank = useShell.getState().newWorkspace("/p", blankId, { background: true })
+    for (let i = 0; i < 8; i++) {
+      const id = `/p#busy-${i}`
+      model.connections.set(id, { cwd: "/p" })
+      patch(id, { connection: "online", transcript: { messages: [], running: true, compacting: false } })
+    }
+
+    tabs.reconcile()
+    expect(model.closed).toEqual([blankId])
+    expect(useShell.getState().workspaces.some(w => w.id === blank.id)).toBe(false)
+    expect(useShell.getState().activeWorkspaceId).toBe(active)
   })
 
   test("openBackground：自动化后台会话不抢焦点、能收 prompt", async () => {

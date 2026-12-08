@@ -1,11 +1,12 @@
 import { act, Profiler } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, test, vi } from "vitest";
-import { emptyTranscript } from "../../../lib/protocol";
-import { patchConnectionSnapshot, snapshotListeners, snapshots } from "../../../lib/rpc";
+import { emptyTranscript, type RpcSessionState } from "../../../lib/protocol";
+import { connections, patchConnectionSnapshot, sessionOwners, snapshotListeners, snapshots } from "../../../lib/rpc";
 import { workspaceStore } from "../../../lib/store";
 import { newWorkspaceTab } from "../shellModel";
 import { useShell } from "../shellStore";
+import { useWorkspaceTabsEffects } from "../use-workspace-tabs";
 import { TitleBar } from "./TitleBar";
 
 vi.mock("./useWorkspaceDiff", () => ({ useWorkspaceDiff: () => undefined }));
@@ -54,4 +55,60 @@ test("streaming preserves the focused tab and commits only changed labels and wo
     vi.unstubAllGlobals();
   }
   expect(snapshotListeners.has(id)).toBe(false);
+});
+
+function SessionTabs() {
+  useWorkspaceTabsEffects();
+  return <TitleBar railsHidden={false} />;
+}
+
+test("the title bar shows a background tab once its conversation starts, even when the live session count is unchanged", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const previousWorkspace = workspaceStore.getState();
+  const previousShell = useShell.getState();
+  const cwd = "/work/title-bar";
+  const viewing = "viewing-fixture";
+  const earlier = "earlier-fixture";
+  const preparing = "preparing-fixture";
+  const sessionFile = (id: string) => `/sessions/${id}.jsonl`;
+  const initialState = (id: string): RpcSessionState => ({
+    sessionId: id, sessionFile: sessionFile(id), messageCount: 0, pendingMessageCount: 0,
+    thinkingLevel: "off", isStreaming: false, isCompacting: false,
+    steeringMode: "all", followUpMode: "all", autoCompactionEnabled: false,
+  });
+  const transcript = (content: string) => ({ ...emptyTranscript(), messages: [{ id: "user", message: { role: "user" as const, content } }] });
+  const active = { ...newWorkspaceTab(cwd, viewing), title: "当前会话" };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const labels = () => [...host.querySelectorAll('[role="tab"]')].map(tab => tab.getAttribute("title"));
+  try {
+    workspaceStore.setState({ cwd, connectionId: viewing, runtimeTarget: "desktop", state: null, liveSessions: [] });
+    useShell.setState({ workspaces: [active], activeWorkspaceId: active.id });
+    for (const id of [viewing, earlier, preparing]) connections.set(id, { token: Symbol(id), cwd });
+    patchConnectionSnapshot(earlier, { connection: "online", state: initialState(earlier), transcript: transcript("已有后台对话") });
+    patchConnectionSnapshot(preparing, { connection: "online", state: initialState(preparing) });
+    await act(async () => root.render(<SessionTabs />));
+    expect(labels()).toEqual(["当前会话", "已有后台对话"]);
+    expect(workspaceStore.getState().liveSessions).toHaveLength(1);
+
+    await act(async () => {
+      connections.delete(earlier);
+      patchConnectionSnapshot(preparing, { transcript: transcript("新后台对话") });
+    });
+    expect(workspaceStore.getState().liveSessions).toHaveLength(1);
+    expect(labels()).toEqual(["当前会话", "已有后台对话", "新后台对话"]);
+    expect(host.querySelector('[aria-selected="true"]')?.textContent).toBe("当前会话");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    for (const id of [viewing, earlier, preparing]) {
+      connections.delete(id);
+      snapshots.delete(id);
+      sessionOwners.delete(sessionFile(id));
+    }
+    workspaceStore.setState(previousWorkspace);
+    useShell.setState(previousShell);
+    vi.unstubAllGlobals();
+  }
 });

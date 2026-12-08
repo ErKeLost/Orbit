@@ -27,6 +27,7 @@ use super::model::{self, status, Config, Record, RecordPatch, MODE_AUTO};
 
 mod employee_ops;
 pub(super) mod evolution;
+pub(super) mod files;
 pub(super) mod images;
 mod command_receipt;
 mod owner_watch;
@@ -164,6 +165,46 @@ impl Inner {
     fn reviews(&self, record: &Record) -> draft_context::ReviewedReplies<'_> {
         draft_context::ReviewedReplies::new(record, &self.memory, self.config.memory)
     }
+}
+
+/// 一份要发出去的附件：dws 只认工作目录里的相对路径，所以拆成目录 + 文件名。
+struct Upload {
+    name: String,
+    directory: PathBuf,
+}
+
+/// 一条消息最多补几份附件、每份多大：钉钉那边也有上限，别把一个几百兆的包塞进群里。
+const MAX_UPLOADS: usize = 5;
+const MAX_UPLOAD_BYTES: u64 = 30 * 1024 * 1024;
+
+/// 校验界面选的文件：真实存在、是普通文件、不超过大小上限、文件名能拿去给 dws。
+fn validate_uploads(paths: &[String]) -> Result<Vec<Upload>, String> {
+    if paths.is_empty() {
+        return Err("没有选择附件".into());
+    }
+    if paths.len() > MAX_UPLOADS {
+        return Err(format!("一条消息最多附带 {MAX_UPLOADS} 个附件"));
+    }
+    let mut uploads = Vec::new();
+    for path in paths {
+        let canonical = std::fs::canonicalize(path).map_err(|_| format!("附件不可读：{path}"))?;
+        let meta = std::fs::symlink_metadata(&canonical).map_err(|_| format!("附件不可读：{path}"))?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(format!("不是可以发送的文件：{path}"));
+        }
+        if meta.len() > MAX_UPLOAD_BYTES {
+            return Err(format!("「{}」超过 {}MB，没法发到群里", canonical.file_name().and_then(|n| n.to_str()).unwrap_or(path), MAX_UPLOAD_BYTES / 1024 / 1024));
+        }
+        let name = canonical
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
+            .ok_or_else(|| format!("文件名不可用：{path}"))?
+            .to_string();
+        let directory = canonical.parent().ok_or_else(|| format!("找不到附件所在目录：{path}"))?.to_path_buf();
+        uploads.push(Upload { name, directory });
+    }
+    Ok(uploads)
 }
 
 pub(crate) struct Core {
@@ -1492,9 +1533,96 @@ impl Core {
         result
     }
 
+    /// 给这条记录发附件（`--msg-type file`）：草稿发出之后单独补的文件消息。
+    ///
+    /// 钉钉的文件消息与正文互斥，一条文件一条消息，@ 也挂不上去——所以调用方先发正文，
+    /// 再发附件；已经发过的记录还可以继续补。每个文件单独一个幂等键，重试不会重复发。
+    pub(crate) fn send_files(self: &Arc<Self>, id: &str, paths: &[String]) -> Result<Record, String> {
+        let files = validate_uploads(paths)?;
+        let (record, config, resolved) = {
+            let (mut inner, owner) = self.verified_owner()?;
+            let record = inner.inbox.iter().find(|record| record.id == id).cloned().ok_or("找不到这条消息")?;
+            if owner != record.owner_profile {
+                return Err("这条消息不属于当前钉钉账号，不能发送".into());
+            }
+            if record.owner_command || record.source != crate::channels::record::SOURCE_DINGTALK {
+                return Err("只有钉钉群消息可以带附件".into());
+            }
+            if record.orbit_only || record.status == status::IGNORED || record.status == status::UNBOUND {
+                return Err("这条记录不能发送附件".into());
+            }
+            if !matches!(record.status.as_str(), status::DRAFTED | status::FAILED | status::SENT) {
+                return Err("回复还没起草好，暂时不能带附件".into());
+            }
+            if inner.sending.contains_key(id) {
+                return Err("正在发送，请稍候".into());
+            }
+            let config = inner.config.clone();
+            // 群 / 项目绑定变了就不该再把本机文件发进这个群。
+            if !config.binding(&record.binding_id).is_some_and(|b| b.enabled
+                && b.cwd == record.cwd && b.conversation_id == record.conversation_id)
+            {
+                return Err("群或项目绑定已变更，不能发送".into());
+            }
+            let resolved = dws::resolve(&config.dws_path, &self.dir)?;
+            inner.sending.insert(id.to_string(), None);
+            (record, config, resolved)
+        };
+        let result = self.send_files_now(&record, &config, &resolved.path, &files);
+        self.lock().sending.remove(id);
+        self.sink.changed();
+        result
+    }
+
+    fn send_files_now(&self, record: &Record, config: &Config, dws_path: &Path, files: &[Upload]) -> Result<Record, String> {
+        let ai_tag = match config.ai_tag.as_str() {
+            "always" => true,
+            "never" => false,
+            _ => false,
+        };
+        let mut sent: Vec<String> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        for (index, file) in files.iter().enumerate() {
+            let key = format!("orbit-dingtalk-{}-file{}", record.id, index + 1);
+            let args = dws::send_file_args(&dws::SendFileRequest {
+                conversation_id: &record.conversation_id,
+                name: &file.name,
+                ai_tag,
+                idempotency_key: &key,
+                profile: &record.owner_profile,
+            });
+            // dws 只收工作目录内的相对路径：cd 到文件所在目录，只传文件名。
+            let outcome = run(dws_path, &args, Some(&file.directory), Duration::from_secs(120)).and_then(|output| {
+                if output.success() && !stdout_reports_failure(&output.stdout) {
+                    return Ok(dws::sent_file_id(&output.stdout, &record.conversation_id));
+                }
+                Err(describe_failure(&output))
+            });
+            match outcome {
+                Ok(_) => sent.push(file.name.clone()),
+                Err(error) => failures.push(format!("{}：{error}", file.name)),
+            }
+        }
+        let mut inner = self.lock();
+        let stored = inner.inbox.iter_mut().find(|row| row.id == record.id).ok_or("发送记录已变更，请到原群核对投递结果")?;
+        if !sent.is_empty() {
+            stored.attachments.extend(sent.iter().cloned());
+            stored.notes.push(format!("已发送附件：{}", sent.join("、")));
+        }
+        if !failures.is_empty() {
+            stored.error = format!("附件发送失败：{}", failures.join("；"));
+        }
+        let result = stored.clone();
+        self.persist_inbox(&mut inner);
+        if failures.is_empty() {
+            Ok(result)
+        } else {
+            Err(result.error.clone())
+        }
+    }
+
     /// 我加入的群：设置页绑定群时列出来选。
-    pub(crate) fn groups(&self, expected_owner: Option<&str>) -> Result<Vec<dws::Group>, String> {
-        let config = self.config();
+    pub(crate) fn groups(&self, expected_owner: Option<&str>) -> Result<Vec<dws::Group>, String> {        let config = self.config();
         let resolved = dws::resolve(&config.dws_path, &self.dir)?;
         let profile = match expected_owner {
             Some(owner) if !owner.is_empty() && authenticated_owner(&resolved.path, &config.profile) == owner => owner,

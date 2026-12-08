@@ -58,6 +58,10 @@ pub struct Record {
     /// Ordinary Pi session in the bound project, independent of historical worktree sessions.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) task_session: Option<crate::dingtalk::development::ProjectSession>,
+    /// 开发会话每个 root 的工作目录（独立工作树）；第一项与 task_session 对应。
+    /// 旧记录没有这个字段，会话仍在群绑定的目录里。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) task_workspaces: Option<Vec<crate::dingtalk::development::TaskWorkspace>>,
     /// 旧版本记录的绑定目录分支，保留用于读取历史。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) task_branch: String,
@@ -86,6 +90,9 @@ pub struct Record {
     pub sent_at: Option<i64>,
     /// 是自动发的，还是你点了确认。
     pub auto: bool,
+    /// 正文之外单独发出的附件（文件名，按发送顺序）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
     /// 发送尝试次数：钉钉的幂等键不能重复用，重发要换新键。
     pub attempts: u32,
     /// A timeout, duplicate key or incomplete delivery receipt requires a human check before retry.
@@ -144,6 +151,7 @@ impl Default for Record {
             session_path: String::new(),
             dev_task: None,
             task_session: None,
+            task_workspaces: None,
             task_branch: String::new(),
             task_started_at: None,
             development_completed: false,
@@ -157,6 +165,7 @@ impl Default for Record {
             reply: String::new(),
             sent_at: None,
             auto: false,
+            attachments: Vec::new(),
             attempts: 0,
             delivery_uncertain: false,
             notes: Vec::new(),
@@ -189,7 +198,7 @@ pub struct RecordPatch {
 
 impl Record {
     pub(crate) fn has_development(&self) -> bool {
-        self.task_session.is_some() || self.dev_task.is_some()
+        self.task_session.is_some() || self.task_workspaces.is_some() || self.dev_task.is_some()
     }
 
     pub(crate) fn apply(&mut self, patch: RecordPatch) -> Result<(), String> {

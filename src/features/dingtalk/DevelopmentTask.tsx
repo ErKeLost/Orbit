@@ -6,6 +6,7 @@ import { Copy } from "../../shared/ui/icons";
 import { toast } from "../../shared/ui/toast";
 import { useWorkspaceTabs } from "../shell/use-workspace-tabs";
 import { openDevelopmentSession, openTaskMr, taskInScope } from "./model/development";
+import { taskRoots } from "./model/taskWorkspace";
 
 export function DevelopmentTask({ record }: { record: DingtalkRecord }) {
   const desktop = useWorkspace(state => state.runtimeTarget === "desktop");
@@ -20,8 +21,8 @@ export function DevelopmentTask({ record }: { record: DingtalkRecord }) {
         if (!live?.devTask || !taskInScope(live, status) || live.devTask.sessionPath !== record.devTask?.sessionPath) throw new Error("历史会话或群绑定已变更");
         return tabs.openSession({ cwd: live.devTask.worktree, path: live.devTask.sessionPath });
       }
-      const task = await dingtalkTaskPrepare(record.id);
-      client.setQueryData<DingtalkRecord[]>(DINGTALK_INBOX_KEY, rows => rows?.map(row => row.id === record.id ? { ...row, taskSession: task } : row));
+      const task = await dingtalkTaskPrepare(record.id, undefined, taskRoots(record));
+      client.setQueryData<DingtalkRecord[]>(DINGTALK_INBOX_KEY, rows => rows?.map(row => row.id === record.id ? { ...row, taskSession: { cwd: task.cwd, sessionPath: task.sessionPath }, taskWorkspaces: task.workspaces } : row));
       await openDevelopmentSession(record, task, tabs.openSession, () => client.getQueryData<DingtalkStatusReport>(DINGTALK_STATUS_KEY));
     },
     onError: error => toast.error("打开开发会话失败", { description: String(error) }),

@@ -186,6 +186,8 @@ const EXCLUDED: Record<string, string> = {
   dingtalk_task_prepare: "reserves a project session for the desktop's authenticated group binding",
   dingtalk_task_context: "selects the prior task's context for an authenticated desktop session",
   dingtalk_images: "loads pictures from the original DingTalk message using the bound desktop account",
+  dingtalk_files: "downloads the message's own attachments into this desktop's data directory; the drafting session runs here and reads them by absolute path",
+  dingtalk_send_files: "sends local files through the bound desktop account and its dweb working directory; a phone has neither the files nor dws",
   dingtalk_task_retry_mr: "reconciles a publication through the bound desktop's GitLab account",
   dingtalk_task_finish: "accepts the result of the attributed development turn on the desktop",
   dingtalk_task_gitlab: "resolves the configured desktop project's fetch remote to an existing GitLab project",
