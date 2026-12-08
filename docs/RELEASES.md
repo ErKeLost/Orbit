@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.103
+
+- 修 Windows 升级后标题栏变成两层：1.0.99 去掉了原生标题栏、由页面自己画最小化 / 最大化 / 关闭，但窗口状态插件默认连 `decorated` 一起恢复，`.window-state.json` 里还是旧版存下的 `true`，于是启动时又把原生标题栏加回来，叠在页面画的按钮上面。现在插件只恢复位置、大小、最大化、可见和全屏，装饰只听 `tauri.windows.conf.json` 的，老用户升级后原生标题栏不再出现。
+
 ## v1.0.102
 
 - 钉钉群使用「全部工具」时，进度查询的只读保护随本轮结束，之后恢复这个会话原有的工具。

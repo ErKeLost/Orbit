@@ -316,9 +316,22 @@ pub fn run() {
             let _ = window.set_focus();
         }
     }));
+    // Window state: geometry, maximized, visible and fullscreen are the user's
+    // and survive a restart. Decorations are not: `tauri.windows.conf.json` turns
+    // them off and the page draws its own window buttons (`WindowControls`), but
+    // the plugin's default flags include DECORATIONS, so a `.window-state.json`
+    // written by a version before 1.0.99 (`decorated: true`) put the native
+    // title bar back on top of them.
     #[cfg(desktop)]
     let builder = builder
-        .plugin(tauri_plugin_window_state::Builder::default().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::default()
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::all()
+                        & !tauri_plugin_window_state::StateFlags::DECORATIONS,
+                )
+                .build(),
+        )
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
