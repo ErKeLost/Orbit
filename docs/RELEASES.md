@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.98
+
+- **Pi 还在启动时就能选模型、切模式**：首页出现的那一两秒里，模型菜单可以直接打开——目录是上一次 `get_available_models` 存在本机的那份（`lib/model-catalog.ts`），搜索、分组和在线时一样；现在选的模型先记下（chip 立刻就是它），连接拿到 `get_state` 后、放行之前先 `set_model`，Pi 确认了才写默认模型，所以第一条消息用的就是选的那个；Pi 不认这个模型就回滚并提示，连接照常在线。多 agent / 浏览器操作 / 电脑操作三个开关同样在启动中可点：开关值先落本地，连上后由 `ensureSessionModes` 推给 Pi。发送仍然要等 Pi 在线。
+
 ## v1.0.97
 
 - **「我的分身」的保存状态说清楚**：「回复示例」一直是可选的——保存前只比较两个框和磁盘上的是否一致，Rust 侧只 trim 和限字数，示例留空照样存。但按钮只在有未保存改动时才亮，旁边的提示又是固定的一句「偏好保存后，从下一次普通群聊起草开始生效」，于是存过一次之后按钮灰掉，看起来像是因为没填示例不让存。现在提示跟随状态：有改动时写「有没保存的修改」，和已保存的一致时写「偏好已保存，从下一次普通群聊起草开始生效」，两个框都空时才是原来那句；和设置页其余部分的「所有修改都已保存」一致。补了测试：只填表达偏好、示例留空能保存，存完后提示变成已保存、按钮变灰。

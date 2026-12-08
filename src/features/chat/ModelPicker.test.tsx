@@ -7,7 +7,7 @@ import { useWorkspace } from "../../lib/store";
 import { ModelPicker } from "./ModelPicker";
 
 const rpc = vi.hoisted(() => ({
-  request: vi.fn(), refresh: vi.fn(), expectModel: vi.fn(), settleModel: vi.fn(), report: vi.fn(), persistDefaultModel: vi.fn(),
+  request: vi.fn(), refresh: vi.fn(), expectModel: vi.fn(), settleModel: vi.fn(), report: vi.fn(), persistDefaultModel: vi.fn(), deferModel: vi.fn(), pendingModel: vi.fn(),
 }));
 vi.mock("../../lib/rpc", () => rpc);
 vi.mock("../../components/ModelMeta", () => ({ ModelLogo: () => null }));
@@ -73,7 +73,7 @@ test("shows the remembered model while Pi is still starting, then the live one",
   useWorkspace.setState({ state: null, connection: "connecting" });
   await act(async () => root.render(<QueryClientProvider client={client}><ModelPicker /></QueryClientProvider>));
   const control = host.querySelector<HTMLButtonElement>('[data-model-control]')!;
-  expect(control.disabled).toBe(true);
+  expect(control.disabled).toBe(false);
   expect(control.textContent).toContain("glm-5.4");
   expect(control.textContent).toContain("High");
   expect(control.title).toBe("fixture · glm-5.4");
@@ -93,6 +93,38 @@ test("does not pass the remembered model off as live when Pi reports none", asyn
   await act(async () => root.render(<QueryClientProvider client={client}><ModelPicker /></QueryClientProvider>));
   const control = host.querySelector<HTMLButtonElement>('[data-model-control]')!;
   await waitForPicker(() => expect(control.textContent).toBe("选择模型"));
+});
+
+test("while Pi is still starting, opens the cached catalog and defers the choice", async () => {
+  localStorage.setItem("pi-gui.modelCatalog.v1", JSON.stringify([model, otherModel, { ...model, provider: "elsewhere", id: "far-away" }]));
+  localStorage.setItem("pi-gui.lastModel.v1", JSON.stringify({ provider: "fixture", id: "glm-5.4", name: "GLM 5.4", reasoning: true, thinkingLevel: "high" }));
+  useWorkspace.setState({ state: null, connection: "connecting" });
+  await openPicker();
+  const rows = document.querySelectorAll<HTMLButtonElement>(".composer-model-row");
+  // 分组跟着 chip 上画的模型：没有 state 时也要只列同一个 provider 的。
+  expect(rows).toHaveLength(2);
+  expect([...rows].every((row) => !row.disabled)).toBe(true);
+  expect(document.body.textContent).toContain("Pi 还在启动，现在选的模型连上后立即生效");
+
+  await act(async () => rows[1].click());
+  expect(rpc.deferModel).toHaveBeenCalledWith("connection-1", { provider: "fixture", id: "other-model" });
+  expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "set_model" }), expect.anything(), expect.anything());
+  expect(rpc.persistDefaultModel).not.toHaveBeenCalled();
+  // 没有在线就没有往 Pi 发目录请求：目录来自缓存。
+  expect(rpc.request).not.toHaveBeenCalledWith(expect.objectContaining({ type: "get_available_models" }), expect.anything(), expect.anything());
+});
+
+test("a choice made before Pi is up shows on the chip at once", async () => {
+  localStorage.setItem("pi-gui.modelCatalog.v1", JSON.stringify([model, otherModel]));
+  localStorage.setItem("pi-gui.lastModel.v1", JSON.stringify({ provider: "fixture", id: "glm-5.4", name: "GLM 5.4", reasoning: true, thinkingLevel: "high" }));
+  rpc.pendingModel.mockReturnValue({ provider: "fixture", id: "other-model" });
+  useWorkspace.setState({ state: null, connection: "connecting" });
+  await act(async () => root.render(<QueryClientProvider client={client}><ModelPicker /></QueryClientProvider>));
+  const control = host.querySelector<HTMLButtonElement>('[data-model-control]')!;
+  // 刚选的优先于记住的；名字从缓存目录里查，档位沿用会话的。
+  expect(control.textContent).toContain("other-model");
+  expect(control.textContent).toContain("High");
+  expect(control.title).toBe("fixture · other-model");
 });
 
 function slider() {

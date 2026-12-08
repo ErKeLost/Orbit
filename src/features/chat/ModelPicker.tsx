@@ -2,9 +2,10 @@ import { memo, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { isSessionBusy, useWorkspace, useWorkspaceStore } from "../../lib/store";
 import { modelLabel } from "../../lib/model-meta";
-import { expectModel, persistDefaultModel, refresh, report, request, settleModel } from "../../lib/rpc";
-import { recallModel } from "../../lib/last-model";
-import type { Model, RpcSessionState } from "../../lib/protocol";
+import { expectModel, deferModel, persistDefaultModel, pendingModel, refresh, report, request, settleModel } from "../../lib/rpc";
+import { useRecalledModel } from "../../lib/last-model";
+import { recallCatalog, rememberCatalog } from "../../lib/model-catalog";
+import { sameModel, type Model, type RpcSessionState } from "../../lib/protocol";
 import { Popover } from "../../shared/ui/Popover";
 import { Check, ChevronDown, Search } from "../../shared/ui/icons";
 import { ModelLogo } from "../../components/ModelMeta";
@@ -49,22 +50,37 @@ function ModelPickerImpl() {
   // 结果前台面板的模型没变——就是那个「点了没反应」。
   const target = useSessionTarget();
   const workspace = useWorkspaceStore();
-  const online = useWorkspace((state) => state.connection === "online");
+  const connection = useWorkspace((state) => state.connection);
+  const online = connection === "online";
+  const waiting = connection === "connecting" ? "Pi 还在启动" : "Pi 未连接";
   const sessionBusy = useWorkspace(isSessionBusy);
   const locked = !online || sessionBusy;
   const state = useWorkspace((workspace) => workspace.state);
   const current = state?.model;
-  // Pi 进程冷启动到 `get_state` 回来要一两秒，这之前先把上一次的模型画出来（见 `lib/last-model.ts`），
-  // 真实状态一到就换上。在线却没有模型不算预览：那是 Pi 真的没报告模型。
-  const preview = !current && !online ? recallModel() : null;
-  const shown = current ?? preview;
+  // Pi 进程冷启动到 `get_state` 回来要一两秒。这之前 chip 先画：用户刚选的（待 Pi 确认）优先，
+  // 其次上一次记住的那个（见 `lib/last-model.ts`）；真实状态一到就换上。
+  // 在线却没有模型不算预览：那是 Pi 真的没报告模型。
+  const pending = current ? undefined : pendingModel(target);
+  const remembered = useRecalledModel();
+  const recalled = !current && !online ? remembered : null;
+  const shown = current ?? pending ?? recalled;
+  // 目录同理（见 `lib/model-catalog.ts`）：Pi 还没起来就先摆出上一份，用户此刻就能选。
+  const recalledCatalog = useMemo(() => {
+    const models = recallCatalog();
+    return models ? { models } : undefined;
+  }, []);
   const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const models = useQuery({
     queryKey: ["pi", "models", project, target],
-    queryFn: () => request<{ models: Model[] }>({ type: "get_available_models" }, 30000, target),
+    queryFn: async () => {
+      const result = await request<{ models: Model[] }>({ type: "get_available_models" }, 30000, target);
+      rememberCatalog(result.models);
+      return result;
+    },
     enabled: online,
+    placeholderData: recalledCatalog,
   });
   const levels = useQuery({
     queryKey: ["pi", "levels", project, target, state?.sessionId, ...modelIdentity(current)],
@@ -82,7 +98,11 @@ function ModelPickerImpl() {
     onError: (error) => report(new Error(`设置 Effort 失败：${error.message}`)),
   });
   const allModels = models.data?.models ?? emptyModels;
-  const activeProvider = state?.model?.provider;
+  // 刚选的那个只有 provider/id：名字、是否推理模型从目录里查；记住的那个自带。
+  const picked = pending ? allModels.find((model) => sameModel(pending, model)) : undefined;
+  const shownName = current?.name ?? picked?.name ?? recalled?.name;
+  // 没有 `state` 时按 chip 上画的那个模型分组：菜单一打开就是同一个 provider 的模型，和在线时一样。
+  const activeProvider = shown?.provider ?? state?.model?.provider;
   const providerModels = useMemo(
     () => (activeProvider ? allModels.filter((model) => model.provider === activeProvider) : emptyModels),
     [activeProvider, allModels],
@@ -107,8 +127,14 @@ function ModelPickerImpl() {
 
   async function chooseModel(model: Model) {
     const live = workspace.getState();
-    if (live.connection !== "online" || isSessionBusy(live)) return;
+    if (isSessionBusy(live)) return;
     dismiss();
+    if (live.connection !== "online") {
+      // Pi 还没起来（或刚断、马上重连）：先记下用户要的，chip 立刻就是它；
+      // 连接一上线由 `applyDeferredModel` 推给 Pi，再写默认模型。
+      deferModel(target, { provider: model.provider, id: model.id });
+      return;
+    }
     const previous = live.state;
     expectModel(target, { provider: model.provider, id: model.id });
     try {
@@ -131,11 +157,13 @@ function ModelPickerImpl() {
     }
   }
 
-  const label = shown ? composerModelLabel(shown.id, shown.name) : models.isLoading ? "Loading…" : "选择模型";
+  const label = shown ? composerModelLabel(shown.id, shownName) : models.isLoading ? "Loading…" : "选择模型";
   const namedLevels = levels.data?.levels ?? emptyLevels;
   const showEffort = namedLevels.some(level => level !== "off") || (namedLevels.length > 0 && current?.reasoning);
-  // 预览期间档位表还没回来：按上次记住的「推理模型 + 档位」先把 Effort 标签画上，免得在线后宽度再跳一下。
-  const previewEffort = !current && preview?.reasoning ? preview.thinkingLevel : undefined;
+  // 预览期间档位表还没回来：按「是否推理模型 + 上次记住的档位」先把 Effort 标签画上，免得在线后宽度再跳一下。
+  // 档位属于会话不属于模型。
+  const previewReasoning = pending ? picked?.reasoning : recalled?.reasoning;
+  const previewEffort = !current && previewReasoning ? recalled?.thinkingLevel : undefined;
   const effortDisabled = locked || changingLevel.isPending;
   const effortStatus = levels.isLoading ? "正在从 Pi 读取 Effort 档位…" : null;
 
@@ -149,7 +177,6 @@ function ModelPickerImpl() {
         aria-label="选择模型和思考强度"
         aria-expanded={open}
         aria-haspopup="dialog"
-        disabled={!online}
         onMouseDown={(event) => event.preventDefault()}
         onClick={() => {
           if (open) {
@@ -158,9 +185,8 @@ function ModelPickerImpl() {
           }
           // A catalog fetched while the worker was still starting (or across a
           // reconnect) stays failed until something asks again; the menu is the
-          // one place the user can ask.
-          if (models.isError || allModels.length === 0) void models.refetch();
-          // `refetch` 不看 enabled，离线时别往 Pi 发请求。
+          // one place the user can ask. `refetch` 不看 enabled，离线时别往 Pi 发请求。
+          if (online && (models.isError || allModels.length === 0)) void models.refetch();
           if (online && levels.isError) void levels.refetch();
           setOpen(true);
         }}
@@ -194,6 +220,7 @@ function ModelPickerImpl() {
               <input autoFocus value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索模型" />
             </label>
             {sessionBusy ? <p role="status" className="px-3 pb-2 text-2xs text-ink-3">会话运行中，暂不可切换模型或调整思考强度</p> : null}
+            {!online && groups.length > 0 ? <p role="status" className="px-3 pb-2 text-2xs text-ink-3">{waiting}，现在选的模型连上后立即生效</p> : null}
           </div>
           <div className="composer-model-groups">
             {groups.map((group) => (
@@ -206,8 +233,8 @@ function ModelPickerImpl() {
                   <ModelRow
                     key={`${model.provider}/${model.id}`}
                     model={model}
-                    active={state?.model?.provider === model.provider && state.model.id === model.id}
-                    disabled={locked}
+                    active={shown?.provider === model.provider && shown.id === model.id}
+                    disabled={sessionBusy}
                     onSelect={() => void chooseModel(model)}
                   />
                 ))}
@@ -217,12 +244,14 @@ function ModelPickerImpl() {
               <p className={`composer-model-empty ${models.isError ? "composer-model-error" : ""}`}>
                 {search.trim()
                   ? `没有匹配“${search.trim()}”的模型`
-                  : models.isError
-                    ? `模型目录没有取到：${models.error instanceof Error ? models.error.message : String(models.error)}`
-                    : models.isFetching
-                      ? "正在从 Pi 读取模型目录…"
-                      : "Pi 还没有报告任何可用模型"}
-                {!search.trim() && (models.isError || allModels.length === 0) ? (
+                  : !online
+                    ? `${waiting}，暂时拿不到模型目录`
+                    : models.isError
+                      ? `模型目录没有取到：${models.error instanceof Error ? models.error.message : String(models.error)}`
+                      : models.isFetching
+                        ? "正在从 Pi 读取模型目录…"
+                        : "Pi 还没有报告任何可用模型"}
+                {!search.trim() && online && (models.isError || allModels.length === 0) ? (
                   <button type="button" className="composer-model-retry" onClick={() => void models.refetch()}>重试</button>
                 ) : null}
               </p>

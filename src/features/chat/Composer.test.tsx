@@ -227,3 +227,17 @@ test("a send waiting on a connection switch restores the attachment to its origi
   await act(async () => bind(a.connection, "sender"));
   expect(chips(a.id)).toEqual(["移除 send-me.png"]);
 });
+
+test("mode toggles work while Pi is still starting; sending still waits", async () => {
+  patchConnectionSnapshot("starting", { connection: "connecting", draft: "", state: null });
+  await render({ id: "starting-pane", connection: "starting" });
+  const toggle = pane("starting-pane").querySelector<HTMLButtonElement>('button[aria-label="开启多 agent 协作"]')!;
+  expect(toggle.disabled).toBe(false);
+  await act(async () => toggle.click());
+  // 开关值先落在本地（连上后 `ensureSessionModes` 推给 Pi），chip 立刻就是开着的。
+  expect(workspaceStore.getState().multiAgentEnabled).toBe(true);
+  expect(pane("starting-pane").querySelector('button[aria-label="多 agent 协作（已开启）"]')).not.toBeNull();
+  expect(pane("starting-pane").querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.disabled).toBe(true);
+  localStorage.removeItem("pi-gui.multiAgentEnabled");
+  workspaceStore.setState({ multiAgentEnabled: false });
+});

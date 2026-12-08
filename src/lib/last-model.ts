@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import { readLocalState, writeLocalState } from "./local-state";
 import type { Model, RpcSessionState } from "./protocol";
 
@@ -21,6 +22,13 @@ type LastModel = Pick<Model, "provider" | "id"> & {
 
 const LAST_MODEL_KEY = "pi-gui.lastModel.v1";
 let cache: LastModel | null | undefined;
+const listeners = new Set<() => void>();
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
 
 function sameRecord(left: LastModel | null, right: LastModel): boolean {
   return left !== null && left.provider === right.provider && left.id === right.id
@@ -58,12 +66,18 @@ export function rememberModel(state: RpcSessionState | null | undefined): void {
   if (sameRecord(cache ?? null, next)) return;
   cache = next;
   writeLocalState(LAST_MODEL_KEY, JSON.stringify(next));
+  for (const listener of listeners) listener();
 }
 
 export function recallModel(): LastModel | null {
   if (cache !== undefined) return cache;
   cache = parse(readLocalState(LAST_MODEL_KEY));
   return cache;
+}
+
+/** `recallModel()` 作为 React 快照：别的面板确认了新模型时，还在预览的这个 chip 跟着换。 */
+export function useRecalledModel(): LastModel | null {
+  return useSyncExternalStore(subscribe, recallModel, recallModel);
 }
 
 /** 仅供测试：丢掉内存里的那一份，下一次重新读盘。 */

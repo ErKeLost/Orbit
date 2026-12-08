@@ -139,6 +139,16 @@ export function settleModel(target:string,state?:RpcSessionState){
 }
 /** 待确认的模型（轮询结果写进 store 前也要盖一次）。 */
 export function pendingModel(target:string){return pendingModels.get(projectKey(target))}
+/**
+ * Pi 还没起来时选的模型：按项目记，等那条连接在线后由 `applyDeferredModel` 推给 Pi
+ * （rpc-connection）。和 `pendingModels` 一样按项目记，因为选的时候连接可能还没登记，
+ * 调用方手里只有项目路径；intent 本身走 `expectModel`，store / chip 立刻就是用户要的那个。
+ */
+const deferredModels=new Map<string,PendingModel>()
+export function deferModel(target:string,model:PendingModel){
+ deferredModels.set(projectKey(target),model)
+ expectModel(target,model)
+}
 const REMOTE_CONNECTION_KEY='orbit.remote.connection.v1'
 const fresh=():Snapshot=>({transcript:emptyTranscript(),telemetry:emptyTelemetry(),state:null,connection:'offline',error:null,draft:'',dialogs:[],notices:[],statuses:{},widgets:{},agents:null})
 function snapshot():Snapshot{const s=useWorkspace.getState();return {transcript:s.transcript,telemetry:s.telemetry,state:s.state,connection:s.connection,error:s.error,draft:s.draft,dialogs:s.dialogs,notices:s.notices,statuses:s.statuses,widgets:s.widgets,agents:s.agents}}
@@ -786,6 +796,7 @@ export {
   sessionMetadataPending,
   reconnectingProjects,
   pendingModels,
+  deferredModels,
   projectKey,
   fresh,
   snapshot,

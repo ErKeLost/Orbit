@@ -1,0 +1,103 @@
+// @vitest-environment happy-dom
+/**
+ * Pi 还没起来时选的模型（`deferModel`）：连接拿到 `get_state` 之后、放行之前先 `set_model`，
+ * Pi 确认了才写默认模型。第一条消息用的就是用户选的那个。
+ */
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { RpcSessionState } from "./protocol";
+import { useWorkspace } from "./store";
+import { current, deferModel, pendingModel } from "./rpc-core";
+import { startConnection } from "./rpc-connection";
+
+const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
+vi.mock("./native", () => ({ invoke }));
+vi.mock("@tauri-apps/api/core", async (original) => ({
+  ...await original<typeof import("@tauri-apps/api/core")>(), Channel: class {},
+}));
+
+const id = "worker-deferred";
+const cwd = "/fixture";
+const defaultModel = { provider: "fixture", id: "pi-default", name: "Pi Default", reasoning: false, contextWindow: 1, maxTokens: 1 };
+const chosen = { provider: "fixture", id: "glm-5.4", name: "GLM 5.4", reasoning: true, contextWindow: 1, maxTokens: 1 };
+/** Pi 此刻真正在用的模型：`set_model` 成功才会变。 */
+let piModel = defaultModel;
+/** Pi 收到的命令，按顺序。 */
+const sent: { type: string; modelId?: string }[] = [];
+let refuseSetModel = false;
+
+beforeEach(() => {
+  sent.length = 0;
+  refuseSetModel = false;
+  piModel = defaultModel;
+  useWorkspace.setState({ connectionId: id, runtimeTarget: "desktop", connection: "offline", state: null, error: null });
+});
+
+afterEach(() => {
+  useWorkspace.setState({ connectionId: "", runtimeTarget: "unknown", connection: "offline", state: null, error: null });
+});
+
+function piState(): RpcSessionState {
+  return {
+    model: piModel, thinkingLevel: "off", isStreaming: false, isCompacting: false, steeringMode: "one-at-a-time", followUpMode: "one-at-a-time",
+    sessionId: "session-1", autoCompactionEnabled: false, messageCount: 0, pendingMessageCount: 0,
+  };
+}
+
+/**
+ * 真实链路里 `pi_send` 只写 stdin，回包是 reader 线程从 stdout 读出来经 Channel 送回的。
+ * 这里让 `pi_send` 按 Pi 的真实状态立刻回一包。
+ */
+function bridge() {
+  let channel: { onmessage(event: unknown): void };
+  invoke.mockImplementation(async (name, args) => {
+    if (name === "pi_connect") { channel = args.onEvent; return { pid: 1 }; }
+    if (name === "set_default_model") return { provider: args.provider, id: args.modelId };
+    if (name === "pi_disconnect") return;
+    if (name !== "pi_send") throw new Error(`unexpected request ${name}`);
+    const command = args.command;
+    sent.push(command);
+    const refused = command.type === "set_model" && refuseSetModel;
+    if (command.type === "set_model" && !refused) piModel = { ...chosen, id: command.modelId };
+    const data = command.type === "get_state" ? piState() : command.type === "get_messages" ? { messages: [] } : {};
+    channel.onmessage({ kind: "rpc", payload: { type: "response", id: command.id, command: command.type, success: !refused, data, error: refused ? "unknown model" : undefined } });
+  });
+}
+
+const commands = () => sent.filter((command) => command.type !== "prompt").map((command) => command.type);
+
+it("applies a model chosen before Pi was up, then goes online with it", async () => {
+  bridge();
+  deferModel(cwd, { provider: chosen.provider, id: chosen.id });
+  expect(pendingModel(cwd)).toEqual({ provider: "fixture", id: "glm-5.4" });
+  await startConnection(cwd, id);
+  // get_state（连接）→ set_model → get_state（确认）→ get_state（装载历史）→ get_messages。
+  expect(commands()).toEqual(["get_state", "set_model", "get_state", "get_state", "get_messages"]);
+  expect(sent[1]).toMatchObject({ type: "set_model", provider: "fixture", modelId: "glm-5.4" });
+  expect(current(id).connection).toBe("online");
+  expect(current(id).state?.model?.id).toBe("glm-5.4");
+  expect(pendingModel(cwd)).toBeUndefined();
+  expect(invoke).toHaveBeenCalledWith("set_default_model", { provider: "fixture", modelId: "glm-5.4" });
+});
+
+it("does not push anything when Pi already came up with the chosen model", async () => {
+  piModel = chosen;
+  bridge();
+  deferModel(cwd, { provider: chosen.provider, id: chosen.id });
+  await startConnection(cwd, id);
+  expect(commands()).not.toContain("set_model");
+  expect(current(id).state?.model?.id).toBe("glm-5.4");
+  expect(pendingModel(cwd)).toBeUndefined();
+  expect(invoke).toHaveBeenCalledWith("set_default_model", { provider: "fixture", modelId: "glm-5.4" });
+});
+
+it("rolls back and reports when Pi refuses the choice, but still comes online", async () => {
+  refuseSetModel = true;
+  bridge();
+  deferModel(cwd, { provider: chosen.provider, id: chosen.id });
+  await startConnection(cwd, id);
+  expect(current(id).connection).toBe("online");
+  expect(current(id).state?.model?.id).toBe("pi-default");
+  expect(pendingModel(cwd)).toBeUndefined();
+  expect(useWorkspace.getState().error).toContain("unknown model");
+  expect(invoke).not.toHaveBeenCalledWith("set_default_model", expect.anything());
+});

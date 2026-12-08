@@ -5,8 +5,9 @@ import { invoke } from "./native";
 import type { RpcCommand } from "@earendil-works/pi-coding-agent";
 import { useWorkspace, type WorkspaceMode } from "./store";
 import { normalizeProjectPath } from "./projects";
-import { reconnectKeepsTranscript, transcriptLoading, withPendingModel, type Event, type RpcSessionState } from "./protocol";
+import { reconnectKeepsTranscript, sameModel, transcriptLoading, withPendingModel, type Event, type RpcSessionState } from "./protocol";
 import { findRemoteConnection, type RemoteConnection, type RemoteJson } from "./remote-protocol";
+import { persistDefaultModel } from "./rpc-projects";
 import {
   attachRemoteConnection,
   remoteHostSnapshot,
@@ -32,6 +33,8 @@ import {
   patch,
   persistSession,
   pendingModel,
+  pendingModels,
+  projectKey,
   primeProjection,
   queryClient,
   persistedSessionFile,
@@ -47,6 +50,7 @@ import {
   snapshotListeners,
   notifySnapshot,
   snapshots,
+  settleModel,
   syncConfiguredProjectRoots,
   syncLiveSessions,
   ensureSessionModes,
@@ -56,11 +60,12 @@ import {
   connectionHandoffs,
   closingConnections,
   transcriptOwners,
+  deferredModels,
   type Snapshot,
   activeTarget,
   writeSessionFiles,
 } from "./rpc-core";
-import { mobileRuntime, native } from "./runtime";
+import { mobileRuntime, native, report } from "./runtime";
 
 /** Connection lifecycle: start / activate / close a pi process, and the
  * workspace-tab wrappers the shell controller uses. */
@@ -139,6 +144,36 @@ async function startConnection(cwd:string,id:string,options?:{restoreLast?:boole
  startingConnections.set(id,{cwd,sessionPath:options?.sessionPath,task})
  return task
 }
+/**
+ * Pi 还没起来时用户选的模型（`deferModel`）：`get_state` 回来后先切过去，连接才放行——
+ * 第一条消息用的就是用户选的那个，而不是 Pi 的默认模型。
+ *
+ * 失败不挡连接：回滚到 Pi 真实状态、记一条错误，照常在线。用户在等的这几秒里又选了别的
+ * （那条走的是在线路径），这里就退场，不再碰他的选择。
+ */
+async function applyDeferredModel(id:string,live:RpcSessionState){
+ const key=projectKey(id),wanted=deferredModels.get(key)
+ if(!wanted)return
+ deferredModels.delete(key)
+ const ours=()=>sameModel(pendingModels.get(key),wanted)
+ if(!ours())return
+ let confirmed=live
+ if(!sameModel(wanted,live.model)){
+  try{
+   await request({type:'set_model',provider:wanted.provider,modelId:wanted.id},30000,id)
+   const next=await request<RpcSessionState>({type:'get_state'},30000,id)
+   if(!sameModel(wanted,next.model))throw new Error('Pi 没有确认模型切换')
+   confirmed=next
+  }catch(error){
+   if(ours())settleModel(id,live)
+   throw error
+  }
+ }
+ if(!ours())return
+ settleModel(id,confirmed)
+ // 和在线时选模型一样：Pi 确认了才写 settings.json，下一次冷启动就是它。
+ void persistDefaultModel(wanted.provider,wanted.id).catch(report)
+}
 async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:boolean;sessionPath?:string;keepTranscript?:boolean;background?:boolean;signal?:AbortSignal}){
  if(options?.signal?.aborted)throw new DOMException("Aborted","AbortError")
  const token=Symbol(id);connections.set(id,{token,cwd});if(!options?.background)projectActive.set(cwd,id)
@@ -152,7 +187,10 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
    if(connections.get(id)?.token!==token)return
    const state=await request<RpcSessionState>({type:'get_state'},45000,id)
    if(connections.get(id)?.token!==token)return
-   patch(id,{state,connection:'online'})
+   patch(id,{state})
+   await applyDeferredModel(id,state).catch(report)
+   if(connections.get(id)?.token!==token)return
+   patch(id,{connection:'online'})
    // 手机点的是列表里那条会话：连上之后还要真的切过去，否则屏幕上是这条连接
    // 上次那个会话，点位却落在另一个标题上。
    let switchedTo:string|undefined
@@ -221,6 +259,9 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   const state=await request<RpcSessionState>({type:'get_state'},45000,id)
   if(connections.get(id)?.token!==token)return
   patch(id,{state})
+  // 后台连接（收件箱问数之类）不消费用户的意图：它是给前台那条选的。
+  if(!options?.background)await applyDeferredModel(id,state).catch(report)
+  if(connections.get(id)?.token!==token)return
   // 模式同步不挡连接：发送前 `ensureSessionModes` 会再确认一次键，这里错了也会被纠正。
   void ensureSessionModes(id).catch(()=>{})
   // switch_session 成功才有资格把路径当作投影预告：否则先画的会是别人的历史。
