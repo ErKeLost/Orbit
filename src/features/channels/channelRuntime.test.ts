@@ -1,5 +1,5 @@
 import { afterEach, expect, test, vi } from "vitest";
-import type { DingtalkRecord, DingtalkRecordPatch } from "../../lib/dingtalk";
+import type { DingtalkRecord, DingtalkRecordPatch, DingtalkTaskRoute } from "../../lib/dingtalk";
 import type { Event, RpcSessionState } from "../../lib/protocol";
 import { connections, dispatchRemoteEvent, fresh, patch, queryClient, snapshots } from "../../lib/rpc-core";
 import { ChannelRuntime, deliverReply, type ChannelAdapter } from "./channelRuntime";
@@ -62,7 +62,7 @@ function currentRecord(): DingtalkRecord {
     draft: "", confidence: null, needsHuman: false, reply: "", sentAt: null, auto: false, attempts: 0, notes: [], error: "" };
 }
 
-async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = false, realDingtalk = false, readonly = false, assignment, text }: { timeoutSecs?: number; auto?: boolean; realDingtalk?: boolean; readonly?: boolean; assignment?: DingtalkRecord["assignment"]; text?: string } = {}) {
+async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = false, realDingtalk = false, readonly = false, assignment, text, route }: { timeoutSecs?: number; auto?: boolean; realDingtalk?: boolean; readonly?: boolean; assignment?: DingtalkRecord["assignment"]; text?: string; route?: DingtalkTaskRoute } = {}) {
   let record: DingtalkRecord = { ...currentRecord(), ...(assignment ? { assignment } : {}), ...(text !== undefined && { text }) };
   const update = vi.fn(async (_id: string, changes: DingtalkRecordPatch) => (record = {
     ...record, ...changes, ...(source === "dingtalk" && changes.status === "running" ? { draftRun: "claimed-run" } : {}),
@@ -79,6 +79,7 @@ async function start(source: ChannelAdapter["source"], { timeoutSecs, auto = fal
     update,
     send,
     bindingSession: async () => undefined,
+    routeTask: route && (async () => route),
     prepare: realDingtalk ? dingtalkDraftAdapter.prepare : async () => ({
       target: { cwd: record.cwd, sessionPath: source === "douyin" ? sessionFile : "", readonly, bindingId: "binding-1" },
       prompt: "起草该消息的回复",
@@ -144,6 +145,22 @@ test("the production DingTalk adapter observes only its own draft and sends only
   expect(commit).toHaveBeenCalledExactlyOnceWith("record-1", expect.objectContaining({ draft: "结束事件会关闭加载提示。", sessionPath: sessionFile, expectedDraftRun: "claimed-run" }),
     { method: "核对 idle 事件", sources: [{ root: "/project", path: "guide.md", line: 2, text: "Read the idle event" }] }, []);
   expect(run.send).toHaveBeenCalledExactlyOnceWith("record-1", "结束事件会关闭加载提示。", true);
+});
+
+test("a confident continuation reaches the original development task without drafting first", async () => {
+  const run = await start("dingtalk", { route: { action: "continue", taskId: "original" }, text: "也覆盖 iOS 16" });
+  await flush();
+  expect(mocks.sendPrompt).not.toHaveBeenCalled();
+  expect(run.develop).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "record-1", taskOriginId: "original", draftRun: "claimed-run" }));
+});
+
+test("a progress inquiry cannot trigger development from a misrouted draft", async () => {
+  const run = await start("dingtalk", { route: { action: "progress" } });
+  assistant("stop", "CONFIDENCE: 0.99\nREPLY_ACTION: develop\n\n开始开发");
+  emit({ type: "agent_settled" });
+  await flush();
+  expect(run.develop).not.toHaveBeenCalled();
+  expect(run.record().status).toBe("needs_you");
 });
 
 test("an MR retry reaches the publisher only with the model's selected originating task", async () => {

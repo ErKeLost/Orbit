@@ -227,6 +227,54 @@ fn project_task_works_in_its_own_checkout_and_preserves_legacy_work() {
 }
 
 #[test]
+fn a_quoted_follow_up_reuses_the_original_checkout_and_waits_for_its_turn() {
+    let f = Fixture::new("development-continuation");
+    let (original, _, _legacy_file) = setup(&f);
+    let storage = f.dir.join("worktrees");
+    offline(&f);
+    let mut config = f.core.config();
+    config.enabled = true;
+    config.bindings[0].allow_auto_develop = Some(true);
+    f.core.save_config(config).unwrap();
+    let original = f.core.update_record(&original.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).unwrap();
+    let mark_development = |row: &Record| {
+        f.core.update_record(&row.id, RecordPatch { expected_draft_run: Some(row.draft_run.clone()), orbit_only: Some(true), ..Default::default() }).unwrap();
+    };
+    mark_development(&original);
+    let task = f.core.prepare_project_session_in(&storage, &original.id, Some(&original.draft_run), &[]).unwrap();
+    let _session = ReservedSession(PathBuf::from(&task.session.session_path));
+    fs::write(Path::new(&task.session.cwd).join("app.txt"), "original task's edits").unwrap();
+    let checkouts = git_stdout(&f.project, &["worktree", "list", "--porcelain"]).unwrap();
+    let mut other_sender = incoming("other-sender", "cidBound");
+    other_sender.sender_id = "other".into();
+    other_sender.quoted_message_id = original.message_id.clone();
+    let other = claim(&f.core, other_sender);
+    assert!(matches!(f.core.link_continuation(&other.id, &other.draft_run, &original.id).unwrap(), task_route::TaskRoute::Review { .. }));
+    let mut quote = incoming("add-ios-coverage", "cidBound");
+    quote.quoted_message_id = original.message_id.clone();
+    let follow_up = claim(&f.core, quote);
+    assert_eq!(f.core.link_continuation(&follow_up.id, &follow_up.draft_run, &original.id).unwrap(),
+        task_route::TaskRoute::Continue { task_id: original.id.clone() });
+    mark_development(&follow_up);
+    let resume = || f.core.prepare_project_session_in(&storage, &follow_up.id, Some(&follow_up.draft_run), &[]);
+    assert!(resume().unwrap_err().contains("正在处理另一条"));
+    f.core.finish_automatic_task(&original.id, &original.draft_run, &task.session.session_path, "已修复登录", 0.9, None, Vec::new()).unwrap();
+    assert_eq!(resume().unwrap(), task);
+    assert_eq!(f.core.prepare_project_session_in(&storage, &follow_up.id, None, &[]).unwrap(), task);
+    assert_eq!(fs::read_to_string(Path::new(&task.session.cwd).join("app.txt")).unwrap(), "original task's edits");
+    assert_eq!(git_stdout(&f.project, &["worktree", "list", "--porcelain"]).unwrap(), checkouts);
+    assert!(resume().unwrap_err().contains("已经开始准备"));
+    let mut progress = incoming("check-progress", "cidBound");
+    progress.quoted_message_id = original.message_id;
+    let progress = claim(&f.core, progress);
+    let work = f.core.work_ledger(&progress);
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].id, follow_up.id);
+    assert!(work[0].quoted);
+    assert_eq!(work[0].state, "开发中");
+}
+
+#[test]
 fn every_git_root_of_a_multi_root_project_gets_its_own_checkout_from_its_configured_branch() {
     let f = Fixture::new("devtask-multi-root");
     let (record, _task, _file) = setup(&f);

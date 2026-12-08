@@ -94,6 +94,18 @@ ${record.cwd} → /worktrees/blue/project：分支 orbit/blue，基于 dev，MR 
   expect(f.finish).toHaveBeenCalledExactlyOnceWith(record.id, record.draftRun, task.sessionPath, "插件卡片已使用项目主题色。", 0.81, null, []);
 });
 
+test("a continuation submits its new message to the existing development history", async () => {
+  const followUp = { ...record, id: "follow-up", taskOriginId: record.id, text: "也覆盖 iOS 16" };
+  state.messageCount = 8;
+  f.owner.mockReturnValue("project-connection");
+  f.inbox.mockResolvedValue([{ ...followUp, status: "running", orbitOnly: true, taskSession: task }]);
+  await developRequest(followUp);
+  expect(f.prepare).toHaveBeenCalledExactlyOnceWith(followUp.id, followUp.draftRun, ["/plugin", "/design"]);
+  expect(f.open).not.toHaveBeenCalled();
+  expect(f.prompt).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ message: expect.stringContaining("也覆盖 iOS 16") }), "project-connection", false, expect.any(Function));
+  expect(f.finish).toHaveBeenCalledWith(followUp.id, followUp.draftRun, task.sessionPath, expect.any(String), 0.81, null, []);
+});
+
 test("whether the development session actually read the listed skills is checked from its read events, not from the prompt", async () => {
   f.status.mockResolvedValue({ ...status, config: { enabled: true, defaultSkills: ["deliver-mr", "ide-agent-team"], bindings: [binding] } });
   f.skills.mockResolvedValue([
