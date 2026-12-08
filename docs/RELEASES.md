@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.102
+
+- 钉钉群使用「全部工具」时，进度查询的只读保护随本轮结束，之后恢复这个会话原有的工具。
+
 ## v1.0.101
 
 - 钉钉用 Jev 判断引用开发任务的消息。追加需求接着原会话和工作树处理，进度询问从原任务台账起草回复。

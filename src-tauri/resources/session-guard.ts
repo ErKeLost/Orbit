@@ -152,10 +152,10 @@ export function evaluateToolCall(toolName: string, input: unknown, policy: Guard
   return { block: false }
 }
 
-export type GuardArgs = { level: "off" } | { level: "readonly" | "worktree"; root: string; roots: string[] }
+export type GuardArgs = { level: "off" } | { level: "readonly" | "worktree"; root: string; roots: string[]; once?: boolean }
 
 export function parseGuardArgs(raw: string, cwd: string): GuardArgs {
-  let value: { level?: unknown; root?: unknown; roots?: unknown }
+  let value: { level?: unknown; root?: unknown; roots?: unknown; once?: unknown }
   try {
     value = JSON.parse(raw || "{}")
   } catch {
@@ -173,11 +173,11 @@ export function parseGuardArgs(raw: string, cwd: string): GuardArgs {
   if (roots.some((entry) => typeof entry !== "string" || entry === "")) throw new Error("Expected roots to be non-empty strings")
   const extraRoots = [...new Set(roots.map((entry) => canonicalPath(resolve(entry))))].filter((entry) => entry !== root)
   if (value.level === "worktree" && (root !== base || extraRoots.length)) throw new Error("Expected the task worktree only")
-  return { level: value.level, root, roots: extraRoots }
+  return { level: value.level, root, roots: extraRoots, ...(value.once === true && { once: true }) }
 }
 
 /** `blocked` 是这一回合拦下了几次工具调用：提示词里「只读」那句有没有被听进去，看这个数，不看嘴。 */
-type GuardState = { level: "readonly" | "worktree"; root: string; roots: string[]; tools: string[]; blocked: number }
+type GuardState = Exclude<GuardArgs, { level: "off" }> & { tools: string[]; blocked: number }
 
 export type SessionGuardHandle = {
   /** 直接打开守卫（和 `/gui-session-guard` 同一条路径）；评估脚本在 session_start 里调它。 */
@@ -200,7 +200,14 @@ export function registerSessionGuard(pi: ExtensionAPI): SessionGuardHandle {
     // 重复打开时不能把「只读那四个」当成「之前的工具集」存起来。
     if (!state) previousTools = pi.getActiveTools()
     pi.setActiveTools([...tools])
-    state = { level: input.level, root: input.root, roots: [...input.roots], tools: [...tools], blocked: 0 }
+    state = { ...input, roots: [...input.roots], tools: [...tools], blocked: 0 }
+    publish(ctx)
+  }
+
+  const disarm = (ctx: Pick<ExtensionCommandContext, "ui">) => {
+    if (state && previousTools) pi.setActiveTools(previousTools)
+    state = undefined
+    previousTools = undefined
     publish(ctx)
   }
 
@@ -210,14 +217,15 @@ export function registerSessionGuard(pi: ExtensionAPI): SessionGuardHandle {
       await ctx.waitForIdle()
       const input = parseGuardArgs(args, ctx.cwd)
       if (input.level === "off") {
-        if (state && previousTools) pi.setActiveTools(previousTools)
-        state = undefined
-        previousTools = undefined
-        publish(ctx)
+        disarm(ctx)
         return
       }
       arm(input, ctx)
     },
+  })
+
+  pi.on("agent_settled", (_event, ctx) => {
+    if (state?.once) disarm(ctx)
   })
 
   pi.on("tool_call", (event, ctx) => {

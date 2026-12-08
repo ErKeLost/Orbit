@@ -205,6 +205,19 @@ function harness(activeTools = ["read", "bash", "edit", "write", "grep", "find",
 }
 
 describe("registered guard", () => {
+  test("a single-turn guard restores the original tools when the turn settles", async () => {
+    const { root } = project()
+    const original = ["read", "bash", "write"]
+    const h = harness(original)
+    await h.run({ level: "readonly", once: true }, root)
+    expect(h.active()).toEqual([...READONLY_TOOLS])
+    expect(h.status()).toMatchObject({ armed: true, once: true })
+    expect(h.emit("tool_call", { toolName: "bash" }, root)).toMatchObject({ block: true })
+    h.emit("agent_settled", { aborted: true }, root)
+    expect(h.active()).toEqual(original)
+    expect(h.status()).toEqual({ armed: false })
+    expect(h.emit("tool_call", { toolName: "bash" }, root)).toBeUndefined()
+  })
   test("arming narrows the tool set, blocks the rest, and publishes its state", async () => {
     const { root } = project()
     const h = harness()

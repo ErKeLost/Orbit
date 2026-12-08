@@ -30,6 +30,7 @@ type DraftTarget = {
   /** 群的长期会话：每条 @ 都接着它起草，数字员工因此记得之前群里让它做过什么。空 = 新会话。 */
   sessionPath: string;
   readonly: boolean;
+  singleTurnGuard?: boolean;
   bindingId: string;
 };
 
@@ -104,12 +105,12 @@ function gone(snapshot: ReturnType<typeof connectionSnapshot>): string | null {
 export const extraRootsOf = configuredExtraRoots;
 
 /** 上只读 guard：工具收成 read/grep/find/ls，路径圈在项目（含附加 root）里。返回它有没有真的生效。 */
-async function armGuard(connectionId: string, cwd: string, roots: string[]): Promise<boolean> {
+async function armGuard(connectionId: string, cwd: string, roots: string[], once = false): Promise<boolean> {
   try {
-    await request({ type: "prompt", message: `/gui-session-guard ${JSON.stringify({ level: "readonly", root: cwd, roots })}` }, 30_000, connectionId);
+    await request({ type: "prompt", message: `/gui-session-guard ${JSON.stringify({ level: "readonly", root: cwd, roots, ...(once && { once: true }) })}` }, 30_000, connectionId);
     const status = connectionSnapshot(connectionId)?.statuses?.["gui-session-guard"];
     const guard = status ? JSON.parse(status) : null;
-    return guard?.armed === true && guard.level === "readonly";
+    return guard?.armed === true && guard.level === "readonly" && (!once || guard.once === true);
   } catch (error) {
     console.warn("channel: session guard not armed", error);
     return false;
@@ -159,6 +160,7 @@ export class ChannelRuntime {
     const bindingKey = claimed.bindingId || claimed.id;
     const unlock = () => this.busy.delete(bindingKey);
     let entry: InFlight | undefined;
+    let temporaryGuardConnection: string | undefined;
     this.busy.add(bindingKey);
     try {
     // 群的长期会话已经开着（侧栏里、或使用者正在里面聊）就接着用，不再开第二个进程写同一个文件。
@@ -181,7 +183,8 @@ export class ChannelRuntime {
     const roots = extraRootsOf(target.cwd);
     if (adapter.source === "dingtalk") await setSessionRoots(roots, connectionId);
     else if (roots.length) await setSessionRoots(roots, connectionId).catch((error) => console.warn("channel: extra roots not attached", error));
-    if (target.readonly && !(await armGuard(connectionId, target.cwd, roots))) {
+    if (target.singleTurnGuard) temporaryGuardConnection = connectionId;
+    if (target.readonly && !(await armGuard(connectionId, target.cwd, roots, target.singleTurnGuard))) {
       if (adapter.source === "dingtalk") throw new Error("钉钉只读保护未就绪，已停止本轮起草");
       notes.push("只读 guard 没有生效：这一轮 agent 没有被限制成只读");
     }
@@ -245,6 +248,12 @@ export class ChannelRuntime {
     } catch (error) {
       if (this.release(constructed)) throw error;
     }
+    } catch (error) {
+      // If the prompt never started, the extension will not see agent_settled.
+      if (temporaryGuardConnection) {
+        await request({ type: "prompt", message: '/gui-session-guard {"level":"off"}' }, 5_000, temporaryGuardConnection).catch(() => undefined);
+      }
+      throw error;
     } finally {
       // 没进 inFlight（准备阶段出错）时这里还没有人释放锁；进了就由 stop() 释放。
       if (!entry) unlock();

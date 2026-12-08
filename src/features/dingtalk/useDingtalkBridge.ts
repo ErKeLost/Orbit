@@ -134,7 +134,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
     return {
       // 一个群一个长期会话：每条 @ 都接着它起草，所以数字员工记得之前群里让它做过什么。
       // 本群最近的工作（分支、状态、进度）由 Rust 按作用域选取，补上会话里没有的开发进度。
-      target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", readonly, bindingId: binding.id },
+      target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", readonly, singleTurnGuard: statusOnly && binding.permission === "full", bindingId: binding.id },
       allowIgnore,
       systemPrompt: planning ? systemPrompt : withEvolvedSkills([systemPrompt, guidance].filter(Boolean).join("\n\n"), memory?.evolvedSkills),
       prompt: [prompt, ...(attachments?.lines ?? []), attachmentSection(attachments?.files), attachments?.notice].filter(Boolean).join("\n\n"),
