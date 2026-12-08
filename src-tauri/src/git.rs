@@ -1431,6 +1431,7 @@ pub struct GitPr {
 fn gh_command(root: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("gh");
     cmd.arg("-C").arg(root).args(args).env("GIT_TERMINAL_PROMPT", "0");
+    crate::hide_window_console(&mut cmd);
     let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
@@ -1470,13 +1471,13 @@ pub async fn git_pr_status(cwd: String) -> Result<Option<GitPr>, String> {
 pub async fn git_pr_create(cwd: String, title: String, body: String, base: String, head: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = expand_home(&cwd);
-        let output = Command::new("gh")
-            .arg("-C")
+        let mut cmd = Command::new("gh");
+        cmd.arg("-C")
             .arg(&root)
             .args(["pr", "create", "--title", &title, "--body", &body, "--base", &base, "--head", &head])
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .output()
-            .map_err(|e| e.to_string())?;
+            .env("GIT_TERMINAL_PROMPT", "0");
+        crate::hide_window_console(&mut cmd);
+        let output = cmd.output().map_err(|e| e.to_string())?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();

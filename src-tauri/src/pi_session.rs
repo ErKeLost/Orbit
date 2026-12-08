@@ -491,6 +491,10 @@ pub async fn pi_connect(
             &runtime.pi_version,
             &runtime.node_modules,
         );
+        // Windows: without CREATE_NO_WINDOW every Pi worker gets its own console, and
+        // with Windows Terminal as the default terminal that is one popped-up window
+        // per session/tab click.
+        crate::hide_window_console(&mut command);
         let checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
         crate::session_worktrees::verify_worker_cwd(Path::new(&cwd), &path)?;
         let mut child = command

@@ -67,17 +67,35 @@ export function archivedProjects(projects: Project[]): Project[] {
 const PROJECTS_KEY = "pi-gui.projects.v1"
 const LEGACY_PROJECTS_KEY = ["pi-gui", "projects"].join(".")
 
+/** 去掉尾部斜杠，分隔符与大小写原样保留：用于存储和交给系统的路径。 */
+function trimPath(value: string): string {
+  return value.replace(/[\\/]+$/, "") || value
+}
+
+/**
+ * 路径比较键：去尾斜杠，并把 Windows 的反斜杠统一成正斜杠。
+ *
+ * 会话文件 header 里的 cwd 是 `D:\\adny\\orbit`（pi 原样写入），而侧栏注册的
+ * 项目是 `D:/adny/orbit`（目录选择器给的）。只去尾部斜杠不统一分隔符，同一条会话
+ * 就会被判成「不属于当前项目」：列表里一条、live 再补一条，会话列表出现重复。
+ */
 export function normalizeProjectPath(value: string): string {
-  return value.replace(/\/+$/, "") || "/"
+  return value.replace(/\\/g, "/").replace(/\/+$/, "") || "/"
+}
+
+/** 路径最后一段目录名；同时认 `/` 和 `\\`，Windows 路径不会退回整条路径。 */
+export function pathFolderName(path: string): string {
+  return path.split(/[\\/]/).filter(Boolean).at(-1) || "/"
 }
 
 /** 一个项目 = 主目录 + 附加 root，去重且主目录永远在第一位。 */
 export function projectRoots(project: Project): string[] {
   const seen = new Set<string>()
   return [project.path, ...(project.roots ?? [])].flatMap(value => {
-    const path = normalizeProjectPath(value)
-    if (seen.has(path)) return []
-    seen.add(path)
+    const path = trimPath(value)
+    const key = normalizeProjectPath(path)
+    if (seen.has(key)) return []
+    seen.add(key)
     return [path]
   })
 }
@@ -95,11 +113,17 @@ export function configuredExtraRoots(cwd: string): string[] {
 }
 
 function normalizeProject(project: Project): Project {
-  const path = normalizeProjectPath(project.path)
+  // 存下来的 `path` 保持原样（目录选择器 / Rust 端给的格式），比较统一走
+  // `normalizeProjectPath`；这里只去掉尾部斜杠。
+  const path = trimPath(project.path)
   const roots = projectRoots({ ...project, path })
+  // 早期 Windows 上 `name` 曾因为只按 `/` 切而退化成整条路径；已经存下来的那份
+  // 在加载时修回来，否则老项目会一直顶着路径当名字。
+  const saved = project.name.trim()
+  const name = !saved || saved === project.path || saved === path ? pathFolderName(path) : saved
   return {
     path,
-    name: project.name.trim() || path.split("/").filter(Boolean).at(-1) || "/",
+    name,
     ...(roots.length > 1 ? { roots } : {}),
     // 外观字段（颜色 / Logo / 置顶）原样保留，未设置就不写入。
     ...(project.colorIndex != null ? { colorIndex: project.colorIndex } : {}),
@@ -121,12 +145,12 @@ export function projectFromSelection(projects: Project[], paths: string[]): Proj
   const picked = [...new Set(paths.map(normalizeProjectPath).filter(Boolean))]
   const [primary, ...extra] = picked
   if (!primary) return null
-  const existing = projects.find(project => project.path === primary)
+  const existing = projects.find(project => normalizeProjectPath(project.path) === primary)
   const roots = projectRoots({ path: primary, name: existing?.name ?? "", roots: [...(existing?.roots ?? []), ...extra] })
   return {
     ...existing,
     path: primary,
-    name: existing?.name ?? primary.split("/").filter(Boolean).at(-1) ?? "/",
+    name: existing?.name ?? pathFolderName(primary),
     roots,
   }
 }
@@ -134,39 +158,43 @@ export function projectFromSelection(projects: Project[], paths: string[]): Proj
 export function mergeProjects(existing: Project[], paths: string[]): Project[] {
   const all = new Map(existing.map(project => {
     const normalized = normalizeProject(project)
-    return [normalized.path, normalized]
+    return [normalizeProjectPath(normalized.path), normalized]
   }))
   for (const raw of paths) {
-    const path = normalizeProjectPath(raw)
-    if (!all.has(path)) all.set(path, normalizeProject({ path, name: path.split("/").filter(Boolean).at(-1) || "/" }))
+    const path = trimPath(raw)
+    const key = normalizeProjectPath(path)
+    if (!all.has(key)) all.set(key, normalizeProject({ path, name: pathFolderName(path) }))
   }
   return [...all.values()]
 }
 
 export function replaceProject(projects: Project[], nextProject: Project): Project[] {
   const next = normalizeProject(nextProject)
-  return projects.some(project => project.path === next.path)
-    ? projects.map(project => project.path === next.path ? next : project)
+  const key = normalizeProjectPath(next.path)
+  return projects.some(project => normalizeProjectPath(project.path) === key)
+    ? projects.map(project => normalizeProjectPath(project.path) === key ? next : project)
     : [...projects, next]
 }
 
 export function removeProject(projects: Project[], path: string): Project[] {
-  return projects.filter(project => project.path !== path)
+  const key = normalizeProjectPath(path)
+  return projects.filter(project => normalizeProjectPath(project.path) !== key)
 }
 
 /** Reorder projects to match `paths`; unknown or duplicate paths are ignored. */
 export function reorderProjects(projects: Project[], paths: string[]): Project[] {
-  const byPath = new Map(projects.map(project => [project.path, project]))
+  const byPath = new Map(projects.map(project => [normalizeProjectPath(project.path), project]))
   const next: Project[] = []
   const seen = new Set<string>()
   for (const path of paths) {
-    const project = byPath.get(path)
-    if (!project || seen.has(path)) continue
-    seen.add(path)
+    const key = normalizeProjectPath(path)
+    const project = byPath.get(key)
+    if (!project || seen.has(key)) continue
+    seen.add(key)
     next.push(project)
   }
   for (const project of projects) {
-    if (!seen.has(project.path)) next.push(project)
+    if (!seen.has(normalizeProjectPath(project.path))) next.push(project)
   }
   return next
 }

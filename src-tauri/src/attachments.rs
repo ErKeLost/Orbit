@@ -34,7 +34,10 @@ pub fn clipboard_file_paths() -> Vec<String> {
             ],
         )
     };
-    let Ok(output) = Command::new(program).args(args).output() else {
+    let mut command = Command::new(program);
+    command.args(args);
+    crate::hide_window_console(&mut command);
+    let Ok(output) = command.output() else {
         return Vec::new();
     };
     String::from_utf8_lossy(&output.stdout)

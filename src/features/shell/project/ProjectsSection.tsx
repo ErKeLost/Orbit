@@ -2,6 +2,7 @@ import { useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type Rea
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   derivedProjectColor,
+  normalizeProjectPath,
   projectColor,
   projectRoots,
   type Project,
@@ -236,7 +237,7 @@ export function ProjectsSection({
           <ProjectRow
             key={project.path}
             project={project}
-            selected={Boolean(currentPath) && project.path === currentPath}
+            selected={currentPath ? normalizeProjectPath(project.path) === normalizeProjectPath(currentPath) : false}
             busy={busyPath === project.path || running.has(project.path)}
             canDrag={projects.length > 1}
             sortable={sortable}

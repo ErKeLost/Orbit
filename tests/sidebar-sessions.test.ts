@@ -75,3 +75,18 @@ describe("deleting a session view", () => {
     expect(next.workspaces[0]?.sessionPath).toBeUndefined();
   });
 });
+
+describe("windows session scope", () => {
+  test("cwd 分隔符不同的同一条会话只列一行（列表 + live 不重复）", () => {
+    // 侧栏当前项目（目录选择器给的）是正斜杠；pi 会话 header 里的 cwd 是反斜杠。
+    const saved = { path: "s1", cwd: "D:\\adny\\orbit", id: "s1", firstMessage: "整理目录", modified: "", messageCount: 1 };
+    const live = { path: "s1", cwd: "D:\\adny\\orbit", title: "整理目录", running: true };
+    const { sessions } = mergeProjectSessions("D:/adny/orbit", [saved], [live]);
+    expect(sessions.map(session => session.path)).toEqual(["s1"]);
+    // 尚未落盘的 live 会话也归到当前项目，而不是被当成别处的。
+    expect(mergeProjectSessions("D:/adny/orbit", [], [live]).sessions.map(session => session.path)).toEqual(["s1"]);
+    // 别的项目仍然不混进来。
+    expect(mergeProjectSessions("D:/adny/other", [], [live]).sessions).toEqual([]);
+    expect(mergeProjectSessions("D:\\adny\\other", [], [live]).sessions).toEqual([]);
+  });
+});

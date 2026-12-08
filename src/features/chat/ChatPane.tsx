@@ -6,7 +6,7 @@ import { useWorkspaceTabs } from "../shell/use-workspace-tabs";
 import type { AgentNode } from "../../lib/agents";
 import { transcriptLayout } from "../../lib/protocol";
 import { readTurnDurations, saveTurnDurations, turnDurationId } from "../../lib/turn-duration";
-import { useProjects } from "../../lib/projects";
+import { normalizeProjectPath, pathFolderName, useProjects } from "../../lib/projects";
 import { riseIntoAnchor, useConversationScroll } from "../../hooks/use-conversation-scroll";
 import { TranscriptJumpToBottom, useTranscriptJumpVisibility } from "./TranscriptJumpToBottom";
 import { useSelectionHighlight } from "../../hooks/use-selection-highlight";
@@ -58,7 +58,10 @@ function EmptySession({ cwd, onSubmitted, paneId, visible }: { cwd: string; onSu
   const projects = useProjects((state) => state.projects);
   const homeDir = useWorkspace((state) => state.homeDir);
   const wallpaper = useAppearance((state) => state.chatBackground);
-  const project = cwd && cwd !== homeDir ? (projects.find((item) => item.path === cwd)?.name ?? cwd.split(/[\\/]/).filter(Boolean).at(-1)) : null;
+  // 项目名只显示目录名（不显示整条路径）；cwd 的分隔符可能和注册的不一致，比较走比较键。
+  const key = cwd ? normalizeProjectPath(cwd) : "";
+  const registered = projects.find((item) => normalizeProjectPath(item.path) === key)?.name;
+  const project = cwd && cwd !== homeDir ? registered ?? pathFolderName(cwd) : null;
   const title = project ? `What should we work on in ${project}?` : "What should we work on?";
   return (
     // `orbit-galaxy-surface` pins the whole home page to the dark theme: the

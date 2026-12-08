@@ -1722,11 +1722,10 @@ fn normalize_github_remote_url(url: &str) -> String {
 }
 
 fn git_remote_name(root: &Path) -> Option<String> {
-    let output = Command::new("git")
-        .arg("remote")
-        .current_dir(root)
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("git");
+    cmd.arg("remote").current_dir(root);
+    crate::hide_window_console(&mut cmd);
+    let output = cmd.output().ok()?;
     if !output.status.success() {
         return None;
     }

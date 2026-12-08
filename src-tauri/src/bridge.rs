@@ -203,7 +203,10 @@ pub(crate) fn executable(name: &str) -> Result<PathBuf, String> {
     {
         return Err("无效的可执行文件名称".into());
     }
-    if let Ok(found) = Command::new("where.exe").arg(name).output() {
+    let mut where_exe = Command::new("where.exe");
+    where_exe.arg(name);
+    crate::hide_window_console(&mut where_exe);
+    if let Ok(found) = where_exe.output() {
         if let Some(path) = String::from_utf8_lossy(&found.stdout)
             .lines()
             .map(PathBuf::from)
@@ -213,10 +216,10 @@ pub(crate) fn executable(name: &str) -> Result<PathBuf, String> {
         }
     }
     let script = format!("Get-Command {name} -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source");
-    if let Ok(found) = Command::new("powershell.exe")
-        .args(["-NoLogo", "-Command", &script])
-        .output()
-    {
+    let mut powershell = Command::new("powershell.exe");
+    powershell.args(["-NoLogo", "-Command", &script]);
+    crate::hide_window_console(&mut powershell);
+    if let Ok(found) = powershell.output() {
         if let Some(path) = String::from_utf8_lossy(&found.stdout)
             .lines()
             .map(str::trim)

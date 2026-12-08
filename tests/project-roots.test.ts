@@ -1,6 +1,10 @@
 import { describe, expect, test } from "bun:test"
 import { sameRemoteProjects, useRemoteWorkspace } from "../src/lib/remote-workspace"
 import {
+  mergeProjects,
+  normalizeProjectPath,
+  pathFolderName,
+  removeProject,
   replaceProject,
   projectExtraRoots,
   projectFromSelection,
@@ -73,5 +77,46 @@ describe("multi-root projects", () => {
 
   test("没有选中任何目录时什么都不做", () => {
     expect(projectFromSelection([], [])).toBeNull()
+  })
+})
+
+describe("windows paths", () => {
+  test("比较键统一分隔符：D:\\adny\\orbit 与 D:/adny/orbit 是同一个项目", () => {
+    expect(normalizeProjectPath("D:\\adny\\orbit")).toBe(normalizeProjectPath("D:/adny/orbit"))
+    expect(normalizeProjectPath("D:\\adny\\orbit\\")).toBe("D:/adny/orbit")
+    expect(normalizeProjectPath("/")).toBe("/")
+  })
+
+  test("项目名是目录名而不是整条路径（反斜杠 cwd）", () => {
+    // 目录选择器给的是正斜杠；pi 会话 header 里的 cwd 是反斜杠。
+    const [project] = mergeProjects([], ["D:\\adny\\orbit"])
+    expect(project.name).toBe("orbit")
+    expect(project.path).toBe("D:\\adny\\orbit")
+    expect(pathFolderName("D:\\adny\\orbit")).toBe("orbit")
+    expect(pathFolderName("/work/app")).toBe("app")
+  })
+
+  test("已经存成路径的名字在加载时修回目录名", () => {
+    const fixed = replaceProject([], { path: "D:\\adny\\orbit", name: "D:\\adny\\orbit" })
+    expect(fixed[0].name).toBe("orbit")
+    // 用户自己起的名字不动。
+    const named = replaceProject([], { path: "D:\\adny\\orbit", name: "Orbit 主仓" })
+    expect(named[0].name).toBe("Orbit 主仓")
+  })
+
+  test("增删改按比较键匹配，分隔符不同的同一路径不会变成两条", () => {
+    const list = replaceProject([], { path: "D:/adny/orbit", name: "orbit" })
+    const again = replaceProject(list, { path: "D:\\adny\\orbit", name: "改名了" })
+    expect(again).toHaveLength(1)
+    expect(again[0].name).toBe("改名了")
+    expect(removeProject(again, "D:\\adny\\orbit\\")).toEqual([])
+    // 多选目录并入同一个项目，而不是另立一条。
+    const merged = mergeProjects(list, ["D:\\adny\\orbit"])
+    expect(merged).toHaveLength(1)
+  })
+
+  test("roots 保持原有分隔符，只按比较键去重", () => {
+    const value: Project = { path: "D:\\adny\\orbit", name: "orbit", roots: ["D:/adny/orbit", "D:\\adny\\api\\"] }
+    expect(projectRoots(value)).toEqual(["D:\\adny\\orbit", "D:\\adny\\api"])
   })
 })

@@ -25,7 +25,7 @@ import { runRemoteHostOperation } from "../../../lib/remote-runtime";
 import { mergeProjectSessions, useProjectSessionGroups } from "../../../hooks/use-project-sessions";
 import { groupSessionsByDay, useSessionDay } from "../sessions/session-day";
 import { sessionGlyph, sessionRelativeTime, sessionTitle } from "../../../lib/session-visual";
-import { projectName as pathProjectName } from "../../../shared/lib/paths";
+import { pathFolderName } from "../../../lib/projects";
 import { Icon } from "../../../components/Icon";
 import { ProjectDirectoryPicker } from "./ProjectDirectoryPicker";
 import { installDesktopUpdate, useDesktopUpdate } from "../../../lib/desktop-update";
@@ -445,11 +445,13 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
   const today = useSessionDay();
   const sessionAgeSections = useMemo(() => groupSessionsByDay(projectSessions, today), [projectSessions, today]);
 
-  /** 会话所属范围的展示名。无目录会话不是注册项目。 */
+  /** 会话所属范围的展示名。无目录会话不是注册项目。路径比较统一走比较键：cwd 里的分隔符可能和注册的不一致。 */
   const projectLabels = useMemo(() => new Map(sessionRoots.map(path => [
     path,
-    sameScope(path, homeDir) ? LOOSE_LABEL : projects.find(project => project.path === path)?.name ?? pathProjectName(path),
-  ])), [sessionRoots, projects, homeDir]);
+    sameScope(path, homeDir)
+      ? LOOSE_LABEL
+      : visibleProjects.find(project => sameScope(project.path, path))?.name ?? pathFolderName(path),
+  ])), [sessionRoots, visibleProjects, homeDir]);
 
   const commitRailRename = useCallback((session: Session, name: string) => {
     setRenamingPath("");
