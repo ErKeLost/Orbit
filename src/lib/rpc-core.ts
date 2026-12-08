@@ -27,6 +27,7 @@ import type { RemoteJson } from "./remote-protocol";
 import { mobileRuntime } from "./runtime";
 import { foregroundFlushDelay } from "./stream-cadence";
 import { isStaleExtensionContextError } from "./extension-errors";
+import { rememberModel } from "./last-model";
 import { perfSpan } from "./perf-monitor";
 
 export const queryClient=new QueryClient({defaultOptions:{queries:{retry:false,refetchOnWindowFocus:false,staleTime:15000,gcTime:120000}}})
@@ -320,7 +321,14 @@ function patch(id:string,value:Partial<Snapshot>){
  }else if(owner&&owner.pending&&owner.sessionFile===resolved.state?.sessionFile)owner.pending=false
  const next={...previous,...resolved}
  if(previous.state?.sessionFile&&previous.state.sessionFile!==next.state?.sessionFile&&sessionOwners.get(previous.state.sessionFile)===id)sessionOwners.delete(previous.state.sessionFile)
- snapshots.set(id,next);if(next.state?.sessionFile)sessionOwners.set(next.state.sessionFile,id);if(useWorkspace.getState().connectionId===id)useWorkspace.getState().set(resolved);notifySnapshot(id)
+ snapshots.set(id,next);if(next.state?.sessionFile)sessionOwners.set(next.state.sessionFile,id)
+ if(useWorkspace.getState().connectionId===id){
+  useWorkspace.getState().set(resolved)
+  // 前台这份 Pi 确认过的模型记下来（见 `last-model.ts`）：下一次冷启动 Pi 还没起来时，
+  // composer 先画它。用户刚点、Pi 还没确认的切换不算——`settleModel` 落地时自然会再经过这里。
+  if(resolved.state?.model&&!pending)rememberModel(resolved.state)
+ }
+ notifySnapshot(id)
  // 缓存跟着实时 transcript 走；一旦有新事件，文件戳就不再代表它，标脏。
  const cachedPath=next.state?.sessionFile,cachedEntry=cachedPath?transcriptCache.get(cachedPath):undefined
  // 只有这份 transcript 确实属于 cachedPath 这个会话时才跟着它走：切换前先画上的新会话

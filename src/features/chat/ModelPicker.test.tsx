@@ -65,6 +65,34 @@ afterEach(async () => {
   host.remove();
   useWorkspace.setState({ state: null, connection: "offline", connectionId: "", runtimeTarget: "unknown", transcript: useWorkspace.getInitialState().transcript });
   vi.unstubAllGlobals();
+  localStorage.clear();
+});
+
+test("shows the remembered model while Pi is still starting, then the live one", async () => {
+  localStorage.setItem("pi-gui.lastModel.v1", JSON.stringify({ provider: "fixture", id: "glm-5.4", name: "GLM 5.4", reasoning: true, thinkingLevel: "high" }));
+  useWorkspace.setState({ state: null, connection: "connecting" });
+  await act(async () => root.render(<QueryClientProvider client={client}><ModelPicker /></QueryClientProvider>));
+  const control = host.querySelector<HTMLButtonElement>('[data-model-control]')!;
+  expect(control.disabled).toBe(true);
+  expect(control.textContent).toContain("glm-5.4");
+  expect(control.textContent).toContain("High");
+  expect(control.title).toBe("fixture · glm-5.4");
+  expect(rpc.request).not.toHaveBeenCalled();
+
+  await act(async () => useWorkspace.setState({ state: session, connection: "online" }));
+  expect(control.disabled).toBe(false);
+  await waitForPicker(() => expect(control.textContent).toContain("test-model"));
+  expect(control.textContent).not.toContain("glm-5.4");
+  expect(control.title).toBe("fixture · test-model");
+});
+
+test("does not pass the remembered model off as live when Pi reports none", async () => {
+  localStorage.setItem("pi-gui.lastModel.v1", JSON.stringify({ provider: "fixture", id: "glm-5.4", name: "GLM 5.4", reasoning: true, thinkingLevel: "high" }));
+  const { model: _omitted, ...withoutModel } = session;
+  useWorkspace.setState({ state: withoutModel as RpcSessionState, connection: "online" });
+  await act(async () => root.render(<QueryClientProvider client={client}><ModelPicker /></QueryClientProvider>));
+  const control = host.querySelector<HTMLButtonElement>('[data-model-control]')!;
+  await waitForPicker(() => expect(control.textContent).toBe("选择模型"));
 });
 
 function slider() {

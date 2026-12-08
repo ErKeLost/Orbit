@@ -3,6 +3,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { isSessionBusy, useWorkspace, useWorkspaceStore } from "../../lib/store";
 import { modelLabel } from "../../lib/model-meta";
 import { expectModel, persistDefaultModel, refresh, report, request, settleModel } from "../../lib/rpc";
+import { recallModel } from "../../lib/last-model";
 import type { Model, RpcSessionState } from "../../lib/protocol";
 import { Popover } from "../../shared/ui/Popover";
 import { Check, ChevronDown, Search } from "../../shared/ui/icons";
@@ -53,6 +54,10 @@ function ModelPickerImpl() {
   const locked = !online || sessionBusy;
   const state = useWorkspace((workspace) => workspace.state);
   const current = state?.model;
+  // Pi 进程冷启动到 `get_state` 回来要一两秒，这之前先把上一次的模型画出来（见 `lib/last-model.ts`），
+  // 真实状态一到就换上。在线却没有模型不算预览：那是 Pi 真的没报告模型。
+  const preview = !current && !online ? recallModel() : null;
+  const shown = current ?? preview;
   const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -126,9 +131,11 @@ function ModelPickerImpl() {
     }
   }
 
-  const label = current ? composerModelLabel(current.id, current.name) : models.isLoading ? "Loading…" : "选择模型";
+  const label = shown ? composerModelLabel(shown.id, shown.name) : models.isLoading ? "Loading…" : "选择模型";
   const namedLevels = levels.data?.levels ?? emptyLevels;
   const showEffort = namedLevels.some(level => level !== "off") || (namedLevels.length > 0 && current?.reasoning);
+  // 预览期间档位表还没回来：按上次记住的「推理模型 + 档位」先把 Effort 标签画上，免得在线后宽度再跳一下。
+  const previewEffort = !current && preview?.reasoning ? preview.thinkingLevel : undefined;
   const effortDisabled = locked || changingLevel.isPending;
   const effortStatus = levels.isLoading ? "正在从 Pi 读取 Effort 档位…" : null;
 
@@ -138,7 +145,7 @@ function ModelPickerImpl() {
         ref={button}
         type="button"
         data-model-control
-        title={current ? `${current.provider} · ${current.id}` : "选择模型"}
+        title={shown ? `${shown.provider} · ${shown.id}` : "选择模型"}
         aria-label="选择模型和思考强度"
         aria-expanded={open}
         aria-haspopup="dialog"
@@ -161,9 +168,10 @@ function ModelPickerImpl() {
           open ? "bg-selection text-ink-1" : "bg-selection text-ink-1 hover:bg-selection-hover"
         }`}
       >
-        {current ? <ModelLogo modelId={current.id} size={16} /> : null}
+        {shown ? <ModelLogo modelId={shown.id} size={16} /> : null}
         <span className="whitespace-nowrap text-2xs">{label}</span>
         {showEffort ? <span className="shrink-0 text-2xs text-ink-3">{effortLabel(state?.thinkingLevel)}</span> : null}
+        {!showEffort && previewEffort ? <span className="shrink-0 text-2xs text-ink-3">{effortLabel(previewEffort)}</span> : null}
         <ChevronDown className={`size-3 shrink-0 text-ink-3 ${open ? "rotate-180" : ""}`} strokeWidth={1.75} />
       </button>
       {open ? (

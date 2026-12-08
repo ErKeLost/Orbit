@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.96
+
+- **输入框的模型位即时显示**：Pi 进程冷启动到 `get_state` 回来要一两秒，之前这段时间只能写「选择模型」。现在把 Pi 上一次确认的模型（含 Effort 档位）记在本机，连接还在建立时先画出来，真实状态一到再换上；预览期间按钮仍是禁用态。首次升级后的第一次启动还没有记录，从第二次起即时。
+- 同时带上 v1.0.94 / v1.0.95 两个 Windows 修复：Tauri 给出的 `\\?\D:\…` verbatim 路径不再原样传给子进程，Pi 不会再在启动时因 `lstat 'D:'` 退出；项目路径按规范化后的键比较（`\` / `/` 不再当成两个项目），侧栏会话不再成对重复、项目名不再显示成整条路径，子进程也不再弹出多余的控制台窗口。
+
 ## v1.0.93
 
 - v1.0.92 没有发出去：它的 Android 包编译失败（六个新加的钉钉命令漏了 `#[cfg(desktop)]`，而钉钉模块只在桌面编译），发布工作流要求全部平台通过才发布。这一版包含 v1.0.92 的全部内容，Android 已修。
