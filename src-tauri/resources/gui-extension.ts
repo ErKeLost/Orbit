@@ -15,6 +15,7 @@ import {applyRequestBudget,resolveRequestBudgetSettings} from './request-budget.
 import type {BudgetMessage,RequestBudgetSettings} from './request-budget.ts'
 import {enableFastSearchTools,FAST_SEARCH_GUIDELINE} from './search-tools.ts'
 import {enableWebSearchTool,registerWebSearch,resolveWebSearchSettings} from './web-search.ts'
+import {registerAutomations} from './automations.ts'
 import {QUESTION_DESCRIPTION,QUESTION_DISMISSED,QUESTION_TITLE,answersFromValue,formatQuestionAnswers,parseQuestions,questionPayload} from './question.ts'
 // Pi official docs/extensions.md: registerCommand, getAllTools, setActiveTools,
 // ExtensionCommandContext.navigateTree and setLabel. Loaded only by this GUI.
@@ -1152,6 +1153,7 @@ export default async function (pi: ExtensionAPI) {
   registerChannelContext(pi)
   registerImages(pi)
   registerWebSearch(pi,{readConfig:readWebSearchSettings,authPath:AUTH_CONFIG_PATH})
+  registerAutomations(pi)
   pi.on('before_provider_request',event=>{latestProviderToolChars=providerToolChars(event.payload)})
   // 请求体预算。图片是**按历史累积**的：用户看到一张截图，模型收到的是这段对话里的每一张。
   // 单张有上限（Pi 的 inputLimits.images.resize），总量没有 —— 于是一个 51MB 的会话在

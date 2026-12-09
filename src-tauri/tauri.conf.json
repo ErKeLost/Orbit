@@ -90,6 +90,7 @@
       "resources/workspace.ts",
       "resources/session-guard.ts",
       "resources/channel-context.ts",
+      "resources/automations.ts",
       "resources/subagents",
       "resources/browser-use",
       "resources/computer-use",

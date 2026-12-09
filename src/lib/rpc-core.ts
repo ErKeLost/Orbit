@@ -306,6 +306,15 @@ export function subscribeSessionEvents(id:string,listener:(event:SessionEvent)=>
  return ()=>{listeners.delete(listener);if(!listeners.size){sessionEventListeners.delete(id);sessionEventSequences.delete(id)}}
 }
 function notifySnapshot(id:string){const set=snapshotListeners.get(id);if(!set)return;for(const listener of[...set])listener()}
+const statusListeners=new Map<string,Set<(connectionId:string,text:string)=>void>>()
+/** Observe one status key on every connection, background sessions included. */
+export function onStatus(key:string,listener:(connectionId:string,text:string)=>void){
+ let set=statusListeners.get(key)
+ if(!set){set=new Set();statusListeners.set(key,set)}
+ set.add(listener)
+ return ()=>{const current=statusListeners.get(key);if(!current)return;current.delete(listener);if(!current.size)statusListeners.delete(key)}
+}
+function notifyStatus(connectionId:string,key:string,text:string){const set=statusListeners.get(key);if(!set)return;for(const listener of[...set])listener(connectionId,text)}
 function patch(id:string,value:Partial<Snapshot>){
  // 用户刚点了切换、Pi 还没确认的模型优先：重连期间回来的 `get_state` 是重启后的
  // 旧模型，直接写进 store 会把刚选好的那个顶回旧值（“等了十秒自己变”）。
@@ -384,6 +393,7 @@ function applyEvent(event:Event,project:string){
     const text=request.statusText??'',agents=parseAgentSnapshot(text)
     patch(project,{statuses,...(!text?{agents:null}:agents?{agents}:{})})
    }else patch(project,{statuses:{...s.statuses,[request.statusKey]:request.statusText??''}})
+   notifyStatus(project,request.statusKey,request.statusText??'')
   }
   else if(request.method==='setWidget')patch(project,{widgets:{...s.widgets,[request.widgetKey]:request.widgetLines??[]}})
   else if(request.method==='setTitle'&&useWorkspace.getState().connectionId===project)document.title=request.title

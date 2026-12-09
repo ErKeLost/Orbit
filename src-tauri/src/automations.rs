@@ -16,6 +16,8 @@ pub(crate) const CHANGED: &str = "orbit:automations-changed";
 const MAX_NAME: usize = 200;
 const MAX_PROMPT: usize = 1_000_000;
 const MAX_TRIGGERS: usize = 20;
+/// The longest `interval` schedule: one week, so a typo cannot park a run for years.
+const MAX_INTERVAL_MINUTES: i64 = 7 * 24 * 60;
 const MAX_RUNS_PER_AUTOMATION: usize = 100;
 const MAX_RUNS_STORED: usize = 2_000;
 
@@ -42,6 +44,9 @@ pub struct Automation {
     minute: i64,
     time: String,
     day_of_week: i64,
+    /// Minutes between runs; only read for the `interval` schedule.
+    #[serde(default)]
+    interval_minutes: i64,
     #[serde(default)]
     triggers: Option<Vec<AutomationTrigger>>,
     missed_run_grace_minutes: i64,
@@ -83,6 +88,8 @@ pub struct AutomationUpsert {
     minute: i64,
     time: String,
     day_of_week: i64,
+    #[serde(default)]
+    interval_minutes: i64,
     #[serde(default)]
     triggers: Option<Vec<AutomationTrigger>>,
     missed_run_grace_minutes: i64,
@@ -246,6 +253,19 @@ fn has_time_trigger(automation: &Automation) -> bool {
     }
 }
 
+fn valid_schedule_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "hourly" | "daily" | "weekdays" | "weekly" | "once" | "interval"
+    )
+}
+
+/// A `once` schedule runs at `next_run_at` and is then disabled, so a claim never
+/// advances it; every other schedule must move to a later slot when claimed.
+fn claim_must_advance(schedule_kind: &str) -> bool {
+    schedule_kind != "once"
+}
+
 fn validate_upsert(input: &AutomationUpsert) -> Result<(), String> {
     if !valid_id(&input.id) {
         return Err("Invalid automation id.".into());
@@ -268,11 +288,14 @@ fn validate_upsert(input: &AutomationUpsert) -> Result<(), String> {
     if !matches!(input.trigger_kind.as_str(), "time" | "github" | "gitlab") {
         return Err("Invalid automation trigger.".into());
     }
-    if !matches!(input.schedule_kind.as_str(), "hourly" | "daily" | "weekdays" | "weekly") {
+    if !valid_schedule_kind(&input.schedule_kind) {
         return Err("Invalid automation schedule.".into());
     }
     if !(0..=59).contains(&input.minute) || !(0..=6).contains(&input.day_of_week) || !valid_time(&input.time) {
         return Err("Invalid automation time.".into());
+    }
+    if input.schedule_kind == "interval" && !(1..=MAX_INTERVAL_MINUTES).contains(&input.interval_minutes) {
+        return Err("Invalid automation interval.".into());
     }
     if !(0..=43_200).contains(&input.missed_run_grace_minutes) {
         return Err("Invalid missed-run grace period.".into());
@@ -368,6 +391,7 @@ pub async fn automations_upsert(app: AppHandle, input: AutomationUpsert, now: i6
         minute: input.minute,
         time: input.time,
         day_of_week: input.day_of_week,
+        interval_minutes: input.interval_minutes,
         triggers: input.triggers,
         missed_run_grace_minutes: input.missed_run_grace_minutes,
         enabled: input.enabled,
@@ -458,6 +482,7 @@ pub async fn automation_run_now(app: AppHandle, automation_id: String, now: i64)
 /// Claim one due occurrence. `expected_next_run_at` is the schedule slot the
 /// frontend saw; the claim only succeeds if nothing else advanced it, and a
 /// slot missed beyond the grace period is recorded as skipped rather than run.
+/// A `once` schedule has no following slot: the claim disables it instead.
 #[tauri::command]
 pub async fn automations_claim_due(
     app: AppHandle,
@@ -466,14 +491,14 @@ pub async fn automations_claim_due(
     next_run_at: i64,
     now: i64,
 ) -> Result<Option<DueAutomationRun>, String> {
-    if next_run_at <= expected_next_run_at {
-        return Err("The following automation occurrence must advance the schedule.".into());
-    }
     let mut automations = load(&app)?;
     let Some(index) = automations.iter().position(|item| item.id == automation_id) else {
         return Err("Automation not found.".into());
     };
     let current = automations[index].clone();
+    if claim_must_advance(&current.schedule_kind) && next_run_at <= expected_next_run_at {
+        return Err("The following automation occurrence must advance the schedule.".into());
+    }
     if !current.enabled || current.next_run_at != expected_next_run_at || current.next_run_at > now {
         return Ok(None);
     }
@@ -481,7 +506,12 @@ pub async fn automations_claim_due(
         return Ok(None);
     }
     let mut automation = current;
-    automation.next_run_at = next_run_at;
+    if claim_must_advance(&automation.schedule_kind) {
+        automation.next_run_at = next_run_at;
+    } else {
+        // The run record keeps the slot; the automation itself is finished.
+        automation.enabled = false;
+    }
     let mut run = new_run(&automation_id, "scheduled", expected_next_run_at, now, &automation.prompt);
     let grace_ms = automation.missed_run_grace_minutes.saturating_mul(60_000);
     if now.saturating_sub(expected_next_run_at) > grace_ms {
@@ -564,6 +594,7 @@ mod tests {
             minute: 0,
             time: "09:00".into(),
             day_of_week: 1,
+            interval_minutes: 0,
             triggers: None,
             missed_run_grace_minutes: 120,
             enabled: true,
@@ -583,6 +614,51 @@ mod tests {
         assert!(valid_time("23:59"));
         assert!(!valid_time("24:00"));
         assert!(!valid_time("9:30"));
+    }
+
+    #[test]
+    fn once_schedules_do_not_advance_and_others_do() {
+        assert!(!claim_must_advance("once"));
+        for kind in ["hourly", "daily", "weekdays", "weekly", "interval"] {
+            assert!(claim_must_advance(kind), "{kind} must advance");
+        }
+    }
+
+    #[test]
+    fn interval_schedules_need_a_bounded_positive_period() {
+        let mut input = AutomationUpsert {
+            id: "a".into(),
+            name: "Audit".into(),
+            prompt: "Look for regressions".into(),
+            harness: "pi".into(),
+            model: String::new(),
+            model_settings: HashMap::new(),
+            cwd: "/tmp/project".into(),
+            session_folder_id: String::new(),
+            reuse_session: false,
+            runtime_mode: "supervised".into(),
+            trigger_kind: "time".into(),
+            trigger_event: String::new(),
+            schedule_kind: "interval".into(),
+            minute: 0,
+            time: "09:00".into(),
+            day_of_week: 1,
+            interval_minutes: 90,
+            triggers: None,
+            missed_run_grace_minutes: 120,
+            enabled: true,
+            next_run_at: 2_000,
+        };
+        assert!(validate_upsert(&input).is_ok());
+        input.interval_minutes = 0;
+        assert!(validate_upsert(&input).is_err());
+        input.interval_minutes = MAX_INTERVAL_MINUTES + 1;
+        assert!(validate_upsert(&input).is_err());
+        input.schedule_kind = "once".into();
+        input.interval_minutes = 0;
+        assert!(validate_upsert(&input).is_ok());
+        input.schedule_kind = "sometimes".into();
+        assert!(validate_upsert(&input).is_err());
     }
 
     #[test]

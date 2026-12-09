@@ -2,7 +2,7 @@ import { invoke } from "./native";
 import { listen } from "@tauri-apps/api/event";
 
 /** Automation types and commands. The JSON shape matches the Rust store. */
-export type AutomationScheduleKind = "hourly" | "daily" | "weekdays" | "weekly";
+export type AutomationScheduleKind = "hourly" | "daily" | "weekdays" | "weekly" | "interval" | "once";
 export type AutomationTriggerKind = "time" | "github" | "gitlab";
 type AutomationRunStatus = "pending" | "running" | "succeeded" | "failed" | "skipped" | "cancelled";
 export type AutomationRuntimeMode = "supervised" | "auto-accept-edits" | "auto" | "full-access";
@@ -38,6 +38,8 @@ export type Automation = {
   minute: number;
   time: string;
   dayOfWeek: number;
+  /** Minutes between runs; only read by the `interval` schedule. */
+  intervalMinutes?: number;
   triggers?: AutomationTrigger[];
   missedRunGraceMinutes: number;
   enabled: boolean;
@@ -72,6 +74,14 @@ export type AutomationRun = {
 type DueAutomationRun = { automation: Automation; run: AutomationRun };
 
 const AUTOMATIONS_CHANGED_EVENT = "orbit:automations-changed";
+
+/** A schedule plus the two fields only some kinds read. Stored automations keep a `once` time in `nextRunAt`. */
+export type AutomationSchedule = Pick<Automation, "scheduleKind" | "minute" | "time" | "dayOfWeek"> & {
+  intervalMinutes?: number;
+  runAt?: number;
+  /** Anchor for `interval` so slots keep their phase across restarts; a draft without one starts counting from `after`. */
+  createdAt?: number;
+};
 
 export const automationsList = () => invoke<Automation[]>("automations_list");
 export const automationsUpsert = (input: AutomationUpsert, now = Date.now()) => invoke<Automation>("automations_upsert", { input, now });
@@ -120,13 +130,21 @@ function formatClock(value: string): string {
   return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
 }
 
-/** Orbit's `nextAutomationRunAt`, verbatim. */
+/** Orbit's `nextAutomationRunAt`, verbatim, plus `once` and `interval`. */
 export function nextAutomationRunAt(
-  schedule: Pick<Automation, "scheduleKind" | "minute" | "time" | "dayOfWeek">,
+  schedule: AutomationSchedule,
   after = Date.now(),
 ): number {
   const start = new Date(after);
   start.setSeconds(0, 0);
+  if (schedule.scheduleKind === "once") return schedule.runAt ?? after;
+  if (schedule.scheduleKind === "interval") {
+    const minutes = Math.floor(schedule.intervalMinutes ?? 0);
+    const every = (minutes >= 1 ? minutes : 60) * 60_000;
+    // Skip every slot missed while Orbit was closed instead of running them in a burst.
+    const anchor = schedule.createdAt !== undefined && schedule.createdAt <= after ? schedule.createdAt : after;
+    return anchor + (Math.floor((after - anchor) / every) + 1) * every;
+  }
   const [hour, minute] = parseTime(schedule.time);
   if (schedule.scheduleKind === "hourly") {
     const candidate = new Date(start);
@@ -152,12 +170,44 @@ export function nextAutomationRunAt(
   return candidate.getTime();
 }
 
-export function automationScheduleLabel(automation: Pick<Automation, "scheduleKind" | "minute" | "time" | "dayOfWeek">): string {
-  const time = formatClock(automation.time);
-  if (automation.scheduleKind === "hourly") return `每小时 :${String(automation.minute).padStart(2, "0")}`;
-  if (automation.scheduleKind === "daily") return `每天 ${time}`;
-  if (automation.scheduleKind === "weekdays") return `工作日 ${time}`;
-  return `${AUTOMATION_WEEKDAYS[automation.dayOfWeek] ?? "每周"} ${time}`;
+export function automationScheduleLabel(
+  automation: AutomationSchedule & { nextRunAt?: number; enabled?: boolean },
+): string {
+  switch (automation.scheduleKind) {
+    case "hourly":
+      return `每小时 :${String(automation.minute).padStart(2, "0")}`;
+    case "daily":
+      return `每天 ${formatClock(automation.time)}`;
+    case "weekdays":
+      return `工作日 ${formatClock(automation.time)}`;
+    case "weekly":
+      return `${AUTOMATION_WEEKDAYS[automation.dayOfWeek] ?? "每周"} ${formatClock(automation.time)}`;
+    case "interval":
+      return `每 ${intervalLabel(automation.intervalMinutes ?? 0)}`;
+    case "once": {
+      if (automation.enabled === false) return "单次 · 已结束";
+      const at = automation.runAt ?? automation.nextRunAt;
+      return at ? `单次 · ${formatOnceAt(at)}` : "单次";
+    }
+    default:
+      return automation.scheduleKind;
+  }
+}
+
+function intervalLabel(minutes: number) {
+  if (minutes % 1_440 === 0) return `${minutes / 1_440} 天`;
+  if (minutes % 60 === 0) return `${minutes / 60} 小时`;
+  return `${minutes} 分钟`;
+}
+
+const pad = (value: number) => String(value).padStart(2, "0");
+
+/** "12月8日 14:00" in the user's zone; the year only when it is not this one. */
+export function formatOnceAt(at: number, now = Date.now()) {
+  const date = new Date(at);
+  const day = `${date.getMonth() + 1}月${date.getDate()}日`;
+  const time = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  return date.getFullYear() === new Date(now).getFullYear() ? `${day} ${time}` : `${date.getFullYear()}年${day} ${time}`;
 }
 
 // 这些 formatter 构造一次要几毫秒；列表每次重渲都新建一遍（每条自动化 3 个）是纯浪费。
