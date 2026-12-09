@@ -10,8 +10,10 @@ import * as dingtalk from "../../lib/dingtalk";
 const mocks = vi.hoisted(() => ({
   // 哪条连接正开着哪个会话文件（`connectionOwningSession`）。
   owners: new Map<string, string>(),
+  models: [] as { provider: string; id: string; input?: string[] }[],
   // `/gui-channel-context` 把规范装进系统提示：收到它就把会话状态置为「已装上」，和真扩展一样。
   request: vi.fn(async (command: { type?: string; message?: string }, _timeout?: number, id?: string) => {
+    if (command.type === "get_available_models") return { models: mocks.models };
     if (command.message?.startsWith("/gui-channel-context") && id) {
       const core = await import("../../lib/rpc-core");
       const snapshot = core.snapshots.get(id);
@@ -45,6 +47,15 @@ vi.mock("../../lib/native", () => ({
 }));
 vi.mock("../shell/use-workspace-tabs", () => ({ workspaceTabs: { openBackground: async () => "background" } }));
 vi.mock("../../shared/ui/toast", () => ({ toast: { info: vi.fn(), warning: vi.fn(), success: vi.fn() } }));
+
+test("a retrospective cannot send a mistaken development classification to the workspace", async () => {
+  const f = await start("dingtalk", { route: { action: "retrospective" } });
+  assistant("stop", "CONFIDENCE: 0.8\nREPLY_ACTION: develop\n\n补测试并把经验写进项目 Skill。");
+  emit({ type: "agent_settled" });
+  await vi.waitFor(() => expect(f.update).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ status: "needs_you", orbitOnly: true, error: expect.stringContaining("复盘") })));
+  expect(f.develop).not.toHaveBeenCalled();
+  expect(f.send).not.toHaveBeenCalled();
+});
 
 const connectionId = "background";
 const sessionFile = "/sessions/current.jsonl";
@@ -110,6 +121,7 @@ afterEach(() => {
   snapshots.clear();
   connections.clear();
   mocks.owners.clear();
+  mocks.models = [];
   mocks.request.mockClear();
   mocks.sendPrompt.mockClear();
   vi.useRealTimers();
@@ -182,11 +194,16 @@ test("an MR retry reaches the publisher only with the model's selected originati
   expect(run.send).toHaveBeenCalledOnce();
 });
 
-test("the production DingTalk adapter passes the original images to Pi in order", async () => {
+test("DingTalk selects an image-capable model from its configured provider and passes images in order", async () => {
   vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({
     auth: { authenticated: true, ownerProfile: "org:me" },
-    config: { memory: false, bindings: [{ id: "binding-1", enabled: true, conversationId: "conversation-1", cwd: "/project", permission: "full" }] },
+    config: { memory: false, sessionProvider: "relay", bindings: [{ id: "binding-1", enabled: true, conversationId: "conversation-1", cwd: "/project", permission: "full" }] },
   } as dingtalk.DingtalkStatusReport);
+  mocks.models = [
+    { provider: "other", id: "other-vision", input: ["text", "image"] },
+    { provider: "relay", id: "text-only", input: ["text"] },
+    { provider: "relay", id: "vision", input: ["text", "image"] },
+  ];
   vi.spyOn(dingtalk, "dingtalkMemoryRecall").mockResolvedValue({ personal: [], thread: [], facts: [], replies: [], context: [] });
   const images = [
     { type: "image", mimeType: "image/png", data: "first" },
@@ -195,6 +212,7 @@ test("the production DingTalk adapter passes the original images to Pi in order"
   const fetchImages = vi.spyOn(dingtalk, "dingtalkImages").mockResolvedValue({ images: [...images], notes: [] });
   await start("dingtalk", { realDingtalk: true, text: "[图片]这两张图有什么区别？[图片]" });
   expect(fetchImages).toHaveBeenCalledExactlyOnceWith("record-1", "claimed-run");
+  expect(mocks.request).toHaveBeenCalledWith({ type: "set_model", provider: "relay", modelId: "vision" }, 30_000, connectionId);
   expect(mocks.sendPrompt.mock.calls[0][0]).toMatchObject({
     message: expect.stringContaining("这两张图有什么区别"),
     images,
@@ -239,11 +257,12 @@ test("a group keeps one ongoing session: an @ continues the session the binding 
   const { bindingId, conversationId, cwd } = currentRecord();
   const groupSession = "/sessions/group-测试2027.jsonl";
   vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({ auth: { authenticated: true, ownerProfile: "org:me" }, config: {
-    memory: false, maxReplyChars: 300, turnTimeoutSecs: 60,
+    memory: false, maxReplyChars: 300, turnTimeoutSecs: 60, sessionProvider: "relay",
     bindings: [{ id: bindingId, enabled: true, conversationId, cwd, permission: "full", sessionPath: groupSession }],
   } } as dingtalk.DingtalkStatusReport);
   vi.spyOn(dingtalk, "dingtalkMemoryRecall").mockResolvedValue({ personal: [], thread: [], facts: [], replies: [], context: [] });
   const open = vi.spyOn(dingtalkTabs.workspaceTabs, "openBackground");
+  mocks.models = [{ provider: "default", id: "default-model" }, { provider: "relay", id: "team-model" }];
   // 这个会话已经在侧栏里开着：接着用那条连接，不再开第二个进程。
   mocks.owners.set(groupSession, "group-connection");
   snapshots.set("group-connection", { ...fresh(), state: { sessionFile: groupSession, sessionId: "s-group", isStreaming: false, isCompacting: false }, connection: "online" });
@@ -251,6 +270,9 @@ test("a group keeps one ongoing session: an @ continues the session the binding 
   await new ChannelRuntime(live.adapter).pump();
   await flush();
   expect(open).not.toHaveBeenCalled();
+  expect(mocks.request).toHaveBeenCalledWith({ type: "set_model", provider: "relay", modelId: "team-model" }, 30_000, "group-connection");
+  const modelSwitch = mocks.request.mock.calls.findIndex(([command]) => command.type === "set_model");
+  expect(mocks.request.mock.invocationCallOrder[modelSwitch]).toBeLessThan(mocks.sendPrompt.mock.invocationCallOrder[0]);
   expect(mocks.sendPrompt.mock.calls.at(-1)?.[1]).toBe("group-connection");
   // 没开着：打开它；打不开就退回新会话并记一笔。
   mocks.owners.clear();
@@ -264,10 +286,26 @@ test("a group keeps one ongoing session: an @ continues the session the binding 
   await flush();
   expect(open).toHaveBeenNthCalledWith(1, cwd, { sessionPath: groupSession });
   expect(open).toHaveBeenLastCalledWith(cwd, {});
+  expect(mocks.request).toHaveBeenCalledWith({ type: "set_model", provider: "relay", modelId: "team-model" }, 30_000, "fresh");
   dispatchRemoteEvent("fresh", { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：无\n\n好" }] } });
   dispatchRemoteEvent("fresh", { type: "agent_settled", aborted: false });
   await flush();
   expect(fallback.update.mock.calls.some(([, patch]) => patch.notes?.some((note) => note.startsWith("群的会话打不开")))).toBe(true);
+});
+
+test("DingTalk leaves a message for review if the configured provider has no available model", async () => {
+  const record = currentRecord();
+  const { adapter, update } = queuedAdapter(async () => ({
+    target: { cwd: record.cwd, sessionPath: sessionFile, provider: "missing", readonly: false, bindingId: record.bindingId },
+    prompt: record.text,
+  }), record);
+  mocks.owners.set(sessionFile, connectionId);
+  mocks.models = [{ provider: "other", id: "model" }];
+
+  await new ChannelRuntime(adapter).pump();
+
+  expect(mocks.sendPrompt).not.toHaveBeenCalled();
+  expect(update).toHaveBeenLastCalledWith(record.id, expect.objectContaining({ status: "needs_you", error: expect.stringContaining("Provider「missing」没有可用模型") }));
 });
 
 test("a preparation failure leaves the next message from the same group runnable", async () => {

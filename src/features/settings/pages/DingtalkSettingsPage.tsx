@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button, Disclosure, Group, Input, Row, Segmented, Select, Slider, TextArea, Toggle } from "../../../shared/ui/controls";
 import { useWorkspace } from "../../../lib/store";
+import { listProviderProfiles } from "../../../lib/rpc-projects";
+import { invoke } from "../../../lib/native";
 import { useProjects, activeProjects, pathFolderName, projectRoots } from "../../../lib/projects";
 import { ProjectPicker } from "../../channels/ProjectPicker";
 import { SkillPicker } from "../../dingtalk/SkillPicker";
@@ -49,6 +51,34 @@ function RootsNote({ cwd, roots }: { cwd: string; roots: ReturnType<typeof proje
       多 root 项目：主目录 + {roots.length - 1} 个附加 root
       <span className="ml-1 max-w-[16rem] inline-block truncate align-bottom font-mono">（{roots.slice(1).join("，")}）</span>
     </span>
+  );
+}
+
+function DevelopmentBase({ root, value, onChange }: { root: string; value: string; onChange: (value: string) => void }) {
+  const checkout = useQuery({
+    queryKey: ["git", "session-worktree-refs", root],
+    queryFn: () => invoke<{ headCommit?: string; hasHead: boolean; currentBranch?: string; refs: string[] }>("list_session_worktree_refs", { cwd: root }),
+    refetchInterval: 10_000,
+    retry: false,
+  });
+  const state = checkout.data;
+  const branch = value.trim();
+  const missing = state && branch && !state.refs.includes(`refs/heads/${branch}`) && !state.refs.includes(`refs/remotes/origin/${branch}`);
+  const current = state?.headCommit
+    ? [state.currentBranch, state.headCommit.slice(0, 8)].filter(Boolean).join(" · ")
+    : state?.hasHead ? "HEAD" : "";
+  const detail = missing ? `本地和 origin 都找不到「${branch}」。请检查分支名，或清空以跟随当前检出。`
+    : current ? `当前检出：${current}`
+    : checkout.isError ? "无法读取 Git 检出。"
+    : state ? "当前目录还没有提交。" : "正在读取当前检出…";
+  return (
+    <div className="grid gap-1">
+      <label className="grid gap-1">
+        <span className="truncate" title={root}>{pathFolderName(root)} <span className="text-ink-3">{root}</span></span>
+        <Input aria-label={`${root} 的基线分支`} value={value} placeholder="跟随当前检出（自动）" maxLength={200} onChange={(event) => onChange(event.target.value)} />
+      </label>
+      <span className={missing ? "text-negative" : "text-ink-3"}>{detail}</span>
+    </div>
   );
 }
 
@@ -121,6 +151,7 @@ export function DingtalkSettingsPage() {
     staleTime: 10 * 60_000,
   });
   const skills = useQuery({ queryKey: ["dingtalk", "skills", "user"], queryFn: userSkills, enabled: desktop, staleTime: 5 * 60_000 });
+  const providers = useQuery({ queryKey: ["provider-profiles"], queryFn: listProviderProfiles, enabled: desktop, staleTime: 10_000 });
   const [draft, setDraft] = useState<DingtalkConfig | null>(null);
   const [selectedId, setSelectedId] = useState("");
   const [groupSearch, setGroupSearch] = useState("");
@@ -193,7 +224,7 @@ export function DingtalkSettingsPage() {
   const curate = () => {
     if (!draft) return;
     setBusy("memory-curate");
-    void curateAllMemory(draft.bindings, isolatedTurn)
+    void curateAllMemory(draft.bindings, (turn) => isolatedTurn({ ...turn, provider: saved?.sessionProvider }))
       .then((result) => {
         refresh();
         const description = result.groups
@@ -221,6 +252,11 @@ export function DingtalkSettingsPage() {
     return <p className="settings-empty-note">{desktop ? "正在读取…" : "请在电脑端管理钉钉桥接。dws 和会话都跑在运行 Pi 的电脑上。"}</p>;
   }
   const { dws, auth, listener, login, install, memoryStatus } = status.data;
+  const sessionProvider = draft.sessionProvider ?? "";
+  const providerOptions = (providers.data ?? []).filter(({ modelCount }) => modelCount > 0).map(({ id, name }) => ({ value: id, label: name || id }));
+  if (sessionProvider && !providerOptions.some(({ value }) => value === sessionProvider)) {
+    providerOptions.push({ value: sessionProvider, label: sessionProvider });
+  }
   // 新建绑定默认落在项目列表的第一个；当前目录只有在它本身是个项目时才算（家目录不算）。
   const fallbackCwd = activeProjects(projects).find((item) => item.path === cwd)?.path ?? activeProjects(projects)[0]?.path ?? cwd;
 
@@ -297,6 +333,9 @@ export function DingtalkSettingsPage() {
       <DingtalkPersonaSettings key={verifiedOwner} owner={verifiedOwner} />
 
       <Group title="回复方式" description="设置消息如何发送。起草会在群绑定的项目中进行，权限也由群绑定决定。">
+        <Row label="会话 Provider" anchorId="dingtalk-session-provider" description={providers.isError ? "读取模型端点失败。" : "用于所有钉钉群的起草、流程和开发会话，从下一轮开始生效。"}>
+          <Select label="会话 Provider" value={sessionProvider} options={[{ value: "", label: "跟随 Pi 会话设置" }, ...providerOptions]} onChange={(sessionProvider) => patch({ sessionProvider })} />
+        </Row>
         <Row label="默认回复方式" anchorId="dingtalk-mode" description="未单独配置的群使用这个设置。">
           <Segmented label="默认回复方式" value={draft.mode} options={[{ value: "auto", label: MODE_LABEL.auto }, { value: "draft", label: MODE_LABEL.draft }]} onChange={(mode) => patch({ mode })} />
         </Row>
@@ -503,17 +542,14 @@ export function DingtalkSettingsPage() {
                   </div>
                   <Disclosure title="开发基线分支" className="mt-3" defaultOpen={false}>
                     <div className="grid max-w-lg gap-2 pl-5 text-xs text-ink-2">
-                      <p className="text-ink-3">每个开发会话在自己的工作树和 orbit/* 分支上干活，互不影响，也不动你正在用的目录。独立分支从这里指定的分支切出（默认 dev），MR 也回到这里。多目录项目可以给每个 root 分别指定。</p>
+                      <p className="text-ink-3">留空时，新任务从各目录当时的提交创建工作树。可以为每个目录固定基线，消息明确指定的主项目分支优先。续做沿用原任务的工作树。</p>
                       {projectRoots(activeProjects(projects).find((item) => item.path === binding.cwd) ?? { path: binding.cwd, name: "" }).map((root) => (
-                        <label key={root} className="grid gap-1">
-                          <span className="truncate" title={root}>{pathFolderName(root)} <span className="text-ink-3">{root}</span></span>
-                          <Input aria-label={`${root} 的基线分支`} value={binding.baseBranches?.[root] ?? ""} placeholder="dev" maxLength={200}
-                            onChange={(event) => {
-                              const baseBranches = { ...binding.baseBranches };
-                              if (event.target.value.trim()) baseBranches[root] = event.target.value; else delete baseBranches[root];
-                              patchBinding({ baseBranches });
-                            }} />
-                        </label>
+                        <DevelopmentBase key={root} root={root} value={binding.baseBranches?.[root] ?? ""} onChange={(value) => {
+                          const baseBranches = { ...binding.baseBranches };
+                          if (value.trim()) baseBranches[root] = value;
+                          else delete baseBranches[root];
+                          patchBinding({ baseBranches });
+                        }} />
                       ))}
                     </div>
                   </Disclosure>

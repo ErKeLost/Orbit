@@ -8,6 +8,7 @@ import { taskInScope } from "./development";
 import { parseDraft } from "./draft";
 import { attachTaskRoots, rootsAttached, taskParts, taskRoots, workspaceBelongsTo, workspaceRoots } from "./taskWorkspace";
 import { armContext } from "../../channels/channelContext";
+import { applySessionProvider } from "../../channels/sessionProvider";
 
 /**
  * 开发轮不设时限：做多久由会话决定，这里只看它的状态。等 `agent_settled`；Pi 进程退出或连接被关，
@@ -15,25 +16,27 @@ import { armContext } from "../../channels/channelContext";
  */
 const developing = new Map<string, Promise<DingtalkRecord>>();
 
-export function developRequest(record: DingtalkRecord, publication?: DingtalkPublicationIntent): Promise<DingtalkRecord> {
+export function developRequest(record: DingtalkRecord, publication?: DingtalkPublicationIntent, baseBranch?: string): Promise<DingtalkRecord> {
   if (publication) return runDevelopment(record, publication);
   const taskId = record.taskOriginId ?? record.id;
   const last = developing.get(taskId);
-  const next = (last ? last.catch(() => undefined) : Promise.resolve()).then(() => runDevelopment(record));
+  const next = (last ? last.catch(() => undefined) : Promise.resolve()).then(() => runDevelopment(record, undefined, baseBranch));
   developing.set(taskId, next);
   const release = () => { if (developing.get(taskId) === next) developing.delete(taskId); };
   void next.then(release, release);
   return next;
 }
 
-async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPublicationIntent): Promise<DingtalkRecord> {
+async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPublicationIntent, baseBranch?: string): Promise<DingtalkRecord> {
   const run = record.draftRun;
   if (!run || !record.ownerProfile) throw new Error("找不到这次需求所属的账号或处理轮次");
   const extraRoots = taskRoots(record);
   if (publication) return dingtalkTaskRetryMr(record.id, run, extraRoots, publication);
   const context = await dingtalkTaskContext(record.id, run);
-  // 宿主为每个 Git root 开一份独立工作树（基于群绑定的基线分支），会话在自己的检出里改，不碰用户正在用的目录。
-  const task = await dingtalkTaskPrepare(record.id, run, extraRoots);
+  // 宿主为每个 Git root 开一份独立工作树，会话在自己的检出里改。续做使用已记录的工作树。
+  const task = await (baseBranch
+    ? dingtalkTaskPrepare(record.id, run, extraRoots, baseBranch)
+    : dingtalkTaskPrepare(record.id, run, extraRoots));
   const { cwd, sessionPath: file } = task;
   if (!workspaceBelongsTo(task.workspaces[0], record.cwd)) throw new Error("开发会话与群绑定的项目不一致");
   const roots = workspaceRoots(task.workspaces);
@@ -59,7 +62,8 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
   };
   const { binding, config } = await liveBinding();
   const { systemPrompt, message, images, skillPaths } = await taskParts(record, binding, config, roots, context, task.workspaces);
-  if (images?.length && state.model?.input && !state.model.input.includes("image")) {
+  const model = await applySessionProvider(id, config.sessionProvider, state.model, Boolean(images?.length));
+  if (images?.length && model?.input && !model.input.includes("image")) {
     throw new Error("当前开发模型不支持图片输入");
   }
   // 规范进系统提示，用户消息只有需求；装不上就不开工。

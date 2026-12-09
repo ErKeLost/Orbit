@@ -436,6 +436,13 @@ fn number_as_i64(number: &Number) -> Option<i64> {
 // 单文件扫描
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub(crate) struct WorktreeBase {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reference: Option<String>,
+    commit: String,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SessionSummary {
     pub path: String,
@@ -449,6 +456,7 @@ pub(crate) struct SessionSummary {
     pub message_count: u64,
     pub first_message: String,
     pub parent_session_path: Option<String>,
+    pub worktree_base: Option<WorktreeBase>,
 }
 
 pub(crate) fn summary_to_value(summary: &SessionSummary) -> Value {
@@ -479,6 +487,9 @@ pub(crate) fn summary_to_value(summary: &SessionSummary) -> Value {
     );
     if let Some(parent) = &summary.parent_session_path {
         object.insert("parentSessionPath".into(), Value::from(parent.clone()));
+    }
+    if let Some(base) = &summary.worktree_base {
+        object.insert("worktreeBase".into(), serde_json::json!(base));
     }
     Value::Object(object)
 }
@@ -596,6 +607,7 @@ fn scan_session_file(path: &Path, fallback_mtime_ms: i64) -> Option<SessionSumma
         message_count,
         first_message: first_message.unwrap_or_else(|| "(no messages)".into()),
         parent_session_path: header.parent_session,
+        worktree_base: None,
     })
 }
 
@@ -676,16 +688,32 @@ fn fallback_mtime_ms(stamp: Option<FileStamp>) -> i64 {
 
 /// 列出某个项目的全部会话（与 SDK `SessionManager.list(cwd)` 同源同序）。
 pub(crate) fn list_project_sessions(cwd: &Path) -> Result<Vec<SessionSummary>, String> {
-    let mut list = list_checkout_sessions(cwd)?;
+    let list = list_checkout_sessions(cwd)?;
     #[cfg(desktop)]
-    {
+    let list = {
+        let cwd = dunce::simplified(cwd);
+        let mut list = list;
         for record in crate::session_worktrees::project_worktrees(cwd)? {
-            if record.project == dunce::simplified(cwd) {
-                list.extend(list_checkout_sessions(&record.cwd)?);
+            let base = WorktreeBase {
+                reference: record.base_ref,
+                commit: record.base,
+            };
+            if record.cwd == cwd {
+                // The list can also be requested directly for this checkout.
+                for summary in &mut list {
+                    summary.worktree_base = Some(base.clone());
+                }
+            } else if record.project == cwd {
+                let mut sessions = list_checkout_sessions(&record.cwd)?;
+                for summary in &mut sessions {
+                    summary.worktree_base = Some(base.clone());
+                }
+                list.extend(sessions);
             }
         }
         list.sort_by_key(|summary| std::cmp::Reverse(summary.modified_ms));
-    }
+        list
+    };
     Ok(list)
 }
 
@@ -1220,7 +1248,7 @@ mod tests {
 
     #[test]
     fn summary_value_matches_protocol_shape() {
-        let summary = SessionSummary {
+        let mut summary = SessionSummary {
             path: "/p.jsonl".into(),
             id: Some("s1".into()),
             cwd: "/tmp".into(),
@@ -1232,6 +1260,7 @@ mod tests {
             message_count: 3,
             first_message: "hi".into(),
             parent_session_path: None,
+            worktree_base: None,
         };
         let value = summary_to_value(&summary);
         assert_eq!(value["path"], "/p.jsonl");
@@ -1239,6 +1268,17 @@ mod tests {
         assert_eq!(value["messageCount"], 3);
         assert!(value.get("name").is_none());
         assert_eq!(value["created"], Value::Null);
+        assert!(value.get("worktreeBase").is_none());
+
+        let commit = "67d8e0a8c12191c5a662dbc1a37749efb82f3d7f";
+        summary.worktree_base = Some(WorktreeBase {
+            reference: Some("refs/remotes/origin/main".into()),
+            commit: commit.into(),
+        });
+        assert_eq!(
+            summary_to_value(&summary)["worktreeBase"],
+            serde_json::json!({ "reference": "refs/remotes/origin/main", "commit": commit }),
+        );
     }
 
     #[test]

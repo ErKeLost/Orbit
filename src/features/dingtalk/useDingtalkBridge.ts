@@ -28,7 +28,7 @@ import { messagePlainText, type PiMessage } from "../../lib/protocol";
 import { employeeScope } from "./employeeScope";
 import { developRequest } from "./model/autoDevelopment";
 import { DraftReads } from "./model/learning";
-import { autoSendBlocker, bindingOf, buildDraftMessage, buildDraftSystemPrompt } from "./model/draft";
+import { autoSendBlocker, bindingOf, buildDraftMessage, buildDraftSystemPrompt, isChangeExplanationRequest, isRetrospectiveRequest } from "./model/draft";
 import { buildStagePrompt, buildStageSystemPrompt, stageQuestion } from "./model/employee";
 import { curateBindingMemory } from "./model/curateMemory";
 import { attachmentSection, loadInboundAttachments } from "./model/inboundAttachments";
@@ -48,7 +48,7 @@ async function prepareStage(record: DingtalkRecord, binding: DingtalkBinding, co
   ]);
   return {
     // 每个阶段一个新会话：隔离上游上下文，资料和上游结果由提示显式带入。
-    target: { cwd: record.cwd, sessionPath: "", readonly, bindingId: binding.id },
+    target: { cwd: record.cwd, sessionPath: "", provider: config.sessionProvider, readonly, bindingId: binding.id },
     systemPrompt: withEvolvedSkills(buildStageSystemPrompt(brief, record.title, { readonly, maxChars: config.maxReplyChars }), memory?.evolvedSkills),
     prompt: [buildStagePrompt(brief, memory?.context), ...(attachments?.lines ?? []), attachmentSection(attachments?.files), attachments?.notice].filter(Boolean).join("\n\n"),
     images: attachments?.images,
@@ -71,7 +71,8 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   sendFiles: dingtalkSendFiles,
   develop: developRequest,
   async routeTask(record) {
-    if (!record.draftRun || record.assignment || (!record.quotedMessageId && !record.taskOriginId)) return { action: "standard" };
+    if (!record.assignment && isRetrospectiveRequest(record.text)) return { action: "retrospective" };
+    if (!record.draftRun || record.assignment || (!record.quotedMessageId && !record.taskOriginId && !record.text.includes("orbit/"))) return { action: "standard" };
     return dingtalkTaskRoute(record.id, record.draftRun);
   },
   async dispatch(record, plan) {
@@ -92,8 +93,10 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
     if (record.assignment && !planning) return prepareStage(record, binding, config);
 
     const roots = extraRootsOf(record.cwd);
+    const retrospective = route?.action === "retrospective";
+    const explainChanges = retrospective && isChangeExplanationRequest(record.text);
     const [memory, attachments] = await Promise.all([
-      dingtalkMemoryRecall(record.id, roots).catch(() => null),
+      (explainChanges ? dingtalkMemoryRecall(record.id, roots, record.draftRun) : dingtalkMemoryRecall(record.id, roots)).catch(() => null),
       loadInboundAttachments(record),
     ]);
     if (planning && !memory?.workflows?.required) throw new Error("无法读取这件任务的阶段条件，请在收件箱重试");
@@ -107,7 +110,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       },
     };
     const progressOnly = route?.action === "progress";
-    const statusOnly = progressOnly || route?.action === "review";
+    const statusOnly = progressOnly || retrospective || route?.action === "review";
     const readonly = statusOnly || planning || binding.permission !== "full";
     const work = memory?.work ?? [];
     const allowIgnore = config.junkFilter !== false;
@@ -125,16 +128,18 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       memories: memory?.replies,
       facts: memory?.facts,
       work,
-      publications: progressOnly ? undefined : memory?.publications,
+      changeReview: explainChanges ? memory?.changeReview ?? "这次未能读取 Git 差异。只说明可核实的信息。" : undefined,
+      publications: progressOnly || retrospective ? undefined : memory?.publications,
       workflows: statusOnly ? undefined : memory?.workflows,
     });
     const guidance = route?.action === "progress"
       ? "本轮是查询已引用开发任务的进展。只根据台账中标为「被引用任务」的条目回答。缺少对应证据时说明无法确认。"
+      : retrospective ? "这轮只做复盘与经验整理。回答改动、验证结果和可复用方法，只写 answer 或 owner_review。讲解文件时用【本轮核对的 Git 改动】为依据，区分已读到差异和只有文件名的情况。引用的源码是依据，经验由 Orbit 记录。不要承诺改项目、追加测试或更新 MR。"
       : route?.action === "review" ? "本轮先回答能核实的问题。要求继续开发、数据不全或目标有歧义时，输出 owner_review。" : "";
     return {
       // 一个群一个长期会话：每条 @ 都接着它起草，所以数字员工记得之前群里让它做过什么。
       // 本群最近的工作（分支、状态、进度）由 Rust 按作用域选取，补上会话里没有的开发进度。
-      target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", readonly, singleTurnGuard: statusOnly && binding.permission === "full", bindingId: binding.id },
+      target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", provider: config.sessionProvider, readonly, singleTurnGuard: statusOnly && binding.permission === "full", bindingId: binding.id },
       allowIgnore,
       systemPrompt: planning ? systemPrompt : withEvolvedSkills([systemPrompt, guidance].filter(Boolean).join("\n\n"), memory?.evolvedSkills),
       prompt: [prompt, ...(attachments?.lines ?? []), attachmentSection(attachments?.files), attachments?.notice].filter(Boolean).join("\n\n"),
@@ -174,7 +179,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   async afterSend(record, run) {
     const config = await loadConfig().catch(() => null);
     const binding = config && config.memory ? bindingOf(config, record) : undefined;
-    if (binding) await curateBindingMemory(binding, run, {});
+    if (binding) await curateBindingMemory(binding, (turn) => run({ ...turn, provider: config?.sessionProvider }), {});
   },
   openPanel: () => useWorkspace.getState().set({ panel: "dingtalk" }),
   placeOf: (record) => record.title || "钉钉群",

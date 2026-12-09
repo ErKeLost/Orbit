@@ -65,6 +65,9 @@ pub struct Record {
     /// Original inbox record for a verified continuation of a development task.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) task_origin_id: String,
+    /// 基线由本轮起草选出，经宿主核对原文，手动开始开发时也沿用。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) requested_base_branch: Option<String>,
     /// 旧版本记录的绑定目录分支，保留用于读取历史。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) task_branch: String,
@@ -156,6 +159,7 @@ impl Default for Record {
             task_session: None,
             task_workspaces: None,
             task_origin_id: String::new(),
+            requested_base_branch: None,
             task_branch: String::new(),
             task_started_at: None,
             development_completed: false,
@@ -189,6 +193,7 @@ pub struct RecordPatch {
     pub expected_draft_run: Option<String>,
     /// A worker can withhold a reply. Only a verified task result can release it.
     pub orbit_only: Option<bool>,
+    pub requested_base_branch: Option<String>,
     pub status: Option<String>,
     pub draft: Option<String>,
     pub confidence: Option<f64>,

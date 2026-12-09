@@ -24,7 +24,7 @@ import { SessionTitleField } from "../sessions/SessionTitleField";
 import { runRemoteHostOperation } from "../../../lib/remote-runtime";
 import { mergeProjectSessions, sessionPathKey, useProjectSessionGroups } from "../../../hooks/use-project-sessions";
 import { groupSessionsByDay, useSessionDay } from "../sessions/session-day";
-import { sessionGlyph, sessionRelativeTime, sessionTitle } from "../../../lib/session-visual";
+import { sessionGlyph, sessionRelativeTime, sessionTitle, sessionWorktreeBase } from "../../../lib/session-visual";
 import { pathFolderName } from "../../../lib/projects";
 import { Icon } from "../../../components/Icon";
 import { ProjectDirectoryPicker } from "./ProjectDirectoryPicker";
@@ -48,6 +48,7 @@ import {
   Settings,
   SmartPhone,
   File,
+  GitBranch,
   Zap,
   Voice,
   type IconComponent,
@@ -216,7 +217,7 @@ function sameScope(a: string, b: string) {
   return Boolean(a) && Boolean(b) && normalizeProjectPath(a) === normalizeProjectPath(b);
 }
 
-/** 项目栏里的会话行：标题 + 所属项目，右侧是运行状态或相对时间。 */
+/** 项目栏里的会话行：标题和工作树起始版本，右侧是运行状态或相对时间。 */
 const RailSessionCard = memo(function RailSessionCard({
   session,
   project,
@@ -244,6 +245,7 @@ const RailSessionCard = memo(function RailSessionCard({
   onRename: (session: Session, name: string) => void;
 }) {
   const title = sessionTitle(session);
+  const base = session.worktreeBase && sessionWorktreeBase(session.worktreeBase);
   return (
     <div
       title={`${title}\n${projectLabel}`}
@@ -274,20 +276,28 @@ const RailSessionCard = memo(function RailSessionCard({
         <span className="grid w-4 shrink-0 place-items-center">
           <Icon name={sessionGlyph(session.icon)} className="size-3.5 text-ink-3 group-hover:text-ink-2" />
         </span>
-        <span className="flex min-w-0 flex-1 flex-col">
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
           {renaming ? (
             <SessionTitleField value={title} onCommit={name => onRename(session, name)} onCancel={() => onStartRename("")} className="text-ui" />
           ) : (
-            <span
-              className={`truncate text-ui leading-tight ${active ? "font-medium" : ""}`}
-              onDoubleClick={(event) => {
-                event.preventDefault();
-                event.stopPropagation();
-                onStartRename(session.path);
-              }}
-            >
-              {title}
-            </span>
+            <>
+              <span
+                className={`min-w-0 truncate text-ui leading-tight ${active ? "font-medium" : ""}`}
+                onDoubleClick={(event) => {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onStartRename(session.path);
+                }}
+              >
+                {title}
+              </span>
+              {base ? (
+                <span title={base.tooltip} className="flex max-w-[42%] shrink-0 items-center gap-1 rounded bg-fill-strong px-1 py-0.5 font-mono text-2xs leading-none text-ink-3">
+                  <GitBranch aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.75} />
+                  <span className="min-w-0 truncate">{base.label}</span>
+                </span>
+              ) : null}
+            </>
           )}
         </span>
       </div>

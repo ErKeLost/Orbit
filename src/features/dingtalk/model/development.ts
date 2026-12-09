@@ -2,6 +2,7 @@ import { useWorkspace } from "../../../lib/store";
 import { connectionCwd, connectionOwningSession, connectionSnapshot, request, sendPrompt } from "../../../lib/rpc";
 import { attachTaskRoots, rootsAttached, taskParts, workspaceBelongsTo, workspaceRoots } from "./taskWorkspace";
 import { armContext } from "../../channels/channelContext";
+import { applySessionProvider } from "../../channels/sessionProvider";
 import { updateComposerDraft } from "../../chat/composerDrafts";
 import { sessionComposerKey, type ImageAttachment } from "../../chat/composerModel";
 import type { RpcSessionState } from "../../../lib/protocol";
@@ -58,7 +59,8 @@ export function openDevelopmentSession(record: DingtalkRecord, task: DingtalkPre
     const binding = config?.bindings.find(item => item.id === record.bindingId);
     if (!binding || !config || !inScope()) throw new Error("群绑定已变更");
     const { systemPrompt, message, images } = await taskParts(record, binding, config, roots, undefined, task.workspaces);
-    if (images?.length && state.model?.input && !state.model.input.includes("image")) {
+    const model = await applySessionProvider(id, config.sessionProvider, state.model, Boolean(images?.length));
+    if (images?.length && model?.input && !model.input.includes("image")) {
       throw new Error("当前开发模型不支持图片输入");
     }
     // 规范进系统提示，用户消息只有需求；装不上就不开工。

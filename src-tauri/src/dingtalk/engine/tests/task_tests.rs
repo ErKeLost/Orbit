@@ -174,7 +174,7 @@ fn project_task_works_in_its_own_checkout_and_preserves_legacy_work() {
     let (record, task, _file) = setup(&f);
     let storage = f.dir.join("worktrees");
     let root = &f.project;
-    let base = offline(&f);
+    let base = git_stdout(root, &["rev-parse", "HEAD"]).unwrap();
     let main_refs = || git_stdout(root, &["for-each-ref", "--format=%(refname):%(objectname)", "refs/heads/main", "refs/remotes"]).unwrap();
     let trees_before = git_stdout(root, &["worktree", "list", "--porcelain"]).unwrap();
     let refs_before = main_refs();
@@ -190,11 +190,12 @@ fn project_task_works_in_its_own_checkout_and_preserves_legacy_work() {
     assert_eq!(git_stdout(tree, &["branch", "--show-current"]).unwrap(), worktree.branch);
     let common = |dir: &Path| git_stdout(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"]).unwrap();
     assert_eq!(common(tree), common(root));
-    assert_eq!(git_stdout(tree, &["show", "-s", "--format=%s", "HEAD"]).unwrap(), "base");
+    assert_eq!(prepared.workspaces[0].base_branch, "main");
+    assert_eq!(git_stdout(tree, &["show", "-s", "--format=%s", "HEAD"]).unwrap(), "on main");
     assert_eq!(main_refs(), refs_before, "the owner's branches and remote refs stay put");
     assert_eq!(git_stdout(root, &["worktree", "list", "--porcelain"]).unwrap().matches("worktree ").count(), trees_before.matches("worktree ").count() + 1);
     let notes = f.core.inbox()[0].notes.clone();
-    assert!(notes.iter().any(|note| note.contains("基于本地分支")), "{notes:?}");
+    assert!(notes.iter().any(|note| note.contains("基于 main")), "{notes:?}");
     fs::write(&prepared.session.session_path, "new Pi history").unwrap();
     // Reopening reuses the same checkout, branch and Pi history.
     let core = Core::new(f.dir.clone(), f.sink.clone());
@@ -227,6 +228,27 @@ fn project_task_works_in_its_own_checkout_and_preserves_legacy_work() {
 }
 
 #[test]
+fn an_explicit_base_uses_the_named_branch_and_rejects_an_unverified_ref() {
+    let f = Fixture::new("devtask-explicit-base");
+    let (_legacy, _, _file) = setup(&f);
+    let storage = f.dir.join("worktrees");
+    let base = offline(&f);
+    let mut input = incoming("explicit-base", "cidBound");
+    input.text = format!("以 {BASE} 分支为基线增加测试");
+    f.core.intake(input);
+    let record = f.core.inbox().into_iter().find(|row| row.message_id == "explicit-base").unwrap();
+    let prepare = |branch| f.core.prepare_project_session_with_base(&storage, &record.id, None, &[], Some(branch));
+    assert!(prepare("qa").unwrap_err().contains("无法从本条需求核实"));
+    assert!(!storage.exists());
+    let prepared = prepare(BASE).unwrap();
+    let _session = ReservedSession(PathBuf::from(&prepared.session.session_path));
+    let workspace = &prepared.workspaces[0];
+    assert_eq!(workspace.base_branch, BASE);
+    assert_eq!(workspace.worktree.as_ref().unwrap().base, base);
+    assert_eq!(git_stdout(&f.project, &["branch", "--show-current"]).as_deref(), Some("main"));
+}
+
+#[test]
 fn a_quoted_follow_up_reuses_the_original_checkout_and_waits_for_its_turn() {
     let f = Fixture::new("development-continuation");
     let (original, _, _legacy_file) = setup(&f);
@@ -249,6 +271,11 @@ fn a_quoted_follow_up_reuses_the_original_checkout_and_waits_for_its_turn() {
     other_sender.sender_id = "other".into();
     other_sender.quoted_message_id = original.message_id.clone();
     let other = claim(&f.core, other_sender);
+    let evidence = f.core.change_review(&other.id, &other.draft_run).unwrap();
+    assert!(evidence.contains(&task.workspaces[0].worktree.as_ref().unwrap().branch));
+    assert!(evidence.contains("app.txt") && evidence.contains("+original task's edits"));
+    assert!(!evidence.contains("colleague's uncommitted change"));
+    assert_eq!(git_stdout(&f.project, &["worktree", "list", "--porcelain"]).unwrap(), checkouts);
     assert!(matches!(f.core.link_continuation(&other.id, &other.draft_run, &original.id).unwrap(), task_route::TaskRoute::Review { .. }));
     let mut quote = incoming("add-ios-coverage", "cidBound");
     quote.quoted_message_id = original.message_id.clone();
@@ -305,9 +332,9 @@ fn every_git_root_of_a_multi_root_project_gets_its_own_checkout_from_its_configu
     let mut config = f.core.config();
     config.bindings[0].base_branches = Some([(main_root.clone(), "dev".to_owned()), (extra_root.clone(), " release/1 ".to_owned())].into_iter().collect());
     let saved = f.core.save_config(config).unwrap();
-    assert_eq!(saved.bindings[0].base_branch_for(&extra_root), "release/1");
-    assert_eq!(saved.bindings[0].base_branch_for(&main_root), "dev");
-    assert_eq!(saved.bindings[0].base_branch_for("/elsewhere"), "dev");
+    assert_eq!(saved.bindings[0].base_branch_for(&extra_root), Some("release/1"));
+    assert_eq!(saved.bindings[0].base_branch_for(&main_root), Some("dev"));
+    assert_eq!(saved.bindings[0].base_branch_for("/elsewhere"), None);
     f.core.intake(incoming("second", "cidBound"));
     let second = f.core.inbox().into_iter().find(|r| r.id != record.id).unwrap();
     let _file3 = ReservedSession(PathBuf::from(&f.dir.join("unused")));
@@ -327,7 +354,7 @@ fn every_git_root_of_a_multi_root_project_gets_its_own_checkout_from_its_configu
     assert_ne!((runtime.branch.as_str(), &runtime.tree), (other_runtime.branch.as_str(), &other_runtime.tree));
     assert_eq!(runtime.base, git_stdout(&extra, &["rev-parse", "release/1^{commit}"]).unwrap());
     assert_eq!((first.workspaces[0].base_branch.as_str(), first.workspaces[1].base_branch.as_str()), ("dev", "release/1"));
-    assert_eq!(second_task.workspaces[1].base_branch, "dev");
+    assert!(second_task.workspaces[1].base_branch.is_empty());
     assert_eq!(git_stdout(Path::new(&runtime.cwd), &["branch", "--show-current"]).unwrap(), runtime.branch);
     assert_eq!(git_stdout(Path::new(&runtime.cwd), &["show", "-s", "--format=%s", "HEAD"]).unwrap(), "one");
     assert_eq!(fs::read_to_string(Path::new(&runtime.cwd).join("lib.txt")).unwrap(), "v1");
@@ -364,7 +391,7 @@ fn non_git_project_accepts_only_its_agent_result_and_retains_its_confidence() {
     let task = f.core.prepare_project_session_in(&storage, &id, Some(run), &[]).unwrap();
     let _session = ReservedSession(PathBuf::from(&task.session.session_path));
     assert_eq!(Path::new(&task.session.cwd), f.project);
-    assert_eq!(task.workspaces, [TaskWorkspace { root: f.project.to_string_lossy().into_owned(), base_branch: "dev".into(), worktree: None }]);
+    assert_eq!(task.workspaces, [TaskWorkspace { root: f.project.to_string_lossy().into_owned(), base_branch: String::new(), worktree: None }]);
     assert!(f.core.inbox()[0].notes.iter().any(|note| note.contains("不是 Git 仓库")));
     assert!(f.core.inbox()[0].dev_task.is_none());
     assert!(!storage.exists());

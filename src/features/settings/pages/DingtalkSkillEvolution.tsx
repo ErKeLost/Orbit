@@ -74,7 +74,7 @@ function EvolutionSettings({ owner }: { owner: string }) {
       </div>
       {error && <p role="alert" className="break-words text-xs text-negative">{String(error)}</p>}
       {reviewing && <p role="status" className="text-xs text-ink-2">Pi 正在复盘任务…</p>}
-      {review.isSuccess && review.data && !reviewing && <p role="status" className="text-xs text-ink-2">复盘完成。可采用的建议会显示在下方。</p>}
+      {review.isSuccess && review.data && !reviewing && <p role="status" className="text-xs text-ink-2">复盘完成。可查看建议或任务下方的复盘结果。</p>}
       {hasSkillsOrSuggestions ? (
         <div className="grid items-start gap-3 text-xs @min-[760px]/settings:grid-cols-2">
           <section aria-label="待确认建议">
@@ -136,8 +136,8 @@ function EvolutionSettings({ owner }: { owner: string }) {
       )}
       {view.enabled && view.available.length > 0 && (
         <Disclosure title="复盘已完成任务" className="rounded-lg border border-line px-3 py-1.5">
-          {view.available.map(({ taskId, group, title, error: failed, reviewed }) => (
-            <Row key={taskId} label={title || "任务"} description={failed ? `${group} · ${failed}` : group}>
+          {view.available.map(({ taskId, group, title, error: failed, reviewed, outcome }) => (
+            <Row key={taskId} label={title || "任务"} description={[group, failed || outcome].filter(Boolean).join(" · ")}>
               <Button variant="outline" disabled={busy || reviewing} onClick={() => review.mutate(taskId)}>{failed ? "重试复盘" : reviewed ? "重新复盘" : "复盘"}</Button>
             </Row>
           ))}

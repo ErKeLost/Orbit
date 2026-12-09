@@ -1,6 +1,16 @@
+import type { Session } from "./protocol";
+
 /** 卡片标题：会话名优先，其次第一条消息，都没有就是「新会话」。 */
 export function sessionTitle(session: { name?: string; firstMessage: string }) {
   return (session.name || session.firstMessage || "新会话").replace(/\s+/g, " ").trim();
+}
+
+export function sessionWorktreeBase(base: NonNullable<Session["worktreeBase"]>) {
+  const reference = base.reference?.replace(/^refs\/(heads|remotes|tags)\//, "");
+  return {
+    label: reference ?? base.commit.slice(0, 8),
+    tooltip: reference ? `起始版本 · ${reference}\n起始提交 · ${base.commit}` : `起始提交 · ${base.commit}`,
+  };
 }
 
 let absoluteDayFormat: Intl.DateTimeFormat | undefined;

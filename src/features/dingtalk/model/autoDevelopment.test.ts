@@ -73,10 +73,10 @@ test("a group task runs once in its own checkout with every root attached where 
   expect(message).toContain(record.text);
   expect(message).toContain(record.quoted);
   expect(message).not.toMatch(/TASK_RESULT|验收目标|GitLab|\/other|CONFIDENCE/);
-  // 用户消息告诉 agent 它已经在哪条分支上、MR 回哪里；非 Git 目录说明是原目录。
+  // 用户消息列出实际工作分支、基线和提交。
   expect(message).toContain(`【独立工作树】（已经在这些分支上，不要切换；只在列出的目录里改）
-${record.cwd} → /worktrees/blue/project：分支 orbit/blue，基于 dev，MR 目标 dev
-/plugin → /worktrees/plugin：分支 orbit/plugin，基于 release/1，MR 目标 release/1
+${record.cwd} → /worktrees/blue/project：分支 orbit/blue，基于 dev（sha）
+/plugin → /worktrees/plugin：分支 orbit/plugin，基于 release/1（sha）
 /design → 原目录（不是 Git 仓库，直接在里面改）`);
   // 规范在系统提示里：先读本群技能（没勾选时按 AGENTS.md）、不是需求就不建分支、结束时的输出格式。
   const context = JSON.parse(f.request.mock.calls[1][0].message.replace("/gui-channel-context ", "")).text as string;
@@ -86,7 +86,7 @@ ${record.cwd} → /worktrees/blue/project：分支 orbit/blue，基于 dev，MR 
   // 有了独立工作树，技能里「从 base 切分支」那一步明确跳过。
   expect(context).toContain("## 独立工作树（宿主已经准备好）");
   expect(context).toContain("不要 git switch、checkout、stash，不要新建或重命名分支");
-  expect(context).toContain("MR 的目标分支以【独立工作树】为准");
+  expect(context).toContain("已配置或明确要求的 MR 目标需核对远端");
   // 侧栏按原项目归集这个会话。
   expect(owningProject(task.cwd)).toBe(record.cwd);
   expect(owningProject("/worktrees/plugin")).toBe("/plugin");

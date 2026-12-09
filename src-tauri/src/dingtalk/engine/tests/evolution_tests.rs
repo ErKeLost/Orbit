@@ -149,6 +149,24 @@ fn reviewed_skills_are_versioned_scoped_and_loaded_only_after_adoption() {
 }
 
 #[test]
+fn a_review_without_a_suggestion_keeps_its_reason_after_restart() {
+    let f = Fixture::new("evolution-no-suggestion");
+    f.core.save_config(f.config()).unwrap();
+    command(&f, json!({"op":"setEnabled","enabled":true})).unwrap();
+    let task = deliver(&f, "review", "cidBound", true);
+    assert!(f.core.review_skill(Some(OWNER), Some(task.clone()), |_, _, _| {
+        Ok(r#"{"reason":"任务记录没有提供验证结果。"}"#.into())
+    }).unwrap());
+
+    let core = Core::new(f.dir.clone(), f.sink.clone());
+    let view = core.skill_evolution(Some(OWNER), Operation::Get).unwrap();
+    assert_eq!(view["suggestions"], json!([]));
+    assert_eq!(view["skills"], json!([]));
+    assert_eq!(view["available"][0]["taskId"], task);
+    assert_eq!(view["available"][0]["outcome"], "未生成建议：任务记录没有提供验证结果。");
+}
+
+#[test]
 fn changed_task_evidence_invalidates_a_pending_suggestion() {
     let f = Fixture::new("evolution-correction");
     f.core.save_config(f.config()).unwrap();
@@ -158,7 +176,7 @@ fn changed_task_evidence_invalidates_a_pending_suggestion() {
         .core
         .review_skill(None, None, |cwd, system, prompt| {
             assert_eq!(cwd, f.project.to_string_lossy());
-            assert!(system.contains("已有 Skill 足够时输出 null"));
+            assert!(system.contains("结合本次证据解释为什么没有建议"));
             let input: Value = serde_json::from_str(prompt).unwrap();
             assert_eq!(input["evidence"]["humanConfirmedDelivery"], true);
             Ok(format!(

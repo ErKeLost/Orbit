@@ -121,6 +121,18 @@ function indent(text: string): string {
  * 规范 + 技能的中位数 10、只有规范 10、只有契约 5——技能那 2000 字没按预注册规则高出 2 分，
  * 只有「需求」一类有 +1 的信号，不够证明。要再测就把 `skills` 打开；技能本身仍由开发会话读。
  */
+// Match explicit requests to inspect an existing diff, including short follow-ups.
+export function isChangeExplanationRequest(text: string): boolean {
+  return /(?:每个|各个|逐个|逐一|逐)\s*(?:文件)?[^，。！？\n]{0,20}(?:讲解|解释|说明|改了什么|改了哪些|怎么改的)|(?:讲解|解释|说明|看看|列出)[^，。！？\n]{0,16}(?:改动|变更|diff)|(?:哪些文件|每个文件|具体)\s*(?:分别)?(?:改了什么|有哪些改动)/iu.test(text);
+}
+
+export function isRetrospectiveRequest(text: string): boolean {
+  const requestsRepoWork = /(?:写进|写入|加入|落到|放到|更新|提交到)\s*(?:仓库|项目|代码|[^\s，。]{0,100}\/(?:skills|SKILL\.md))|(?:请|帮我|再|然后|顺手|接着|并且|并|同时|继续)\s*(?:修改|实现|修复|补跑|补上|补充|添加|加上|写个|建个|更新|提交|推送|提\s*MR)/iu;
+  const asksForLessons = /(?:学(?:到|了)(?:了)?什么|有什么(?:经验|教训)|主动沉淀|(?:沉淀|总结|整理|保存|记下|复盘)(?:一下|下)?\s*(?:.{0,12}(?:经验|教训|心得|做法|方法)|(?:下去|一下|下来)(?:[，。！？?\s]|$)))/u;
+  const asksForResults = /(?:测试|验证)(?:的)?(?:结果|效果)(?:怎么样|如何)|具体(?:优化|改动)了什么/u;
+  return !requestsRepoWork.test(text) && (isChangeExplanationRequest(text) || asksForLessons.test(text) || asksForResults.test(text));
+}
+
 export type DraftSystemLayers = { norms: boolean; skills: boolean };
 
 export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSystemLayers = { norms: true, skills: false }): string {
@@ -140,7 +152,7 @@ export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSys
   const skills = (input.skills ?? []).flatMap((skill) => [`- ${skill.name}：${skill.description}`, ...(skill.draft?.trim() ? [indent(skill.draft.trim())] : [])]);
   const actions = [
     "- **聊天 / 咨询 → answer**：对方要的是信息或结论——问用法、原因、进度、某段代码在哪、排查一个现象、讨论方案、打招呼、同步信息。话题涉及代码不等于需求；只要对方没要求落地一个改动，就是这一类。正文直接给群友能用的答案。结论是「要改代码才能解决」时，结尾加一句「需要的话我可以直接提 MR」，不要擅自开工。",
-    "- **需求 → develop**：对方明确要求以代码交付一个改动，且目标能从消息、引用或绑定项目确定时，交给项目开发会话。续接已有 MR 发布或符合已配置流程时，使用对应动作。正文简述交付目标，保留原需求和验收条件。",
+    "- **需求 → develop**：对方明确要求以代码交付一个改动，且目标能从消息、引用或绑定项目确定时，交给项目开发会话。正文保留原需求和验收条件。问改了什么、测试结果、学到了什么或请沉淀经验属于复盘；用 answer，不能替对方追加改代码、补测试、写仓库 Skill 或更新 MR。不要把历史里提到的分支或 MR 当成本轮指令。",
     "- **续接 MR 发布 → retry_mr**。结合当前消息、引用、群聊和发布候选判断对方是否要求继续发布同一个任务。目标唯一时从本轮候选中填写 TASK_ID。候选未记录目标分支时，只有历史明确说明目标才填写 TARGET_BRANCH。确实要求发布但目标仍不明确时选 owner_review。",
     "- **要本人决定 → owner_review**：只有缺了会改变目标的必要信息、确实无法继续，或必须本人授权、决定互斥实现、承诺排期时才选。正文写给 Orbit 使用者，说明卡在哪里；这段只留在 Orbit，不发群。不要向群友追问截图、版本、Git 分支或冲突取舍。",
     ...(workflow ? ["- **群流程 → workflow**。根据当前任务与上下文理解流程名称、路由提示和阶段条件。默认流程用于确需走流程且没有更合适的选择。普通问答、接话和单纯查询进度照常处理。"] : []),
@@ -171,6 +183,7 @@ export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSys
           "- 简短、口语，先给结论。能一句说清就一句，只有复杂问题才展开。对方用什么语言你就用什么语言。别人只是确认、致谢或打招呼，简短回一句就好。",
           `- 按需使用 Markdown 排版，不超过 ${input.maxChars} 字。`,
           "- 不要写本机的绝对路径、密钥、内网地址或日志原文。不能核实的结果不能发。",
+          "- 经验、本人偏好和自进化建议由 Orbit 保存。项目文件只能作为依据。复盘答复区分已验证结果、尚未运行的测试和可复用方法，不能承诺执行未被要求的开发操作。",
           input.readonly ? "- 这个会话是只读的：只能 read/grep/find/ls，不要尝试改文件或运行有副作用的命令。" : "- 不要改文件、不要提交；这条回复只需要你读代码。",
         ]
       : []),
@@ -199,6 +212,7 @@ export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSys
     ...(input.learn
       ? ["如果这轮实际 read 了支持结论的源码、规范或用例，并有可复用的做法，第三行写成「依据：相对路径:行号 | 适用条件和排查步骤」。最多两个位置，用顿号分隔，多目录时加仓库名。用确实读取的行号；群名、人名、聊天原话和未经验证的结果不要写入做法。寒暄、信息不足或仅依赖历史时沿用普通依据格式。"]
       : []),
+    "选择 develop 且原文明确指定主项目起始分支时，在空行前写 BASE_BRANCH: <分支原名>。有多个分支且用途不明时选 owner_review。未指定则省略此行。",
     "选择 retry_mr 时，在空行前另写一行 TASK_ID: <候选任务 ID>，并在需要补充目标时另写 TARGET_BRANCH: <目标分支>。正文简短说明将续接哪项发布。",
     ...(workflow ? [workflowFormat] : []),
     "空一行。然后是回复正文。",
@@ -221,6 +235,7 @@ export type DraftMessageInput = {
   facts?: DingtalkMemoryFact[];
   /** 本群、本项目里最近做过或正在做的需求。 */
   work?: DingtalkWorkItem[];
+  changeReview?: string;
   publications?: DingtalkPublicationCandidate[];
   workflows?: DingtalkWorkflowChoices;
 };
@@ -330,6 +345,7 @@ export function buildDraftMessage(input: DraftMessageInput): string {
     ["【本条消息】", ...(quoted ? [`> 引用了：${quoted}`] : []), `${input.sender}：${input.text.trim()}`].join("\n"),
     ...(input.historyReviews?.length ? [`【本人核实过的历史回复】（会话里同一问题的旧结论以这里的更正或停用记录为准）\n${input.historyReviews.join("\n")}`] : []),
     ...(work.length ? [`【本群最近的工作】（同一群、同一项目，新的在前）\n${workLines(work)}`] : []),
+    ...(input.changeReview ? [`【本轮核对的 Git 改动】\n${input.changeReview}`] : []),
     ...(input.publications?.length ? ["【可续接的 MR 发布】（候选记录，需结合这次消息确认目标）\n" + JSON.stringify(input.publications)] : []),
     ...(input.workflows ? ["【群流程候选】\n" + JSON.stringify(input.workflows)] : []),
     ...(thread ? [`【同一需求的引用链】（按时间顺序）\n${thread}`] : []),
@@ -377,7 +393,7 @@ export function buildDevelopmentSystemPrompt(skills: DevelopmentSkill[], workspa
           "",
           "## 独立工作树（宿主已经准备好）",
           "",
-          "用户消息的【独立工作树】列出了每个项目 root 对应的目录、当前分支、基线分支和 MR 目标。你已经在自己的分支上：不要 git switch、checkout、stash，不要新建或重命名分支，也不要改动这些目录之外的仓库副本。技能或规范里「fetch 后从 base 切分支并命名」这一步跳过，直接在当前分支修改、提交、推送，MR 的目标分支以【独立工作树】为准。基线已经是宿主拉过的最新版本，不必再 fetch。",
+          "用户消息的【独立工作树】列出了项目目录、工作分支、基线和提交。已经在工作分支：不要 git switch、checkout、stash，不要新建或重命名分支，也不要改动这些目录之外的仓库副本。跳过技能里从基线新建分支的步骤。已配置或明确要求的 MR 目标需核对远端。基线是本地独立 worktree 或游离 HEAD 时，不要把它推断为 MR 目标。个人经验只走 Orbit 的记忆与自进化功能。",
         ]
       : []),
     "",
@@ -391,7 +407,7 @@ export function buildDevelopmentSystemPrompt(skills: DevelopmentSkill[], workspa
 /** 用户消息里的【独立工作树】：让 agent 知道自己已经在专属分支上，不要再来一次切分支。 */
 export function describeWorkspaces(workspaces: readonly DingtalkTaskWorkspace[]): string {
   return workspaces.map((workspace) => workspace.worktree
-    ? `${workspace.root} → ${workspace.worktree.cwd}：分支 ${workspace.worktree.branch}，基于 ${workspace.baseBranch}，MR 目标 ${workspace.baseBranch}`
+    ? `${workspace.root} → ${workspace.worktree.cwd}：分支 ${workspace.worktree.branch}，基于 ${workspace.baseBranch}（${workspace.worktree.base.slice(0, 8)}）`
     : `${workspace.root} → 原目录（不是 Git 仓库，直接在里面改）`).join("\n");
 }
 
@@ -420,6 +436,7 @@ export type ParsedDraft = {
   confidence: number | null;
   action?: "answer" | "develop" | "retry_mr" | "owner_review" | "ignore" | "workflow";
   publication?: DingtalkPublicationIntent;
+  baseBranch?: string;
   workflow?: DingtalkWorkflowPlan;
   needsMe: boolean;
   body: string;
@@ -441,7 +458,7 @@ const MEMORY_LINE = /^[ \t>]*\*{0,2}(?:记忆|MEMORY)\*{0,2}[ \t]*[:：]\*{0,2}[
 /** 「依据：…」/「BASIS: …」：可有可无，正文里不要。 */
 const BASIS_LINE = /^[ \t>]*\*{0,2}(?:依据|BASIS)\*{0,2}[ \t]*[:：]\*{0,2}[ \t]*(.*)$/im;
 /** 单行的表头（`CONFIDENCE: …` / `NEEDS_ME: …` / `依据：…` / `记忆：…`），用来从正文里把这些行摘掉。 */
-const HEADER_LINE = /^[ \t>]*\*{0,2}(CONFIDENCE|NEEDS_ME|REPLY_ACTION|TASK_ID|TARGET_BRANCH|WORKFLOW|依据|BASIS|记忆|MEMORY)\*{0,2}[ \t]*[:：]/i;
+const HEADER_LINE = /^[ \t>]*\*{0,2}(CONFIDENCE|NEEDS_ME|REPLY_ACTION|TASK_ID|BASE_BRANCH|TARGET_BRANCH|WORKFLOW|依据|BASIS|记忆|MEMORY)\*{0,2}[ \t]*[:：]/i;
 /** 「无」「没有」「none」：等于没写。 */
 const NO_BASIS = /^(?:无|没有|没了|暂无|none|n\/a|-)$/i;
 
@@ -456,7 +473,7 @@ function normalizeConfidence(raw: number): number {
 const LEGACY_ACTION = new Map(["true", "yes", "false", "no"].map(value => [value, "owner_review"]));
 
 function sendHeader(line: string) {
-  return /^[ \t>]*(CONFIDENCE|REPLY_ACTION|NEEDS_ME|TASK_ID|TARGET_BRANCH|WORKFLOW)\s*[:：]\s*(.*?)\s*$/i.exec(line.replaceAll("**", ""));
+  return /^[ \t>]*(CONFIDENCE|REPLY_ACTION|NEEDS_ME|TASK_ID|BASE_BRANCH|TARGET_BRANCH|WORKFLOW)\s*[:：]\s*(.*?)\s*$/i.exec(line.replaceAll("**", ""));
 }
 
 function readWorkflow(source: string): DingtalkWorkflowPlan | undefined {
@@ -473,10 +490,11 @@ function readWorkflow(source: string): DingtalkWorkflowPlan | undefined {
 }
 
 /** A DingTalk auto-send needs one score and one unambiguous decision about the reply. */
-function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication" | "workflow" | "confidence" | "needsMe" | "warnings"> {
+function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication" | "baseBranch" | "workflow" | "confidence" | "needsMe" | "warnings"> {
   const scores: string[] = [];
   const actions: (string | undefined)[] = [];
   const taskIds: string[] = [];
+  const baseBranches: string[] = [];
   const targetBranches: string[] = [];
   const workflows: string[] = [];
   for (const line of source.split("\n")) {
@@ -486,6 +504,7 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication"
     const value = match[2].toLowerCase();
     if (key === "CONFIDENCE") scores.push(value);
     else if (key === "TASK_ID") taskIds.push(match[2]);
+    else if (key === "BASE_BRANCH") baseBranches.push(match[2]);
     else if (key === "TARGET_BRANCH") targetBranches.push(match[2]);
     else if (key === "WORKFLOW") workflows.push(match[2]);
     else actions.push(key === "NEEDS_ME" ? LEGACY_ACTION.get(value) : value);
@@ -501,6 +520,14 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication"
   if (action !== "answer" && action !== "develop" && action !== "retry_mr" && action !== "owner_review" && action !== "ignore" && action !== "workflow") {
     warnings.push("回复处理方式缺失或不明确，请确认草稿");
     return { confidence, needsMe: true, warnings };
+  }
+  if (baseBranches.length > 0) {
+    const [baseBranch] = baseBranches;
+    if (action !== "develop" || baseBranches.length !== 1 || !/^[^\s\u0000-\u001f\u007f]{1,200}$/u.test(baseBranch)) {
+      warnings.push("agent 给出的开发基线分支不明确，请确认");
+      return { confidence, needsMe: true, warnings };
+    }
+    return { confidence, action, baseBranch, needsMe: false, warnings };
   }
   if (action === "workflow") {
     const workflow = workflows.length === 1 ? readWorkflow(workflows[0]) : undefined;
@@ -549,7 +576,7 @@ export function parseDraft(text: string, requireSendHeaders = false): ParsedDraf
   if (confidenceMatch && !body) warnings.push("agent 只给了表头，没有正文");
   return { confidence, needsMe, body, basis, memoryWorth, notes: [], warnings,
     ...(strict?.action && { action: strict.action }), ...(strict?.publication && { publication: strict.publication }),
-    ...(strict?.workflow && { workflow: strict.workflow }) };
+    ...(strict?.baseBranch && { baseBranch: strict.baseBranch }), ...(strict?.workflow && { workflow: strict.workflow }) };
 }
 
 /** 列表里的一行摘要。 */

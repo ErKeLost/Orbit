@@ -216,10 +216,16 @@ pub async fn dingtalk_memory_recall(
     host: State<'_, DingtalkHost>,
     id: String,
     roots: Option<Vec<String>>,
+    change_review_run: Option<String>,
 ) -> Result<memory::Recall, String> {
     let core = host.core()?.clone();
-    tauri::async_runtime::spawn_blocking(move || core.recall_for_draft_with_roots(&id, &roots.unwrap_or_default()))
-        .await.map_err(|e| e.to_string())
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut recall = core.recall_for_draft_with_roots(&id, &roots.unwrap_or_default());
+        if let Some(run) = change_review_run {
+            recall.change_review = Some(core.change_review(&id, &run)?);
+        }
+        Ok(recall)
+    }).await.map_err(|e| e.to_string())?
 }
 
 /// Attach this desktop turn's successful read evidence atomically with its completed draft.
@@ -253,8 +259,8 @@ pub(crate) async fn dingtalk_task_route(host: State<'_, DingtalkHost>, id: Strin
 /// Reserve one Pi session per attributed task. Every Git root of the bound project
 /// gets its own checkout and branch so concurrent tasks never share a working tree.
 #[tauri::command(async)]
-pub fn dingtalk_task_prepare(host: State<'_, DingtalkHost>, id: String, expected_draft_run: Option<String>, extra_roots: Option<Vec<String>>) -> Result<development::PreparedTask, String> {
-    host.core()?.prepare_project_session(&id, expected_draft_run.as_deref(), extra_roots.as_deref().unwrap_or(&[]))
+pub fn dingtalk_task_prepare(host: State<'_, DingtalkHost>, id: String, expected_draft_run: Option<String>, extra_roots: Option<Vec<String>>, base_branch: Option<String>) -> Result<development::PreparedTask, String> {
+    host.core()?.prepare_project_session(&id, expected_draft_run.as_deref(), extra_roots.as_deref().unwrap_or(&[]), base_branch.as_deref())
 }
 
 #[tauri::command(async)]

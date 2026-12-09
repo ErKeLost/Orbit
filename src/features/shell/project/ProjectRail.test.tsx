@@ -155,6 +155,41 @@ it("rerenders only the session being renamed in the workspace sidebar", async ()
 });
 
 
+it("shows each checkout's starting version beside its session title", async () => {
+  const commit = "67d8e0a8c12191c5a662dbc1a37749efb82f3d7f";
+  const versions = [
+    { reference: "refs/heads/main", label: "main" },
+    { reference: "refs/remotes/origin/feature/long-branch-name", label: "origin/feature/long-branch-name" },
+    { reference: "refs/tags/v1.0", label: "v1.0" },
+    { reference: undefined, label: "67d8e0a8" },
+  ];
+  const sessions = versions.map(({ reference }, index) => ({
+    ...makeSession(`Worktree ${index}`, 0),
+    cwd: `/managed/checkout-${index}`,
+    worktreeBase: { reference, commit },
+  }));
+  const listed = [recent, ...sessions];
+  useWorkspace.getState().set({ workspaceMode: "project" });
+  native.invoke.mockImplementation(async (operation: string) => operation === "list_sessions" ? listed : null);
+  queryClient.setQueryData(listKey, listed);
+  await act(async () => root.render(<QueryClientProvider client={queryClient}>
+    <div data-list="rail"><ProjectRail visible onSearch={onSearch} /></div>
+    <div data-list="sidebar"><SessionSidebar visible railVisible onSearch={onSearch} /></div>
+  </QueryClientProvider>));
+
+  sessions.forEach((session, index) => {
+    const railRow = row(session)!;
+    const badge = railRow.querySelector('span[title*="起始提交"]');
+    expect(badge?.textContent).toBe(versions[index].label);
+    expect(badge?.previousElementSibling?.textContent).toBe(session.name);
+    expect(badge?.getAttribute("title")).toContain(commit);
+    expect(railRow.querySelector('button[title="归档聊天"]')).not.toBeNull();
+    const sidebarRow = host.querySelector(`[data-list="sidebar"] [data-session-card="${session.path}"]`);
+    expect(sidebarRow?.querySelector('span[title*="起始提交"]')?.textContent).toBe(`独立工作树 · ${versions[index].label}`);
+  });
+  expect(row(recent)?.querySelector('span[title*="起始提交"]')).toBeNull();
+});
+
 it("keeps the owner project selected and opens a sibling in its actual checkout", async () => {
   const one = "/managed/checkout-one";
   const two = "/managed/checkout-two";

@@ -213,6 +213,7 @@ mod tests {
             id: "test".into(),
             branch: branch.into(),
             base: git_stdout(&source, &["rev-parse", "HEAD"]).unwrap(),
+            base_ref: None,
             session_path: root.join("session.jsonl"),
         };
         fs::write(&record.session_path, "history").unwrap();

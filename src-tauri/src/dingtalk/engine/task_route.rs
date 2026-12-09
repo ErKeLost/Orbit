@@ -2,7 +2,7 @@ use super::{status, tasks::scoped_record, Core, Inner, Record};
 use crate::channels::{guard::{sanitize, GuardOptions}, record::SOURCE_DINGTALK};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{path::Path, sync::Arc, time::Duration};
 
 #[derive(Debug, PartialEq, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
@@ -32,6 +32,31 @@ pub(super) fn quoted_development<'a>(current: &Record, inbox: &'a [Record]) -> O
             && !matches!(other.status.as_str(), status::UNBOUND | status::IGNORED)
             && !other.owner_command && (other.message_id == *quote || other.reply_message_id == *quote)
     })
+}
+
+/// Match a full ref token, never a substring of a different branch name.
+pub(super) fn mentions_branch(text: &str, branch: &str) -> bool {
+    if branch.is_empty() { return false; }
+    let ref_char = |ch: char| ch.is_ascii_alphanumeric() || "_./-".contains(ch);
+    text.match_indices(branch).any(|(start, _)| {
+        !text[..start].chars().next_back().is_some_and(ref_char)
+            && !text[start + branch.len()..].chars().next().is_some_and(ref_char)
+    })
+}
+
+fn referenced_development<'a>(current: &Record, inbox: &'a [Record]) -> Option<&'a Record> {
+    if !current.quoted_message_id.is_empty() {
+        return quoted_development(current, inbox);
+    }
+    let mut matches = inbox.iter().filter(|other| {
+        in_scope(current, other) && other.task_origin_id.is_empty()
+            && other.task_workspaces.iter().flatten().any(|workspace| {
+                workspace.worktree.as_ref().is_some_and(|tree| mentions_branch(&current.text, &tree.branch))
+            })
+            && continuation_origin(current, inbox, &other.id).is_ok()
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 pub(super) fn continuation_origin<'a>(current: &Record, inbox: &'a [Record], id: &str) -> Result<&'a Record, String> {
@@ -103,7 +128,73 @@ fn route_record<'a>(inner: &'a Inner, owner: &str, id: &str, run: &str) -> Resul
     Ok(record)
 }
 
+fn review_root(cwd: &Path, base: &str) -> Option<String> {
+    if base != "HEAD" && !((base.len() == 40 || base.len() == 64) && base.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return None;
+    }
+    let git = |args: &[&str]| {
+        let mut command = crate::git::git_cmd();
+        command.arg("--no-optional-locks").arg("-C").arg(cwd).args(args);
+        let output = crate::channels::cli_process::run_command(&mut command, Duration::from_secs(2)).ok()?;
+        output.success().then_some(output.stdout)
+    };
+    let name = cwd.file_name().and_then(|name| name.to_str()).unwrap_or("项目");
+    let files = git(&["diff", "--no-ext-diff", "--no-textconv", "--relative", "--name-status", base, "--", "."])?;
+    let changes = git(&["diff", "--no-ext-diff", "--no-textconv", "--relative", "--no-color", "-U1", base, "--", "."]);
+    let untracked = git(&["ls-files", "--others", "--exclude-standard", "--", "."]).unwrap_or_default();
+    let excerpt = |text: &str, max| {
+        let mut chars = text.trim_end().chars();
+        let mut sample: String = chars.by_ref().take(max).collect();
+        if chars.next().is_some() { sample.push_str("\n（已截断）"); }
+        sample
+    };
+    let mut summary = format!("{name}（相对于 {}）\n改动文件：\n{}", base.chars().take(12).collect::<String>(),
+        if files.is_empty() { "无已跟踪文件改动".into() } else { excerpt(&files, 3000) });
+    if !untracked.is_empty() {
+        summary.push_str(&format!("\n未跟踪文件（仅列文件名）：\n{}", excerpt(&untracked, 1500)));
+    }
+    if !files.is_empty() {
+        let patch = changes.as_deref().map(|diff| excerpt(diff, 8000)).unwrap_or_else(|| "无法读取差异内容".into());
+        summary.push_str(&format!("\n差异：\n{patch}"));
+    }
+    Some(summary)
+}
+
 impl Core {
+    /// Read only the referenced task or the bound checkout. A review never starts or restores a checkout.
+    pub(crate) fn change_review(&self, id: &str, run: &str) -> Result<String, String> {
+        let (inner, owner) = self.verified_owner()?;
+        let record = route_record(&inner, &owner, id, run)?;
+        let cwd = crate::git::expand_home(&record.cwd);
+        let original = referenced_development(record, &inner.inbox);
+        let workspaces = original.and_then(|task| task.task_workspaces.clone());
+        let referenced = original.is_some() || !record.quoted_message_id.is_empty();
+        drop(inner);
+
+        if referenced && workspaces.is_none() {
+            return Ok("引用消息没有可核对的开发工作树。".into());
+        }
+        let _checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|error| error.to_string())?;
+        let summaries: Vec<_> = if let Some(workspaces) = workspaces {
+            workspaces.into_iter().filter_map(|workspace| workspace.worktree).take(4).map(|tree| {
+                let evidence = crate::session_worktree_remove::verify_checkout(&tree).ok()
+                    .and_then(|root| dunce::canonicalize(&tree.cwd).ok().filter(|cwd| cwd.starts_with(root)))
+                    .and_then(|cwd| review_root(&cwd, &tree.base));
+                format!("原任务的工作树 {}\n{}", tree.branch, evidence.unwrap_or_else(|| "工作树的差异当前不可用。".into()))
+            }).collect()
+        } else {
+            let root = dunce::canonicalize(&cwd).map_err(|_| "无法读取群绑定目录")?;
+            let indexed = crate::session_worktrees::project_worktrees(&root).unwrap_or_default();
+            let tree = indexed.iter().find(|tree| tree.cwd == root);
+            let base = tree.map_or("HEAD", |tree| tree.base.as_str());
+            review_root(&root, base).into_iter().collect()
+        };
+        if summaries.is_empty() {
+            return Ok("当前没有可核对的 Git 改动，请说明要查看的任务或分支。".into());
+        }
+        Ok(summaries.join("\n\n"))
+    }
+
     fn task_route_input(&self, id: &str, run: &str) -> Result<Option<RouteInput>, String> {
         let (inner, owner) = self.verified_owner()?;
         let record = route_record(&inner, &owner, id, run)?;
@@ -112,9 +203,9 @@ impl Core {
             return Ok(Some(RouteInput { task_id: record.task_origin_id.clone(), body: None }));
         }
         if record.has_development() { return Ok(None); }
-        let Some(quoted) = quoted_development(record, &inner.inbox) else { return Ok(None); };
-        let task_id = quoted.development_id();
-        let subject = inner.inbox.iter().find(|other| other.id == task_id && in_scope(record, other)).unwrap_or(quoted);
+        let Some(referenced) = referenced_development(record, &inner.inbox) else { return Ok(None); };
+        let task_id = referenced.development_id();
+        let subject = inner.inbox.iter().find(|other| other.id == task_id && in_scope(record, other)).unwrap_or(referenced);
         Ok(Some(RouteInput { task_id: task_id.to_owned(), body: Some(classification_body(record, subject)) }))
     }
 
@@ -126,8 +217,8 @@ impl Core {
         if record.assignment.is_some() || record.owner_command || (!previously_linked && record.has_development()) {
             return Err("这条消息的任务类型已变更".into());
         }
-        if !previously_linked && !quoted_development(record, &inner.inbox).is_some_and(|other| other.development_id() == task_id) {
-            return review("找不到这条引用对应的原开发任务".into());
+        if !previously_linked && !referenced_development(record, &inner.inbox).is_some_and(|other| other.development_id() == task_id) {
+            return review("找不到这条消息对应的原开发任务".into());
         }
         if let Err(reason) = continuation_origin(record, &inner.inbox, task_id) { return review(reason); }
         if !previously_linked {
@@ -156,7 +247,7 @@ impl Core {
         match decision {
             Intent::Progress => Ok(TaskRoute::Progress),
             Intent::Standard => Ok(TaskRoute::Standard),
-            Intent::Unclear => Ok(TaskRoute::Review { reason: "Jev 未能确认这条引用消息的续做意图".into() }),
+            Intent::Unclear => Ok(TaskRoute::Review { reason: "Jev 未能确认这条消息是否在续做原任务".into() }),
             Intent::Resume => {
                 let core = self.clone();
                 tauri::async_runtime::spawn_blocking(move || core.link_continuation(&id, &run, &input.task_id))

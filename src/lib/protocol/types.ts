@@ -24,7 +24,17 @@ export const emptyTranscript = (): Transcript => ({ messages: [], active: -1, ru
 /** 用户已经要求、但 Pi 还没确认的模型切换（provider + model id）。 */
 export type PendingModel = { provider: string; id: string }
 export type Model = NonNullable<RpcSessionState['model']>
-export type Session = { path:string; id:string; cwd:string; name?:string; icon?:string; modified:string; messageCount:number; firstMessage:string }
+export type Session = {
+  path: string
+  id: string
+  cwd: string
+  name?: string
+  icon?: string
+  modified: string
+  messageCount: number
+  firstMessage: string
+  worktreeBase?: { reference?: string; commit: string }
+}
 export type UiRequest = RpcExtensionUIRequest
 /**
  * 面板表头计时器的归属：``live`` 表示这一段负责显示「正在处理 Xs / 用时 Xs」，

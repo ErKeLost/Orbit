@@ -24,6 +24,8 @@ pub(crate) struct SessionWorktree {
     pub cwd: PathBuf,
     pub branch: String,
     pub base: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
     pub session_path: PathBuf,
 }
 
@@ -179,8 +181,22 @@ pub(crate) fn create(
         &git_stdout(&cwd, &["rev-parse", "--show-toplevel"])
             .ok_or("请在 Git 工作区中创建独立会话")?,
     ))?;
+    // Preserve a named starting ref while resolving HEAD in the source checkout.
+    // Detached HEAD and direct commit expressions only have a starting commit.
+    let base_ref = git_stdout(
+        &source,
+        &[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--verify",
+            "--end-of-options",
+            revision,
+        ],
+    )
+    .filter(|name| name.starts_with("refs/"));
+    let start = base_ref.as_deref().unwrap_or(revision);
     let base = if options.fetch_latest {
-        fetch::fetch_branch_base(&source, revision)?
+        fetch::fetch_branch_base(&source, start)?
     } else {
         git_stdout(
             &source,
@@ -188,7 +204,7 @@ pub(crate) fn create(
                 "rev-parse",
                 "--verify",
                 "--end-of-options",
-                &format!("{revision}^{{commit}}"),
+                &format!("{start}^{{commit}}"),
             ],
         )
         .ok_or_else(|| format!("找不到起始提交 {revision}，请检查分支名或先提交一次"))?
@@ -245,6 +261,7 @@ pub(crate) fn create(
             ))?,
             cwd,
             base: base.clone(),
+            base_ref,
             branch,
             tree: tree.clone(),
             session_path,
@@ -283,6 +300,8 @@ pub(crate) fn create(
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WorktreeRefs {
     has_head: bool,
+    head_commit: Option<String>,
+    current_branch: Option<String>,
     refs: Vec<String>,
 }
 
@@ -310,8 +329,11 @@ fn worktree_refs(cwd: &Path) -> Result<WorktreeRefs, String> {
         .filter(|(_, target)| target.is_empty())
         .map(|(reference, _)| reference.to_owned())
         .collect();
+    let head_commit = git_stdout(&cwd, &["rev-parse", "--verify", "HEAD^{commit}"]);
     Ok(WorktreeRefs {
-        has_head: git_stdout(&cwd, &["rev-parse", "--verify", "HEAD^{commit}"]).is_some(),
+        has_head: head_commit.is_some(),
+        head_commit,
+        current_branch: git_stdout(&cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]),
         refs,
     })
 }
@@ -476,6 +498,8 @@ mod tests {
         let mut catalog = worktree_refs(&repo.join("sub")).unwrap();
         catalog.refs.sort();
         assert!(catalog.has_head);
+        assert_eq!(catalog.current_branch.as_deref(), Some("main"));
+        assert_eq!(catalog.head_commit, git_stdout(&repo, &["rev-parse", "HEAD"]));
         assert_eq!(catalog.refs, [
             "refs/heads/main", "refs/heads/v1", "refs/remotes/origin/main",
             "refs/remotes/other/topic", "refs/tags/v1",
@@ -515,6 +539,8 @@ mod tests {
         assert_ne!(first.branch, second.branch);
         assert_ne!(first.session_path, second.session_path);
         assert_eq!(records_in(&storage, &first.cwd).unwrap().len(), 2);
+        assert_eq!(first.base_ref.as_deref(), Some("refs/tags/v1"));
+        assert!(records_in(&storage, &repo).unwrap().contains(&first));
         assert_eq!(first.cwd, first.tree.join("sub"));
         let header: serde_json::Value =
             serde_json::from_slice(&fs::read(&first.session_path).unwrap()).unwrap();
@@ -542,7 +568,7 @@ mod tests {
     #[test]
     fn restores_only_its_missing_registration_and_resumes_after_branch_changes() {
         let (dir, repo, storage) = fixture();
-        let tree = create(
+        let recorded = create(
             &storage,
             &repo,
             &repo,
@@ -551,7 +577,10 @@ mod tests {
             |_| dir.path().join("sessions"),
         )
         .unwrap();
-        git_checked(&tree.cwd, &["switch", "-c", "user-topic"]).unwrap();
+        assert_eq!(recorded.base_ref.as_deref(), Some("refs/heads/main"));
+        git_checked(&recorded.cwd, &["switch", "-c", "user-topic"]).unwrap();
+        let tree = records_in(&storage, &repo).unwrap().pop().unwrap();
+        assert_eq!(tree, recorded);
         assert!(crate::session_worktree_remove::verify_checkout_location(&tree).is_ok());
         assert!(crate::session_worktree_remove::verify_checkout(&tree).is_err());
 
@@ -580,6 +609,23 @@ mod tests {
             git_stdout(&repo, &["branch", "--show-current"]).unwrap(),
             tree.branch
         );
+    }
+
+    #[test]
+    fn detached_head_and_legacy_records_keep_the_exact_starting_commit() {
+        let (dir, repo, storage) = fixture();
+        let commit = git_stdout(&repo, &["rev-parse", "HEAD"]).unwrap();
+        git_checked(&repo, &["switch", "--detach"]).unwrap();
+        let tree = create(&storage, &repo, &repo, "HEAD", SetupOptions::default(), |_| {
+            dir.path().join("sessions")
+        })
+        .unwrap();
+        let metadata = tree.tree.with_extension("json");
+        let value: serde_json::Value = serde_json::from_slice(&fs::read(&metadata).unwrap()).unwrap();
+        assert!(value.get("baseRef").is_none());
+        let legacy = read_record(&metadata).unwrap();
+        assert!(legacy.base_ref.is_none());
+        assert_eq!(legacy.base, commit);
     }
 
     #[test]

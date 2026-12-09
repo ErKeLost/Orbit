@@ -17,9 +17,6 @@ pub(crate) const MAX_BINDINGS: usize = 100;
 pub(crate) const PERMISSION_READONLY: &str = "readonly";
 pub(crate) const PERMISSION_FULL: &str = "full";
 
-/// 开发会话没有为某个 root 指定基线分支时使用的分支。
-pub(crate) const DEFAULT_BASE_BRANCH: &str = "dev";
-
 /// 钉钉里一个群对应 Orbit 里的一个项目（approot）：这个群里 @ 你的消息，会在这个项目
 /// 的会话里回答——agent 才知道问题属于哪个项目、能读哪份代码。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -61,7 +58,7 @@ pub struct Binding {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skills: Option<Vec<String>>,
     /// 开发会话为每个项目 root 检出独立工作树时的基线分支，键是 root 路径。
-    /// 没写的 root 用 `DEFAULT_BASE_BRANCH`。
+    /// 没写的 root 使用绑定工作目录的当前提交。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base_branches: Option<BTreeMap<String, String>>,
     /// 这个群最近一次起草的会话文件，供界面定位。
@@ -99,20 +96,16 @@ impl Default for Binding {
 
 impl Binding {
     /// 这个 root 的开发会话从哪个分支切出独立工作树。
-    pub(crate) fn base_branch_for(&self, root: &str) -> String {
-        let branches = self.base_branches.as_ref();
-        let trimmed = root.trim_end_matches('/');
-        branches
-            .and_then(|map| map.get(root).or_else(|| map.get(trimmed)))
-            .filter(|branch| !branch.is_empty())
-            .cloned()
-            .unwrap_or_else(|| DEFAULT_BASE_BRANCH.into())
+    pub(crate) fn base_branch_for(&self, root: &str) -> Option<&str> {
+        let branches = self.base_branches.as_ref()?;
+        branches.get(root).or_else(|| branches.get(root.trim_end_matches('/')))
+            .map(String::as_str).filter(|branch| !branch.is_empty())
     }
 }
 
 /// Mirrors `git check-ref-format --branch` closely enough to refuse names Git
 /// would reject at checkout time. Keeps the data layer free of processes.
-fn valid_branch_name(name: &str) -> bool {
+pub(super) fn valid_branch_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 200 || name.starts_with('-') || name.starts_with('/') || name.ends_with('/') || name.ends_with('.') {
         return false;
     }
@@ -150,6 +143,8 @@ pub struct Config {
     pub dws_path: String,
     /// 多组织时指定 `--profile`；空 = dws 当前账号。
     pub profile: String,
+    /// Pi provider for DingTalk turns. Empty uses the session's existing model selection.
+    pub session_provider: String,
     /// 默认直接发送；`draft` 让你确认草稿再发。
     pub mode: String,
     /// `plain` 普通消息；`quote` 引用原消息回复。
@@ -199,6 +194,7 @@ impl Default for Config {
             enabled: false,
             dws_path: String::new(),
             profile: String::new(),
+            session_provider: String::new(),
             mode: MODE_AUTO.into(),
             reply_style: "plain".into(),
             at_sender: true,
@@ -288,6 +284,7 @@ impl Config {
         }
         self.dws_path = self.dws_path.trim().to_string();
         self.profile = self.profile.trim().to_string();
+        self.session_provider = self.session_provider.trim().to_owned();
         self.context_messages = clamp(self.context_messages, 0, 30);
         self.context_before = clamp(self.context_before, 0, 20);
         self.context_after = clamp(self.context_after, 0, 10);
@@ -444,12 +441,14 @@ mod tests {
     }
     #[test]
     fn config_survives_a_json_round_trip_and_missing_fields() {
-        let config = Config { enabled: true, bindings: vec![binding("cidA")], ..Config::default() };
+        let config = Config { enabled: true, session_provider: "relay".into(), bindings: vec![binding("cidA")], ..Config::default() };
         let text = serde_json::to_string(&config).unwrap();
+        assert!(text.contains(r#""sessionProvider":"relay""#));
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), config);
         // 旧版本写下的文件缺字段：补默认，不是整份丢掉。
         let partial: Config = serde_json::from_str(r#"{"enabled":true,"bindings":[{"conversationId":"cidA","cwd":"/x"}]}"#).unwrap();
         assert!(partial.enabled);
+        assert!(partial.session_provider.is_empty());
         assert!(!partial.hindsight_personal);
         assert!(partial.junk_filter, "the draft agent may ignore abuse and spam unless the user turns the filter off");
         assert_eq!(partial.mode, MODE_AUTO);

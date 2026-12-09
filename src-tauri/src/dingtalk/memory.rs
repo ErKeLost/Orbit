@@ -188,6 +188,8 @@ pub struct Recall {
     pub facts: Vec<Fact>,
     /// 本群、本项目里最近做过或正在做的需求（分支、状态、进度）。
     pub work: Vec<super::draft_context::WorkItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) change_review: Option<String>,
     /// 取上下文时出的状况（比如群聊记录没拉到），写进收件箱 notes，不静默。
     pub notes: Vec<String>,
     pub(crate) thread: Vec<Turn>,

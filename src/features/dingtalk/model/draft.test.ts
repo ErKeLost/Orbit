@@ -11,6 +11,7 @@ import {
   draftSummary,
   effectiveMode,
   effectiveSkills,
+  isRetrospectiveRequest,
   listenerText,
   memoryLines,
   parseDraft,
@@ -23,6 +24,16 @@ import type { DingtalkBinding, DingtalkConfig, DingtalkMemoryHit, DingtalkRecord
  * 钉钉桥接里最容易出错的几步：把一条 @ 消息变成给 agent 的提示词，再把它
  * 的输出读成「把握 / 要不要我本人 / 正文」，以及界面别对能不能自动发说谎。
  */
+
+test("an inquiry about changes, UI test results and lessons stays a retrospective", () => {
+  const inquiry = "具体优化了什么 改动了什么 UI 测试的效果怎么样 你从中学习到了什么 可以沉淀下去";
+  expect(isRetrospectiveRequest(inquiry)).toBe(true);
+  expect(isRetrospectiveRequest("请主动沉淀这次的做法")).toBe(true);
+  expect(isRetrospectiveRequest("@俞波 每个文件的改动都给我讲解一遍")).toBe(true);
+  expect(isRetrospectiveRequest("解释一下这次的 diff")).toBe(true);
+  expect(isRetrospectiveRequest("每个文件的改动都给我讲解一遍，并修复刚才说的问题")).toBe(false);
+  expect(isRetrospectiveRequest(`${inquiry}，然后补跑 UI 集成测试并提交`)).toBe(false);
+});
 
 const config: DingtalkConfig = {
   enabled: true,

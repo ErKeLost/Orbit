@@ -81,7 +81,7 @@ fn owner_command_rejections_are_kept_out_of_pi_and_the_outbox() {
         let record = f.core.inbox().into_iter().find(|r| r.message_id == message).unwrap();
         assert!(record.owner_command && record.orbit_only && record.status == status::NEEDS_YOU, "{message}");
         assert!(f.core.update_record(&record.id, RecordPatch { status: Some(status::QUEUED.into()), ..Default::default() }).is_err());
-        assert!(f.core.prepare_project_session(&record.id, None, &[]).is_err());
+        assert!(f.core.prepare_project_session(&record.id, None, &[], None).is_err());
     }
     let (id, run) = accept(&f.core, "other-person", json!({"sender_open_dingtalk_id":"not-self","sender":"本人"})).unwrap();
     let result = f.core.open_bound_project_using(&id, &run, |_| panic!("foreign account opened Finder"));

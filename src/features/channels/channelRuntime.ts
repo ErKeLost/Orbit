@@ -19,6 +19,7 @@ import { workspaceTabs } from "../shell/use-workspace-tabs";
 import { toast } from "../../shared/ui/toast";
 import { parseDraft, draftSummary } from "../dingtalk/model/draft";
 import { armContext } from "./channelContext";
+import { applySessionProvider } from "./sessionProvider";
 
 /** 同时最多起草几条（每个频道）：连接预算是 8 条，别让一波来话把用户自己开的会话挤休眠了。 */
 const MAX_IN_FLIGHT = 2;
@@ -29,6 +30,7 @@ type DraftTarget = {
   cwd: string;
   /** 群的长期会话：每条 @ 都接着它起草，数字员工因此记得之前群里让它做过什么。空 = 新会话。 */
   sessionPath: string;
+  provider?: string;
   readonly: boolean;
   singleTurnGuard?: boolean;
   bindingId: string;
@@ -58,7 +60,7 @@ export type ChannelAdapter = {
   /** 一条回复发出去之后的事（比如让 agent 整理这个群的记忆）；`run` 开一个只读的一次性会话。 */
   afterSend?: (record: DingtalkRecord, run: IsolatedRunner) => Promise<void>;
   /** 在这条需求自己的开发会话里把活干完（开分支、改代码、提 MR）。不看时间，只看会话状态。 */
-  develop?: (record: DingtalkRecord, publication?: DingtalkPublicationIntent) => Promise<DingtalkRecord>;
+  develop?: (record: DingtalkRecord, publication?: DingtalkPublicationIntent, baseBranch?: string) => Promise<DingtalkRecord>;
   dispatch?: (record: DingtalkRecord, plan: DingtalkWorkflowPlan) => Promise<DingtalkRecord>;
   /** 流程任务：岗位这一轮结束后把结果交回 Rust 推进阶段（不走起草的输出契约）。 */
   settle?: (record: DingtalkRecord, assistant: PiMessage | undefined) => Promise<DingtalkRecord>;
@@ -130,11 +132,11 @@ function workerPatch(record: DingtalkRecord, patch: DingtalkRecordPatch): Dingta
 }
 
 /** 等会话空闲：群的长期会话可能正被使用者手动聊着，或者上一轮还在收尾。 */
-async function waitIdle(connectionId: string, timeoutMs = 180_000): Promise<void> {
+async function waitIdle(connectionId: string, timeoutMs = 180_000): Promise<RpcSessionState> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const state = await request<RpcSessionState>({ type: "get_state" }, 30_000, connectionId).catch(() => null);
-    if (state && !state.isStreaming && !state.isCompacting) return;
+    if (state && !state.isStreaming && !state.isCompacting) return state;
     if (Date.now() > deadline) throw new Error("群的会话一直在忙，这轮没有起草");
     await new Promise((resolve) => setTimeout(resolve, 1500));
   }
@@ -174,8 +176,8 @@ export class ChannelRuntime {
         connectionId = await workspaceTabs.openBackground(target.cwd, {});
       }
     }
-    await waitIdle(connectionId);
-    const model = connectionSnapshot(connectionId)?.state?.model;
+    const state = await waitIdle(connectionId);
+    const model = await applySessionProvider(connectionId, target.provider, state.model ?? connectionSnapshot(connectionId)?.state?.model, Boolean(images?.length));
     if (images?.length && model?.input && !model.input.includes("image")) {
       throw new Error("当前 Pi 模型不支持图片输入，请换成支持图片的模型后重新起草");
     }
@@ -367,6 +369,10 @@ export class ChannelRuntime {
       return;
     }
     const memoryWorth = parsed.memoryWorth ?? undefined;
+    if (entry.route?.action === "retrospective" && parsed.action !== "answer" && parsed.action !== "owner_review") {
+      await update(failedTurn(adapter.source, "这条消息是复盘和经验整理，请重新起草答复。"));
+      return;
+    }
     if ((entry.route?.action === "progress" && parsed.action === "retry_mr") ||
       ((entry.route?.action === "progress" || entry.route?.action === "review") && (parsed.action === "develop" || parsed.action === "workflow"))) {
       const error = entry.route.action === "review" ? entry.route.reason : "这条消息询问原任务的进度，需要核对后回复";
@@ -401,7 +407,7 @@ export class ChannelRuntime {
         toast.warning(`${adapter.placeOf(record)} 有一条消息需要处理`, { description: parsed.body, action: { label: "查看", onClick: adapter.openPanel } });
         return;
       }
-      await this.runDevelopment(record, { ...local, confidence: parsed.confidence }, parsed.publication);
+      await this.runDevelopment(record, { ...local, confidence: parsed.confidence }, parsed.publication, parsed.baseBranch);
       return;
     }
     const status = needsHuman || parsed.confidence == null ? "needs_you" : "drafted";
@@ -427,15 +433,16 @@ export class ChannelRuntime {
     await this.deliver(updated);
   }
 
-  private async runDevelopment(record: DingtalkRecord, patch: DingtalkRecordPatch, publication?: DingtalkPublicationIntent) {
+  private async runDevelopment(record: DingtalkRecord, patch: DingtalkRecordPatch, publication?: DingtalkPublicationIntent, baseBranch?: string) {
     const { adapter } = this;
     if (!adapter.develop) throw new Error("开发入口不可用");
     const update = (next: DingtalkRecordPatch) => adapter.update(record.id, workerPatch(record, next));
     const local = { ...patch, orbitOnly: true as const, draft: "", needsHuman: true };
-    await update({ ...local, error: "" });
+    await update({ ...local, error: "", ...(baseBranch && { requestedBaseBranch: baseBranch }) });
     let result: DingtalkRecord;
     try {
-      result = publication ? await adapter.develop(record, publication) : await adapter.develop(record);
+      result = baseBranch ? await adapter.develop(record, undefined, baseBranch)
+        : publication ? await adapter.develop(record, publication) : await adapter.develop(record);
     } catch (error) {
       await update({ ...local, status: "needs_you", error: describe(error) });
       toast.warning(adapter.placeOf(record) + " 的开发任务需要处理", { description: describe(error), action: { label: "查看", onClick: adapter.openPanel } });
@@ -470,7 +477,7 @@ export class ChannelRuntime {
 }
 
 /** 一次性只读会话的输入：规范进系统提示，用户消息只有数据。 */
-type IsolatedTurn = { cwd: string; readonly: boolean; systemPrompt: string; prompt: string; timeoutSecs?: number };
+type IsolatedTurn = { cwd: string; readonly: boolean; systemPrompt: string; prompt: string; timeoutSecs?: number; provider?: string };
 export type IsolatedRunner = (turn: IsolatedTurn) => Promise<string>;
 
 /**
@@ -479,6 +486,7 @@ export type IsolatedRunner = (turn: IsolatedTurn) => Promise<string>;
  */
 export async function isolatedTurn(turn: IsolatedTurn): Promise<string> {
   const connectionId = await workspaceTabs.openBackground(turn.cwd, {});
+  if (turn.provider) await applySessionProvider(connectionId, turn.provider, connectionSnapshot(connectionId)?.state?.model);
   const roots = extraRootsOf(turn.cwd);
   if (roots.length) await setSessionRoots(roots, connectionId).catch((error) => console.warn("channel: extra roots not attached", error));
   if (turn.readonly && !(await armGuard(connectionId, turn.cwd, roots))) throw new Error("只读保护未就绪，已停止");

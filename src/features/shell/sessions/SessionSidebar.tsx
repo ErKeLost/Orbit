@@ -11,7 +11,7 @@ import { useDragResize } from "../../../shared/hooks/useDragResize";
 import { useLockOverscroll } from "../../../shared/hooks/useLockOverscroll";
 import { CircleAlert, GitBranch, ListFilter, MessageSquare, Plus, Search } from "../../../shared/ui/icons";
 import { Icon } from "../../../components/Icon";
-import { sessionGlyph, sessionRelativeTime, sessionTitle } from "../../../lib/session-visual";
+import { sessionGlyph, sessionRelativeTime, sessionTitle, sessionWorktreeBase } from "../../../lib/session-visual";
 import { useLinkedSessionActivity } from "../../inbox/model/linkedSessionActivity";
 import { DevModeSlot, IS_MAC, MOD, ResizeHandle, TabVisitNav, TitleIconButton } from "../chrome";
 import { useShell, type SidebarTab } from "../shellStore";
@@ -70,6 +70,7 @@ const SessionCard = memo(function SessionCard({
   onRename: (session: Session, name: string) => void;
 }) {
   const title = sessionTitle(session);
+  const base = session.worktreeBase && sessionWorktreeBase(session.worktreeBase);
   const statusClass = needsInput ? "text-warning" : working ? "text-accent" : "text-ink-3";
   return (
     <li className="group relative">
@@ -141,10 +142,11 @@ const SessionCard = memo(function SessionCard({
           </SessionRowActions>
         </div>
         <span className="relative mt-1 flex items-center gap-2">
-          {branch || worktree ? (
+          {base || branch || worktree ? (
             <span className="flex min-w-0 flex-1 items-center gap-1 text-2xs text-ink-3">
               <GitBranch className="size-3 shrink-0" strokeWidth={1.75} />
-              {worktree ? <WorktreeBranch cwd={session.cwd} /> : <span className="min-w-0 truncate">{branch}</span>}
+              {base ? <span className="min-w-0 truncate" title={base.tooltip}>独立工作树 · {base.label}</span>
+                : worktree ? <WorktreeBranch cwd={session.cwd} /> : <span className="min-w-0 truncate">{branch}</span>}
             </span>
           ) : (
             <span className="min-w-0 flex-1" />

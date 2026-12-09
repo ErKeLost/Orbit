@@ -547,6 +547,14 @@ impl Core {
                 None
             };
             let mut record = inner.inbox[index].clone();
+            if let Some(branch) = &patch.requested_base_branch {
+                if patch.expected_draft_run.is_none() || patch.orbit_only != Some(true)
+                    || record.assignment.is_some() || record.owner_command || record.has_development()
+                    || !tasks::is_requested_base(&record, branch) {
+                    return Err("无法从本条需求核实指定的基线分支，请在 Orbit 中确认。".into());
+                }
+                record.requested_base_branch = Some(branch.clone());
+            }
             if let Some((origin, lesson)) = completed {
                 if inner.draft_scope(id).is_none() || origin.session_path != record.session_path || origin.owner_profile != record.owner_profile
                     || origin.cwd != record.cwd || origin.conversation_id != record.conversation_id || origin.binding_id != record.binding_id {
@@ -573,6 +581,9 @@ impl Core {
             if starting {
                 record.draft_run = uuid::Uuid::new_v4().to_string();
                 record.development_completed = false;
+                if !record.has_development() {
+                    record.requested_base_branch = None;
+                }
                 record.session_path.clear();
             } else if record.status != status::RUNNING {
                 record.draft_run.clear();

@@ -1,8 +1,12 @@
-use super::task_route::continuation_origin;
+use super::task_route::{continuation_origin, mentions_branch};
 use super::*;
 use crate::dingtalk::development::{PreparedTask, ProjectSession, PublicationDraft, Task, TaskWorkspace};
 use crate::gitlab::{task_mr::Repository, GitlabConfig};
 use std::path::Path;
+
+pub(super) fn is_requested_base(record: &Record, branch: &str) -> bool {
+    model::valid_branch_name(branch) && branch != "HEAD" && mentions_branch(&record.text, branch)
+}
 
 pub(super) fn scoped_record<'a>(inner: &'a Inner, id: &str, owner: &str) -> Result<&'a Record, String> {
     let record = inner
@@ -150,48 +154,67 @@ impl Core {
     /// A Git root gets a checkout on its own `orbit/<id>` branch cut from the group's
     /// base branch (the remote's tip when reachable, otherwise the local branch).
     /// A directory outside Git is handed to the session as-is and noted in the inbox.
-    fn open_task_workspace(storage: &Path, root: &str, branch: &str, notes: &mut Vec<String>) -> Result<TaskWorkspace, String> {
+    fn open_task_workspace(storage: &Path, root: &str, branch: Option<&str>, notes: &mut Vec<String>) -> Result<TaskWorkspace, String> {
         let path = crate::git::expand_home(root);
         if !path.is_dir() {
             return Err(format!("项目目录不存在：{root}"));
         }
         if crate::git::git_stdout(&path, &["rev-parse", "--show-toplevel"]).is_none() {
             notes.push(format!("{root} 不是 Git 仓库，开发会话直接在该目录工作"));
-            return Ok(TaskWorkspace { root: root.into(), base_branch: branch.into(), worktree: None });
+            return Ok(TaskWorkspace { root: root.into(), base_branch: branch.unwrap_or_default().into(), worktree: None });
         }
-        let worktree = match crate::session_worktrees::create(
+        let checkout_branch = crate::git::git_stdout(&path, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
+        let display_branch = branch.or(checkout_branch.as_deref()).unwrap_or("HEAD");
+        let create = |revision, fetch_latest| crate::session_worktrees::create(
             storage,
             &path,
             &path,
-            branch,
-            crate::session_worktrees::SetupOptions { fetch_latest: true, ..Default::default() },
+            revision,
+            crate::session_worktrees::SetupOptions { fetch_latest, ..Default::default() },
             crate::sessions::encoded_sessions_dir,
-        ) {
-            Ok(worktree) => worktree,
-            Err(_) => {
-                // An offline Mac or a repo without the remote still starts from the local
-                // branch. If that fails too, the local error is the one worth showing.
-                let local = crate::session_worktrees::create(
-                    storage,
-                    &path,
-                    &path,
-                    branch,
-                    crate::session_worktrees::SetupOptions::default(),
-                    crate::sessions::encoded_sessions_dir,
-                )?;
-                notes.push(format!("未能拉取 {branch} 的最新远端提交，{root} 基于本地分支"));
-                local
+        );
+        let result = if let Some(branch) = branch {
+            if checkout_branch.as_deref() == Some(branch) {
+                create("HEAD", false)
+            } else {
+                let local = format!("refs/heads/{branch}");
+                let tracking = format!("refs/remotes/origin/{branch}");
+                let exists = |reference: &str| crate::git::git_stdout(&path, &["rev-parse", "--verify", &format!("{reference}^{{commit}}")]).is_some();
+                let reference = if exists(&local) { &local } else if exists(&tracking) { &tracking } else {
+                    return Err(format!("项目 {root} 找不到指定基线分支 {branch}，请核对本地或 origin 分支。"));
+                };
+                create(reference, true).or_else(|_| {
+                    let worktree = create(reference, false)?;
+                    notes.push(format!("未能拉取 {branch} 的最新远端提交，{root} 使用已检出的分支引用"));
+                    Ok(worktree)
+                })
             }
+        } else {
+            create("HEAD", false)
         };
-        Ok(TaskWorkspace { root: root.into(), base_branch: branch.into(), worktree: Some(worktree) })
+        let worktree = result.map_err(|error: String| format!("项目 {root}（基线 {display_branch}）：{error}"))?;
+        notes.push(format!("开发工作树 {} 基于 {display_branch}（{}）", worktree.branch, worktree.base.chars().take(8).collect::<String>()));
+        Ok(TaskWorkspace { root: root.into(), base_branch: display_branch.into(), worktree: Some(worktree) })
     }
 
-    pub(crate) fn prepare_project_session(&self, id: &str, run: Option<&str>, extra_roots: &[String]) -> Result<PreparedTask, String> {
-        self.prepare_project_session_in(&crate::session_worktrees::storage()?, id, run, extra_roots)
+    pub(crate) fn prepare_project_session(&self, id: &str, run: Option<&str>, extra_roots: &[String], base_branch: Option<&str>) -> Result<PreparedTask, String> {
+        self.prepare_project_session_with_base(&crate::session_worktrees::storage()?, id, run, extra_roots, base_branch)
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_project_session_in(&self, storage: &Path, id: &str, run: Option<&str>, extra_roots: &[String]) -> Result<PreparedTask, String> {
+        self.prepare_project_session_with_base(storage, id, run, extra_roots, None)
+    }
+
+    pub(super) fn prepare_project_session_with_base(&self, storage: &Path, id: &str, run: Option<&str>, extra_roots: &[String], base_branch: Option<&str>) -> Result<PreparedTask, String> {
         let claim = self.claim_task(id, run)?;
+        let base_branch = base_branch.or(claim.record.requested_base_branch.as_deref());
+        if let Some(branch) = base_branch {
+            // A model-selected branch must come from this message, never from history.
+            if !is_requested_base(&claim.record, branch) {
+                return Err("无法从本条需求核实指定的基线分支，请在 Orbit 中确认。".into());
+            }
+        }
         let roots = Self::task_roots(&claim.record.cwd, extra_roots)?;
         let (branches, continuation) = {
             let inner = self.lock();
@@ -204,7 +227,10 @@ impl Core {
                     return Err("这条续做消息已经开始准备，请打开原开发会话确认进度后继续".into());
                 }
             }
-            let branches: Vec<_> = roots.iter().map(|root| binding.base_branch_for(root)).collect();
+            let branches: Vec<_> = roots.iter().enumerate().map(|(index, root)| {
+                if index == 0 { base_branch.or_else(|| binding.base_branch_for(root)) }
+                else { binding.base_branch_for(root) }.map(str::to_owned)
+            }).collect();
             let continuation = if claim.record.task_origin_id.is_empty() {
                 None
             } else {
@@ -222,10 +248,15 @@ impl Core {
         // Records from before per-root checkouts keep their session in the bound directory.
         let legacy = claim.record.task_session.is_some() && saved.is_none();
         let workspaces = if legacy {
-            roots.iter().zip(&branches).map(|(root, branch)| TaskWorkspace { root: root.clone(), base_branch: branch.clone(), worktree: None }).collect()
+            roots.iter().zip(&branches).map(|(root, branch)| TaskWorkspace { root: root.clone(), base_branch: branch.clone().unwrap_or_default(), worktree: None }).collect()
         } else {
             match saved {
                 Some(saved) if saved.iter().map(|w| w.root.as_str()).eq(roots.iter().map(String::as_str)) => {
+                    if base_branch.is_some_and(|branch| saved.first().is_none_or(|workspace| {
+                        workspace.base_branch != branch && workspace.worktree.as_ref().is_none_or(|tree| tree.branch != branch)
+                    })) {
+                        return Err("消息指定的分支与原任务工作树不同，请确认是续做还是发起新任务。".into());
+                    }
                     for worktree in saved.iter().filter_map(|w| w.worktree.as_ref()) {
                         crate::session_worktrees::ensure_present(worktree)?;
                         if continuation.is_some() {
@@ -238,7 +269,7 @@ impl Core {
                 None => {
                     let mut workspaces = Vec::with_capacity(roots.len());
                     for (root, branch) in roots.iter().zip(&branches) {
-                        workspaces.push(Self::open_task_workspace(storage, root, branch, &mut notes)?);
+                        workspaces.push(Self::open_task_workspace(storage, root, branch.as_deref(), &mut notes)?);
                     }
                     workspaces
                 }

@@ -100,7 +100,7 @@ test("a sent @ opens in its multi-root project while its earlier worktree and ex
     expect(api.open).toHaveBeenCalledWith({path:projectSession.sessionPath,cwd:projectSession.cwd});
     expect(api.roots).toHaveBeenCalledWith(["/plugin"], "dev-connection");
     expect(api.send.mock.calls[0][0].message).toContain(record.text);
-    expect(api.send.mock.calls[0][0].message).toContain("/repo → /tasks/direct/project：分支 orbit/direct，基于 dev，MR 目标 dev");
+    expect(api.send.mock.calls[0][0].message).toContain("/repo → /tasks/direct/project：分支 orbit/direct，基于 dev（ab1234）");
     expect(api.cwd).toHaveReturnedWith(projectSession.cwd);
     expect(api.invoke.mock.calls.some(([op]) => op === "dingtalk_task_publish")).toBe(false);
     await click("钉钉原消息 · 测试群");

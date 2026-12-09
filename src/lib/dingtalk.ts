@@ -36,7 +36,7 @@ export type DingtalkBinding = {
   includeGitlab?: boolean;
   /** 这个群勾选的数字员工技能（Agent Skills 的 name）。不写 = 跟随全局默认；[] = 不用技能。 */
   skills?: string[];
-  /** 开发会话为每个项目 root 切独立分支时用的基线分支，键是 root 路径；没写的 root 用 dev。 */
+  /** 开发会话为每个项目 root 切独立分支时用的基线分支，键是 root 路径。未设置时跟随该目录的当前提交。 */
   baseBranches?: Record<string, string>;
   /** 这个群上一次起草用的会话文件；Orbit 运行时记的，界面不要写。 */
   sessionPath: string;
@@ -83,6 +83,8 @@ export type DingtalkConfig = {
   dwsPath: string;
   /** dws 的多组织 profile；留空用默认。 */
   profile: string;
+  /** Pi provider for DingTalk sessions. Empty uses the session's existing model selection. */
+  sessionProvider?: string;
   mode: DingtalkMode;
   replyStyle: "plain" | "quote";
   atSender: boolean;
@@ -161,7 +163,7 @@ export type DingtalkTaskWorkspace = {
 /** `dingtalk_task_prepare` 的结果：主 root 的会话，以及每个 root 的工作目录（第一项是主 root）。 */
 export type DingtalkPreparedTask = DingtalkProjectSession & { workspaces: DingtalkTaskWorkspace[] };
 export type DingtalkTaskRoute =
-  | { action: "standard" | "progress" }
+  | { action: "standard" | "progress" | "retrospective" }
   | { action: "continue"; taskId: string }
   | { action: "review"; reason: string };
 
@@ -272,6 +274,7 @@ export type DingtalkRecord = {
 export type DingtalkRecordPatch = {
   expectedDraftRun?: string;
   orbitOnly?: true;
+  requestedBaseBranch?: string;
   status?: DingtalkStatus;
   draft?: string;
   confidence?: number | null;
@@ -366,7 +369,7 @@ export type DingtalkEvolutionView = {
   reviewing: boolean;
   skills: { id: string; group: string; enabled: boolean; allowEvolution: boolean; revisions: DingtalkSkillRevision[] }[];
   suggestions: { taskId: string; group: string; title: string; proposal: DingtalkEvolutionProposal; before: DingtalkSkillRevision | null }[];
-  available: { taskId: string; group: string; title: string; error: string | null; reviewed: boolean }[];
+  available: { taskId: string; group: string; title: string; error: string | null; reviewed: boolean; outcome?: string | null }[];
 };
 export type DingtalkEvolutionAction =
   | { op: "get" }
@@ -381,6 +384,7 @@ export const dingtalkSkillReview = (taskId?: string, owner?: string) =>
   invoke<boolean>("dingtalk_skill_review", { owner, taskId });
 
 export type DingtalkMemoryRecall = {
+  changeReview?: string;
   quoted?: string;
   publications?: DingtalkPublicationCandidate[];
   workflows?: DingtalkWorkflowChoices;
@@ -442,7 +446,8 @@ export const dingtalkSkills = (cwd?: string, roots: string[] = []) =>
 export const dingtalkContext = (conversationId: string, limit = 8, excludeMessageId = "") =>
   invoke<DingtalkContextMessage[]>("dingtalk_context", { conversationId, limit, excludeMessageId });
 /** 由收件箱记录确定群和项目，取该范围的起草参考。 */
-export const dingtalkMemoryRecall = (id: string, roots: string[] = []) => invoke<DingtalkMemoryRecall>("dingtalk_memory_recall", { id, roots });
+export const dingtalkMemoryRecall = (id: string, roots: string[] = [], changeReviewRun?: string) =>
+  invoke<DingtalkMemoryRecall>("dingtalk_memory_recall", { id, roots, ...(changeReviewRun && { changeReviewRun }) });
 export const dingtalkFinishDraft = (id: string, patch: DingtalkRecordPatch, candidate: DingtalkLessonCandidate, roots: string[]) =>
   invoke<DingtalkRecord>("dingtalk_finish_draft", { id, patch, candidate, roots });
 export const dingtalkLearnedMethod = (id: string, withdraw = false) => invoke<string | null>("dingtalk_learned_method", { id, withdraw });
@@ -458,8 +463,8 @@ export const dingtalkMemoryForget = (bindingId: string, ids: string[]) => invoke
 export const dingtalkTaskGitlab = (cwd: string) => invoke<string>("dingtalk_task_gitlab", { cwd });
 export const dingtalkTaskRoute = (id: string, expectedDraftRun: string) =>
   invoke<DingtalkTaskRoute>("dingtalk_task_route", { id, expectedDraftRun });
-export const dingtalkTaskPrepare = (id: string, expectedDraftRun?: string, extraRoots?: string[]) =>
-  invoke<DingtalkPreparedTask>("dingtalk_task_prepare", { id, ...(expectedDraftRun && { expectedDraftRun }), extraRoots: extraRoots ?? [] });
+export const dingtalkTaskPrepare = (id: string, expectedDraftRun?: string, extraRoots?: string[], baseBranch?: string) =>
+  invoke<DingtalkPreparedTask>("dingtalk_task_prepare", { id, ...(expectedDraftRun && { expectedDraftRun }), extraRoots: extraRoots ?? [], ...(baseBranch && { baseBranch }) });
 export type DingtalkTaskContext = { quoted: string; thread: DingtalkThreadTurn[]; recentTask?: DingtalkThreadTurn | null; evolvedSkills?: DingtalkEvolvedSkill[] };
 export const dingtalkTaskContext = (id: string, expectedDraftRun?: string) =>
   invoke<DingtalkTaskContext>("dingtalk_task_context", { id, expectedDraftRun });
