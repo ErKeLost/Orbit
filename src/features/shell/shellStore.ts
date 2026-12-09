@@ -126,6 +126,9 @@ function viewport() {
 
 type ShellState = {
   workspaces: WorkspaceTab[];
+  /** History entries the user closed in the title bar during this window's lifetime. */
+  closedTitleSessions: ReadonlySet<string>;
+  setTitleSessionClosed: (path: string, closed: boolean) => void;
   activeWorkspaceId: string;
   /**
    * 每个项目（cwd）最后一次激活的会话标签页。header 上的会话是挂项目的：
@@ -349,6 +352,16 @@ export const useShell = create<ShellState>((set, get) => {
 
   return {
     ...initial,
+    closedTitleSessions: new Set<string>(),
+    setTitleSessionClosed: (path, closed) => {
+      const key = normalizeProjectPath(path);
+      const current = get().closedTitleSessions;
+      if (current.has(key) === closed) return;
+      const closedTitleSessions = new Set(current);
+      if (closed) closedTitleSessions.add(key);
+      else closedTitleSessions.delete(key);
+      set({ closedTitleSessions });
+    },
     entering: {},
     fileOpenSeq: 0,
     projectRailOpen: readBool(PROJECT_RAIL_KEY, true),

@@ -170,6 +170,27 @@ pub struct Fact {
     pub edited: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct Receipt {
+    pub reads: Vec<ReceiptItem>,
+    pub writes: Vec<ReceiptItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReceiptItem {
+    pub source_id: String,
+    pub kind: String,
+    pub title: String,
+}
+
+impl ReceiptItem {
+    pub(super) fn new(source_id: &str, kind: &str, title: &str, cwd: &str) -> Self {
+        Self { source_id: source_id.into(), kind: kind.into(), title: super::hindsight::clean(title, cwd, 100) }
+    }
+}
+
 #[derive(Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recall {
@@ -196,6 +217,35 @@ pub struct Recall {
     pub(crate) context: Vec<ContextMessage>,
     pub(crate) personal: Vec<String>,
     pub(crate) lessons: Vec<super::learning::Hit>,
+}
+
+pub(super) fn read_receipts(recall: &Recall, scope: Scope<'_>, entries: &[Entry]) -> Vec<ReceiptItem> {
+    let mut ids = HashSet::new();
+    let mut reads = Vec::new();
+    for (id, kind) in recall.replies.iter().map(|hit| (hit.entry.id.as_str(), "reply"))
+        .chain(recall.facts.iter().flat_map(|fact| std::iter::once(fact.source_id.as_str())
+            .chain(fact.supporting_ids.iter().map(String::as_str)).map(|id| (id, "fact"))))
+        .chain(recall.lessons.iter().filter_map(|hit| hit.source_id.as_deref().map(|id| (id, "method")))) {
+        if let Some(entry) = entries.iter().find(|entry| entry.id == id && scope.contains(entry)) {
+            if ids.insert((id, kind)) {
+                let title = if kind == "method" {
+                    entry.lesson.as_ref().map_or(entry.question.as_str(), |lesson| lesson.method.as_str())
+                } else {
+                    entry.question.as_str()
+                };
+                reads.push(ReceiptItem::new(id, kind, title, scope.cwd));
+            }
+        }
+    }
+    for note in &recall.personal {
+        if let Some(entry) = entries.iter().find(|entry| entry.owner_profile == scope.owner && &entry.personal_note == note) {
+            if ids.insert((entry.id.as_str(), "personal")) {
+                reads.push(ReceiptItem::new(&entry.id, "personal", note, scope.cwd));
+            }
+        }
+    }
+    reads.truncate(20);
+    reads
 }
 
 /// 追加一条；同 id 只留最新的；超了就丢最旧的。

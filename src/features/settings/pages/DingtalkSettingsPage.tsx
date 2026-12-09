@@ -336,6 +336,9 @@ export function DingtalkSettingsPage() {
         <Row label="会话 Provider" anchorId="dingtalk-session-provider" description={providers.isError ? "读取模型端点失败。" : "用于所有钉钉群的起草、流程和开发会话，从下一轮开始生效。"}>
           <Select label="会话 Provider" value={sessionProvider} options={[{ value: "", label: "跟随 Pi 会话设置" }, ...providerOptions]} onChange={(sessionProvider) => patch({ sessionProvider })} />
         </Row>
+        <Row label="后台起草" description="Orbit 在后台仍可处理普通文字问答。使用 Pi 默认模型，复杂任务留给原来的项目会话。">
+          <Toggle label="后台起草" on={Boolean(draft.hostDrafts)} onChange={(hostDrafts) => patch({ hostDrafts })} />
+        </Row>
         <Row label="默认回复方式" anchorId="dingtalk-mode" description="未单独配置的群使用这个设置。">
           <Segmented label="默认回复方式" value={draft.mode} options={[{ value: "auto", label: MODE_LABEL.auto }, { value: "draft", label: MODE_LABEL.draft }]} onChange={(mode) => patch({ mode })} />
         </Row>

@@ -675,6 +675,8 @@ pub fn run() {
             #[cfg(desktop)]
             dingtalk::dingtalk_inbox,
             #[cfg(desktop)]
+            dingtalk::dingtalk_inbox_claim,
+            #[cfg(desktop)]
             dingtalk::dingtalk_inbox_update,
             #[cfg(desktop)]
             dingtalk::dingtalk_inbox_clear,

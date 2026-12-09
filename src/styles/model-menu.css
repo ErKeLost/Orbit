@@ -43,7 +43,7 @@
   padding: 0 9px;
   border: 1px solid var(--color-stroke);
   border-radius: 12px;
-  background: color-mix(in oklch, color-mix(in srgb, var(--color-content) 6%, transparent) 44%, transparent);
+  background: color-mix(in srgb, var(--color-content) 4%, transparent);
 }
 
 .composer-model-search svg { width: 14px; height: 14px; color: color-mix(in srgb, var(--color-content) 50%, transparent); }
@@ -101,12 +101,15 @@
 
 .composer-model-empty { margin: 12px 8px; color: color-mix(in srgb, var(--color-content) 50%, transparent); font-size: 11px; }
 
-.composer-effort-footer { flex-shrink: 0; padding: 10px 12px 12px; border-top: 1px solid var(--color-stroke); background: color-mix(in oklch, color-mix(in srgb, var(--color-content) 6%, transparent) 24%, var(--color-background-base)); }
+/* Let the menu surface paint through the footer so both sections share one color. */
+.composer-effort-footer {
+  flex-shrink: 0;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--color-stroke);
+}
 
 :where(.light, html[data-theme="light"]) .composer-model-search {
-  border-color: color-mix(in oklch, var(--color-content) 10%, var(--color-stroke));
-  background: color-mix(in oklch, color-mix(in srgb, var(--color-content) 6%, transparent) 58%, var(--color-background-base));
-  box-shadow: none;
+  border-color: color-mix(in srgb, var(--color-content) 10%, var(--color-stroke));
 }
 
 .composer-model-search:focus-within {
@@ -118,7 +121,7 @@
 .light .composer-effort-footer,
 html[data-theme="light"] .composer-model-groups,
 html[data-theme="light"] .composer-effort-footer {
-  border-color: color-mix(in oklch, var(--color-content) 11%, var(--color-stroke));
+  border-color: color-mix(in srgb, var(--color-content) 11%, var(--color-stroke));
 }
 
 /* Group header with a count, Orbit-style row rhythm. */

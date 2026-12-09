@@ -39,7 +39,10 @@ test("a sent message allows changing its group's mode and saving reusable person
   const root = createRoot(host);
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
   let saved = binding;
-  api.inbox.mockResolvedValue([{ ...sent, learnedMethod: true }]);
+  api.inbox.mockResolvedValue([{ ...sent, learnedMethod: true, memoryReceipt: {
+    reads: [{ sourceId: "older", kind: "method", title: "先查当前分支" }],
+    writes: [{ sourceId: sent.id, kind: "reply", title: sent.reply }],
+  } }, { ...sent, id: "older", text: "排查老任务", receivedAt: sent.receivedAt - 1 }]);
   api.learnedMethod.mockImplementation(async (_id, withdraw) => withdraw ? null : "同一会话核对 idle\nplugin/events.ts:8");
   api.status.mockImplementation(async () => ({
     dws: { installed: true }, auth: { authenticated: true, ownerProfile: sent.ownerProfile }, listener: { state: "online" },
@@ -66,6 +69,11 @@ test("a sent message allows changing its group's mode and saving reusable person
     await act(async () => all?.click());
     await vi.waitFor(() => expect(replySwitch()?.getAttribute("aria-checked")).toBe("false"));
     expect(host.textContent).toContain("已由你确认发送");
+
+    const receipt = [...host.querySelectorAll("button")].find((button) => button.textContent === "记忆回执 · 读取 1 · 写入 1");
+    await act(async () => receipt!.click());
+    expect(host.textContent).toContain("方法 · 先查当前分支");
+    expect(host.textContent).toContain("问答 · 已更新。");
 
     await act(async () => replySwitch()?.click());
     await vi.waitFor(() => {

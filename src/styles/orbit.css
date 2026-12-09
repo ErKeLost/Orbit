@@ -1694,6 +1694,11 @@ html.theme-light [data-composer-box] {
   --color-stroke: var(--line);
   --color-line: var(--line);
   --color-line-strong: var(--line-strong);
+  --color-selection-subtle: var(--fill-weak);
+  --color-selection: var(--fill);
+  --color-selection-strong: var(--fill-strong);
+  --color-selection-hover: color-mix(in srgb, var(--color-content) 15%, transparent);
+  --color-selection-emphasis: color-mix(in srgb, var(--color-content) 20%, transparent);
   --color-fill-weak: var(--fill-weak);
   --color-fill: var(--fill);
   --color-fill-strong: var(--fill-strong);

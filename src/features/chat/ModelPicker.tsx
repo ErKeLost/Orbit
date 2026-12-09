@@ -205,12 +205,13 @@ function ModelPickerImpl() {
           align="start"
           width={280}
           maxHeight={470}
+          bare
           autoFocus
           onDismiss={dismiss}
           role="dialog"
           aria-label="选择模型和思考强度"
           tabIndex={-1}
-          className="composer-model-menu"
+          className="composer-model-menu border border-line shadow-xl"
         >
           <div>
             <label className="composer-model-search">

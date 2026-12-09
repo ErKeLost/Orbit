@@ -172,6 +172,7 @@ const EXCLUDED: Record<string, string> = {
   dingtalk_install: "runs npm on this machine and writes its app_data",
   dingtalk_employee: "manages the desktop account's group employee definitions and advances its workflow tasks; local files and sessions",
   dingtalk_employee_tick: "launches due employee schedules on the desktop that owns the project",
+  dingtalk_inbox_claim: "claims queued turns for the local desktop Pi session worker",
   dingtalk_skill_evolution: "reviews evidence and applies local DingTalk skill revisions under the desktop account",
   dingtalk_skill_review: "runs the local Pi review of completed DingTalk tasks in the bound project",
   dingtalk_config_save: "names the executable this desktop spawns as its dws; local settings",

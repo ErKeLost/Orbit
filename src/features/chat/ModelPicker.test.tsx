@@ -196,6 +196,7 @@ test("uses every level reported by Pi and applies the selected stop", async () =
   await openPicker();
   await waitForSlider("High");
   expect(slider()?.max).toBe("4");
+  expect(document.querySelector(".composer-model-menu")?.parentElement?.querySelector(".popover-backdrop")).toBeNull();
   expect(document.querySelector(".composer-effort-footer button")).toBeNull();
 
   const track = document.querySelector<HTMLElement>(".effort-slider-track")!;

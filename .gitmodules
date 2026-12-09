@@ -21,3 +21,6 @@
 [submodule "kimi-code"]
 	path = references/kimi-code
 	url = https://github.com/MoonshotAI/kimi-code.git
+[submodule "cindy"]
+	path = references/cindy
+	url = https://github.com/makecindy/cindy.git

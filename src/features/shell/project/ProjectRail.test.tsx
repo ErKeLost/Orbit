@@ -29,6 +29,7 @@ vi.mock("../../../lib/desktop-update", () => ({ installDesktopUpdate: vi.fn(), u
 import { SessionSidebar } from "../sessions/SessionSidebar";
 import { ProjectRail } from "./ProjectRail";
 import { TitleBar } from "../tabs/TitleBar";
+import { useShell } from "../shellStore";
 import { queryClient, retireSession } from "../../../lib/rpc";
 import { useWorkspace } from "../../../lib/store";
 import { restoreSession } from "../../../lib/session-archive";
@@ -105,7 +106,7 @@ it("does not rerender session rows for parent renders or streaming text", async 
   expect(renderSessionIcon).not.toHaveBeenCalled();
 });
 
-it.each(["rail", "sidebar", "header"])("archives from the %s and keeps the conversation hidden after it is saved", async source => {
+it.each(["rail", "sidebar"])("archives from the %s and keeps the conversation hidden after it is saved", async source => {
   const session = makeSession(`archive-from-${source}`, 0);
   const live = { path: session.path, cwd, title: session.name!, running: true, modified: session.modified };
   useWorkspace.getState().set({ workspaceMode: "project", liveSessions: [live] });
@@ -122,8 +123,7 @@ it.each(["rail", "sidebar", "header"])("archives from the %s and keeps the conve
     const tab = (row: Session) => `[data-title-session-path="${row.path}"]`;
     expect(host.querySelectorAll(selector)).toHaveLength(2);
     expect(host.querySelectorAll(tab(session))).toHaveLength(1);
-    const target = source === "header" ? tab(session) : selector;
-    const button = host.querySelector<HTMLButtonElement>(`[data-list="${source}"] ${target} button[title="归档聊天"]`);
+    const button = host.querySelector<HTMLButtonElement>(`[data-list="${source}"] ${selector} button[title="归档聊天"]`);
     expect(button).not.toBeNull();
     await act(async () => button!.click());
     expect(host.querySelectorAll(selector)).toHaveLength(0);
@@ -151,6 +151,33 @@ it.each(["rail", "sidebar", "header"])("archives from the %s and keeps the conve
   } finally {
     open.mockRestore();
     await act(async () => restoreSession(session.path));
+  }
+});
+
+it("closes a saved title tab without removing the session from either sidebar", async () => {
+  const session = makeSession("close-saved-tab", 0);
+  const saved = [recent, session];
+  useWorkspace.getState().set({ workspaceMode: "project" });
+  queryClient.setQueryData(listKey, saved);
+  native.invoke.mockImplementation(async (operation: string) => operation === "list_sessions" ? [...saved] : null);
+  const titleTab = `[data-title-session-path="${session.path}"]`;
+  const sessionCard = `[data-session-card="${session.path}"]`;
+  try {
+    await act(async () => root.render(<QueryClientProvider client={queryClient}>
+      <ProjectRail visible onSearch={onSearch} />
+      <SessionSidebar visible railVisible onSearch={onSearch} />
+      <TitleBar railsHidden={false} />
+    </QueryClientProvider>));
+    const close = host.querySelector<HTMLButtonElement>(`${titleTab} button[title="关闭标签页"]`);
+    expect(close).not.toBeNull();
+    await act(async () => close!.click());
+    await act(async () => { await queryClient.refetchQueries({ queryKey: listKey }); });
+    expect(host.querySelector(titleTab)).toBeNull();
+    expect(host.querySelector(`[data-title-session-path="${recent.path}"]`)).not.toBeNull();
+    expect(host.querySelectorAll(sessionCard)).toHaveLength(2);
+    expect(queryClient.getQueryData(listKey)).toEqual(saved);
+  } finally {
+    await act(async () => useShell.getState().setTitleSessionClosed(session.path, false));
   }
 });
 

@@ -438,7 +438,7 @@ async function closeSessionPane(paneId: string) {
 }
 
 /** 关闭标签页；关掉的是当前页时就切到相邻页，没有邻居就回首页。 */
-async function close(id: string) {
+async function close(id: string, keepRunning = false) {
   const shell = useShell.getState();
   const workspace = shell.workspaces.find((item) => item.id === id);
   if (!workspace || isHomeWorkspace(workspace)) return;
@@ -446,9 +446,11 @@ async function close(id: string) {
   const visibleTabs = projectWorkspaceTabs(shell.workspaces, workspace.cwd).filter(item => item.id === id || !isArchivedWorkspace(item));
   const index = visibleTabs.findIndex(item => item.id === id);
   const fallback = visibleTabs[index - 1]?.id ?? visibleTabs[index + 1]?.id ?? HOME_WORKSPACE_ID;
-  // 先标记再切面：`show` 会改全局投影并触发一次对账，那一次对账必须已经知道这条
-  // 连接被放弃了，否则它会被当成孤儿再收养回一个新标签页。
-  const connection = connectionInUseElsewhere(workspace.connectionId, id) ? "" : workspace.connectionId;
+  // 标题栏关闭的是视图。还在处理的会话留在后台，空闲连接按原有流程回收。
+  const snapshot = keepRunning ? connectionSnapshot(workspace.connectionId) : null;
+  const leaveRunning = snapshot && (isSessionBusy(snapshot) || snapshot.dialogs.length > 0);
+  const connection = leaveRunning || connectionInUseElsewhere(workspace.connectionId, id) ? "" : workspace.connectionId;
+  // 先标记再切面：对账不能把正在关闭的连接当成孤儿收养回来。
   // 这个项目的最后一个标签关掉时，首页要落在**这个项目**上，不能被带到别的项目。
   const closedCwd = workspace.cwd;
   const closedMode: WorkspaceMode = closedCwd && closedCwd === useWorkspace.getState().homeDir ? "home" : "project";
@@ -462,6 +464,14 @@ async function close(id: string) {
     // 切面失败也不能把连接留在「正在关」里：那样它既关不掉、也不会再被收养。
     await retireConnection(connection, "工作区已关闭");
   }
+}
+
+async function closeTitleTab(id: string | undefined, sessionPath: string | undefined) {
+  const shell = useShell.getState();
+  if (sessionPath) shell.setTitleSessionClosed(sessionPath, true);
+  // A conversation can appear in the title bar just before its home tab is promoted.
+  const workspaceId = id === HOME_WORKSPACE_ID ? shell.promoteHomeWorkspace() : id;
+  if (workspaceId) await close(workspaceId, Boolean(sessionPath));
 }
 
 const deletingSessions = new Map<string, Promise<void>>();
@@ -540,6 +550,7 @@ function promoteHome() {
 function openSession(session: Pick<Session, "path"> & { cwd?: string }): Promise<void> {
   if (deletingSessions.has(session.path)) return Promise.resolve();
   const key = normalizeProjectPath(session.path);
+  useShell.getState().setTitleSessionClosed(key, false);
   const pending = openingSessions.get(key);
   if (pending) {
     const shell = useShell.getState();
@@ -557,9 +568,11 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string }
   const shell = useShell.getState();
   // 这个会话的连接正在被关（刚关掉它的标签页又点开它）：等它关完再开，否则同一个会话文件
   // 在 abort 落盘的那几秒里会有两个 pi 进程在写。
-  const closingOwner = connectionOwningSession(session.path);
+  const findOwner = () => connectionOwningSession(session.path) || workspaceConnectionIds().find(id =>
+    sameProject(connectionSnapshot(id)?.state?.sessionFile, session.path));
+  const closingOwner = findOwner();
   if (closingOwner && isClosingConnection(closingOwner)) await whenConnectionClosed(closingOwner)?.catch(() => undefined);
-  const owner = connectionOwningSession(session.path);
+  const owner = findOwner();
   const existing = shell.workspaces.find((item) =>
     !isHomeWorkspace(item)
     && (
@@ -590,12 +603,12 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string }
   const homeDir = useWorkspace.getState().homeDir;
   const mode: WorkspaceMode = homeDir && cwd === homeDir ? "home" : "project";
 
-  // 快速路径：首页正开着同一个范围。复用它已经跑着的连接切过去（一次
-  // `switch_session`，不新起 pi 进程），再把它升格成标签页。
+  // 首页同范围且会话没有活连接时，复用首页连接切过去，再升格成标签页。
   const active = shell.workspaces.find((item) => item.id === shell.activeWorkspaceId);
   const projection = useWorkspace.getState();
   if (
-    isHomeWorkspace(active)
+    !owner
+    && isHomeWorkspace(active)
     && projection.connection === "online"
     && projection.connectionId
     && connectionCwd(projection.connectionId) === cwd
@@ -697,12 +710,14 @@ function adoptConnection(id: string, cwd: string, started = false) {
   const snapshot = connectionSnapshot(id);
   // A preloaded transcript can land before Pi confirms its sessionFile.
   if (!snapshot || transcriptOwner(id)?.pending) return;
+  const shell = useShell.getState();
+  const path = snapshot.state?.sessionFile;
+  if (path && shell.closedTitleSessions.has(normalizeProjectPath(path))) return;
   const conversation = sessionHasConversation(snapshot);
   const { running, compacting } = snapshot.transcript;
   if (!conversation && !started && !running && !compacting && !snapshot.dialogs.length) return;
-  const sessionPath = conversation ? snapshot.state?.sessionFile : undefined;
+  const sessionPath = conversation ? path : undefined;
   const title = snapshot.state?.sessionName?.trim() || firstUserTitle(snapshot.transcript) || undefined;
-  const shell = useShell.getState();
   const dormant = sessionPath && shell.workspaces.find(tab => !isHomeWorkspace(tab)
     && sameProject(tab.cwd, cwd) && sameProject(tab.sessionPath, sessionPath)
     && !hasWorkspaceConnection(tab.connectionId) && !transitions.isStarting(tab.connectionId));
@@ -819,7 +834,7 @@ function navigate<Args extends unknown[]>(action: (...args: Args) => Promise<voi
 const controller = {
   show: navigate(show), create: navigate(create), openScope: navigate(openScope),
   selectProject: navigate(selectProject), openSession: navigate(openSession),
-  close, closeSessionPane, deleteSession, promoteHome, splitSession, openBackground, reconcile: reconcileOrphans,
+  close, closeTitleTab, closeSessionPane, deleteSession, promoteHome, splitSession, openBackground, reconcile: reconcileOrphans,
 };
 
 /** 供非组件作用域（调度器、事件处理）使用的同一份控制器：它不是 hook，只是纯对象。 */

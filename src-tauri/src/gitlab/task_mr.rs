@@ -11,6 +11,21 @@ pub struct MergeRequest {
     pub url: String,
 }
 
+#[derive(Serialize)]
+pub(crate) struct FollowNote {
+    pub id: i64,
+    pub updated_at: String,
+    pub body: String,
+}
+
+pub(crate) struct FollowSnapshot {
+    pub state: String,
+    pub head: String,
+    pub pipeline_id: Option<i64>,
+    pub pipeline_status: String,
+    pub notes: Vec<FollowNote>,
+}
+
 pub(crate) struct Repository {
     id: i64,
     repo: String,
@@ -83,6 +98,10 @@ impl Repository {
         Ok(Self { id, repo, url, default_branch })
     }
 
+    pub(crate) fn path(&self) -> &str {
+        &self.repo
+    }
+
     fn receipt(&self, row: &Value, source: &str, target: &str) -> Result<MergeRequest, String> {
         let number = row["iid"].as_i64().filter(|iid| *iid > 0).ok_or("GitLab 未返回 MR 编号")?;
         let url = format!("{}/-/merge_requests/{number}", self.url);
@@ -134,6 +153,47 @@ impl Repository {
             return Err("该任务分支的 MR 列表不完整，请在 GitLab 核对".into());
         }
         Ok(found)
+    }
+
+    pub(crate) fn follow_snapshot(
+        &self,
+        config: &GitlabConfig,
+        mr: &MergeRequest,
+        source: &str,
+        expected_target: Option<&str>,
+    ) -> Result<FollowSnapshot, String> {
+        let path = format!("/projects/{}/merge_requests/{}", self.id, mr.number);
+        let row = gitlab_get(config, &path)?.value;
+        let target = expected_target.or_else(|| row["target_branch"].as_str()).ok_or("GitLab 未返回目标分支")?;
+        if self.receipt(&row, source, target)? != *mr {
+            return Err("GitLab 返回的 MR 与原任务不一致".into());
+        }
+        let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+        let state = text(&row["state"]);
+        let head = text(&row["sha"]);
+        if !matches!(state.as_str(), "opened" | "closed" | "merged")
+            || !matches!(head.len(), 40 | 64) || !head.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("GitLab 未返回有效的 MR 状态或提交".into());
+        }
+        let notes = gitlab_get(config, &format!("{path}/notes?order_by=updated_at&sort=desc&per_page=20"))?.value;
+        let notes = notes.as_array().ok_or("GitLab 未返回 MR 评论列表")?.iter()
+            .filter(|row| row["system"].as_bool() == Some(false) && row["internal"].as_bool() != Some(true) && row["confidential"].as_bool() != Some(true))
+            .filter_map(|row| Some(FollowNote {
+                id: row["id"].as_i64()?,
+                updated_at: text(&row["updated_at"]),
+                body: row["body"].as_str()?.chars().take(700).collect(),
+            })).collect();
+        let pipeline = &row["head_pipeline"];
+        let (pipeline_id, pipeline_status) = if pipeline["sha"].as_str() == Some(head.as_str()) {
+            let status = pipeline["status"].as_str().unwrap_or_default();
+            let status = match status {
+                "created" | "waiting_for_resource" | "preparing" | "pending" | "running" | "success"
+                | "failed" | "canceled" | "skipped" | "manual" | "scheduled" => status,
+                _ => "",
+            };
+            (pipeline["id"].as_i64(), status.to_owned())
+        } else { (None, String::new()) };
+        Ok(FollowSnapshot { state, head, pipeline_id, pipeline_status, notes })
     }
 
     pub(crate) fn check_target(&self, config: &GitlabConfig, target: &str) -> Result<(), String> {

@@ -1,15 +1,13 @@
-import { useEffect, useMemo } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMemo } from "react";
 import { useWorkspace } from "../../lib/store";
 import {
   DINGTALK_INBOX_KEY,
-  DINGTALK_EVOLUTION_KEY,
   DINGTALK_STATUS_KEY,
   dingtalkBindingSession,
   dingtalkEmployee,
-  dingtalkEmployeeTick,
   dingtalkFinishDraft,
   dingtalkInbox,
+  dingtalkInboxClaim,
   dingtalkInboxUpdate,
   dingtalkMemoryRecall,
   dingtalkSend,
@@ -32,7 +30,7 @@ import { autoSendBlocker, bindingOf, buildDraftMessage, buildDraftSystemPrompt, 
 import { buildStagePrompt, buildStageSystemPrompt, stageQuestion } from "./model/employee";
 import { curateBindingMemory } from "./model/curateMemory";
 import { attachmentSection, loadInboundAttachments } from "./model/inboundAttachments";
-import { reviewDingtalkSkill, withEvolvedSkills } from "./model/skillEvolution";
+import { withEvolvedSkills } from "./model/skillEvolution";
 
 async function loadConfig(): Promise<DingtalkConfig> {
   return (await dingtalkStatus()).config;
@@ -66,6 +64,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   statusKey: DINGTALK_STATUS_KEY,
   inboxKey: DINGTALK_INBOX_KEY,
   inbox: dingtalkInbox,
+  claimNext: dingtalkInboxClaim,
   update: dingtalkInboxUpdate,
   send: dingtalkSend,
   sendFiles: dingtalkSendFiles,
@@ -193,37 +192,7 @@ async function subscribe(onChange: () => void, onMessage: () => void) {
   };
 }
 
-/** 到点的计划由网页端定时催一下；Rust 启动和改配置时也会自己跑。 */
-function useEmployeeTick(enabled: boolean) {
-  const queryClient = useQueryClient();
-  useEffect(() => {
-    if (!enabled) return;
-    const tick = () => void dingtalkEmployeeTick().then((launched) => {
-      if (launched > 0) void queryClient.invalidateQueries({ queryKey: DINGTALK_INBOX_KEY });
-    }).catch(() => undefined);
-    void tick();
-    const timer = window.setInterval(tick, 30_000);
-    return () => window.clearInterval(timer);
-  }, [enabled, queryClient]);
-}
-
 export function useDingtalkBridge() {
   const runtime = useMemo(() => new ChannelRuntime(dingtalkDraftAdapter), []);
-  const desktop = useWorkspace((state) => state.runtimeTarget === "desktop");
-  useEmployeeTick(desktop);
-  const queryClient = useQueryClient();
-  useEffect(() => {
-    if (!desktop) return;
-    const tick = () => {
-      void reviewDingtalkSkill()
-        .then((reviewed) => {
-          if (reviewed) void queryClient.invalidateQueries({ queryKey: DINGTALK_EVOLUTION_KEY });
-        })
-        .catch(() => void queryClient.invalidateQueries({ queryKey: DINGTALK_EVOLUTION_KEY }));
-    };
-    void tick();
-    const timer = window.setInterval(tick, 30_000);
-    return () => window.clearInterval(timer);
-  }, [desktop, queryClient]);
   useChannelBridge(runtime, dingtalkDraftAdapter, subscribe);
 }

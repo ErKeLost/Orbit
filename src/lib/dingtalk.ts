@@ -80,6 +80,7 @@ export type DingtalkWorkItem = {
 export type DingtalkConfig = {
   enabled: boolean;
   /** dws 可执行文件；留空 = 自动找（PATH 或 Orbit 自己装的那份）。 */
+  hostDrafts?: boolean;
   dwsPath: string;
   /** dws 的多组织 profile；留空用默认。 */
   profile: string;
@@ -220,6 +221,8 @@ export type DingtalkEmployeeAction =
   | { op: "decide"; id: string; cursor: number; answer: string; reject: boolean }
   | { op: "retry"; id: string };
 
+type MemoryReceiptItem = { sourceId: string; kind: string; title: string };
+
 export type DingtalkRecord = {
   id: string;
   eventKey: string;
@@ -234,6 +237,8 @@ export type DingtalkRecord = {
   /** 钉钉授权识别的账号，与该次收发绑定。 */
   ownerProfile?: string;
   draftRun?: string;
+  memoryReceipt?: { reads: MemoryReceiptItem[]; writes: MemoryReceiptItem[] };
+  mrFollowUp?: { url: string; head: string; state: string; pipeline: string; checkedAt: number; summary: string };
   devTask?: DingtalkDevTask;
   taskSession?: DingtalkProjectSession;
   /** 开发会话每个 root 的工作目录（独立工作树），第一项对应 taskSession。旧记录没有。 */
@@ -431,6 +436,8 @@ export const dingtalkBindingMode = (conversationId: string, mode: DingtalkMode) 
   invoke<DingtalkBinding>("dingtalk_binding_mode", { conversationId, mode });
 export const dingtalkBindingSession = (bindingId: string, sessionPath: string) => invoke<void>("dingtalk_binding_session", { bindingId, sessionPath });
 export const dingtalkInbox = () => invoke<DingtalkRecord[]>("dingtalk_inbox");
+export const dingtalkInboxClaim = (busy: string[], attempted: string[]) =>
+  invoke<DingtalkRecord | null>("dingtalk_inbox_claim", { busy, attempted });
 export const dingtalkInboxUpdate = (id: string, patch: DingtalkRecordPatch) => invoke<DingtalkRecord>("dingtalk_inbox_update", { id, patch });
 /** 清掉已处理的，返回清了几条；`all` 连等着你的也清。 */
 export const dingtalkInboxClear = (all = false) => invoke<number>("dingtalk_inbox_clear", { all });

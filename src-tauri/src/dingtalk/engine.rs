@@ -29,6 +29,8 @@ mod employee_ops;
 pub(super) mod evolution;
 pub(super) mod files;
 pub(super) mod images;
+pub(super) mod mr_follow_up;
+mod runtime;
 mod command_receipt;
 mod owner_watch;
 pub(super) mod owner_command;
@@ -128,6 +130,7 @@ struct Inner {
     sending: HashMap<String, Option<String>>,
     /// Short-lived reservations; Git and GitLab run outside the inbox lock.
     task_busy: HashSet<String>,
+    host_dispatch: bool,
     rates: rates::Window,
     login: Progress,
     install: Progress,
@@ -296,10 +299,17 @@ impl Core {
                 }
             }
             if record.status == status::RUNNING {
-                record.status = if record.orbit_only { status::NEEDS_YOU } else { status::FAILED }.into();
+                if record.host_run && !record.has_development() && !record.owner_command && record.assignment.is_none() {
+                    record.status = status::QUEUED.into();
+                    record.error.clear();
+                } else {
+                    record.status = if record.orbit_only { status::NEEDS_YOU } else { status::FAILED }.into();
+                    record.error = "Orbit 在处理这条消息的中途退出了".into();
+                }
+                record.host_run = false;
                 record.draft_run.clear();
-                record.error = "Orbit 在处理这条消息的中途退出了".into();
-            } else if record.status == status::QUEUED && record.assignment.is_none() && now - record.created_at > max_age {
+            }
+            if record.status == status::QUEUED && record.assignment.is_none() && now - record.created_at > max_age {
                 record.status = status::IGNORED.into();
                 record.notes.push("Orbit 重启时已经过了处理时限".into());
             }
@@ -369,6 +379,16 @@ impl Core {
         }
         let mut acknowledged = false;
         for record in inner.inbox.iter_mut().filter(|r| r.status == status::SENT) {
+            if let Some(entry) = inner.memory.iter().find(|entry| entry.id == record.id && memory::Scope::from(&*record).contains(entry)) {
+                let receipt = record.memory_receipt.get_or_insert_with(Default::default);
+                if receipt.writes.is_empty() {
+                    receipt.writes.push(memory::ReceiptItem::new(&entry.id, "reply", entry.group_answer(), &entry.cwd));
+                    if let Some(lesson) = &entry.lesson {
+                        receipt.writes.push(memory::ReceiptItem::new(&entry.id, "method", &lesson.method, &entry.cwd));
+                    }
+                    acknowledged = true;
+                }
+            }
             acknowledged |= record.pending_lesson.take().is_some();
         }
         if acknowledged { self.persist_inbox(inner); }
@@ -477,8 +497,29 @@ impl Core {
 
     /* -------------------------------------------------------- 收件箱 */
 
+    pub(crate) fn claim_frontend(self: &Arc<Self>, busy: &[String], attempted: &[String]) -> Result<Option<Record>, String> {
+        let report = self.status(false);
+        let owner = report["auth"]["ownerProfile"].as_str().unwrap_or_default();
+        if report["auth"]["authenticated"].as_bool() != Some(true) || owner.is_empty() {
+            return Ok(None);
+        }
+        let id = {
+            let inner = self.lock();
+            inner.inbox.iter().filter(|row| {
+                row.status == status::QUEUED && row.owner_profile == owner
+                    && inner.config.binding(&row.binding_id).is_some_and(|binding| binding.enabled
+                        && binding.cwd == row.cwd && binding.conversation_id == row.conversation_id)
+                    && !busy.contains(&row.binding_id) && !attempted.contains(&row.id)
+                    && !self.host_draft_eligible(&inner, row)
+                    && !inner.inbox.iter().any(|running| running.status == status::RUNNING && running.host_run
+                        && running.owner_profile == owner && running.binding_id == row.binding_id)
+            }).min_by_key(|row| row.received_at).map(|row| row.id.clone())
+        };
+        id.map(|id| self.update_record(&id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() })).transpose()
+    }
+
     pub(crate) fn update_record(&self, id: &str, patch: RecordPatch) -> Result<Record, String> {
-        self.apply_record(id, patch, None)
+        self.apply_record(id, patch, None, false)
     }
 
     pub(crate) fn finish_draft(&self, id: &str, patch: RecordPatch, candidate: learning::Candidate, roots: &[String]) -> Result<Record, String> {
@@ -493,10 +534,10 @@ impl Core {
                 && (memory::searchable(&record.text).is_some() || !record.thread_id.is_empty()))
         };
         let lesson = enabled.then(|| learning::Lesson::capture(candidate, patch.draft.as_deref().unwrap_or_default(), &origin.cwd, roots)).flatten();
-        self.apply_record(id, patch, Some((&origin, lesson)))
+        self.apply_record(id, patch, Some((&origin, lesson)), false)
     }
 
-    fn apply_record(&self, id: &str, patch: RecordPatch, completed: Option<(&Record, Option<learning::Lesson>)>) -> Result<Record, String> {
+    fn apply_record(&self, id: &str, patch: RecordPatch, completed: Option<(&Record, Option<learning::Lesson>)>, host: bool) -> Result<Record, String> {
         let record = {
             let (mut inner, owner) = self.verified_owner()?;
             let index = inner.inbox.iter().position(|record| record.id == id).ok_or("找不到这条消息")?;
@@ -521,6 +562,15 @@ impl Core {
                 if run.is_empty() || run != &unbound.draft_run || unbound.status != status::RUNNING
                     || (!failing && !local_stop && inner.draft_scope(id).is_none()) {
                     return Err("这轮钉钉起草已结束或绑定已变更".into());
+                }
+            }
+            if patch.status.as_deref() == Some(status::RUNNING) {
+                if self.host_draft_eligible(&inner, unbound) != host {
+                    return Err("这条消息的执行方式已变更，请刷新收件箱".into());
+                }
+                if inner.inbox.iter().any(|row| row.status == status::RUNNING
+                    && (host || row.host_run) && row.owner_profile == owner && row.binding_id == unbound.binding_id) {
+                    return Err("这个群已有一轮任务正在执行".into());
                 }
             }
             if unbound.status == status::IGNORED && patch.status.as_deref() != Some(status::QUEUED) {
@@ -579,16 +629,19 @@ impl Core {
             }
             record.apply(patch)?;
             if starting {
+                record.host_run = host;
                 record.draft_run = uuid::Uuid::new_v4().to_string();
                 record.development_completed = false;
                 if !record.has_development() {
                     record.requested_base_branch = None;
                 }
                 record.session_path.clear();
+                record.memory_receipt = None;
             } else if record.status != status::RUNNING {
+                record.host_run = false;
                 record.draft_run.clear();
             }
-            if attaching && record.assignment.is_none() {
+            if attaching && !host && record.assignment.is_none() {
                 inner.check_session_owner(&record.session_path, &record.binding_id, &record.owner_profile)?;
                 if let Some(binding) = inner.config.bindings.iter_mut().find(|b| b.id == record.binding_id) {
                     binding.session_path.clone_from(&record.session_path);
@@ -607,8 +660,15 @@ impl Core {
             if record.status == status::RUNNING {
                 record.thread_id = draft_context::linked_root(&record, &inner.inbox, inner.ledger_for_thread(&record));
             }
-            inner.inbox[index] = record.clone();
-            self.persist_inbox(&mut inner);
+            let previous = std::mem::replace(&mut inner.inbox[index], record.clone());
+            if host {
+                if let Err(error) = write_json(&self.dir.join("dingtalk-inbox.json"), &inner.inbox) {
+                    inner.inbox[index] = previous;
+                    return Err(error);
+                }
+            } else {
+                self.persist_inbox(&mut inner);
+            }
             record
         };
         self.sink.changed();
@@ -721,9 +781,10 @@ impl Core {
         let lessons = learning::resolve(candidates, &record.cwd, roots);
 
         // Clearing memory or changing a binding can race external calls.
-        let inner = self.lock();
+        let mut inner = self.lock();
         let Some((current, binding)) = inner.draft_scope(id).filter(|(current, _)| {
-            memory::Scope::from(&record).matches(&current.owner_profile, &current.cwd, &current.conversation_id)
+            record.draft_run == current.draft_run && record.binding_id == current.binding_id
+                && memory::Scope::from(&record).matches(&current.owner_profile, &current.cwd, &current.conversation_id)
         }) else {
             return memory::Recall::default();
         };
@@ -764,10 +825,12 @@ impl Core {
         }
         let root = draft_context::root(current);
         if same_query && inner.config.learn_from_drafts {
-            result.lessons = lessons.into_iter().filter_map(|(candidate, hit)| {
+            result.lessons = lessons.into_iter().filter_map(|(candidate, mut hit)| {
                 if candidate.semantic_only && !binding.hindsight { return None; }
-                inner.memory.iter().any(|e| e.id == candidate.id && e.owner_profile == scope.owner
-                    && e.lesson.as_ref() == Some(&candidate.lesson)).then_some(hit)
+                let entry = inner.memory.iter().find(|e| e.id == candidate.id && e.owner_profile == scope.owner
+                    && e.lesson.as_ref() == Some(&candidate.lesson))?;
+                if scope.contains(entry) { hit.source_id = Some(entry.id.clone()); }
+                Some(hit)
             }).collect();
         }
         if same_query && inner.config.hindsight_personal {
@@ -812,6 +875,13 @@ impl Core {
             corrections.append(&mut result.facts);
             corrections.truncate(memory::DEFAULT_HITS);
             result.facts = corrections;
+        }
+        let reads = memory::read_receipts(&result, scope, &inner.memory);
+        if !reads.is_empty() {
+            if let Some(row) = inner.inbox.iter_mut().find(|row| row.id == id) {
+                row.memory_receipt.get_or_insert_with(Default::default).reads = reads;
+                self.persist_inbox(&mut inner);
+            }
         }
         result
     }
@@ -1354,6 +1424,14 @@ impl Core {
     /* -------------------------------------------------------- 发送 */
 
     pub(crate) fn send(self: &Arc<Self>, id: &str, text: &str, auto: bool) -> Result<Record, String> {
+        self.send_inner(id, text, auto, false)
+    }
+
+    fn send_background(self: &Arc<Self>, id: &str, text: &str) -> Result<Record, String> {
+        self.send_inner(id, text, true, true)
+    }
+
+    fn send_inner(self: &Arc<Self>, id: &str, text: &str, auto: bool, background: bool) -> Result<Record, String> {
         let now = now_ms();
         let (record, config, resolved) = {
             let (mut inner, owner) = self.verified_owner()?;
@@ -1387,10 +1465,14 @@ impl Core {
             let config = inner.config.clone();
             let binding = config.binding(&record.binding_id);
             if auto {
+                if background && !config.enabled { return Err("钉钉监听已关闭".into()); }
                 // 自动发送的最后一道闸在这里，而不在界面：界面算错了也发不出去。
                 let binding = binding.ok_or("这个群的绑定已经删除，不能自动发送")?;
                 if !binding.enabled || binding.cwd != record.cwd || binding.conversation_id != record.conversation_id {
                     return Err("这个群的项目绑定已变更，不能自动发送".into());
+                }
+                if background && !binding.allowed_senders.is_empty() && !binding.allowed_senders.contains(&record.sender_id) {
+                    return Err("发送人已移出本群名单".into());
                 }
                 if config.effective_mode(binding) != MODE_AUTO {
                     return Err("这个群没有开启自动回复".into());
@@ -1546,7 +1628,7 @@ impl Core {
             memory::record(entry, &mut inner.memory);
             self.persist_memory(&mut inner);
         }
-        result
+        result.map(|sent| inner.inbox.iter().find(|row| row.id == sent.id).cloned().unwrap_or(sent))
     }
 
     /// 给这条记录发附件（`--msg-type file`）：草稿发出之后单独补的文件消息。
@@ -1764,8 +1846,10 @@ impl Core {
         } else if !enabled && state != "stopped" {
             self.stop();
         }
-        if let Err(error) = self.employee_tick() {
-            log::warn!("dingtalk: scheduled employee work did not run: {error}");
+        if enabled && !self.lock().host_dispatch {
+            if let Err(error) = self.employee_tick() {
+                log::warn!("dingtalk: scheduled employee work did not run: {error}");
+            }
         }
     }
 

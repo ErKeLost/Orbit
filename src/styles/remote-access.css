@@ -129,7 +129,7 @@
   width: 6px;
   height: 6px;
   flex: none;
-  border: 1px solid color-mix(in oklch, color-mix(in srgb, var(--color-content) 50%, transparent) 68%, transparent);
+  border: 1px solid color-mix(in srgb, var(--color-content) 34%, transparent);
   border-radius: 50%;
 }
 
@@ -212,13 +212,14 @@
   flex: none;
 }
 
+/* Keep the QR panel on the same color ramp as the rest of Settings. */
 .remote-host-qr {
   display: grid;
   justify-items: center;
   gap: 8px;
   padding: 18px;
   border-top: 1px solid var(--color-stroke);
-  background: color-mix(in oklch, color-mix(in srgb, var(--color-content) 3%, var(--color-background-base)) 82%, var(--color-background-base));
+  background: color-mix(in srgb, var(--color-content) 2.5%, var(--color-background-base));
 }
 
 .remote-host-qr > span {
@@ -230,7 +231,7 @@
   min-height: 230px;
   align-content: center;
   justify-items: center;
-  background: color-mix(in oklch, var(--color-background-base) 72%, color-mix(in srgb, var(--color-content) 3%, var(--color-background-base)));
+  background: color-mix(in srgb, var(--color-content) 1%, var(--color-background-base));
 }
 
 .remote-host-qr-empty > svg {

@@ -3468,30 +3468,25 @@ html.theme-light .mono-pill {
   }
 }
 
-/* Keep the original glass tint in dark mode. Light popovers use an opaque
-   surface so underlying content cannot show through. */
-/*
- * Menus and popovers sit on the overlay step of the ramp: one surface above
- * whatever they cover, with the hairline doing the separation. Blur is kept
- * only so text behind them does not read as part of the menu.
- */
+/* Menus sit on the overlay step of the ramp. Keep the dark glass tint and
+   cover the content underneath completely in light mode. */
 .popover-backdrop {
-  background: color-mix(in oklab, var(--surface-overlay) 94%, transparent);
+  background: color-mix(in srgb, var(--surface-overlay) 94%, transparent);
 }
 
 html.theme-light .popover-backdrop {
-  background: color-mix(in oklab, var(--surface-overlay) 96%, transparent);
+  background: var(--surface-overlay);
 }
 
 /* 窗口壁纸模式下，面板都给壁纸让位了，弹出卡片不能还压着一块实心板：
    底色让出一半，靠 backdrop-blur 兜住底下的正文，文字仍要能读。
    浅色主题多留一点底，玻璃发灰比黑字浮在照片上更难受。 */
 html.has-window-wallpaper .popover-backdrop {
-  background: color-mix(in oklab, var(--surface-overlay) 62%, transparent);
+  background: color-mix(in srgb, var(--surface-overlay) 62%, transparent);
 }
 
 html.has-window-wallpaper.theme-light .popover-backdrop {
-  background: color-mix(in oklab, var(--surface-overlay) 78%, transparent);
+  background: color-mix(in srgb, var(--surface-overlay) 78%, transparent);
 }
 
 /* Animate content only; its sibling glass stays still. Finish at `none` and

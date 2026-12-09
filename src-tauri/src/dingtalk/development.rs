@@ -95,7 +95,7 @@ fn remote_url(root: &Path, remote: &str, push: bool) -> Option<String> {
 }
 
 impl Task {
-    fn verify_checkout(&self, cwd: &str) -> Result<(), String> {
+    pub(super) fn verify_checkout(&self, cwd: &str) -> Result<(), String> {
         let tree = Path::new(&self.worktree);
         let directory = |path: &Path, key: &str| -> Option<PathBuf> {
             dunce::canonicalize(git_stdout(path, &["rev-parse", "--path-format=absolute", key])?).ok()

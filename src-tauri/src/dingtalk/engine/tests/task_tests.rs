@@ -509,6 +509,91 @@ fn mock_gitlab(task: &Task, lose_create_receipt: bool) -> (GitlabConfig, thread:
 }
 
 #[test]
+fn mr_follow_up_reuses_the_original_task_and_sends_only_one_update() {
+    use crate::gitlab::task_mr::MergeRequest;
+    use std::sync::atomic::AtomicBool;
+
+    let f = Fixture::new("mr-follow");
+    let (record, task, _file) = setup(&f);
+    let mut settings = f.core.config();
+    settings.enabled = true;
+    f.core.save_config(settings).unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let host = format!("http://{}", server.local_addr().unwrap());
+    let url = format!("{host}/team/chat/-/merge_requests/17");
+    let config: GitlabConfig = serde_json::from_value(json!({"url":host,"token":"fixture-token"})).unwrap();
+    {
+        let mut inner = f.core.lock();
+        let row = inner.inbox.iter_mut().find(|row| row.id == record.id).unwrap();
+        row.status = status::SENT.into();
+        row.dev_task.as_mut().unwrap().mr = Some(MergeRequest { repo: "team/chat".into(), number: 17, url: url.clone() });
+    }
+    let changed = Arc::new(AtomicBool::new(false));
+    let checked = changed.clone();
+    let branch = task.branch.clone();
+    let worker = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for _ in 0..9 {
+            let mut socket = loop {
+                match server.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                    Err(error) => panic!("missing GitLab request: {error}"),
+                }
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" { break; }
+            }
+            let head = "0123456789012345678901234567890123456789";
+            let body = if request.starts_with("GET /api/v4/projects/team%2Fchat ") {
+                json!({"id":31,"path_with_namespace":"team/chat","web_url":format!("{host}/team/chat"),"ssh_url_to_repo":FETCH})
+            } else if request.starts_with("GET /api/v4/projects/31/merge_requests/17 ") {
+                json!({"iid":17,"state":"opened","source_project_id":31,"target_project_id":31,"source_branch":branch,
+                    "target_branch":BASE,"web_url":url,"sha":head,"head_pipeline":{"sha":head,"id":4,
+                    "status":if checked.load(Ordering::SeqCst) { "failed" } else { "running" }}})
+            } else if request.starts_with("GET /api/v4/projects/31/merge_requests/17/notes?") {
+                if checked.load(Ordering::SeqCst) {
+                    json!([{ "id":7,"system":false,"updated_at":"2026-01-01","body":"请检查回归测试" },
+                           { "id":8,"system":false,"internal":true,"body":"keep this internal" }])
+                } else {
+                    json!([])
+                }
+            } else {
+                panic!("unexpected request {request}");
+            }.to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    let mut cursor = None;
+    f.core.follow_merge_requests(&config, &mut cursor, |_, _, _, _| panic!("baseline must not run Pi"));
+    assert_eq!(f.core.inbox().len(), 1);
+    changed.store(true, Ordering::SeqCst);
+    f.core.follow_merge_requests(&config, &mut cursor, |cwd, session, _, evidence| {
+        assert_eq!(cwd, task.worktree);
+        assert_eq!(session, Path::new(&task.session_path));
+        assert!(evidence.contains("请检查回归测试"));
+        assert!(!evidence.contains("keep this internal"));
+        Ok("确认回归测试失败原因".into())
+    });
+    let reloaded = Core::new(f.dir.clone(), f.sink.clone());
+    reloaded.follow_merge_requests(&config, &mut cursor, |_, _, _, _| panic!("unchanged MR must not run Pi"));
+    worker.join().unwrap();
+    let inbox = reloaded.inbox();
+    let original = inbox.iter().find(|row| row.id == record.id).unwrap();
+    let delivery = inbox.iter().find(|row| row.id != record.id).unwrap();
+    assert!(original.mr_follow_up.as_ref().unwrap().summary.contains("确认回归测试失败原因"));
+    assert_eq!(delivery.status, status::SENT);
+    assert!(delivery.reply.contains("CI failed"));
+    assert!(!delivery.reply.contains("请检查回归测试"));
+}
+
+#[test]
 fn gitlab_accepts_the_draft_and_returns_its_project_iid() {
     use crate::gitlab::task_mr::Repository;
     let f = Fixture::new("devtask-receipt");

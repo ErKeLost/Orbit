@@ -267,10 +267,77 @@ pub async fn pi_oneshot(app: AppHandle, cwd: String, prompt: String) -> Result<S
 }
 
 pub(crate) fn review_from_evidence(app: &AppHandle, cwd: &str, system_prompt: &str, evidence: &str) -> Result<String, String> {
+    channel_text_turn(app, cwd, system_prompt, evidence, None, Duration::from_secs(240))
+}
+
+/// Serializes opening a Pi worker with a background writer in the same worktree.
+#[cfg(desktop)]
+static REVIEW_WORKTREES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+#[cfg(desktop)]
+struct ReviewLease(PathBuf);
+
+#[cfg(desktop)]
+impl Drop for ReviewLease {
+    fn drop(&mut self) {
+        if let Ok(mut worktrees) = REVIEW_WORKTREES.lock() {
+            worktrees.retain(|path| *path != self.0);
+        }
+    }
+}
+
+/// Continue the original session when Orbit owns its write slot. If a live GUI
+/// worker owns that worktree, replay a stable copy and keep the result in the inbox.
+#[cfg(desktop)]
+pub(crate) fn review_from_session(app: &AppHandle, cwd: &str, original: &Path, system_prompt: &str, evidence: &str) -> Result<String, String> {
+    use std::io::{Read, Write};
+    use tauri::Manager;
+
+    let _checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|error| error.to_string())?;
+    let worktree = project(cwd)?;
+    crate::session_worktrees::verify_worker_cwd(Path::new(cwd), &worktree)?;
+    let lease = {
+        let mut worktrees = REVIEW_WORKTREES.lock().map_err(|error| error.to_string())?;
+        let bridge = app.state::<Bridge>();
+        let workers = bridge.0.lock().map_err(|error| error.to_string())?;
+        let in_use = worktrees.contains(&worktree) || workers.values().any(|worker| worker.cwd == worktree);
+        if in_use {
+            None
+        } else {
+            worktrees.push(worktree.clone());
+            Some(ReviewLease(worktree.clone()))
+        }
+    };
+    let metadata = original.symlink_metadata().map_err(|error| error.to_string())?;
+    const MAX_SESSION_BYTES: u64 = 64 * 1024 * 1024;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_SESSION_BYTES {
+        return Err("原 Pi 会话无法用于后台复核".into());
+    }
+    let mut content = Vec::new();
+    std::fs::File::open(original).map_err(|error| error.to_string())?
+        .take(metadata.len()).read_to_end(&mut content).map_err(|error| error.to_string())?;
+    let end = content.iter().rposition(|&byte| byte == b'\n').ok_or("原 Pi 会话没有完整的记录")?;
+    let header: Value = serde_json::from_slice(content.split(|&byte| byte == b'\n').next().unwrap_or_default())
+        .map_err(|_| "原 Pi 会话头无效")?;
+    if header["type"] != "session" || header["cwd"].as_str().and_then(|path| project(path).ok()).as_ref() != Some(&worktree) {
+        return Err("原 Pi 会话与任务工作树不一致".into());
+    }
+    if let Some(_lease) = lease {
+        if end + 1 == content.len() {
+            return channel_text_turn(app, cwd, system_prompt, evidence, Some(original), Duration::from_secs(60));
+        }
+    }
+    let mut copy = tempfile::Builder::new().suffix(".jsonl").tempfile().map_err(|error| error.to_string())?;
+    copy.write_all(&content[..=end]).map_err(|error| error.to_string())?;
+    copy.flush().map_err(|error| error.to_string())?;
+    channel_text_turn(app, cwd, system_prompt, evidence, Some(copy.path()), Duration::from_secs(60))
+}
+
+pub(crate) fn channel_text_turn(app: &AppHandle, cwd: &str, system_prompt: &str, evidence: &str, session: Option<&Path>, timeout: Duration) -> Result<String, String> {
     #[cfg(mobile)]
     {
-        let _ = (app, cwd, system_prompt, evidence);
-        Err("Skill 复盘需要桌面 Pi".into())
+        let _ = (app, cwd, system_prompt, evidence, session, timeout);
+        Err("后台推理需要桌面 Pi".into())
     }
     #[cfg(desktop)]
     {
@@ -278,15 +345,19 @@ pub(crate) fn review_from_evidence(app: &AppHandle, cwd: &str, system_prompt: &s
         let runtime = RuntimePaths::resolve(app, &path)?;
         let mut command = runtime.command();
         command.current_dir(path).args([
-            "--print", "--no-session", "--no-extensions", "--no-skills", "--no-tools",
-            "--no-context-files", "--system-prompt", system_prompt, "--", evidence,
+            "--print", "--no-extensions", "--no-skills", "--no-tools",
+            "--no-context-files", "--system-prompt", system_prompt,
         ]);
-        let output = crate::channels::cli_process::run_command(&mut command, Duration::from_secs(240))?;
-        if output.timed_out {
-            return Err("Pi 复盘超时".into());
+        if let Some(session) = session {
+            command.arg("--session").arg(session);
+        } else {
+            command.arg("--no-session");
         }
+        command.args(["--", evidence]);
+        let output = crate::channels::cli_process::run_command(&mut command, timeout)?;
+        if output.timed_out { return Err("后台 Pi 超时".into()); }
         if !output.success() {
-            return Err(format!("Pi 复盘进程退出，状态码 {:?}", output.code));
+            return Err(format!("后台 Pi 进程退出，状态码 {:?}", output.code));
         }
         Ok(output.stdout)
     }
@@ -497,6 +568,10 @@ pub async fn pi_connect(
         crate::hide_window_console(&mut command);
         let checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
         crate::session_worktrees::verify_worker_cwd(Path::new(&cwd), &path)?;
+        let review_worktrees = REVIEW_WORKTREES.lock().map_err(|error| error.to_string())?;
+        if review_worktrees.contains(&path) {
+            return Err("原会话正在复核 GitLab MR，请稍后打开".into());
+        }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -516,6 +591,7 @@ pub async fn pi_connect(
                 cwd: path.clone(),
             },
         );
+        drop(review_worktrees);
         drop(checkout);
         let output_channel = on_event.clone();
         let remote_app = app.clone();

@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.107
+
+- 钉钉开发任务可以跟进关联的 GitLab MR。评审评论、提交和 CI 终态变化会触发只读复核。原任务显示复核详情，原群按回复设置接收关键状态。
+- 钉钉设置新增「后台起草」。开启后，符合条件的文字问答在窗口重载期间继续处理。定时计划与 Skill 复盘由桌面主进程触发。
+- 钉钉收件箱在回复旁展示记忆读写回执。可以查看本轮带入的经验、仍在收件箱的来源任务和实际写入的内容。
+- 关闭顶部聊天标签页后，会话仍可从侧栏重新打开，正在运行的回合继续执行。模型菜单和远程访问面板的底色随主题调整。
+
 ## v1.0.106
 
 - 聊天中已发送的图片缩略图边长缩小三分之一，窄窗口的多张缩略图会自动换行。点击仍可放大查看原图。

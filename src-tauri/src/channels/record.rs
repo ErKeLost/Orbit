@@ -85,6 +85,11 @@ pub struct Record {
     /// Identifies the currently claimed DingTalk turn, including before Pi creates its file.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub draft_run: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) host_run: bool,
+    /// Project-aware work is handed to the existing desktop session once classified.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) host_deferred: bool,
     pub draft: String,
     pub confidence: Option<f64>,
     pub needs_human: bool,
@@ -111,6 +116,11 @@ pub struct Record {
     /// Enables inspection on the sent record. The ledger decides whether it is still current.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) learned_method: bool,
+    /// Local receipts scoped to this inbox record. They never enter the outgoing reply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) memory_receipt: Option<crate::dingtalk::memory::Receipt>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mr_follow_up: Option<crate::dingtalk::MrFollowUp>,
     pub error: String,
     /// 哪个频道：`dingtalk` / `douyin`。旧文件里没有，按钉钉算。
     #[serde(default = "default_source")]
@@ -166,6 +176,8 @@ impl Default for Record {
             assignment: None,
             memory_worth: None,
             draft_run: String::new(),
+            host_run: false,
+            host_deferred: false,
             draft: String::new(),
             confidence: None,
             needs_human: false,
@@ -179,6 +191,8 @@ impl Default for Record {
             notes: Vec::new(),
             pending_lesson: None,
             learned_method: false,
+            memory_receipt: None,
+            mr_follow_up: None,
             error: String::new(),
             source: SOURCE_DINGTALK.into(),
         }

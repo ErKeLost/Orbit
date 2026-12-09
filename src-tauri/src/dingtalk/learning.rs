@@ -46,6 +46,9 @@ pub(crate) struct Lesson {
 
 #[derive(Debug, Serialize)]
 pub(crate) struct Hit {
+    /// Local ledger ID only when the method itself is in the current group scope.
+    #[serde(skip)]
+    pub(crate) source_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) method: Option<String>,
     pub(crate) sources: Vec<String>,
@@ -164,7 +167,7 @@ impl Lesson {
             let repo = root.file_name()?.to_str()?;
             Some(format!("{repo}/{}:{} · {}", anchor.path, anchor.line, line.chars().take(220).collect::<String>()))
         }).collect::<Option<Vec<_>>>()?;
-        Some(Hit { method: same_scope.then(|| self.method.clone()), sources })
+        Some(Hit { source_id: None, method: same_scope.then(|| self.method.clone()), sources })
     }
 }
 

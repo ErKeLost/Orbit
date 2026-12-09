@@ -46,6 +46,7 @@ export type ChannelAdapter = {
   statusKey: readonly string[];
   inboxKey: readonly string[];
   inbox: () => Promise<DingtalkRecord[]>;
+  claimNext?: (busy: string[], attempted: string[]) => Promise<DingtalkRecord | null>;
   update: (id: string, patch: DingtalkRecordPatch) => Promise<DingtalkRecord>;
   send: (id: string, text: string, auto: boolean) => Promise<DingtalkRecord>;
   /** 正文之外补发附件（一份附件一条文件消息）；频道不支持就不给。 */
@@ -271,17 +272,27 @@ export class ChannelRuntime {
     try {
       while (this.inFlight.size + this.finishing < MAX_IN_FLIGHT) {
         // 正在起草的群先跳过：它的下一条 @ 等这一轮 settle 后（finish 里会再 pump）再进同一个会话，别的群不受影响。
-        const next = (await adapter.inbox())
-          .filter((record) => record.status === "queued" && !attempted.has(record.id) && !this.busy.has(record.bindingId || record.id))
-          .sort((a, b) => a.receivedAt - b.receivedAt)[0];
-        if (!next) return;
-        attempted.add(next.id);
         let claimed: DingtalkRecord;
-        try {
-          claimed = await adapter.update(next.id, { status: "running" });
-        } catch (error) {
-          report(error);
-          continue;
+        if (adapter.claimNext) {
+          const next = await adapter.claimNext([...this.busy.keys()], [...attempted]).catch((error) => {
+            report(error);
+            return null;
+          });
+          if (!next) return;
+          attempted.add(next.id);
+          claimed = next;
+        } else {
+          const next = (await adapter.inbox())
+            .filter((record) => record.status === "queued" && !attempted.has(record.id) && !this.busy.has(record.bindingId || record.id))
+            .sort((a, b) => a.receivedAt - b.receivedAt)[0];
+          if (!next) return;
+          attempted.add(next.id);
+          try {
+            claimed = await adapter.update(next.id, { status: "running" });
+          } catch (error) {
+            report(error);
+            continue;
+          }
         }
         try {
           const route = await adapter.routeTask?.(claimed);
@@ -299,7 +310,7 @@ export class ChannelRuntime {
           }
         } catch (error) {
           report(error);
-          await adapter.update(next.id, workerPatch(claimed, failedTurn(adapter.source, describe(error)))).catch(() => undefined);
+          await adapter.update(claimed.id, workerPatch(claimed, failedTurn(adapter.source, describe(error)))).catch(() => undefined);
         }
       }
     } finally {

@@ -5,10 +5,10 @@ import { expect, test, vi } from "vitest";
 import { emptyTranscript, type RpcSessionState } from "../../../lib/protocol";
 import { connections, patchConnectionSnapshot, sessionOwners, snapshotListeners, snapshots } from "../../../lib/rpc";
 import { workspaceStore } from "../../../lib/store";
-import { archiveSession, restoreSession } from "../../../lib/session-archive";
+import { archiveSession, restoreSession, useArchivedSessionPaths } from "../../../lib/session-archive";
 import { HOME_WORKSPACE_ID, newHomeWorkspace, newWorkspaceTab } from "../shellModel";
 import { useShell } from "../shellStore";
-import { useWorkspaceTabsEffects } from "../use-workspace-tabs";
+import { useWorkspaceTabsEffects, workspaceTabs } from "../use-workspace-tabs";
 import { TitleBar } from "./TitleBar";
 
 vi.mock("./useWorkspaceDiff", () => ({ useWorkspaceDiff: () => undefined }));
@@ -101,6 +101,62 @@ test("archiving the focused chat hides its tab and leaves its running connection
       connections.delete(connection);
       snapshots.delete(connection);
     }
+    workspaceStore.setState(previousWorkspace);
+    useShell.setState(previousShell);
+    vi.unstubAllGlobals();
+  }
+});
+
+test("closing the focused title tab keeps its session running and reopens the same connection", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const previousWorkspace = workspaceStore.getState();
+  const previousShell = useShell.getState();
+  const cwd = "/work/title-bar";
+  const id = "close-focused-tab";
+  const homeConnection = "close-focus-home";
+  const path = "/sessions/close-focused-tab.jsonl";
+  const tab = { ...newWorkspaceTab(cwd, id), sessionPath: path };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    workspaceStore.setState({ cwd, connectionId: id, runtimeTarget: "desktop", liveSessions: [] });
+    useShell.setState({ workspaces: [tab, { ...newHomeWorkspace(cwd), connectionId: homeConnection }], activeWorkspaceId: tab.id });
+    connections.set(id, { token: Symbol(id), cwd });
+    connections.set(homeConnection, { token: Symbol(homeConnection), cwd });
+    patchConnectionSnapshot(homeConnection, { connection: "online" });
+    patchConnectionSnapshot(id, {
+      connection: "online",
+      state: {
+        sessionId: id, sessionFile: path, sessionName: "Running chat", messageCount: 1, pendingMessageCount: 0,
+        thinkingLevel: "off", isStreaming: true, isCompacting: false,
+        steeringMode: "all", followUpMode: "all", autoCompactionEnabled: false,
+      },
+      transcript: { ...emptyTranscript(), running: true },
+    });
+    await act(async () => root.render(<SessionQueries><SessionTabs /></SessionQueries>));
+    const close = host.querySelector<HTMLButtonElement>('[data-title-tab-id] button[aria-label="关闭标签页"]');
+    expect(close).not.toBeNull();
+    await act(async () => close!.click());
+    expect(host.querySelector('[role="tab"]')).toBeNull();
+    expect(useShell.getState().activeWorkspaceId).toBe(HOME_WORKSPACE_ID);
+    expect(useShell.getState().workspaces.map(workspace => workspace.id)).toEqual([HOME_WORKSPACE_ID]);
+    expect(useArchivedSessionPaths.getState().has(path)).toBe(false);
+    expect(workspaceStore.getState().liveSessions.some(session => session.path === path)).toBe(true);
+    expect(snapshots.get(id)?.transcript.running).toBe(true);
+
+    await act(async () => workspaceTabs.openSession({ path, cwd }));
+    expect(host.querySelector('[role="tab"][aria-selected="true"]')?.getAttribute("title")).toBe("Running chat · 运行中");
+    expect(workspaceStore.getState().connectionId).toBe(id);
+    expect(snapshots.get(id)?.transcript.running).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    for (const connection of [id, homeConnection]) {
+      connections.delete(connection);
+      snapshots.delete(connection);
+    }
+    sessionOwners.delete(path);
     workspaceStore.setState(previousWorkspace);
     useShell.setState(previousShell);
     vi.unstubAllGlobals();

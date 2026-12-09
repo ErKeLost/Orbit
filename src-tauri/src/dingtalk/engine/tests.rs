@@ -228,6 +228,35 @@ fn the_listener_turns_events_into_inbox_records_and_announces_only_what_needs_a_
 
 #[cfg(unix)]
 #[test]
+fn host_claim_is_exclusive_and_persisted_across_restart() {
+    let f = Fixture::new("host-claim");
+    let mut config = f.config();
+    config.host_drafts = true;
+    config.bindings[0].allow_auto_develop = Some(false);
+    f.core.save_config(config).unwrap();
+    f.core.lock().host_dispatch = true;
+    f.core.intake(incoming("host-1", "cidBound"));
+    let queued = f.core.visible_inbox().pop().unwrap();
+    assert!(f.core.claim_frontend(&[], &[]).unwrap().is_none());
+
+    let claim = || RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() };
+    assert!(f.core.update_record(&queued.id, claim()).is_err());
+    let claimed = f.core.apply_record(&queued.id, claim(), None, true).unwrap();
+    assert!(claimed.host_run);
+    f.core.intake(incoming("host-2", "cidBound"));
+    let next = f.core.inbox().into_iter().find(|row| row.message_id == "host-2").unwrap();
+    assert!(f.core.apply_record(&next.id, claim(), None, true).is_err());
+    assert!(f.core.apply_record(&queued.id, claim(), None, true).is_err());
+
+    let reloaded = Core::new(f.dir.clone(), f.sink.clone());
+    let recovered = reloaded.inbox().into_iter().find(|row| row.id == queued.id).unwrap();
+    assert_eq!(recovered.status, status::QUEUED);
+    assert!(recovered.draft_run.is_empty());
+    assert!(!recovered.host_run);
+}
+
+#[cfg(unix)]
+#[test]
 fn stopping_asks_dws_to_exit_and_leaves_no_listener_behind() {
     let f = Fixture::new("stop");
     f.core.save_config(f.config()).unwrap();

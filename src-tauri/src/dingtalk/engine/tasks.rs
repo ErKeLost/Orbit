@@ -100,6 +100,8 @@ impl Core {
         let mut records: Vec<_> = inner.inbox.iter().filter(|r| r.owner_profile.is_empty() || r.owner_profile == owner).cloned().collect();
         for record in &mut records {
             if record.owner_profile.is_empty() {
+                record.memory_receipt = None;
+                record.mr_follow_up = None;
                 record.session_path.clear();
                 record.draft_run.clear();
                 record.dev_task = None;
@@ -108,6 +110,7 @@ impl Core {
                 record.task_origin_id.clear();
                 record.assignment = None;
             } else if record.has_development() && scoped_record(&inner, &record.id, owner).is_err() {
+                record.mr_follow_up = None;
                 record.dev_task = None;
                 record.task_session = None;
                 record.task_workspaces = None;

@@ -139,6 +139,8 @@ fn clean_base_branches(branches: Option<BTreeMap<String, String>>) -> Result<Opt
 #[serde(rename_all = "camelCase", default)]
 pub struct Config {
     pub enabled: bool,
+    /// Use the host for eligible read-only text replies while the window is closed.
+    pub host_drafts: bool,
     /// 手动指定的 `dws` 路径；空 = 自动找（Orbit 自己装的 → PATH）。
     pub dws_path: String,
     /// 多组织时指定 `--profile`；空 = dws 当前账号。
@@ -192,6 +194,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: false,
+            host_drafts: false,
             dws_path: String::new(),
             profile: String::new(),
             session_provider: String::new(),

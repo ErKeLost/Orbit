@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import type { IconComponent } from "../../shared/ui/icons";
 import { Disclosure, SecondaryButton, TextArea, Toggle } from "../../shared/ui/controls";
 import { useWorkspace } from "../../lib/store";
@@ -31,7 +32,7 @@ import { toast } from "../../shared/ui/toast";
 import { BindProject, ChannelInbox, type ChannelStatusLike, type InboxAdapter } from "../channels/ChannelInbox";
 import { DevelopmentTask } from "./DevelopmentTask";
 import { EmployeeTask } from "./EmployeeTask";
-import { subscribeRecordSelection, taskInScope } from "./model/development";
+import { openDingtalkRecord, subscribeRecordSelection, taskInScope } from "./model/development";
 import { stageLabel } from "./model/employee";
 import { confidencePercent, effectiveMode, listenerActivity, listenerText } from "./model/draft";
 
@@ -154,6 +155,25 @@ function RecordMemory({ id, bindingId, learned }: { id: string; bindingId?: stri
   </>;
 }
 
+function ReplyMemoryReceipt({ record }: { record: DingtalkRecord }) {
+  const { reads = [], writes = [] } = record.memoryReceipt ?? {};
+  if (!reads.length && !writes.length) return null;
+  const labels: Record<string, string> = { reply: "问答", method: "方法", personal: "个人经验", fact: "事实" };
+  return <Disclosure title={`记忆回执 · 读取 ${reads.length} · 写入 ${writes.length}`}>
+    <div className="space-y-2 text-xs text-ink-2">
+      {([["本轮带入", reads], ["本轮写入", writes]] as const).map(([label, items]) => items.length > 0 && <div key={label}>
+        <p className="font-medium">{label}</p>
+        <ul className="mt-1 space-y-1">
+          {items.map((item) => <li key={`${item.kind}:${item.sourceId}`} className="break-words">
+            {labels[item.kind] ?? item.kind} · {item.title || "记录"}{" "}
+            {item.sourceId !== record.id && <button type="button" className="text-accent" title={item.sourceId} onClick={() => openDingtalkRecord(item.sourceId)}>查看来源</button>}
+          </li>)}
+        </ul>
+      </div>)}
+    </div>
+  </Disclosure>;
+}
+
 const adapter: InboxAdapter = {
   source: "dingtalk",
   title: "钉钉",
@@ -245,12 +265,19 @@ const adapter: InboxAdapter = {
   subscribeSelection: subscribeRecordSelection,
   taskLabel: (record, channel) => record.assignment ? stageLabel(record) : (record.taskSession || record.devTask) && taskInScope(record, channel as DingtalkStatusReport)
     ? (record.devTask?.mr ? `MR !${record.devTask.mr.number}` : record.status === "running" ? "开发中" : record.orbitOnly && record.status === "needs_you" ? "待处理" : "开发会话") : undefined,
-  development: (record, channel) => record.assignment ? <EmployeeTask key={record.id} record={record} /> : taskInScope(record, channel as DingtalkStatusReport) ? <DevelopmentTask key={record.id} record={record} /> : null,
+  development: (record, channel) => record.assignment ? <EmployeeTask key={record.id} record={record} /> : taskInScope(record, channel as DingtalkStatusReport) ? <>
+    <DevelopmentTask key={record.id} record={record} />
+    {record.mrFollowUp && <section className="space-y-2 text-xs text-ink-2" aria-label="MR 跟进">
+      <p className="whitespace-pre-wrap break-words">{record.mrFollowUp.summary}</p>
+      <SecondaryButton onClick={() => void openUrl(record.mrFollowUp!.url).catch(report)}>查看 GitLab MR</SecondaryButton>
+    </section>}
+  </> : null,
   replySettings: (record, channel) => {
     const { config, auth } = channel as DingtalkStatusReport;
     const binding = config.bindings.find((item) => item.conversationId === record.conversationId);
     return (
       <>
+        <ReplyMemoryReceipt record={record} />
         {binding ? <GroupReplyMode key={binding.id} binding={binding} config={config} /> : null}
         {config.memory && !record.ownerCommand && record.status === "sent" && record.ownerProfile && auth.authenticated && auth.ownerProfile === record.ownerProfile ? <RecordMemory key={record.id} id={record.id} bindingId={binding?.cwd === record.cwd && binding.id === record.bindingId ? binding.id : undefined} learned={Boolean(record.learnedMethod)} /> : null}
       </>

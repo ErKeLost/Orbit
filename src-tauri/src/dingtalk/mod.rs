@@ -17,7 +17,7 @@ mod engine;
 mod event;
 mod hindsight;
 pub(crate) mod learning;
-mod memory;
+pub(crate) mod memory;
 mod model;
 mod persona;
 mod rates;
@@ -27,6 +27,7 @@ use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 use tauri::{AppHandle, Emitter, Manager, State};
 
+pub(crate) use engine::mr_follow_up::MrFollowUp;
 use model::{Config, Record, RecordPatch};
 
 /// 配置、收件箱或状态变了：界面重新取一遍。
@@ -78,6 +79,8 @@ pub fn attach(app: &AppHandle) {
     };
     let core = engine::Core::new(dir, Arc::new(TauriSink(app.clone())));
     if app.state::<DingtalkHost>().0.set(core.clone()).is_ok() {
+        #[cfg(desktop)]
+        core.start_background_runtime(app.clone());
         core.reconcile();
     }
 }
@@ -152,6 +155,11 @@ pub fn dingtalk_binding_session(host: State<'_, DingtalkHost>, binding_id: Strin
 #[tauri::command(async)]
 pub fn dingtalk_inbox(host: State<'_, DingtalkHost>) -> Result<Vec<Record>, String> {
     Ok(host.core()?.visible_inbox())
+}
+
+#[tauri::command(async)]
+pub fn dingtalk_inbox_claim(host: State<'_, DingtalkHost>, busy: Vec<String>, attempted: Vec<String>) -> Result<Option<Record>, String> {
+    host.core()?.claim_frontend(&busy, &attempted).map(|record| record.map(reply_record))
 }
 
 #[tauri::command(async)]
