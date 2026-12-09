@@ -4,36 +4,24 @@
   initial-value: 0;
 }
 
-@property --ds-effort-level-color {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: #8f8f96;
-}
-
 /*
  * ozzy 的 galaxy brain effort slider（mygo examples/effort-slider）里的滑块，
- * 只有轨道本身，没有卡片/边框：20px 高（圆角 5px）、3px 档位点（Medium 是
- * 3×10 的竖条）、24px 大脑滑块（Galaxy 档 32px 变蓝紫 + 像素轨道 + 光柱）。
- * 轨道灰阶走 Orbit token，大脑、像素、光柱用 demo 自己的颜色。
+ * 只有轨道本身，没有卡片/边框。最高档变为 32px 大脑 + 像素轨道 + 光柱。
+ * 两种样式共用 Orbit 的强调色。
  */
 .effort-slider {
-  --ds-effort-track: color-mix(in srgb, var(--color-content) 9%, transparent);
+  --ds-effort-accent: var(--model-picker-accent);
+  --ds-effort-track: color-mix(in srgb, var(--ds-effort-accent) 10%, transparent);
   --ds-effort-dot: color-mix(in srgb, var(--color-content) 26%, transparent);
   --ds-effort-bar: color-mix(in srgb, var(--color-content) 30%, transparent);
-  --ds-effort-level-color: #8f8f96;
-  /* 填充、边框、大脑都跟着主题强调色走，取偏深的几档，不再是写死的粉紫。 */
-  --ds-effort-accent: var(--user-accent-color, var(--color-accent, hsl(211 92% 62%)));
-  --ds-effort-accent-deep: color-mix(in srgb, var(--ds-effort-accent) 62%, black 38%);
-  --ds-effort-accent-darker: color-mix(in srgb, var(--ds-effort-accent) 48%, black 52%);
+  --ds-effort-label-strength: 48%;
   --ds-effort-fill-from: color-mix(in srgb, var(--ds-effort-accent) 48%, black 30%);
   --ds-effort-fill-to: color-mix(in srgb, var(--ds-effort-accent) 70%, black 20%);
   --ds-effort-brain-fill: color-mix(in srgb, var(--ds-effort-accent) 62%, black 18%);
   --ds-effort-brain-line: color-mix(in srgb, var(--ds-effort-accent) 40%, black 60%);
-  --ds-effort-galaxy-brain-from: color-mix(in srgb, var(--ds-effort-accent) 58%, #5a66f0 42%);
-  --ds-effort-galaxy-brain-to: color-mix(in srgb, var(--ds-effort-accent) 70%, #8b5cf6 30%);
+  --ds-effort-galaxy-brain-from: color-mix(in srgb, var(--ds-effort-accent) 62%, white);
+  --ds-effort-galaxy-brain-to: color-mix(in srgb, var(--ds-effort-accent) 84%, black);
   --ds-effort-galaxy-brain-line: color-mix(in srgb, var(--ds-effort-accent) 34%, black 66%);
-  /* Galaxy 档的档位名也跟着强调色（偏深的一档）。 */
-  --ds-effort-galaxy-label: color-mix(in srgb, var(--ds-effort-accent) 72%, white 28%);
   /* 轨道描边：很淡很细，只是一点点主题色边，不抢像素画面的戏。 */
   --ds-effort-track-border: color-mix(in srgb, var(--ds-effort-accent) 16%, transparent);
   --ds-effort-progress: 0;
@@ -56,14 +44,14 @@
   width: 100%;
   max-width: 100%;
   transform: translate(var(--ds-effort-shake-x), var(--ds-effort-shake-y));
-  transition-property: --ds-effort-progress, --ds-effort-level-color;
+  transition-property: --ds-effort-progress;
   transition-duration: 500ms;
   transition-timing-function: var(--ease-brain);
 }
 
 .dark .effort-slider,
 html[data-theme="dark"] .effort-slider {
-  --ds-effort-track: color-mix(in srgb, var(--color-content) 11%, transparent);
+  --ds-effort-track: color-mix(in srgb, var(--ds-effort-accent) 13%, transparent);
   --ds-effort-dot: color-mix(in srgb, var(--color-content) 30%, transparent);
   --ds-effort-bar: color-mix(in srgb, var(--color-content) 34%, transparent);
 }
@@ -89,13 +77,12 @@ html[data-theme="dark"] .effort-slider {
 }
 
 .effort-slider-head-value {
-  color: color-mix(in srgb, var(--ds-effort-level-color) 78%, var(--color-content));
+  color: color-mix(in srgb, var(--ds-effort-accent) var(--ds-effort-label-strength), var(--color-content));
   font-size: 0.75rem;
   font-weight: 450;
   transition: color 220ms linear;
 }
 
-.effort-slider[data-galaxy] .effort-slider-head-value { color: var(--ds-effort-galaxy-label); }
 .effort-slider[data-off] .effort-slider-head-value { color: color-mix(in srgb, var(--color-content) 62%, transparent); }
 
 .effort-slider-shell { position: relative; }
@@ -124,7 +111,7 @@ html[data-theme="dark"] .effort-slider {
   transition: opacity 160ms linear;
 }
 
-/* 最低档时大脑就在最左边，那一小截填充只会变成一个紫色小点，干脆不画。 */
+/* 最低档时不画大脑前的小段填充。 */
 .effort-slider[data-off] .effort-slider-fill,
 .effort-slider[data-galaxy] .effort-slider-fill { opacity: 0; }
 
@@ -157,7 +144,7 @@ html[data-theme="dark"] .effort-slider {
 
 .effort-slider[data-galaxy] .effort-slider-ticks i { opacity: 0; }
 .effort-slider[data-galaxy] .effort-slider-ticks i[data-recommended] {
-  background: color-mix(in srgb, var(--ds-effort-level-color) 40%, #c8c4dc);
+  background: color-mix(in srgb, var(--ds-effort-accent) 40%, white);
   opacity: 1;
 }
 
@@ -204,11 +191,11 @@ html[data-theme="dark"] .effort-slider {
 .effort-slider[data-galaxy] .effort-slider-brain { transform: scale(1.3333); }
 .effort-slider[data-off] .effort-slider-brain { filter: grayscale(0.85) opacity(0.75); }
 
-.effort-slider-brain-pink,
+.effort-slider-brain-standard,
 .effort-slider-brain-galaxy { transition: opacity 160ms linear; }
 .effort-slider-brain-galaxy { opacity: 0; }
 .effort-slider[data-galaxy] .effort-slider-brain-galaxy { opacity: 1; }
-.effort-slider[data-galaxy] .effort-slider-brain-pink { opacity: 0; }
+.effort-slider[data-galaxy] .effort-slider-brain-standard { opacity: 0; }
 
 .effort-slider-light {
   position: absolute;
@@ -253,7 +240,7 @@ html[data-theme="dark"] .effort-slider {
   .effort-slider-ticks i,
   .effort-slider-thumb,
   .effort-slider-brain,
-  .effort-slider-brain-pink,
+  .effort-slider-brain-standard,
   .effort-slider-brain-galaxy,
   .effort-slider-light { transition-duration: 0.001ms; }
   .effort-slider-galaxy { display: none; }

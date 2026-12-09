@@ -4,8 +4,8 @@ import type { RefObject } from "react";
  * Galaxy 档的画布层，移植自 ozzy 的 galaxy brain effort slider
  * （mygo `examples/effort-slider`，galaxy.go / effort.go）。
  *
- * 进入 Galaxy 时：轨道被深紫底 + 闪烁像素网格填满，16 条虚线光柱从大脑
- * 向外流，28 颗像素爆开、白光闪一下，大脑变大变蓝紫（这部分在 CSS/SVG 里），
+ * 进入 Galaxy 时：轨道被深色底 + 闪烁像素网格填满，16 条虚线光柱从大脑
+ * 向外流，28 颗像素爆开、白光闪一下，大脑变大（这部分在 CSS/SVG 里），
  * 卡片跟着抖 14 帧。离开时所有东西 250ms 淡出。
  */
 
@@ -48,27 +48,6 @@ function mixHex(a: string, b: string, amount: number) {
   return `#${((1 << 24) | (to(ar, br) << 16) | (to(ag, bg) << 8) | to(ab, bb)).toString(16).slice(1)}`;
 }
 
-function resolveAccentHex(root: HTMLElement | null): string {
-  if (root) {
-    const raw = getComputedStyle(root).getPropertyValue("--ds-effort-accent").trim();
-    const parsed = parseCssColor(raw);
-    if (parsed) return parsed;
-  }
-  return "#3b82f6";
-}
-
-/** `color-mix` 在部分环境里算出的值带空格/百分比，这里只认 hex 与 rgb()。 */
-function parseCssColor(value: string): string | null {
-  const hex = /^#([0-9a-f]{6})$/i.exec(value);
-  if (hex) return value.toLowerCase();
-  const rgb = /^rgba?\(\s*(\d+)[\s,]+(\d+)[\s,]+(\d+)/i.exec(value);
-  if (rgb) {
-    const to = (x: string) => Math.min(255, Number(x)).toString(16).padStart(2, "0");
-    return `#${to(rgb[1])}${to(rgb[2])}${to(rgb[3])}`;
-  }
-  return null;
-}
-
 function paletteFor(accent: string): GalaxyPalette {
   return {
     pixel: [
@@ -76,15 +55,15 @@ function paletteFor(accent: string): GalaxyPalette {
       mixHex(accent, "#ffffff", 0.15),
       accent,
       mixHex(accent, "#ffffff", 0.5),
-      mixHex(accent, "#c084fc", 0.3),
-      mixHex(accent, "#67e8f9", 0.35),
+      mixHex(accent, "#000000", 0.12),
+      mixHex(accent, "#ffffff", 0.25),
       mixHex(accent, "#ffffff", 0.72),
       mixHex(accent, "#ffffff", 0.55),
     ],
-    ray: [mixHex(accent, "#ffffff", 0.5), mixHex(accent, "#9a9aac", 0.6), mixHex(accent, "#ffffff", 0.28)],
+    ray: [mixHex(accent, "#ffffff", 0.5), mixHex(accent, "#ffffff", 0.18), mixHex(accent, "#ffffff", 0.28)],
     glow: mixHex(accent, "#ffffff", 0.12),
-    deep: mixHex(accent, "#05030d", 0.82),
-    deepEnd: mixHex(accent, "#0a0618", 0.58),
+    deep: mixHex(accent, "#000000", 0.82),
+    deepEnd: mixHex(accent, "#000000", 0.58),
   };
 }
 
@@ -213,8 +192,8 @@ export function createGalaxyField({ rootRef, canvasRef, trackRef }: GalaxyFieldO
   let lastDrawn = 0;
   let layout: Layout | null = null;
   let observer: ResizeObserver | null = null;
-  /** 进档时抓一次主题强调色，canvas 颜色全部由它派生。 */
-  let accentHex = "#3b82f6";
+  let accent: string | undefined;
+  let palette = paletteFor("#3b82f6");
 
   const galaxyLevel = (now: number) => {
     if (!enteredAt) return 0;
@@ -270,12 +249,6 @@ export function createGalaxyField({ rootRef, canvasRef, trackRef }: GalaxyFieldO
       thumbBase: inset + thumbW * 0.5,
       thumbTravel: Math.max(0, trackRect.width - thumbW - inset * 2),
     };
-  };
-
-  const thumbOffset = () => {
-    const root = rootRef.current;
-    const progress = root ? Number.parseFloat(getComputedStyle(root).getPropertyValue("--ds-effort-progress")) : 0;
-    return Number.isFinite(progress) ? progress : 0;
   };
 
   const drawTrack = (view: Layout, thumbX: number, g: number, secs: number, palette: GalaxyPalette) => {
@@ -365,10 +338,20 @@ export function createGalaxyField({ rootRef, canvasRef, trackRef }: GalaxyFieldO
     const g = galaxyLevel(now);
     if (g <= 0) return;
     const secs = enteredAt ? (now - enteredAt) / 1000 : 0;
-    const thumbX = view.thumbBase + view.thumbTravel * thumbOffset();
+    const root = rootRef.current;
+    if (!root) return;
+    const styles = getComputedStyle(root);
+    const nextAccent = styles.getPropertyValue("--ds-effort-accent").trim() || "#3b82f6";
+    if (nextAccent !== accent) {
+      // Canvas normalizes the app's opaque hex and HSL accents to hex.
+      ctx.fillStyle = nextAccent;
+      palette = paletteFor(String(ctx.fillStyle));
+      accent = nextAccent;
+    }
+    const progress = Number.parseFloat(styles.getPropertyValue("--ds-effort-progress"));
+    const thumbX = view.thumbBase + view.thumbTravel * (Number.isFinite(progress) ? progress : 0);
     const brainY = originY + trackH / 2;
     const cx = originX + thumbX;
-    const palette = paletteFor(accentHex);
 
     drawTrack(view, thumbX, g, secs, palette);
     const scale = view.scale;
@@ -424,7 +407,6 @@ export function createGalaxyField({ rootRef, canvasRef, trackRef }: GalaxyFieldO
     enter() {
       enteredAt = performance.now();
       leftAt = 0;
-      accentHex = resolveAccentHex(rootRef.current);
       rootRef.current?.setAttribute("data-galaxy", "");
       start();
     },

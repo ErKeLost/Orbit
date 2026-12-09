@@ -1,15 +1,19 @@
-import { owningProject, useWorktreeProjects } from "../../../lib/worktree-projects";
-import { useCallback, useMemo, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { useWorkspace } from "../../../lib/store";
 import { useTitleTabDrop } from "../paneDrop";
-import { Globe, Loader, PanelLeft, PanelRightToggle, Plus, Settings, Terminal, X } from "../../../shared/ui/icons";
+import { Archive, Globe, Loader, PanelLeft, PanelRightToggle, Plus, Settings, Terminal, X } from "../../../shared/ui/icons";
 import { IS_MAC, MOD, TitleIconButton } from "../chrome";
 import { useWorkspaceTabs } from "../use-workspace-tabs";
-import { projectWorkspaceTabs, sessionBrowserTabs, useShell, type WorkspaceTab } from "../shellStore";
+import { HOME_WORKSPACE_ID, projectWorkspaceTabs, sessionBrowserTabs, useShell, type WorkspaceTab } from "../shellStore";
 import { currentShortcut, shortcutLabel } from "../../../lib/keybindings";
 import { useWorkspaceDiff } from "./useWorkspaceDiff";
-import { compactTitle } from "../../../lib/session-visual";
+import { compactTitle, sessionTitle } from "../../../lib/session-visual";
+import { archiveSession, useArchivedSessionPaths } from "../../../lib/session-archive";
+import { sessionPathKey } from "../../../hooks/use-project-sessions";
+import { useRailSessions, type RailSession } from "../sessions/use-rail-sessions";
+import { toast } from "../../../shared/ui/toast";
+import { owningProject } from "../../../lib/worktree-projects";
 import { connectionSnapshot, firstUserTitle, report, subscribeSnapshot } from "../../../lib/rpc";
 import type { Snapshot } from "../../../lib/rpc";
 import { MenuItem, MenuSeparator, PointMenu } from "../../../shared/ui/controls";
@@ -32,13 +36,21 @@ function sessionName(snapshot: Snapshot | null) {
   return snapshot?.state?.sessionName?.trim() || (snapshot && firstUserTitle(snapshot.transcript));
 }
 
-/** Keep title bar updates tied to what the tab displays while its session streams. */
-function useTabPresentation(workspace: Pick<WorkspaceTab, "cwd" | "connectionId" | "title">, homeDir: string) {
-  const { connectionId } = workspace;
+type TitleTab = {
+  id: string;
+  workspace?: WorkspaceTab;
+  entry?: RailSession;
+  sessionPath?: string;
+  connectionId?: string;
+  cwd: string;
+};
+
+function useTabPresentation(tab: TitleTab, homeDir: string) {
+  const connectionId = tab.connectionId ?? "";
   const select = useShallow((snapshot: Snapshot | null) => {
-    const name = sessionName(snapshot) || workspace.title?.trim();
+    const name = tab.entry ? sessionTitle(tab.entry.session) : sessionName(snapshot) || tab.workspace?.title?.trim();
     return {
-      label: compactTitle(name, workspaceLabel(workspace.cwd, homeDir), 40),
+      label: compactTitle(name, workspaceLabel(tab.cwd, homeDir), 40),
       loading: snapshot?.connection === "connecting" && !name,
       working: Boolean(snapshot?.transcript.running || snapshot?.transcript.compacting),
     };
@@ -52,28 +64,29 @@ function useTabPresentation(workspace: Pick<WorkspaceTab, "cwd" | "connectionId"
 }
 
 function WorkspaceTabItem({
-  workspace,
+  tab,
   active,
   onOpen,
-  onClose,
+  onDismiss,
   onContextMenu,
-  closable,
   dropHint,
 }: {
-  workspace: Pick<WorkspaceTab, "id" | "cwd" | "connectionId" | "title">;
+  tab: TitleTab;
   active: boolean;
   onOpen: () => void;
-  onClose: () => void;
+  onDismiss: () => void;
   onContextMenu: (event: ReactMouseEvent<HTMLElement>) => void;
-  closable: boolean;
   /** 面板正被拖到这个标签页的前/后（monocode 的插入提示）。 */
   dropHint?: "before" | "after";
 }) {
   const homeDir = useWorkspace((state) => state.homeDir);
-  const { label, loading, working } = useTabPresentation(workspace, homeDir);
+  const { label, loading, working } = useTabPresentation(tab, homeDir);
+  const actionLabel = tab.sessionPath ? "归档聊天" : "关闭工作区";
+  const ActionIcon = tab.sessionPath ? Archive : X;
   return (
     <div
-      data-title-tab-id={workspace.id}
+      data-title-tab-id={tab.workspace?.id === HOME_WORKSPACE_ID ? undefined : tab.workspace?.id}
+      data-title-session-path={tab.sessionPath}
       data-tauri-drag-region="false"
       onContextMenu={(event) => {
         event.preventDefault();
@@ -109,35 +122,28 @@ function WorkspaceTabItem({
         ) : null}
         <span className="min-w-0 flex-1 truncate">{loading ? <span aria-hidden className="block h-3 w-20 animate-pulse rounded bg-fill-strong" /> : label}</span>
       </button>
-      {closable ? (
-        <button
-          type="button"
-          data-no-drag
-          data-tauri-drag-region="false"
-          title="关闭工作区"
-          aria-label="关闭工作区"
-          onPointerDown={(event) => event.stopPropagation()}
-          onClick={(event) => {
-            event.stopPropagation();
-            onClose();
-          }}
-          className={`absolute right-1.5 top-1/2 grid size-5 -translate-y-1/2 place-items-center rounded-keycap text-ink-3 hover:bg-fill-strong hover:text-ink-1 ${
-            active ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
-          }`}
-        >
-          <X className="size-3" strokeWidth={1.75} />
-        </button>
-      ) : null}
+      <button
+        type="button"
+        data-no-drag
+        data-tauri-drag-region="false"
+        title={actionLabel}
+        aria-label={actionLabel}
+        onPointerDown={(event) => event.stopPropagation()}
+        onClick={(event) => {
+          event.stopPropagation();
+          onDismiss();
+        }}
+        className={`absolute right-1.5 top-1/2 grid size-5 -translate-y-1/2 place-items-center rounded-keycap text-ink-3 hover:bg-fill-strong hover:text-ink-1 ${
+          active ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+        }`}
+      >
+        <ActionIcon className="size-3" strokeWidth={1.75} />
+      </button>
     </div>
   );
 }
 
-/**
- * Orbit's window title bar (`app/shell/TitleBar.tsx`): the workspace title,
- * the settings search and the title-bar actions. It holds **no tabs** — Orbit
- * keeps every tab inside its own pane (`SurfaceTabs`), and the session's own
- * header lives in the session pane (`PaneChrome.SessionPaneHeader`).
- */
+/** Window actions and the selected project's conversation tabs. */
 export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
   const terminalOpen = useShell((state) => state.terminalOpen);
   const inspectorOpen = useShell((state) => state.inspectorOpen);
@@ -150,37 +156,74 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
   const browserPages = useShell((state) => sessionBrowserTabs(state.browserTabs, state.activeWorkspaceId).length);
   const browserShown = browserOpen && browserPages > 0;
 
-  // The hidden home workspace is not a tab: it only appears as the 首页 once
-  // every tab has been closed.
   const allWorkspaces = useShell((state) => state.workspaces);
-  // header 里的会话是挂项目的：只显示当前项目的标签页，切项目就换一整套。
-  // 其它项目的会话仍然活着（后台跑、被收养/休眠），只是不出现在这个项目的条里。
-  const cwd = useWorkspace((state) => state.cwd);
-  const owner = useWorktreeProjects(owners => owningProject(cwd, owners));
-  const workspaces = useMemo(() => projectWorkspaceTabs(allWorkspaces, owner), [allWorkspaces, owner]);
   const activeWorkspaceId = useShell((state) => state.activeWorkspaceId);
+  const { projectCwd, railSessions, liveSessions, openSession } = useRailSessions();
+  const archived = useArchivedSessionPaths();
+  const focusedPath = useWorkspace(state => state.state?.sessionFile);
+  const focusedConnection = useWorkspace(state => state.connectionId);
+  const titleTabs = useMemo(() => {
+    const byPath = new Map(railSessions.map(entry => [sessionPathKey(entry.session.path), entry]));
+    const liveByConnection = new Map(liveSessions.map(session => [session.connectionId, session.path]));
+    const connectionByPath = new Map(liveSessions.map(session => [sessionPathKey(session.path), session.connectionId]));
+    const projectTabs = new Set(projectWorkspaceTabs(allWorkspaces, projectCwd));
+    const items: TitleTab[] = [];
+    const seen = new Set<string>();
+    for (const workspace of allWorkspaces) {
+      const sessionPath = liveByConnection.get(workspace.connectionId) ?? workspace.sessionPath;
+      const key = sessionPath ? sessionPathKey(sessionPath) : "";
+      const entry = byPath.get(key);
+      if ((!entry && !projectTabs.has(workspace)) || archived.has(key) || seen.has(key)) continue;
+      if (key) seen.add(key);
+      items.push({ id: key ? `session:${key}` : workspace.id, workspace, entry, sessionPath: entry?.session.path ?? sessionPath, connectionId: workspace.connectionId, cwd: workspace.cwd });
+    }
+    // Saved sessions can be displayed without creating a workspace or starting Pi.
+    for (const [key, entry] of byPath) {
+      if (!seen.has(key)) items.push({ id: `session:${key}`, entry, sessionPath: entry.session.path, connectionId: connectionByPath.get(key), cwd: entry.session.cwd });
+    }
+    return items;
+  }, [allWorkspaces, projectCwd, railSessions, liveSessions, archived]);
+  const activeWorkspace = allWorkspaces.find(workspace => workspace.id === activeWorkspaceId);
+  const activeConnection = activeWorkspace?.sessions[activeWorkspace.activePane]?.connectionId || activeWorkspace?.connectionId;
+  const activePath = focusedPath && activeConnection === focusedConnection ? sessionPathKey(focusedPath) : "";
+  const selectedTab = (activePath && titleTabs.find(tab => tab.sessionPath && sessionPathKey(tab.sessionPath) === activePath))
+    || titleTabs.find(tab => tab.workspace?.id === activeWorkspaceId);
+  const activePosition = selectedTab ? titleTabs.indexOf(selectedTab) : -1;
+  const stripRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const strip = stripRef.current;
+    const activeTab = strip?.querySelector('[aria-selected="true"]')?.parentElement;
+    if (!strip || !activeTab) return;
+    const stripRect = strip.getBoundingClientRect();
+    const tabRect = activeTab.getBoundingClientRect();
+    if (tabRect.left < stripRect.left) strip.scrollLeft += tabRect.left - stripRect.left;
+    else if (tabRect.right > stripRect.right) strip.scrollLeft += tabRect.right - stripRect.right;
+  }, [selectedTab?.id, activePosition]);
   const tabs = useWorkspaceTabs();
-  // 面板拖到标题栏时的插入提示（monocode 的 paneToTabDrop）。
   const paneToTabDrop = useTitleTabDrop();
-  const [menu, setMenu] = useState<{ workspace: WorkspaceTab; x: number; y: number } | null>(null);
+  const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
+  const menuTab = menu && titleTabs.find(tab => tab.id === menu.id);
+  const openProjectTabs = menuTab ? titleTabs.filter(tab => tab.workspace && tab.workspace.id !== HOME_WORKSPACE_ID
+    && sessionPathKey(owningProject(tab.cwd)) === sessionPathKey(owningProject(menuTab.cwd))) : [];
 
-  /** 当前项目的标签页（关闭其他/右侧只在项目内生效，别误杀别的项目的后台会话）。 */
-  const projectTabs = () => projectWorkspaceTabs(useShell.getState().workspaces, cwd);
-
-  const closeOthers = async (workspaceId: string) => {
-    const others = projectTabs().filter((item) => item.id !== workspaceId);
-    setMenu(null);
-    for (const item of others) await tabs.close(item.id);
-    await tabs.show(workspaceId);
+  const dismissTab = (tab: TitleTab) => {
+    if (tab.sessionPath) {
+      try {
+        archiveSession(tab.sessionPath);
+        toast.success("聊天已归档");
+      } catch (error) {
+        report(error);
+      }
+    } else if (tab.workspace) void tabs.close(tab.workspace.id).catch(report);
   };
 
-  const closeRight = async (workspaceId: string) => {
-    const items = projectTabs();
-    const index = items.findIndex((item) => item.id === workspaceId);
+  const closeWorkspaceTabs = async (id: string, rightOnly: boolean) => {
+    const index = openProjectTabs.findIndex(tab => tab.id === id);
     if (index < 0) return;
     setMenu(null);
-    for (const item of items.slice(index + 1)) await tabs.close(item.id);
-    await tabs.show(workspaceId);
+    const others = rightOnly ? openProjectTabs.slice(index + 1) : openProjectTabs.filter(tab => tab.id !== id);
+    for (const tab of others) await tabs.close(tab.workspace!.id);
+    await tabs.show(openProjectTabs[index].workspace!.id);
   };
 
   return (
@@ -202,21 +245,25 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
           with its own pi process; dragging a pane's grip onto the strip detaches
           it into a workspace of its own (`onDetachPane`). */}
       <div
+        ref={stripRef}
         data-title-tab-strip
         role="tablist"
         aria-label="工作区"
         className="scrollbar-none flex h-full min-w-0 flex-1 items-end gap-0.5 overflow-x-auto overscroll-none pl-1.5 pr-1"
       >
-        {workspaces.map((workspace) => (
+        {titleTabs.map(tab => (
           <WorkspaceTabItem
-            key={workspace.id}
-            workspace={workspace}
-            active={workspace.id === activeWorkspaceId}
-            onOpen={() => void tabs.show(workspace.id).catch(report)}
-            onClose={() => void tabs.close(workspace.id).catch(report)}
-            onContextMenu={(event) => setMenu({ workspace, x: event.clientX, y: event.clientY })}
-            closable
-            dropHint={paneToTabDrop?.targetTabId === workspace.id ? paneToTabDrop.position : undefined}
+            key={tab.id}
+            tab={tab}
+            active={tab === selectedTab}
+            onOpen={() => {
+              if (tab === selectedTab) return;
+              if (tab.entry && (!tab.workspace || tab.workspace.id === HOME_WORKSPACE_ID)) openSession(tab.entry.session, tab.entry.project);
+              else if (tab.workspace) void tabs.show(tab.workspace.id).catch(report);
+            }}
+            onDismiss={() => dismissTab(tab)}
+            onContextMenu={(event) => setMenu({ id: tab.id, x: event.clientX, y: event.clientY })}
+            dropHint={paneToTabDrop && paneToTabDrop.targetTabId === tab.workspace?.id ? paneToTabDrop.position : undefined}
           />
         ))}
         <button
@@ -297,13 +344,18 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
           </TitleIconButton>
         ) : null}
       </div>
-      {menu ? (
+      {menu && menuTab ? (
         <PointMenu x={menu.x} y={menu.y} label="工作区操作" onClose={() => setMenu(null)}>
-          <MenuItem onClick={() => { setMenu(null); void tabs.create(menu.workspace.cwd); }}>新建会话</MenuItem>
+          <MenuItem onClick={() => { setMenu(null); void tabs.create(menuTab.cwd).catch(report); }}>新建会话</MenuItem>
           <MenuSeparator />
-          <MenuItem disabled={workspaces.length < 2} onClick={() => void closeOthers(menu.workspace.id).catch(report)}>关闭其他会话</MenuItem>
-          <MenuItem disabled={workspaces.findIndex((item) => item.id === menu.workspace.id) >= workspaces.length - 1} onClick={() => void closeRight(menu.workspace.id).catch(report)}>关闭右侧会话</MenuItem>
-          <MenuItem danger onClick={() => { const id = menu.workspace.id; setMenu(null); void tabs.close(id).catch(report); }}>关闭会话</MenuItem>
+          {menuTab.workspace && menuTab.workspace.id !== HOME_WORKSPACE_ID ? (
+            <>
+              <MenuItem disabled={openProjectTabs.length < 2} onClick={() => void closeWorkspaceTabs(menuTab.id, false).catch(report)}>关闭其他工作区</MenuItem>
+              <MenuItem disabled={openProjectTabs.at(-1) === menuTab} onClick={() => void closeWorkspaceTabs(menuTab.id, true).catch(report)}>关闭右侧工作区</MenuItem>
+              {menuTab.sessionPath ? <MenuItem onClick={() => { setMenu(null); void tabs.close(menuTab.workspace!.id).catch(report); }}>关闭工作区</MenuItem> : null}
+            </>
+          ) : null}
+          <MenuItem danger={!menuTab.sessionPath} onClick={() => { setMenu(null); dismissTab(menuTab); }}>{menuTab.sessionPath ? "归档聊天" : "关闭工作区"}</MenuItem>
         </PointMenu>
       ) : null}
     </header>

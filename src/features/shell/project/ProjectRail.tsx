@@ -1,4 +1,4 @@
-import { owningProject, useWorktreeProjects } from "../../../lib/worktree-projects";
+import { owningProject } from "../../../lib/worktree-projects";
 import { memo, useCallback, useEffect, useMemo, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useWorkspace, type Panel } from "../../../lib/store";
@@ -19,10 +19,10 @@ import { desktopRuntime, forgetProject, prefetchSession, renameSession, report, 
 import { useWorkspaceTabs } from "../use-workspace-tabs";
 import { useSessionContextMenu } from "../sessions/SessionMenu";
 import { SessionRowActions } from "../sessions/SessionRowActions";
-import { useArchivedSessionPaths } from "../../../lib/session-archive";
+import { useRailSessions, type RailSession } from "../sessions/use-rail-sessions";
 import { SessionTitleField } from "../sessions/SessionTitleField";
 import { runRemoteHostOperation } from "../../../lib/remote-runtime";
-import { mergeProjectSessions, sessionPathKey, useProjectSessionGroups } from "../../../hooks/use-project-sessions";
+import { sessionPathKey } from "../../../hooks/use-project-sessions";
 import { groupSessionsByDay, useSessionDay } from "../sessions/session-day";
 import { sessionGlyph, sessionRelativeTime, sessionTitle, sessionWorktreeBase } from "../../../lib/session-visual";
 import { pathFolderName } from "../../../lib/projects";
@@ -209,7 +209,6 @@ function ArchivedFooter({ projects }: { projects: Project[] }) {
   );
 }
 
-type RailSession = { session: Session; project: string };
 /** 加号菜单里那一项：会话落在主目录，不属于任何注册项目。 */
 const LOOSE_LABEL = "不在文件夹里工作";
 
@@ -333,12 +332,8 @@ export const NAV: { id: Panel; label: string; icon: IconComponent; brand?: boole
 
 export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { visible: boolean; onSearch: () => void }) {
   const panel = useWorkspace((state) => state.panel);
-  const cwd = useWorkspace((state) => state.cwd);
-  const owners = useWorktreeProjects();
-  const projectCwd = owningProject(cwd, owners);
+  const { cwd, owners, projectCwd, homeDir, liveSessions, sessionRoots, railSessions, listedPaths, openSession } = useRailSessions();
   const workspaceMode = useWorkspace((state) => state.workspaceMode);
-  const homeDir = useWorkspace((state) => state.homeDir);
-  const liveSessions = useWorkspace((state) => state.liveSessions);
   const currentSessionFile = useWorkspace((state) => state.state?.sessionFile);
   const { projects, update, remove, reorder } = useProjects();
   const width = useShell((state) => state.projectRailWidth);
@@ -348,13 +343,6 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
   // 项目栏的会话行同样支持行内改名；和会话侧栏一样，同一时刻只允许一行在编辑。
   const [renamingPath, setRenamingPath] = useState("");
   const tabs = useWorkspaceTabs();
-  const openSession = useCallback((session: Session, scope?: string) => {
-    useWorkspace.getState().set({ panel: "chat" });
-    const from = scope || session.cwd;
-    const homeSession = sameScope(from, homeDir) && owningProject(session.cwd) === session.cwd;
-    const target = homeSession ? homeDir : session.cwd || from;
-    void tabs.openSession({ path: session.path, cwd: target }).catch(report);
-  }, [homeDir, tabs]);
   const [picker, setPicker] = useState(false);
   // 会话区块的展开状态：和其它 shell 偏好一样存 localStorage，重启后保持。
   const [sessionsOpen, setSessionsOpen] = useState(() => {
@@ -399,24 +387,6 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
     () => liveSessions.filter((session) => session.running).map((session) => owningProject(session.cwd, owners)),
     [liveSessions, owners],
   );
-  /**
-   * 会话区块扫两处：当前项目，以及「不在文件夹里工作」的主目录。
-   * 无目录会话始终列在当前项目会话上面；人已经在主目录时不重复列。
-   * 别的项目的会话仍然活着，只是不在这里列——要看它们，从项目列表切过去。
-   */
-  const sessionRoots = useMemo(() => {
-    const roots: string[] = [];
-    const push = (path: string) => {
-      if (!path || roots.some((item) => sameScope(item, path))) return;
-      roots.push(path);
-    };
-    push(homeDir);
-    push(projectCwd);
-    return roots;
-  }, [projectCwd, homeDir]);
-  const sessionGroups = useProjectSessionGroups(sessionRoots);
-  const archivedPaths = useArchivedSessionPaths();
-  const listedPaths = useMemo(() => new Set(sessionGroups.flatMap(group => (group.listed ?? []).map(session => sessionPathKey(session.path)))), [sessionGroups]);
   const { openMenu: openSessionMenu, menuNode: sessionMenuNode } = useSessionContextMenu({
     onOpen: openSession,
     onRename: session => setRenamingPath(session.path),
@@ -426,20 +396,6 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
   // 两边分隔符可能不同，查找统一走比较键。
   const runningSessions = useMemo(() => new Set(liveSessions.filter(session => session.running).map(session => sessionPathKey(session.path))), [liveSessions]);
   const activeSessionKey = currentSessionFile ? sessionPathKey(currentSessionFile) : "";
-
-  /** Known activity times are retained when a live row has not made it to disk yet. */
-  const railSessions = useMemo(() => {
-    const entries = new Map<string, RailSession>();
-    for (const group of sessionGroups) {
-      const { sessions } = mergeProjectSessions(group.cwd, group.listed ?? [], liveSessions, archivedPaths);
-      for (const session of sessions) {
-        const key = sessionPathKey(session.path);
-        if (!entries.has(key)) entries.set(key, { session, project: group.cwd });
-      }
-    }
-    // Each scope is already sorted and rendered as a separate section.
-    return [...entries.values()];
-  }, [sessionGroups, liveSessions, archivedPaths]);
 
   /**
    * 当前就在主目录时，无目录会话就是这一列，不再单独顶上一块。

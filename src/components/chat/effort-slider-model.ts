@@ -1,15 +1,13 @@
 type EffortFieldMode = "off" | "minimal" | "low" | "medium" | "high" | "extra" | "max";
 
-type Rgb = readonly [number, number, number];
-
-const LEVEL_PALETTE: Record<string, { base: Rgb; soft: Rgb; deep: Rgb }> = {
-  off: { base: [145, 145, 150], soft: [214, 214, 218], deep: [100, 100, 106] },
-  minimal: { base: [115, 159, 176], soft: [190, 216, 224], deep: [64, 117, 137] },
-  low: { base: [91, 143, 205], soft: [180, 207, 239], deep: [55, 97, 160] },
-  medium: { base: [83, 181, 160], soft: [177, 230, 215], deep: [44, 125, 109] },
-  high: { base: [112, 161, 255], soft: [190, 211, 250], deep: [57, 105, 205] },
-  extra: { base: [176, 140, 250], soft: [214, 198, 246], deep: [120, 80, 203] },
-  max: { base: [211, 126, 232], soft: [233, 193, 242], deep: [151, 72, 183] },
+const LABEL_ACCENT_STRENGTH: Record<EffortFieldMode, number> = {
+  off: 0,
+  minimal: 36,
+  low: 42,
+  medium: 48,
+  high: 54,
+  extra: 60,
+  max: 66,
 };
 
 const VISUAL_SLOT: Record<string, number> = {
@@ -30,13 +28,6 @@ const smoothstep = (value: number) => {
   return x * x * (3 - 2 * x);
 };
 const normalize = (level?: string) => (level ?? "").trim().toLowerCase().replace(/[\s_-]+/g, "");
-const mix = (from: number, to: number, amount: number) => from + (to - from) * amount;
-const mixColor = (from: Rgb, to: Rgb, amount: number): Rgb => [
-  mix(from[0], to[0], amount),
-  mix(from[1], to[1], amount),
-  mix(from[2], to[2], amount),
-];
-const rgb = (color: Rgb) => `rgb(${Math.round(color[0])} ${Math.round(color[1])} ${Math.round(color[2])})`;
 
 export function effortLabel(level?: string) {
   if (!level || level === "off") return "Off";
@@ -50,8 +41,7 @@ export function effortIsRecommended(level?: string) {
 }
 
 /**
- * 最高档就是 Galaxy：demo 里它比 Max 还高一档（大脑变蓝紫、轨道变成像素网格、
- * 光柱外射），我们把它绑在最后一个可用档位上，所以最高只到 High 的模型同样能看到。
+ * 最高档启用 Galaxy 的像素网格和光柱。最高只到 High 的模型同样能看到。
  */
 export function effortIsGalaxy(level: string | undefined, levels: readonly string[]) {
   return levels.length > 0 && level === levels[levels.length - 1];
@@ -76,20 +66,15 @@ export function effortFieldMode(level?: string): EffortFieldMode {
   return "off";
 }
 
-export function effortColorsForLevels(levels: readonly string[], value: number) {
+export function effortLabelAccentStrength(levels: readonly string[], value: number) {
   const max = Math.max(0, levels.length - 1);
   const safe = clamp(Number.isFinite(value) ? value : 0, 0, max);
   const lowerIndex = Math.floor(safe);
   const upperIndex = Math.min(lowerIndex + 1, max);
   const amount = smoothstep(safe - lowerIndex);
-  const palette = (level?: string) => LEVEL_PALETTE[effortFieldMode(level)];
-  const lower = palette(levels[lowerIndex]);
-  const upper = palette(levels[upperIndex]);
-  return {
-    base: rgb(mixColor(lower.base, upper.base, amount)),
-    soft: rgb(mixColor(lower.soft, upper.soft, amount)),
-    deep: rgb(mixColor(lower.deep, upper.deep, amount)),
-  };
+  const lower = LABEL_ACCENT_STRENGTH[effortFieldMode(levels[lowerIndex])];
+  const upper = LABEL_ACCENT_STRENGTH[effortFieldMode(levels[upperIndex])];
+  return lower + (upper - lower) * amount;
 }
 
 export function magnetizeEffort(value: number, targets: number[]) {

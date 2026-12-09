@@ -3,6 +3,7 @@ import type { Session } from "../../lib/protocol";
 import { isQueuedPreview } from "../../lib/protocol/grouping";
 import { isSessionBusy, useWorkspace, type WorkspaceMode } from "../../lib/store";
 import { normalizeProjectPath } from "../../lib/projects";
+import { useArchivedSessionPaths } from "../../lib/session-archive";
 import {
   cachedTranscript,
   changeSession,
@@ -99,6 +100,15 @@ function sessionHasConversation(snapshot: Snapshot): boolean {
 /** Pi assigns a sessionFile before it writes the first message to disk. */
 function sessionPathWithHistory(snapshot: Snapshot | null): string | undefined {
   return snapshot?.state?.sessionFile && sessionHasConversation(snapshot) ? snapshot.state.sessionFile : undefined;
+}
+
+function workspaceSessionPath(workspace: WorkspaceTab) {
+  return sessionPathWithHistory(connectionSnapshot(workspace.connectionId)) ?? workspace.sessionPath;
+}
+
+function isArchivedWorkspace(workspace: WorkspaceTab) {
+  const path = workspaceSessionPath(workspace);
+  return Boolean(path && useArchivedSessionPaths.getState().has(normalizeProjectPath(path)));
 }
 
 function isSingleChatTab(workspace: WorkspaceTab): boolean {
@@ -373,7 +383,7 @@ async function selectProject(path: string, mode: WorkspaceMode = "project") {
   const key = normalizeProjectPath(path);
   // 这个项目的标签页（header 是挂项目的）：优先上次用的那个，没有就回到最后一个
   // 已经开着的会话，而不是把用户丢到一个空首页。
-  const projectTabs = projectWorkspaceTabs(shell.workspaces, path).filter(item => !isDetachedEmptyTab(item));
+  const projectTabs = projectWorkspaceTabs(shell.workspaces, path).filter(item => !isDetachedEmptyTab(item) && !isArchivedWorkspace(item));
   const remembered = shell.activeByProject[key] ?? shell.activeByProject[path];
   const existing = projectTabs.find((item) => item.id === remembered) ?? projectTabs.at(-1);
   if (existing) {
@@ -433,6 +443,9 @@ async function close(id: string) {
   const workspace = shell.workspaces.find((item) => item.id === id);
   if (!workspace || isHomeWorkspace(workspace)) return;
   const wasActive = shell.activeWorkspaceId === id;
+  const visibleTabs = projectWorkspaceTabs(shell.workspaces, workspace.cwd).filter(item => item.id === id || !isArchivedWorkspace(item));
+  const index = visibleTabs.findIndex(item => item.id === id);
+  const fallback = visibleTabs[index - 1]?.id ?? visibleTabs[index + 1]?.id ?? HOME_WORKSPACE_ID;
   // 先标记再切面：`show` 会改全局投影并触发一次对账，那一次对账必须已经知道这条
   // 连接被放弃了，否则它会被当成孤儿再收养回一个新标签页。
   const connection = connectionInUseElsewhere(workspace.connectionId, id) ? "" : workspace.connectionId;
@@ -442,10 +455,9 @@ async function close(id: string) {
   if (connection) transitions.markClosing(connection);
   shell.closeWorkspace(id);
   try {
-    const next = useShell.getState().activeWorkspaceId;
     if (!wasActive) return;
-    if (next === HOME_WORKSPACE_ID && closedCwd) await showHomeScope(closedCwd, closedMode);
-    else await show(next);
+    if (fallback === HOME_WORKSPACE_ID && closedCwd) await showHomeScope(closedCwd, closedMode);
+    else await show(fallback);
   } finally {
     // 切面失败也不能把连接留在「正在关」里：那样它既关不掉、也不会再被收养。
     await retireConnection(connection, "工作区已关闭");
@@ -472,7 +484,7 @@ function deleteSession(path: string): Promise<void> {
   const ids = new Set<string>();
   const task = (async () => {
     // An opening worker must finish attaching before we can stop its file writer.
-    await openingSessions.get(path)?.catch(() => undefined);
+    await openingSessions.get(normalizeProjectPath(path))?.catch(() => undefined);
     for (const id of workspaceConnectionIds()) {
       if (connectionSnapshot(id)?.state?.sessionFile === path) ids.add(id);
     }
@@ -527,14 +539,15 @@ function promoteHome() {
  */
 function openSession(session: Pick<Session, "path"> & { cwd?: string }): Promise<void> {
   if (deletingSessions.has(session.path)) return Promise.resolve();
-  const pending = openingSessions.get(session.path);
+  const key = normalizeProjectPath(session.path);
+  const pending = openingSessions.get(key);
   if (pending) {
     const shell = useShell.getState();
-    const tab = shell.workspaces.find(item => item.sessionPath === session.path);
+    const tab = shell.workspaces.find(item => sameProject(item.sessionPath, session.path));
     return tab && tab.id !== shell.activeWorkspaceId ? show(tab.id) : pending;
   }
-  const task = openSessionOnce(session).finally(() => openingSessions.delete(session.path));
-  openingSessions.set(session.path, task);
+  const task = openSessionOnce(session).finally(() => openingSessions.delete(key));
+  openingSessions.set(key, task);
   return task;
 }
 
@@ -551,17 +564,17 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string }
     !isHomeWorkspace(item)
     && (
       (Boolean(owner) && item.connectionId === owner)
-      || connectionSnapshot(item.connectionId)?.state?.sessionFile === session.path
+      || sameProject(connectionSnapshot(item.connectionId)?.state?.sessionFile, session.path)
       // 休眠标签页（连接已回收，只剩 sessionPath）也算已打开：`show` 会按它复活，
       // 而不是再开一个重复标签页。
       || Object.values(item.sessions).some(({ connectionId }) =>
-        (owner && connectionId === owner) || connectionSnapshot(connectionId)?.state?.sessionFile === session.path)
-      || item.sessionPath === session.path
+        (owner && connectionId === owner) || sameProject(connectionSnapshot(connectionId)?.state?.sessionFile, session.path))
+      || sameProject(item.sessionPath, session.path)
     ));
   if (existing) {
     const pane = Object.keys(existing.sessions).find(paneId => {
       const connection = existing.sessions[paneId].connectionId;
-      return (owner && connection === owner) || connectionSnapshot(connection)?.state?.sessionFile === session.path;
+      return (owner && connection === owner) || sameProject(connectionSnapshot(connection)?.state?.sessionFile, session.path);
     });
     await show(existing.id);
     if (pane && useShell.getState().activeWorkspaceId === existing.id) {
@@ -826,6 +839,19 @@ export function useWorkspaceTabsEffects() {
   const activeWorkspaceId = useShell((state) => state.activeWorkspaceId);
   // 首页是否还有会话面板。关掉/恢复它时要重跑首页那条 effect。
   const homeHasSession = useShell((state) => Boolean(state.workspaces.find((item) => item.id === HOME_WORKSPACE_ID)?.sessions[CHAT_PANE_ID]));
+
+  // Archiving the focused conversation leaves its worker available in the background.
+  useEffect(() => useArchivedSessionPaths.subscribe((next, previous) => {
+    const shell = useShell.getState();
+    const active = shell.workspaces.find(workspace => workspace.id === shell.activeWorkspaceId);
+    if (!active) return;
+    const paneConnection = active.sessions[active.activePane]?.connectionId;
+    const path = (paneConnection && connectionSnapshot(paneConnection)?.state?.sessionFile) || workspaceSessionPath(active);
+    const key = path ? normalizeProjectPath(path) : "";
+    if (!key || !next.has(key) || previous.has(key)) return;
+    const current = useWorkspace.getState();
+    void showHomeScope(current.cwd || active.cwd, current.workspaceMode).catch(report);
+  }), []);
 
   // 一批更新可能同时移除和加入会话。直接订阅列表变化，避免漏掉条数不变的新会话。
   useEffect(() => {

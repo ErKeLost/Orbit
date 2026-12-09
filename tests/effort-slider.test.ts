@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
-  effortColorsForLevels,
   effortFieldMode,
+  effortLabelAccentStrength,
   effortIsGalaxy,
   effortIsRecommended,
   effortVisualPosition,
@@ -29,10 +29,12 @@ describe("effort slider visual semantics", () => {
     expect(effortFieldMode("medium")).toBe("medium");
   });
 
-  test("keeps a distinct colour for every stage", () => {
+  test("uses a distinct shade of the theme accent for each active stage", () => {
     const levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-    const colors = levels.map((level) => effortColorsForLevels(levels, levels.indexOf(level)).base);
-    expect(new Set(colors).size).toBe(levels.length);
+    const strengths = levels.map((_, index) => effortLabelAccentStrength(levels, index));
+    expect(strengths[0]).toBe(0);
+    expect(strengths.slice(1).every((strength, index) => strength > strengths[index] && strength <= 100)).toBe(true);
+    expect(effortLabelAccentStrength(levels, 1.5)).toBe((strengths[1] + strengths[2]) / 2);
   });
 
   test("treats the top available level as Galaxy", () => {

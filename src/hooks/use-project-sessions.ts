@@ -31,8 +31,8 @@ export function useProjectSessionGroups(projects: string[]) {
   return useMemo(() => projects.map((cwd, index) => ({ cwd, listed: queries[index] })), [projects, queries]);
 }
 
-function inSessionScope(scope: string, cwd: string) {
-  return normalizeProjectPath(cwd) === scope || normalizeProjectPath(owningProject(cwd)) === scope;
+function inSessionScope(scope: string, cwd: string, owners?: ReadonlyMap<string, string>) {
+  return normalizeProjectPath(cwd) === scope || normalizeProjectPath(owningProject(cwd, owners)) === scope;
 }
 
 function listedLiveSession(cwd: string, session: LiveSession): Session {
@@ -72,23 +72,23 @@ export function useProjectSession(cwd: string, path: string | undefined) {
   return useMemo(() => findProjectSession(cwd, path, data, live), [cwd, path, data, live]);
 }
 
-export function mergeProjectSessions(cwd: string, listed: Session[], live: LiveSession[], archived?: ReadonlySet<string>) {
+export function mergeProjectSessions(cwd: string, listed: Session[], live: LiveSession[], archived?: ReadonlySet<string>, owners?: ReadonlyMap<string, string>) {
   const listedPaths = new Set<string>();
   const sessions: Session[] = [];
   // 去重按比较键：同一条会话在列表和 live 里的 path 可能只是分隔符不同。
   const seen = new Set<string>();
   for (const session of listed) {
-    if (archived?.has(session.path)) continue;
     const key = sessionPathKey(session.path);
-    if (seen.has(key)) continue;
+    if (archived?.has(key) || seen.has(key)) continue;
     seen.add(key);
     listedPaths.add(session.path);
     sessions.push(session);
   }
   const scope = normalizeProjectPath(cwd);
   for (const session of live) {
-    if (!session.path || !inSessionScope(scope, session.cwd) || seen.has(sessionPathKey(session.path)) || archived?.has(session.path)) continue;
-    seen.add(sessionPathKey(session.path));
+    const key = sessionPathKey(session.path);
+    if (!session.path || !inSessionScope(scope, session.cwd, owners) || seen.has(key) || archived?.has(key)) continue;
+    seen.add(key);
     sessions.push(listedLiveSession(cwd, session));
   }
   sessions.sort(compareSessionActivity);

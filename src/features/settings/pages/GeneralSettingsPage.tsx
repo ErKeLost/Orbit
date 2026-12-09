@@ -11,7 +11,7 @@ import { useWorkspace, type Panel } from "../../../lib/store";
 import { normalizeProjectPath } from "../../../lib/projects";
 import { restoreSession, useArchivedSessionPaths } from "../../../lib/session-archive";
 import { sessionTitle } from "../../../lib/session-visual";
-import { mergeProjectSessions, useProjectSessionGroups } from "../../../hooks/use-project-sessions";
+import { mergeProjectSessions, sessionPathKey, useProjectSessionGroups } from "../../../hooks/use-project-sessions";
 import { useRuntimeDiscovery, type RuntimeDiscovery } from "../../../lib/runtime-diagnostics";
 import { clearSessionHistory, connect, deleteMcpServer, desktopRuntime, disconnect, getGuiSettings, getProjectTrustMode, imageConfig, listMcpServers, loadMessages, mcpConfigLocation, PI_NOTICE_KEYS, refresh, refreshCapabilities, report, request, saveImageConfig, saveMcpServer, setGuiSetting, setProjectTrustMode, type ImageConfigPatch, type McpServerView, type PiNoticeKey, type ProjectTrustMode } from "../../../lib/rpc";
 import { CACHE_WARMING_LABELS, CODEMODE_TOOL, MCP_EXPOSURE_LABELS, TOOL_SEARCH_TOOL, inactiveCapabilityTools, parseCapabilities, availableMediaModels } from "../../../lib/capabilities";
@@ -432,8 +432,8 @@ function ArchivedChatSettings({ cwd }: { cwd: string }) {
     : [], [cwd, homeDir, paths.size]);
   const groups = useProjectSessionGroups(roots);
   const archived = useMemo(() => groups.flatMap(group => {
-    const listed = (group.listed ?? []).filter(session => paths.has(session.path));
-    const pending = live.filter(session => paths.has(session.path));
+    const listed = (group.listed ?? []).filter(session => paths.has(sessionPathKey(session.path)));
+    const pending = live.filter(session => paths.has(sessionPathKey(session.path)));
     return mergeProjectSessions(group.cwd, listed, pending).sessions;
   }), [groups, paths, live]);
 

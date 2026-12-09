@@ -23,10 +23,12 @@ vi.mock("./ProjectContextMenu", () => ({ ProjectContextMenu: () => null }));
 vi.mock("./ProjectEditorDialog", () => ({ ProjectEditorDialog: () => null }));
 vi.mock("./ProjectDirectoryPicker", () => ({ ProjectDirectoryPicker: () => null }));
 vi.mock("../../settings/SettingsNav", () => ({ SettingsNav: () => null }));
+vi.mock("../tabs/useWorkspaceDiff", () => ({ useWorkspaceDiff: () => undefined }));
 vi.mock("../../../lib/desktop-update", () => ({ installDesktopUpdate: vi.fn(), useDesktopUpdate: () => null }));
 
 import { SessionSidebar } from "../sessions/SessionSidebar";
 import { ProjectRail } from "./ProjectRail";
+import { TitleBar } from "../tabs/TitleBar";
 import { queryClient, retireSession } from "../../../lib/rpc";
 import { useWorkspace } from "../../../lib/store";
 import { restoreSession } from "../../../lib/session-archive";
@@ -103,7 +105,7 @@ it("does not rerender session rows for parent renders or streaming text", async 
   expect(renderSessionIcon).not.toHaveBeenCalled();
 });
 
-it.each(["rail", "sidebar"])("archives from the %s and keeps the conversation hidden in both lists after it is saved", async source => {
+it.each(["rail", "sidebar", "header"])("archives from the %s and keeps the conversation hidden after it is saved", async source => {
   const session = makeSession(`archive-from-${source}`, 0);
   const live = { path: session.path, cwd, title: session.name!, running: true, modified: session.modified };
   useWorkspace.getState().set({ workspaceMode: "project", liveSessions: [live] });
@@ -114,13 +116,18 @@ it.each(["rail", "sidebar"])("archives from the %s and keeps the conversation hi
     await act(async () => root.render(<QueryClientProvider client={queryClient}>
       <div data-list="rail"><ProjectRail visible onSearch={onSearch} /></div>
       <div data-list="sidebar"><SessionSidebar visible railVisible onSearch={onSearch} /></div>
+      <div data-list="header"><TitleBar railsHidden={false} /></div>
     </QueryClientProvider>));
     const selector = `[data-session-card="${session.path}"]`;
+    const tab = (row: Session) => `[data-title-session-path="${row.path}"]`;
     expect(host.querySelectorAll(selector)).toHaveLength(2);
-    const button = host.querySelector<HTMLButtonElement>(`[data-list="${source}"] ${selector} button[title="归档聊天"]`);
+    expect(host.querySelectorAll(tab(session))).toHaveLength(1);
+    const target = source === "header" ? tab(session) : selector;
+    const button = host.querySelector<HTMLButtonElement>(`[data-list="${source}"] ${target} button[title="归档聊天"]`);
     expect(button).not.toBeNull();
     await act(async () => button!.click());
     expect(host.querySelectorAll(selector)).toHaveLength(0);
+    expect(host.querySelector(tab(session))).toBeNull();
     expect(open).not.toHaveBeenCalled();
     expect(useWorkspace.getState().liveSessions).toEqual([live]);
 
@@ -132,7 +139,15 @@ it.each(["rail", "sidebar"])("archives from the %s and keeps the conversation hi
     await vi.waitFor(() => expect(row(old)).toBeNull());
     expect(host.querySelectorAll(selector)).toHaveLength(0);
     expect(host.querySelectorAll(`[data-session-card="${recent.path}"]`)).toHaveLength(2);
+    expect(host.querySelector(tab(session))).toBeNull();
     expect(native.invoke).not.toHaveBeenCalledWith("delete_session", expect.anything());
+
+    await act(async () => restoreSession(session.path));
+    expect(host.querySelectorAll(selector)).toHaveLength(2);
+    const restored = host.querySelector<HTMLButtonElement>(`${tab(session)} [role="tab"]`);
+    expect(restored?.textContent).toBe(session.name!);
+    await act(async () => restored!.click());
+    expect(open).toHaveBeenCalledWith({ path: session.path, cwd });
   } finally {
     open.mockRestore();
     await act(async () => restoreSession(session.path));

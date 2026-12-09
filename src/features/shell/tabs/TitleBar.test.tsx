@@ -1,15 +1,22 @@
-import { act, Profiler } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, Profiler, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, test, vi } from "vitest";
 import { emptyTranscript, type RpcSessionState } from "../../../lib/protocol";
 import { connections, patchConnectionSnapshot, sessionOwners, snapshotListeners, snapshots } from "../../../lib/rpc";
 import { workspaceStore } from "../../../lib/store";
-import { newWorkspaceTab } from "../shellModel";
+import { archiveSession, restoreSession } from "../../../lib/session-archive";
+import { HOME_WORKSPACE_ID, newHomeWorkspace, newWorkspaceTab } from "../shellModel";
 import { useShell } from "../shellStore";
 import { useWorkspaceTabsEffects } from "../use-workspace-tabs";
 import { TitleBar } from "./TitleBar";
 
 vi.mock("./useWorkspaceDiff", () => ({ useWorkspaceDiff: () => undefined }));
+
+function SessionQueries({ children }: { children: ReactNode }) {
+  const client = new QueryClient();
+  return <QueryClientProvider client={client}>{children}</QueryClientProvider>;
+}
 
 test("streaming preserves the focused tab and commits only changed labels and working indicators", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -26,7 +33,7 @@ test("streaming preserves the focused tab and commits only changed labels and wo
     workspaceStore.setState({ cwd, connectionId: id });
     useShell.setState({ workspaces: [tab], activeWorkspaceId: tab.id });
     patchConnectionSnapshot(id, { connection: "connecting" });
-    await act(async () => root.render(<Profiler id="tabs" onRender={commit}><TitleBar railsHidden={false} /></Profiler>));
+    await act(async () => root.render(<SessionQueries><Profiler id="tabs" onRender={commit}><TitleBar railsHidden={false} /></Profiler></SessionQueries>));
     const button = host.querySelector<HTMLButtonElement>('[role="tab"]')!;
     expect(button.querySelector(".animate-pulse")).toBeTruthy();
     button.focus();
@@ -45,7 +52,7 @@ test("streaming preserves the focused tab and commits only changed labels and wo
     expect(commit).toHaveBeenCalledTimes(1);
     expect(button.title).toBe("Review · 运行中");
     await act(async () => button.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })));
-    expect(document.body.textContent).toContain("关闭其他会话");
+    expect(document.body.textContent).toContain("关闭其他工作区");
   } finally {
     await act(async () => root.unmount());
     host.remove();
@@ -55,6 +62,49 @@ test("streaming preserves the focused tab and commits only changed labels and wo
     vi.unstubAllGlobals();
   }
   expect(snapshotListeners.has(id)).toBe(false);
+});
+
+test("archiving the focused chat hides its tab and leaves its running connection in the background", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const previousWorkspace = workspaceStore.getState();
+  const previousShell = useShell.getState();
+  const cwd = "/work/title-bar";
+  const id = "archive-focused-tab";
+  const homeConnection = "archive-focus-home";
+  const path = "/sessions/archive-focused-tab.jsonl";
+  const tab = { ...newWorkspaceTab(cwd, id), sessionPath: path };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    workspaceStore.setState({ cwd, connectionId: id, runtimeTarget: "desktop", liveSessions: [] });
+    useShell.setState({ workspaces: [tab, { ...newHomeWorkspace(cwd), connectionId: homeConnection }], activeWorkspaceId: tab.id });
+    connections.set(id, { token: Symbol(id), cwd });
+    connections.set(homeConnection, { token: Symbol(homeConnection), cwd });
+    patchConnectionSnapshot(id, { transcript: { ...emptyTranscript(), running: true } });
+    await act(async () => root.render(<SessionQueries><SessionTabs /></SessionQueries>));
+    expect(host.querySelector('[role="tab"][aria-selected="true"]')).not.toBeNull();
+
+    await act(async () => archiveSession(path));
+    expect(host.querySelector('[role="tab"]')).toBeNull();
+    expect(useShell.getState().activeWorkspaceId).toBe(HOME_WORKSPACE_ID);
+    expect(connections.has(id)).toBe(true);
+    expect(snapshots.get(id)?.transcript.running).toBe(true);
+
+    await act(async () => restoreSession(path));
+    expect(host.querySelector('[role="tab"][aria-selected="false"]')).not.toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    restoreSession(path);
+    for (const connection of [id, homeConnection]) {
+      connections.delete(connection);
+      snapshots.delete(connection);
+    }
+    workspaceStore.setState(previousWorkspace);
+    useShell.setState(previousShell);
+    vi.unstubAllGlobals();
+  }
 });
 
 function SessionTabs() {
@@ -88,7 +138,7 @@ test("the title bar shows a background tab once its conversation starts, even wh
     for (const id of [viewing, earlier, preparing]) connections.set(id, { token: Symbol(id), cwd });
     patchConnectionSnapshot(earlier, { connection: "online", state: initialState(earlier), transcript: transcript("已有后台对话") });
     patchConnectionSnapshot(preparing, { connection: "online", state: initialState(preparing) });
-    await act(async () => root.render(<SessionTabs />));
+    await act(async () => root.render(<SessionQueries><SessionTabs /></SessionQueries>));
     expect(labels()).toEqual(["当前会话", "已有后台对话"]);
     expect(workspaceStore.getState().liveSessions).toHaveLength(1);
 

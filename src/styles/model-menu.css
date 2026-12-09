@@ -1,4 +1,22 @@
+:root {
+  /* Resolve at the document root so the Galaxy home trigger and its portalled
+     menu agree even though the home surface overrides --color-accent. */
+  --model-picker-accent: var(--color-accent);
+}
 
+[data-model-control] {
+  background-color: var(--color-selection);
+}
+
+@media (hover: hover) {
+  [data-model-control]:hover {
+    background-color: color-mix(in srgb, var(--model-picker-accent) 16%, transparent);
+  }
+}
+
+[data-model-control][aria-expanded="true"] {
+  background-color: color-mix(in srgb, var(--model-picker-accent) 22%, transparent);
+}
 
 .composer-model-menu {
   display: grid;
@@ -27,8 +45,6 @@
   border-radius: 12px;
   background: color-mix(in oklch, color-mix(in srgb, var(--color-content) 6%, transparent) 44%, transparent);
 }
-
-.composer-model-search:focus-within { border-color: color-mix(in srgb, var(--color-accent) 60%, transparent); box-shadow: 0 0 0 2px color-mix(in oklch, color-mix(in srgb, var(--color-accent) 60%, transparent) 18%, transparent); }
 
 .composer-model-search svg { width: 14px; height: 14px; color: color-mix(in srgb, var(--color-content) 50%, transparent); }
 
@@ -60,7 +76,19 @@
 /* 行与行之间留一点上下间距，不再挤成一片。 */
 .composer-model-row + .composer-model-row { margin-top: 4px; }
 
-.composer-model-row:enabled:hover,.composer-model-row.active { background: var(--color-selection); }
+.composer-model-row:where(:enabled):is(:hover, :focus-visible) {
+  background-color: color-mix(in srgb, var(--model-picker-accent) 14%, transparent);
+}
+
+.composer-model-row.active {
+  background-color: color-mix(in srgb, var(--model-picker-accent) 22%, transparent);
+}
+
+[data-model-control]:focus-visible,
+.composer-model-row:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--model-picker-accent) 72%, var(--color-content));
+  outline-offset: -2px;
+}
 
 .composer-model-row:disabled { cursor: not-allowed; }
 .composer-model-row:disabled:not(.active) { opacity: 0.6; }
@@ -75,17 +103,15 @@
 
 .composer-effort-footer { flex-shrink: 0; padding: 10px 12px 12px; border-top: 1px solid var(--color-stroke); background: color-mix(in oklch, color-mix(in srgb, var(--color-content) 6%, transparent) 24%, var(--color-background-base)); }
 
-.light .composer-model-search,
-html[data-theme="light"] .composer-model-search {
+:where(.light, html[data-theme="light"]) .composer-model-search {
   border-color: color-mix(in oklch, var(--color-content) 10%, var(--color-stroke));
   background: color-mix(in oklch, color-mix(in srgb, var(--color-content) 6%, transparent) 58%, var(--color-background-base));
   box-shadow: none;
 }
 
-.light .composer-model-search:focus-within,
-html[data-theme="light"] .composer-model-search:focus-within {
-  border-color: color-mix(in oklch, var(--color-content) 20%, var(--color-stroke));
-  box-shadow: 0 0 0 2px color-mix(in oklch, color-mix(in srgb, var(--color-accent) 60%, transparent) 16%, transparent);
+.composer-model-search:focus-within {
+  border-color: color-mix(in srgb, var(--model-picker-accent) 55%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--model-picker-accent) 12%, transparent);
 }
 
 .light .composer-model-groups,
@@ -95,12 +121,6 @@ html[data-theme="light"] .composer-effort-footer {
   border-color: color-mix(in oklch, var(--color-content) 11%, var(--color-stroke));
 }
 
-.light .composer-model-row:enabled:hover,
-.light .composer-model-row.active,
-html[data-theme="light"] .composer-model-row:enabled:hover,
-html[data-theme="light"] .composer-model-row.active {
-  background: color-mix(in oklch, var(--color-content) 6%, var(--color-background-base));
-}
 /* Group header with a count, Orbit-style row rhythm. */
 .composer-model-group h3 {
   display: flex;
@@ -171,5 +191,5 @@ html[data-theme="light"] .composer-model-row.active {
   width: 14px;
   height: 14px;
   flex-shrink: 0;
-  color: color-mix(in srgb, var(--color-content) 55%, transparent);
+  color: color-mix(in srgb, var(--model-picker-accent) 62%, var(--color-content));
 }

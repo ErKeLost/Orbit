@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.105
+
+- 顶部标签栏与项目侧栏同步显示当前项目和主目录的会话。历史会话可以从标签栏直接打开，显示标签时不会提前启动 Pi。
+- 可以从标签栏归档聊天。在 Windows 上，即使会话文件路径使用不同的分隔符，标签栏和侧栏也会识别为同一条会话，并同步归档和恢复状态。
+- 模型选择器的悬停、选中、焦点和 Effort 动效都跟随当前主题的强调色。
+
 ## v1.0.104
 
 - 钉钉开发任务按消息指定的分支、群设置或绑定工作目录当前的提交创建独立工作树。续做复用原任务的工作树和会话。收件箱显示实际采用的分支和提交。

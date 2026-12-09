@@ -190,9 +190,7 @@ function ModelPickerImpl() {
           if (online && levels.isError) void levels.refetch();
           setOpen(true);
         }}
-        className={`flex h-6.5 shrink-0 items-center gap-1 rounded-md px-1.5 disabled:opacity-40 ${
-          open ? "bg-selection text-ink-1" : "bg-selection text-ink-1 hover:bg-selection-hover"
-        }`}
+        className="flex h-6.5 shrink-0 items-center gap-1 rounded-md px-1.5 text-ink-1 disabled:opacity-40"
       >
         {shown ? <ModelLogo modelId={shown.id} size={16} /> : null}
         <span className="whitespace-nowrap text-2xs">{label}</span>

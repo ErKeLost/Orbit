@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { normalizeProjectPath } from "./projects";
 
 // Separate markers let two app windows archive different chats independently.
 const PREFIX = "orbit.sessionArchive.v1:";
@@ -8,7 +9,7 @@ function readArchivedPaths(): ReadonlySet<string> {
   if (typeof localStorage === "undefined") return paths;
   for (let index = 0; index < localStorage.length; index++) {
     const key = localStorage.key(index);
-    if (key?.startsWith(PREFIX)) paths.add(key.slice(PREFIX.length));
+    if (key?.startsWith(PREFIX)) paths.add(normalizeProjectPath(key.slice(PREFIX.length)));
   }
   return paths;
 }
@@ -25,20 +26,25 @@ function updatePath(path: string, archived: boolean) {
 }
 
 export function archiveSession(path: string) {
-  localStorage.setItem(PREFIX + path, "1");
-  updatePath(path, true);
+  const key = normalizeProjectPath(path);
+  localStorage.setItem(PREFIX + key, "1");
+  updatePath(key, true);
 }
 
 export function restoreSession(path: string) {
-  localStorage.removeItem(PREFIX + path);
-  updatePath(path, false);
+  const wanted = normalizeProjectPath(path);
+  // Older versions stored the exact spelling returned by Pi or Rust.
+  for (let index = localStorage.length - 1; index >= 0; index--) {
+    const key = localStorage.key(index);
+    if (key?.startsWith(PREFIX) && normalizeProjectPath(key.slice(PREFIX.length)) === wanted) localStorage.removeItem(key);
+  }
+  updatePath(wanted, false);
 }
 
 if (typeof window !== "undefined") {
   const sync = (event: StorageEvent) => {
     if (event.storageArea !== localStorage) return;
-    if (event.key === null) useArchivedSessionPaths.setState(readArchivedPaths(), true);
-    else if (event.key.startsWith(PREFIX)) updatePath(event.key.slice(PREFIX.length), localStorage.getItem(event.key) !== null);
+    if (event.key === null || event.key.startsWith(PREFIX)) useArchivedSessionPaths.setState(readArchivedPaths(), true);
   };
   window.addEventListener("storage", sync);
   import.meta.hot?.dispose(() => window.removeEventListener("storage", sync));

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type CSSProperties, type KeyboardEvent, type PointerEvent } from "react";
 import type { RpcSessionState } from "../../lib/protocol";
 import { createGalaxyField } from "./effort-galaxy-field";
-import { effortColorsForLevels, effortIsGalaxy, effortIsRecommended, effortLabel, magnetizeEffort } from "./effort-slider-model";
+import { effortLabelAccentStrength, effortIsGalaxy, effortIsRecommended, effortLabel, magnetizeEffort } from "./effort-slider-model";
 import "./effort-slider.css";
 
 type EffortSliderProps = {
@@ -15,7 +15,7 @@ type ThinkingLevel = NonNullable<RpcSessionState["thinkingLevel"]>;
 
 type EffortStyle = CSSProperties & {
   "--ds-effort-progress": number;
-  "--ds-effort-level-color": string;
+  "--ds-effort-label-strength": string;
 };
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
@@ -89,7 +89,6 @@ export function EffortSlider({ levels, value, disabled, onChange }: EffortSlider
   const galaxyRef = useRef(false);
   const fieldRef = useRef<ReturnType<typeof createGalaxyField> | null>(null);
   const gradientId = useId();
-  const initialColors = effortColorsForLevels(levels, selectedIndex);
   const magnetTargets = levels.map((_, index) => index);
 
   /** 顶级用的粒子爆炸由 galaxy field 的 canvas 负责，这里只翻开关。 */
@@ -98,7 +97,6 @@ export function EffortSlider({ levels, value, disabled, onChange }: EffortSlider
     const nextIndex = clamp(Math.round(safeValue), 0, maxIndex);
     const nextLevel = levels[nextIndex];
     const progress = maxIndex ? safeValue / maxIndex : 0.5;
-    const colors = effortColorsForLevels(levels, safeValue);
     continuousValueRef.current = safeValue;
     if (inputRef.current) {
       inputRef.current.value = String(safeValue);
@@ -107,11 +105,11 @@ export function EffortSlider({ levels, value, disabled, onChange }: EffortSlider
     const root = rootRef.current;
     if (root) {
       root.style.setProperty("--ds-effort-progress", String(progress));
-      root.style.setProperty("--ds-effort-level-color", colors.base);
+      root.style.setProperty("--ds-effort-label-strength", `${effortLabelAccentStrength(levels, safeValue)}%`);
       root.dataset.level = String(nextIndex);
       root.toggleAttribute("data-off", nextLevel === "off");
     }
-    // 最高档就是 Galaxy：像素轨道 + 光柱 + 蓝紫大脑。
+    // 最高档就是 Galaxy：像素轨道 + 光柱 + 放大的大脑。
     const galaxy = !fixed && effortIsGalaxy(nextLevel, levels);
     if (galaxy !== galaxyRef.current) {
       galaxyRef.current = galaxy;
@@ -165,7 +163,7 @@ export function EffortSlider({ levels, value, disabled, onChange }: EffortSlider
 
   const style: EffortStyle = {
     "--ds-effort-progress": maxIndex ? selectedIndex / maxIndex : 0.5,
-    "--ds-effort-level-color": initialColors.base,
+    "--ds-effort-label-strength": `${effortLabelAccentStrength(levels, selectedIndex)}%`,
   };
 
   return (
@@ -200,7 +198,7 @@ export function EffortSlider({ levels, value, disabled, onChange }: EffortSlider
           <canvas ref={canvasRef} className="effort-slider-galaxy" />
           <div ref={thumbRef} className="effort-slider-thumb">
             <svg className="effort-slider-brain" viewBox="0 0 24 24" fill="none" aria-hidden>
-              <g className="effort-slider-brain-pink">
+              <g className="effort-slider-brain-standard">
                 <path className="effort-slider-brain-fill" d={BRAIN_LEFT} />
                 <path className="effort-slider-brain-fill" d={BRAIN_RIGHT} />
                 <g className="effort-slider-brain-line" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
