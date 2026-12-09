@@ -644,6 +644,10 @@ fn required_resources(
             "Channel context helper",
         ),
         (
+            resources_dir.join("automations.ts"),
+            "Automation tool helper",
+        ),
+        (
             resources_dir.join("subagents/index.ts"),
             "Subagent extension",
         ),

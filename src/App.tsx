@@ -29,6 +29,7 @@ import { TerminalDock } from "./features/terminal/TerminalDock";
 import { BrowserDock } from "./features/browser/BrowserDock";
 import { BrowserPip } from "./features/browser/BrowserPip";
 import { useLinkedSessionActivityPoller } from "./features/inbox/hooks/useLinkedSessionActivity";
+import { useAutomationBridge } from "./features/automations/automationBridge";
 import { useAutomationScheduler } from "./features/automations/useAutomationScheduler";
 import { useDingtalkBridge } from "./features/dingtalk/useDingtalkBridge";
 import { useDouyinChannel } from "./features/douyin/useDouyinChannel";
@@ -308,6 +309,8 @@ export default function App() {
   // only the rail and the new-session surface.
   const withSessions = workspaceMode === "project" && Boolean(cwd) && cwd !== homeDir;
   useAutomationScheduler();
+  // agent 调 automation 工具时，请求从 status 通道过来、在这里落到同一个 store。
+  useAutomationBridge();
   // 钉钉桥接的网页端那一半：收下的 @ 消息在群绑定的项目里起会话起草，草稿写回收件箱。
   useDingtalkBridge();
   // 抖音频道同一套：评论在作品绑定的项目（或工作目录）里起草。

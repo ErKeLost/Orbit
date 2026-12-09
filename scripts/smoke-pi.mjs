@@ -24,6 +24,7 @@ cpSync(resolve(root,'src-tauri/resources/question.ts'),resolve(resources,'questi
 cpSync(resolve(root,'src-tauri/resources/workspace.ts'),resolve(resources,'workspace.ts'))
 cpSync(resolve(root,'src-tauri/resources/session-guard.ts'),resolve(resources,'session-guard.ts'))
 cpSync(resolve(root,'src-tauri/resources/channel-context.ts'),resolve(resources,'channel-context.ts'))
+cpSync(resolve(root,'src-tauri/resources/automations.ts'),resolve(resources,'automations.ts'))
 const cli=resolve(resources,'pi-runtime/cli.js'),extension=resolve(resources,'gui-extension.ts'),runtimeNode=resolve(resources,'node-runtime',process.platform==='win32'?'node.exe':'node'),runtimeModules=resolve(resources,'node_modules')
 const live=process.argv.includes('--live')
 const runtimeEnv={...process.env,NODE_PATH:runtimeModules,ORBIT_PI_CLI_PATH:cli,ORBIT_PI_NODE_PATH:runtimeNode,JITI_FS_CACHE:'false'}
@@ -75,6 +76,8 @@ try{
  const models=await req({type:'get_available_models'});assert(models.models.some(m=>m.provider===state.model.provider&&m.id===state.model.id));results.push('current model returned by Pi model catalog')
  const levels=await req({type:'get_available_thinking_levels'});assert(levels.levels.includes(state.thinkingLevel));results.push('current thinking level returned by Pi capability API')
  await req({type:'prompt',message:'/gui-tools'});assert(toolState.tools.length>0);results.push('GUI extension: tool inventory')
+ // 自动化工具是 gui-extension 的静态依赖：少拷一个文件整个扩展都加载不了，这里顺便钉住它确实注册了。
+ assert(toolState.tools.some(tool=>tool.name==='automation')&&toolState.active.includes('automation'),'automation tool is registered and active');results.push('GUI extension: automation tool registered')
  assert(!toolState.tools.some(tool=>tool.name==='browser_task'),'Jev browser_task is no longer registered')
  const browserTools=modeOwnedTools.filter(name=>name.startsWith('browser_'))
  assert(browserTools.every(name=>toolState.active.includes(name)),'direct browser tools active by default')

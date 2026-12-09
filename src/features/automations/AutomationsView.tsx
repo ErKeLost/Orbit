@@ -67,9 +67,28 @@ type Draft = {
   time: string;
   minute: number;
   dayOfWeek: number;
+  /** `interval`: minutes between runs. */
+  intervalMinutes: number;
+  /** `once`: epoch ms; the store keeps it in `nextRunAt`. */
+  runAt: number;
   runtimeMode: AutomationRuntimeMode;
   enabled: boolean;
 };
+
+const DEFAULT_INTERVAL_MINUTES = 60;
+const inOneHour = () => Date.now() + 3_600_000;
+
+/** `datetime-local` wants "YYYY-MM-DDTHH:mm" in the user's zone. */
+function toLocalInput(at: number): string {
+  const date = new Date(at);
+  const pad = (value: number) => String(value).padStart(2, "0");
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function fromLocalInput(value: string): number | undefined {
+  const at = Date.parse(value);
+  return value && Number.isFinite(at) ? at : undefined;
+}
 
 function draftFromAutomation(automation: Automation): Draft {
   return {
@@ -81,6 +100,8 @@ function draftFromAutomation(automation: Automation): Draft {
     time: automation.time,
     minute: automation.minute,
     dayOfWeek: automation.dayOfWeek,
+    intervalMinutes: automation.intervalMinutes ?? DEFAULT_INTERVAL_MINUTES,
+    runAt: automation.scheduleKind === "once" && automation.nextRunAt > 0 ? automation.nextRunAt : inOneHour(),
     runtimeMode: automation.runtimeMode,
     enabled: automation.enabled,
   };
@@ -96,6 +117,8 @@ function draftFromTemplate(template: AutomationTemplate, cwd: string): Draft {
     time: template.trigger.time ?? "09:00",
     minute: template.trigger.minute ?? 0,
     dayOfWeek: template.trigger.dayOfWeek ?? 1,
+    intervalMinutes: DEFAULT_INTERVAL_MINUTES,
+    runAt: inOneHour(),
     runtimeMode: "supervised",
     enabled: true,
   };
@@ -111,6 +134,8 @@ function emptyDraft(cwd: string): Draft {
     time: "09:00",
     minute: 0,
     dayOfWeek: 1,
+    intervalMinutes: DEFAULT_INTERVAL_MINUTES,
+    runAt: inOneHour(),
     runtimeMode: "supervised",
     enabled: true,
   };
@@ -174,6 +199,11 @@ export function AutomationsView() {
     }
     setSaving(true);
     try {
+      if (next.scheduleKind === "once" && !(next.runAt > Date.now())) {
+        toast.warning("单次运行的时间需要在未来");
+        setSaving(false);
+        return;
+      }
       const input: AutomationUpsert = {
         id: next.id,
         name: next.name.trim(),
@@ -191,9 +221,10 @@ export function AutomationsView() {
         minute: next.minute,
         time: next.time,
         dayOfWeek: next.dayOfWeek,
+        intervalMinutes: next.intervalMinutes,
         missedRunGraceMinutes: 120,
         enabled: next.enabled,
-        nextRunAt: nextAutomationRunAt(next),
+        nextRunAt: next.scheduleKind === "once" ? next.runAt : nextAutomationRunAt(next),
       };
       const saved = await automationsUpsert(input);
       setDraft(draftFromAutomation({
@@ -204,6 +235,7 @@ export function AutomationsView() {
         time: next.time,
         minute: next.minute,
         dayOfWeek: next.dayOfWeek,
+        intervalMinutes: next.intervalMinutes,
         runtimeMode: next.runtimeMode,
         enabled: next.enabled,
       }));
@@ -288,13 +320,17 @@ export function AutomationsView() {
                   >
                     <span className="flex min-w-0 items-center gap-2">
                       <span className="line-clamp-1 min-w-0 flex-1 text-ui font-semibold leading-snug">{item.name}</span>
-                      {item.enabled ? null : <span className="shrink-0 text-2xs text-ink-3">已暂停</span>}
+                      {item.enabled ? null : <span className="shrink-0 text-2xs text-ink-3">{item.scheduleKind === "once" ? "已结束" : "已暂停"}</span>}
                     </span>
                     <span className="flex min-w-0 items-center gap-1.5 text-2xs text-ink-3">
                       <Clock className="size-3 shrink-0" strokeWidth={1.75} />
                       <span className="min-w-0 truncate">{automationScheduleLabel(item)}</span>
-                      <span className="shrink-0">·</span>
-                      <span className="shrink-0">{relativeFromNow(item.nextRunAt)}</span>
+                      {item.enabled && item.nextRunAt > 0 ? (
+                        <>
+                          <span className="shrink-0">·</span>
+                          <span className="shrink-0">{relativeFromNow(item.nextRunAt)}</span>
+                        </>
+                      ) : null}
                     </span>
                   </button>
                 );
@@ -435,6 +471,8 @@ export function AutomationsView() {
                         { value: "daily", label: "每天" },
                         { value: "weekdays", label: "工作日" },
                         { value: "weekly", label: "每周" },
+                        { value: "interval", label: "每隔" },
+                        { value: "once", label: "单次" },
                       ]}
                       onChange={(value) => setDraft({ ...draft, scheduleKind: value as AutomationScheduleKind })}
                     />
@@ -443,11 +481,37 @@ export function AutomationsView() {
                     <Row label="分钟" description="每小时的第几分钟运行。">
                       <Slider label="分钟" value={draft.minute} display={`:${String(draft.minute).padStart(2, "0")}`} min={0} max={59} onChange={(value) => setDraft({ ...draft, minute: value })} />
                     </Row>
-                  ) : (
+                  ) : null}
+                  {draft.scheduleKind === "interval" ? (
+                    <Row label="间隔" description="两次运行之间隔多少分钟。">
+                      <TextField
+                        className="!w-32"
+                        inputMode="numeric"
+                        value={String(draft.intervalMinutes)}
+                        aria-label="间隔（分钟）"
+                        onChange={(event) => setDraft({ ...draft, intervalMinutes: Math.max(1, Math.min(7 * 24 * 60, Math.floor(Number(event.target.value) || 0))) })}
+                      />
+                    </Row>
+                  ) : null}
+                  {draft.scheduleKind === "once" ? (
+                    <Row label="运行时间" description="到点运行一次，之后保留记录。">
+                      <input
+                        type="datetime-local"
+                        value={toLocalInput(draft.runAt)}
+                        aria-label="运行时间"
+                        onChange={(event) => {
+                          const at = fromLocalInput(event.target.value);
+                          if (at !== undefined) setDraft({ ...draft, runAt: at });
+                        }}
+                        className="h-7 !w-48 rounded-md border border-stroke bg-transparent px-2 text-xs text-ink-1 outline-none focus:border-ink-3"
+                      />
+                    </Row>
+                  ) : null}
+                  {["daily", "weekdays", "weekly"].includes(draft.scheduleKind) ? (
                     <Row label="时间">
                       <TextField className="!w-32" value={draft.time} aria-label="时间" placeholder="09:00" onChange={(event) => setDraft({ ...draft, time: event.target.value })} />
                     </Row>
-                  )}
+                  ) : null}
                   {draft.scheduleKind === "weekly" ? (
                     <Row label="星期">
                       <Select

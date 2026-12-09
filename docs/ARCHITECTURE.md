@@ -166,6 +166,7 @@ Rust 侧 `remote_ops.rs` 是默认拒绝的安全边界：`REMOTE_COMMANDS` 列�
 | `remote_ops.rs` 的命令表 ↔ `src/lib/native.ts` 的 `invoke` 调用面 | 一边是安全白名单与分发，一边是调用路由；TS 不复制白名单，改由 Host 快照宣告。合并会让手机端拥有第二份可漂移的权限表 | `tests/remote-commands.test.ts`（注册表 ↔ 白名单 ↔ dispatch ↔ 排除表） |
 | `history::project` ↔ Pi 的 `buildSessionPath` / `buildContextEntries` / `sessionEntryToContextMessages` | Pi 的版本在子进程里，调用它要序列化整段历史；Rust 版本只读文件、图片零拷贝。复现是有意的性能取舍，不是遗漏 | 运行时 `count === messageCount` 对账；`history.rs` 单测；被 ignore 的真实会话 parity 测试（`ORBIT_HISTORY_BENCH` / `ORBIT_HISTORY_EXPECT`） |
 | Rust `ScreenSettings` / `ScreenStatus` ↔ TS `RemoteScreenSettings` / `RemoteScreenStatus` | 两端跨进程/网络，没有共享类型系统；生成代码会引入构建步骤，手写 + 对账更直接 | `tests/screen-protocol-parity.test.ts` 逐字段比较 Rust 源码与 TS 类型（异常表最小化） |
+| `src-tauri/resources/automations.ts` ↔ `src/features/automations/automationBridge.ts` 的请求/结果形状与通道名 | 扩展在 Pi 子进程里由 jiti 按 `.ts` 加载，app 代码在 Vite 包里，两边没有共享模块。请求走 `gui-automation` status 出去、`gui-automation-result` 命令回来，是 Pi RPC 里现成的两条通道；store 只有 Rust 一个写入者，所以不在扩展里直接改 JSON | `tests/automation-tool.test.ts`（扩展侧的解析与往返协议）、`automationBridge.test.ts`（app 侧的落库与回包） |
 
 ## 7. 命名与目录约定
 
