@@ -22,7 +22,7 @@ import { SessionRowActions } from "../sessions/SessionRowActions";
 import { useArchivedSessionPaths } from "../../../lib/session-archive";
 import { SessionTitleField } from "../sessions/SessionTitleField";
 import { runRemoteHostOperation } from "../../../lib/remote-runtime";
-import { mergeProjectSessions, useProjectSessionGroups } from "../../../hooks/use-project-sessions";
+import { mergeProjectSessions, sessionPathKey, useProjectSessionGroups } from "../../../hooks/use-project-sessions";
 import { groupSessionsByDay, useSessionDay } from "../sessions/session-day";
 import { sessionGlyph, sessionRelativeTime, sessionTitle } from "../../../lib/session-visual";
 import { pathFolderName } from "../../../lib/projects";
@@ -406,20 +406,26 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
   }, [projectCwd, homeDir]);
   const sessionGroups = useProjectSessionGroups(sessionRoots);
   const archivedPaths = useArchivedSessionPaths();
-  const listedPaths = useMemo(() => new Set(sessionGroups.flatMap(group => (group.listed ?? []).map(session => session.path))), [sessionGroups]);
+  const listedPaths = useMemo(() => new Set(sessionGroups.flatMap(group => (group.listed ?? []).map(session => sessionPathKey(session.path)))), [sessionGroups]);
   const { openMenu: openSessionMenu, menuNode: sessionMenuNode } = useSessionContextMenu({
     onOpen: openSession,
     onRename: session => setRenamingPath(session.path),
-    canDelete: session => listedPaths.has(session.path),
+    canDelete: session => listedPaths.has(sessionPathKey(session.path)),
   });
-  const runningSessions = useMemo(() => new Set(liveSessions.filter(session => session.running).map(session => session.path)), [liveSessions]);
+  // 行上的 path 来自 Rust 的列表，`running` / `active` 对照的是 Pi 写的 `state.sessionFile`，
+  // 两边分隔符可能不同，查找统一走比较键。
+  const runningSessions = useMemo(() => new Set(liveSessions.filter(session => session.running).map(session => sessionPathKey(session.path))), [liveSessions]);
+  const activeSessionKey = currentSessionFile ? sessionPathKey(currentSessionFile) : "";
 
   /** Known activity times are retained when a live row has not made it to disk yet. */
   const railSessions = useMemo(() => {
     const entries = new Map<string, RailSession>();
     for (const group of sessionGroups) {
       const { sessions } = mergeProjectSessions(group.cwd, group.listed ?? [], liveSessions, archivedPaths);
-      for (const session of sessions) if (!entries.has(session.path)) entries.set(session.path, { session, project: group.cwd });
+      for (const session of sessions) {
+        const key = sessionPathKey(session.path);
+        if (!entries.has(key)) entries.set(key, { session, project: group.cwd });
+      }
     }
     // Each scope is already sorted and rendered as a separate section.
     return [...entries.values()];
@@ -461,12 +467,12 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
 
   const renderSession = ({ session, project }: RailSession) => (
     <RailSessionCard
-      key={session.path}
+      key={sessionPathKey(session.path)}
       session={session}
       project={project}
       projectLabel={projectLabels.get(project) ?? project}
-      active={session.path === currentSessionFile}
-      running={runningSessions.has(session.path)}
+      active={Boolean(activeSessionKey) && sessionPathKey(session.path) === activeSessionKey}
+      running={runningSessions.has(sessionPathKey(session.path))}
       linkedUpdate={linkedUpdates.has(session.path)}
       renaming={renamingPath === session.path}
       onSelect={openSession}

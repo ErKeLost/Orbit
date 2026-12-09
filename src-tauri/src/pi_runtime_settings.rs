@@ -147,7 +147,7 @@ fn expand_absolute_path(value: &str) -> Result<PathBuf, String> {
     if !path.is_absolute() {
         return Err("Pi 路径和配置目录请使用绝对路径或 ~ 前缀".into());
     }
-    Ok(path)
+    Ok(crate::sessions::native_separators(&path))
 }
 
 pub(crate) fn configured_agent_dir() -> Result<Option<PathBuf>, String> {

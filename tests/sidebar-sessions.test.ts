@@ -89,4 +89,22 @@ describe("windows session scope", () => {
     expect(mergeProjectSessions("D:/adny/other", [], [live]).sessions).toEqual([]);
     expect(mergeProjectSessions("D:\\adny\\other", [], [live]).sessions).toEqual([]);
   });
+
+  test("会话文件路径只差一个分隔符的同一条会话只列一行，标题也按同一条找", () => {
+    // 列表里的 path 由 Rust `read_dir` 拼出（agent 目录曾经是 `join(".pi/agent")`，Windows 上留下正斜杠），
+    // live 的 path 是 Pi `path.resolve` 的结果（全反斜杠）。按字符串精确比较就差这一个字符，
+    // 开在标签页里的主目录会话于是在「会话」区块里成对出现。
+    const listedPath = "C:\\Users\\Administrator\\.pi/agent\\sessions\\--C--Users-Administrator--\\s1.jsonl";
+    const livePath = "C:\\Users\\Administrator\\.pi\\agent\\sessions\\--C--Users-Administrator--\\s1.jsonl";
+    const home = "C:\\Users\\Administrator";
+    const saved = { path: listedPath, cwd: home, id: "s1", name: "问候与功能介绍", firstMessage: "hi", modified: "", messageCount: 1 };
+    const live = { path: livePath, cwd: home, title: "问候与功能介绍", running: false };
+    expect(mergeProjectSessions(home, [saved], [live]).sessions).toEqual([saved]);
+    expect(mergeProjectSessions(home, [saved, { ...saved, path: livePath }], [live]).sessions).toEqual([saved]);
+    expect(mergeProjectSessions(home, [saved], [live]).listedPaths).toEqual(new Set([listedPath]));
+    expect(findProjectSession(home, livePath, [saved], [live])).toBe(saved);
+    expect(findProjectSession(home, listedPath, [saved], [live])).toBe(saved);
+    // 列表里还没有它时，live 仍然补一行（尚未落盘 / 列表未刷新）。
+    expect(mergeProjectSessions(home, [], [live]).sessions.map(session => session.path)).toEqual([livePath]);
+  });
 });

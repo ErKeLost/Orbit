@@ -51,11 +51,30 @@ pub(crate) fn ambient_agent_dir() -> Result<PathBuf, String> {
             return home_dir();
         }
         if let Ok(rest) = path.strip_prefix("~") {
-            return Ok(home_dir()?.join(rest));
+            // `rest` 带着开头的分隔符，直接 join 会被当成绝对路径：Windows 上得到 `C:/.pi/agent`，Unix 上是 `/.pi/agent`。
+            let rest = rest.to_string_lossy().trim_start_matches(['/', '\\']).to_string();
+            return Ok(native_separators(&home_dir()?.join(rest)));
         }
-        return Ok(path);
+        return Ok(native_separators(&path));
     }
-    Ok(home_dir()?.join(".pi/agent"))
+    Ok(home_dir()?.join(".pi").join("agent"))
+}
+
+/// 把路径里的分隔符统一成当前平台的写法。
+///
+/// `join(".pi/agent")` 这种带 `/` 的段在 Windows 上会原样保留：`C:\Users\x\.pi/agent`。
+/// 后面 `read_dir` 吐出的会话文件路径也跟着带 `/`，而 Pi 用 `path.join` 写进
+/// `state.sessionFile` 的是全 `\`——只差一个字符，前端按字符串去重就会把同一条会话列两遍。
+/// `\\?\` 扩展长度路径里的 `/` 不是分隔符，原样保留。
+pub(crate) fn native_separators(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let text = path.to_string_lossy();
+        if !text.starts_with(r#"\\?"#) {
+            return PathBuf::from(text.replace('/', "\\"));
+        }
+    }
+    path.to_path_buf()
 }
 
 /// 全部会话的根目录（`~/.pi/agent/sessions`）。
@@ -973,6 +992,23 @@ mod tests {
         let dir = encoded_sessions_dir(Path::new("/Users/work/pi-gui"));
         assert_eq!(dir.file_name().unwrap(), "--Users-work-pi-gui--");
         assert!(dir.starts_with(agent_dir().unwrap().join("sessions")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn agent_dir_uses_native_separators() {
+        // `join(".pi/agent")` 在 Windows 上会留下那个 `/`，`read_dir` 吐出的会话路径就和 Pi 的
+        // `state.sessionFile`（`path.join`，全 `\`）差一个字符，前端按字符串去重会把同一条会话列两遍。
+        let dir = agent_dir().unwrap();
+        assert!(!dir.to_string_lossy().contains('/'), "agent dir keeps a forward slash: {}", dir.display());
+        assert!(encoded_sessions_dir(Path::new("C:\\Users\\work")).starts_with(dir.join("sessions")));
+        assert_eq!(
+            native_separators(Path::new("C:\\Users\\x/.pi/agent")),
+            PathBuf::from(r"C:\Users\x\.pi\agent")
+        );
+        assert_eq!(native_separators(Path::new("//server/share/x")), PathBuf::from(r"\\server\share\x"));
+        // `\\?\` 扩展长度路径里的 `/` 不是分隔符，原样保留。
+        assert_eq!(native_separators(Path::new(r"\\?\C:\a/b")), PathBuf::from(r"\\?\C:\a/b"));
     }
 
     #[test]

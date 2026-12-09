@@ -46,13 +46,23 @@ function listedLiveSession(cwd: string, session: LiveSession): Session {
   };
 }
 
+/**
+ * 会话文件路径的比较键。列表里的 path 来自 Rust（`read_dir` 原样拼出来），live 的 path 来自 Pi 的
+ * `state.sessionFile`（`path.resolve`），两边写的分隔符不一定一样——Windows 上曾经差一个
+ * `.pi/agent` 里的 `/`，按字符串精确比较就把同一条会话当成两条。统一分隔符后再比。
+ */
+export function sessionPathKey(path: string) {
+  return normalizeProjectPath(path);
+}
+
 /** Headers only need one row, including when a live session hasn't reached disk yet. */
 export function findProjectSession(cwd: string, path: string | undefined, listed: Session[] | undefined, live: LiveSession[]) {
   if (!path) return undefined;
-  const saved = listed?.find(session => session.path === path);
+  const key = sessionPathKey(path);
+  const saved = listed?.find(session => sessionPathKey(session.path) === key);
   if (saved) return saved;
   const scope = normalizeProjectPath(cwd);
-  const pending = live.find(session => session.path === path && inSessionScope(scope, session.cwd));
+  const pending = live.find(session => sessionPathKey(session.path) === key && inSessionScope(scope, session.cwd));
   return pending && listedLiveSession(cwd, pending);
 }
 
@@ -63,13 +73,22 @@ export function useProjectSession(cwd: string, path: string | undefined) {
 }
 
 export function mergeProjectSessions(cwd: string, listed: Session[], live: LiveSession[], archived?: ReadonlySet<string>) {
-  const sessions = archived?.size ? listed.filter(session => !archived.has(session.path)) : [...listed];
-  const listedPaths = new Set(sessions.map(session => session.path));
-  const seen = new Set(listedPaths);
+  const listedPaths = new Set<string>();
+  const sessions: Session[] = [];
+  // 去重按比较键：同一条会话在列表和 live 里的 path 可能只是分隔符不同。
+  const seen = new Set<string>();
+  for (const session of listed) {
+    if (archived?.has(session.path)) continue;
+    const key = sessionPathKey(session.path);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    listedPaths.add(session.path);
+    sessions.push(session);
+  }
   const scope = normalizeProjectPath(cwd);
   for (const session of live) {
-    if (!session.path || !inSessionScope(scope, session.cwd) || seen.has(session.path) || archived?.has(session.path)) continue;
-    seen.add(session.path);
+    if (!session.path || !inSessionScope(scope, session.cwd) || seen.has(sessionPathKey(session.path)) || archived?.has(session.path)) continue;
+    seen.add(sessionPathKey(session.path));
     sessions.push(listedLiveSession(cwd, session));
   }
   sessions.sort(compareSessionActivity);

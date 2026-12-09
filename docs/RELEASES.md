@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.104
+
+- 修 Windows 上「会话」区块里主目录的会话成对重复：Rust 列会话时 agent 目录是 `join(".pi/agent")` 拼出来的，Windows 上那个 `/` 原样留在路径里（`C:\Users\x\.pi/agent\sessions\…`），而 Pi 写进 `state.sessionFile` 的是 `path.join` 的全反斜杠；开在标签页里的会话既在列表里又在 live 里，前端按字符串去重就差这一个字符，同一条列两遍。现在 agent 目录一律用平台分隔符（`PI_CODING_AGENT_DIR=~/.pi/agent` 的展开也顺带修好，之前会变成 `C:/.pi/agent`），列表、live 和标签页之间的会话路径统一按比较键去重、查找。1.0.95 修的是项目 cwd 的分隔符，这次是会话文件路径。
+
 ## v1.0.103
 
 - 修 Windows 升级后标题栏变成两层：1.0.99 去掉了原生标题栏、由页面自己画最小化 / 最大化 / 关闭，但窗口状态插件默认连 `decorated` 一起恢复，`.window-state.json` 里还是旧版存下的 `true`，于是启动时又把原生标题栏加回来，叠在页面画的按钮上面。现在插件只恢复位置、大小、最大化、可见和全屏，装饰只听 `tauri.windows.conf.json` 的，老用户升级后原生标题栏不再出现。
