@@ -131,14 +131,14 @@ function MessagePhoto({ src, alt, className, wrapperClassName }: { src: string; 
   );
 }
 
+const USER_PHOTO_SIZE = "aspect-square w-32 max-w-full shrink-0";
+
 /** One attachment on a user message; the bytes may live in the session file. */
 function UserPhoto({ part }: { part: MessagePart }) {
   const src = useImageSrc(part);
-  if (!src) return <div aria-hidden className="h-48 w-48 animate-pulse rounded-xl bg-fill" />;
-  // 缩略图是固定 14rem 的方块，宽度直接定在 button 上：
-  // 原先 img 自己写 max-w-[min(100%,14rem)]，而包裹它的 button 又靠 img 撑开，
-  // 百分比没有稳定参照，多图一行时右缘会顶出气泡的对齐线。
-  return <MessagePhoto src={src} alt="附件图片" className="h-full w-full rounded-xl object-cover" wrapperClassName="h-48 w-48 max-w-full shrink-0" />;
+  if (!src) return <div aria-hidden className={`${USER_PHOTO_SIZE} animate-pulse rounded-xl bg-fill`} />;
+  // Size the button so a row of attachments wraps at the chat bubble's edge.
+  return <MessagePhoto src={src} alt="附件图片" className="h-full w-full rounded-xl object-cover" wrapperClassName={USER_PHOTO_SIZE} />;
 }
 
 /** An image that arrived inside the answer's prose (not a tool result). */

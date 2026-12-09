@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.106
+
+- 聊天中已发送的图片缩略图边长缩小三分之一，窄窗口的多张缩略图会自动换行。点击仍可放大查看原图。
+
 ## v1.0.105
 
 - 顶部标签栏与项目侧栏同步显示当前项目和主目录的会话。历史会话可以从标签栏直接打开，显示标签时不会提前启动 Pi。
