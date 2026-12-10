@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Orbit",
-  "version": "1.0.110",
+  "version": "1.0.111",
   "identifier": "ai.pi.gui",
   "build": {
     "frontendDist": "../dist",
