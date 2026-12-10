@@ -18,6 +18,7 @@ cpSync(resolve(root,'src-tauri/resources/node-runtime'),resolve(resources,'node-
 cpSync(resolve(root,'src-tauri/resources/gui-extension.ts'),resolve(resources,'gui-extension.ts'))
 cpSync(resolve(root,'src-tauri/resources/search-tools.ts'),resolve(resources,'search-tools.ts'))
 cpSync(resolve(root,'src-tauri/resources/web-search.ts'),resolve(resources,'web-search.ts'))
+cpSync(resolve(root,'src-tauri/resources/current-date.ts'),resolve(resources,'current-date.ts'))
 cpSync(resolve(root,'src-tauri/resources/context-payload.ts'),resolve(resources,'context-payload.ts'))
 cpSync(resolve(root,'src-tauri/resources/request-budget.ts'),resolve(resources,'request-budget.ts'))
 cpSync(resolve(root,'src-tauri/resources/question.ts'),resolve(resources,'question.ts'))
