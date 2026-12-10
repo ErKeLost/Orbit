@@ -6,9 +6,9 @@
  * 走源码管理面板那套 `UnifiedDiffView`（工具卡里也是它）。
  */
 
-export type DiffFenceKind = "add" | "del" | "hunk" | "meta" | "context";
+type DiffFenceKind = "add" | "del" | "hunk" | "meta" | "context";
 
-export type DiffFenceLine = { kind: DiffFenceKind; text: string };
+type DiffFenceLine = { kind: DiffFenceKind; text: string };
 
 /** `--- a/x` / `+++ b/x` 和 `diff --git` 这类是文件头，不是增删行。 */
 const META = /^(diff --git |index |new file mode |deleted file mode |old mode |new mode |similarity index |rename (from|to) |Binary files )/;

@@ -15,7 +15,7 @@ import { parsePrPatch } from "../source-control/model/prDiff";
  * 认不出路径的改动不算：那不是用户要 review 的对象。
  */
 
-export type TurnFileChange = {
+type TurnFileChange = {
   path: string;
   additions: number;
   deletions: number;
