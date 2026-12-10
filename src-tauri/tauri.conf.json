@@ -84,6 +84,7 @@
       "resources/gui-extension.ts",
       "resources/search-tools.ts",
       "resources/web-search.ts",
+      "resources/current-date.ts",
       "resources/context-payload.ts",
       "resources/request-budget.ts",
       "resources/question.ts",
