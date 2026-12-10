@@ -46,7 +46,7 @@ async function prepareStage(record: DingtalkRecord, binding: DingtalkBinding, co
   ]);
   return {
     // 每个阶段一个新会话：隔离上游上下文，资料和上游结果由提示显式带入。
-    target: { cwd: record.cwd, sessionPath: "", provider: config.sessionProvider, readonly, bindingId: binding.id },
+    target: { cwd: record.cwd, sessionPath: "", provider: config.sessionProvider, modelId: config.sessionModel, readonly, bindingId: binding.id },
     systemPrompt: withEvolvedSkills(buildStageSystemPrompt(brief, record.title, { readonly, maxChars: config.maxReplyChars }), memory?.evolvedSkills),
     prompt: [buildStagePrompt(brief, memory?.context), ...(attachments?.lines ?? []), attachmentSection(attachments?.files), attachments?.notice].filter(Boolean).join("\n\n"),
     images: attachments?.images,
@@ -138,7 +138,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
     return {
       // 一个群一个长期会话：每条 @ 都接着它起草，所以数字员工记得之前群里让它做过什么。
       // 本群最近的工作（分支、状态、进度）由 Rust 按作用域选取，补上会话里没有的开发进度。
-      target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", provider: config.sessionProvider, readonly, singleTurnGuard: statusOnly && binding.permission === "full", bindingId: binding.id },
+      target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", provider: config.sessionProvider, modelId: config.sessionModel, readonly, singleTurnGuard: statusOnly && binding.permission === "full", bindingId: binding.id },
       allowIgnore,
       systemPrompt: planning ? systemPrompt : withEvolvedSkills([systemPrompt, guidance].filter(Boolean).join("\n\n"), memory?.evolvedSkills),
       prompt: [prompt, ...(attachments?.lines ?? []), attachmentSection(attachments?.files), attachments?.notice].filter(Boolean).join("\n\n"),
@@ -178,7 +178,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   async afterSend(record, run) {
     const config = await loadConfig().catch(() => null);
     const binding = config && config.memory ? bindingOf(config, record) : undefined;
-    if (binding) await curateBindingMemory(binding, (turn) => run({ ...turn, provider: config?.sessionProvider }), {});
+    if (binding) await curateBindingMemory(binding, (turn) => run({ ...turn, provider: config?.sessionProvider, modelId: config?.sessionModel }), {});
   },
   openPanel: () => useWorkspace.getState().set({ panel: "dingtalk" }),
   placeOf: (record) => record.title || "钉钉群",

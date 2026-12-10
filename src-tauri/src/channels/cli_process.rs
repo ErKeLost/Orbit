@@ -39,9 +39,13 @@ pub(crate) fn run(program: &Path, args: &[String], cwd: Option<&Path>, timeout: 
 }
 
 pub(crate) fn run_command(command: &mut Command, timeout: Duration) -> Result<Output, String> {
+    run_command_with_stdin(command, Stdio::null(), timeout)
+}
+
+pub(crate) fn run_command_with_stdin(command: &mut Command, stdin: Stdio, timeout: Duration) -> Result<Output, String> {
     command
         .env("NO_COLOR", "1")
-        .stdin(Stdio::null())
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     own_process_group(command);

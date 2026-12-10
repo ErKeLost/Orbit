@@ -51,7 +51,7 @@ const SETTINGS_INDEX: SettingIndexEntry[] = [
   { id: "inbox-sources", section: "inbox", label: "收件箱来源", keywords: "通知 inbox github" },
   // 钉钉
   { id: "dingtalk-dws", section: "dingtalk", label: "钉钉 dws 连接", keywords: "钉钉 dingtalk dws 登录 安装 监听 @我" },
-  { id: "dingtalk-session-provider", section: "dingtalk", label: "钉钉会话 Provider", keywords: "钉钉 dingtalk session 会话 模型端点 模型供应商" },
+  { id: "dingtalk-session-provider", section: "dingtalk", label: "钉钉会话 Provider", keywords: "钉钉 dingtalk session 会话 模型端点 模型供应商 会话模型" },
   { id: "dingtalk-mode", section: "dingtalk", label: "钉钉回复方式", keywords: "钉钉 自动回复 草稿 把握 阈值 引用 @ ai 角标 dingtalk auto draft" },
   { id: "dingtalk-bindings", section: "dingtalk", label: "钉钉群绑定项目", keywords: "钉钉 群 项目 绑定 conversation dingtalk binding group" },
   // 抖音

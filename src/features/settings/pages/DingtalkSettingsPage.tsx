@@ -224,7 +224,7 @@ export function DingtalkSettingsPage() {
   const curate = () => {
     if (!draft) return;
     setBusy("memory-curate");
-    void curateAllMemory(draft.bindings, (turn) => isolatedTurn({ ...turn, provider: saved?.sessionProvider }))
+    void curateAllMemory(draft.bindings, (turn) => isolatedTurn({ ...turn, provider: saved?.sessionProvider, modelId: saved?.sessionModel }))
       .then((result) => {
         refresh();
         const description = result.groups
@@ -253,9 +253,18 @@ export function DingtalkSettingsPage() {
   }
   const { dws, auth, listener, login, install, memoryStatus } = status.data;
   const sessionProvider = draft.sessionProvider ?? "";
-  const providerOptions = (providers.data ?? []).filter(({ modelCount }) => modelCount > 0).map(({ id, name }) => ({ value: id, label: name || id }));
+  const sessionModel = draft.sessionModel ?? "";
+  const providerOptions = (providers.data ?? [])
+    .filter(profile => profile.models?.some(model => model.type !== "image"))
+    .map(({ id, name }) => ({ value: id, label: name || id }));
   if (sessionProvider && !providerOptions.some(({ value }) => value === sessionProvider)) {
-    providerOptions.push({ value: sessionProvider, label: sessionProvider });
+    providerOptions.push({ value: sessionProvider, label: `${sessionProvider}（不可用）` });
+  }
+  const modelOptions = (providers.data?.find(profile => profile.id === sessionProvider)?.models ?? [])
+    .filter(model => model.type !== "image")
+    .map(model => ({ value: model.id, label: model.name || model.id }));
+  if (sessionModel && !modelOptions.some(({ value }) => value === sessionModel)) {
+    modelOptions.push({ value: sessionModel, label: `${sessionModel}（不可用）` });
   }
   // 新建绑定默认落在项目列表的第一个；当前目录只有在它本身是个项目时才算（家目录不算）。
   const fallbackCwd = activeProjects(projects).find((item) => item.path === cwd)?.path ?? activeProjects(projects)[0]?.path ?? cwd;
@@ -334,9 +343,12 @@ export function DingtalkSettingsPage() {
 
       <Group title="回复方式" description="设置消息如何发送。起草会在群绑定的项目中进行，权限也由群绑定决定。">
         <Row label="会话 Provider" anchorId="dingtalk-session-provider" description={providers.isError ? "读取模型端点失败。" : "用于所有钉钉群的起草、流程和开发会话，从下一轮开始生效。"}>
-          <Select label="会话 Provider" value={sessionProvider} options={[{ value: "", label: "跟随 Pi 会话设置" }, ...providerOptions]} onChange={(sessionProvider) => patch({ sessionProvider })} />
+          <Select label="会话 Provider" value={sessionProvider} options={[{ value: "", label: "跟随 Pi 会话设置" }, ...providerOptions]} onChange={provider => { if (provider !== sessionProvider) patch({ sessionProvider: provider, sessionModel: "" }); }} />
         </Row>
-        <Row label="后台起草" description="Orbit 在后台仍可处理普通文字问答。使用 Pi 默认模型，复杂任务留给原来的项目会话。">
+        {sessionProvider && <Row label="会话模型" description="在所选 Provider 中指定钉钉会话使用的模型。">
+          <Select label="会话模型" value={sessionModel} options={[{ value: "", label: "自动选择模型" }, ...modelOptions]} onChange={sessionModel => patch({ sessionModel })} />
+        </Row>}
+        <Row label="后台起草" description="Orbit 在后台仍可处理普通文字问答。需要 Pi 扩展的模型（如 OpenCode）和复杂任务会转到桌面项目会话。">
           <Toggle label="后台起草" on={Boolean(draft.hostDrafts)} onChange={(hostDrafts) => patch({ hostDrafts })} />
         </Row>
         <Row label="默认回复方式" anchorId="dingtalk-mode" description="未单独配置的群使用这个设置。">

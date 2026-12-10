@@ -26,7 +26,7 @@ test("the desktop can enable personal semantic recall independently of group ind
   let saved = legacyConfig;
   let account = "org:first";
   native.invoke.mockImplementation(async (command, args) => {
-    if (command === "list_provider_profiles") return [{ id: "relay", name: "团队网关", modelCount: 1 }];
+    if (command === "list_provider_profiles") return [{ id: "relay", name: "团队网关", modelCount: 2, models: [{ id: "standard", name: "常规模型" }, { id: "advanced", name: "高级模型" }] }];
     if (command === "list_session_worktree_refs") return { hasHead: true, headCommit: "abcd12345678", currentBranch: "release/qa", refs: ["refs/heads/release/qa"] };
     if (command === "dingtalk_status") return { supportsOpenProject: true, dws: { installed: true }, auth: { authenticated: true, ownerProfile: account, who: "同名用户" }, login: {}, install: {}, listener: {}, config: saved };
     if (command === "dingtalk_persona") return args.update
@@ -47,8 +47,9 @@ test("the desktop can enable personal semantic recall independently of group ind
     await act(async () => mount());
     await vi.waitFor(() => expect(personal()?.getAttribute("aria-checked")).toBe("false"));
     const provider = () => host.querySelector<HTMLButtonElement>('button[aria-label="会话 Provider"]')!;
-    const chooseProvider = async (label: string) => {
-      await act(async () => provider().click());
+    const model = () => host.querySelector<HTMLButtonElement>('button[aria-label="会话模型"]');
+    const choose = async (trigger: HTMLButtonElement, label: string) => {
+      await act(async () => trigger.click());
       const option = [...document.querySelectorAll<HTMLButtonElement>('[role="option"]')].find(item => item.textContent === label)!;
       await act(async () => option.click());
     };
@@ -57,7 +58,8 @@ test("the desktop can enable personal semantic recall independently of group ind
     await act(async () => bases.click());
     await vi.waitFor(() => expect(host.textContent).toContain("当前检出：release/qa · abcd1234"));
     expect(host.querySelector<HTMLInputElement>('input[aria-label="/project 的基线分支"]')?.placeholder).toBe("跟随当前检出（自动）");
-    await chooseProvider("团队网关");
+    await choose(provider(), "团队网关");
+    await choose(model()!, "高级模型");
     expect(toggle("本人电脑指令 · 测试群")?.getAttribute("aria-checked")).toBe("false");
     const styleField = () => host.querySelector<HTMLTextAreaElement>('textarea[aria-label="表达偏好"]');
     await vi.waitFor(() => expect(styleField()?.value).toBe(account));
@@ -85,16 +87,18 @@ test("the desktop can enable personal semantic recall independently of group ind
     const save = [...host.querySelectorAll("button")].find((button) => button.textContent === "保存")!;
     await act(async () => save.click());
     await vi.waitFor(() => expect(save.disabled).toBe(true));
-    expect(native.invoke).toHaveBeenCalledWith("dingtalk_config_save", { config: { ...refreshed, hindsightPersonal: true, sessionProvider: "relay" } });
+    expect(native.invoke).toHaveBeenCalledWith("dingtalk_config_save", { config: { ...refreshed, hindsightPersonal: true, sessionProvider: "relay", sessionModel: "advanced" } });
 
     await act(async () => root.render(null));
     client.clear();
     await act(async () => mount());
     await vi.waitFor(() => expect(personal()?.getAttribute("aria-checked")).toBe("true"));
     expect(provider().textContent).toBe("团队网关");
-    await chooseProvider("跟随 Pi 会话设置");
+    expect(model()?.textContent).toBe("高级模型");
+    await choose(provider(), "跟随 Pi 会话设置");
+    expect(model()).toBeNull();
     await act(async () => [...host.querySelectorAll("button")].find((button) => button.textContent === "保存")!.click());
-    await vi.waitFor(() => expect(saved.sessionProvider).toBe(""));
+    await vi.waitFor(() => expect(saved).toMatchObject({ sessionProvider: "", sessionModel: "" }));
     expect(toggle("Hindsight 语义记忆 · 测试群")?.getAttribute("aria-checked")).toBe("false");
     await act(async () => toggle("项目记忆")!.click());
     expect(personal()?.disabled).toBe(true);

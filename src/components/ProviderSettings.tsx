@@ -31,6 +31,7 @@ import { SubscriptionAccounts } from "../features/providers/SubscriptionAccounts
 import { MagpieGateway } from "../features/providers/MagpieGateway";
 import { PiRuntimeConfiguration } from "../features/providers/PiRuntimeConfiguration";
 import { ProviderModelList } from "../features/providers/ProviderModelList";
+import { DefaultChatModel } from "../features/providers/DefaultChatModel";
 import { cachedCatalog, forgetCatalog, loadCatalog, rememberCatalog } from "../features/providers/provider-catalog";
 import { activateRuntimeProvider, saveAndActivate, syncAndActivate } from "../features/providers/provider-actions";
 import { mergeRuntimeProviders } from "../features/providers/runtime-providers";
@@ -77,7 +78,9 @@ export function ProviderSettings() {
     if (result.error) throw result.error;
     return result.data?.models ?? [];
   };
+  const globalDefault = profiles.data?.find(profile => profile.isDefault);
   return <div className="provider-settings-page">
+    <DefaultChatModel key={JSON.stringify([globalDefault?.id, globalDefault?.defaultModel])} profiles={profiles.data ?? []} />
     <PiRuntimeConfiguration onSaved={() => { changed(); void queryClient.invalidateQueries({ queryKey: ["provider-auth"] }); }} />
     <SubscriptionAccounts onChanged={changed} disabled={running} />
     <MagpieGateway key={profiles.data?.find(profile => profile.id === "magpie")?.baseUrl ?? "new-magpie"} profile={profiles.data?.find(profile => profile.id === "magpie")} onChanged={changed} disabled={running} />

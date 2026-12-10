@@ -47,10 +47,10 @@ function piState(): RpcSessionState {
  * 真实链路里 `pi_send` 只写 stdin，回包是 reader 线程从 stdout 读出来经 Channel 送回的。
  * 这里让 `pi_send` 按 Pi 的真实状态立刻回一包。
  */
-function bridge() {
+function bridge(configuredModel?: { provider: string; id: string }) {
   let channel: { onmessage(event: unknown): void };
   invoke.mockImplementation(async (name, args) => {
-    if (name === "pi_connect") { channel = args.onEvent; return { pid: 1 }; }
+    if (name === "pi_connect") { channel = args.onEvent; return { pid: 1, defaultModel: configuredModel }; }
     if (name === "set_default_model") return { provider: args.provider, id: args.modelId };
     if (name === "pi_disconnect") return;
     if (name !== "pi_send") throw new Error(`unexpected request ${name}`);
@@ -77,6 +77,21 @@ it("applies a model chosen before Pi was up, then goes online with it", async ()
   expect(current(id).state?.model?.id).toBe("glm-5.4");
   expect(pendingModel(cwd)).toBeUndefined();
   expect(invoke).toHaveBeenCalledWith("set_default_model", { provider: "fixture", modelId: "glm-5.4" });
+});
+
+it("uses the configured model when Pi starts a new session with a fallback", async () => {
+  bridge({ provider: chosen.provider, id: chosen.id });
+  await startConnection(cwd, id);
+  expect(sent[1]).toMatchObject({ type: "set_model", provider: chosen.provider, modelId: chosen.id });
+  expect(current(id).state?.model?.id).toBe(chosen.id);
+  expect(current(id).connection).toBe("online");
+});
+
+it("leaves the model alone when opening a historical session", async () => {
+  bridge({ provider: chosen.provider, id: chosen.id });
+  await startConnection(cwd, id, { sessionPath: "/fixture/history.jsonl" });
+  expect(commands()).toContain("switch_session");
+  expect(commands()).not.toContain("set_model");
 });
 
 it("does not push anything when Pi already came up with the chosen model", async () => {

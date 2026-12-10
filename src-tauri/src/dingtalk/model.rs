@@ -147,6 +147,9 @@ pub struct Config {
     pub profile: String,
     /// Pi provider for DingTalk turns. Empty uses the session's existing model selection.
     pub session_provider: String,
+    /// Empty preserves provider-only selection from older configs.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub session_model: String,
     /// 默认直接发送；`draft` 让你确认草稿再发。
     pub mode: String,
     /// `plain` 普通消息；`quote` 引用原消息回复。
@@ -198,6 +201,7 @@ impl Default for Config {
             dws_path: String::new(),
             profile: String::new(),
             session_provider: String::new(),
+            session_model: String::new(),
             mode: MODE_AUTO.into(),
             reply_style: "plain".into(),
             at_sender: true,
@@ -288,6 +292,11 @@ impl Config {
         self.dws_path = self.dws_path.trim().to_string();
         self.profile = self.profile.trim().to_string();
         self.session_provider = self.session_provider.trim().to_owned();
+        self.session_model = if self.session_provider.is_empty() {
+            String::new()
+        } else {
+            self.session_model.trim().to_owned()
+        };
         self.context_messages = clamp(self.context_messages, 0, 30);
         self.context_before = clamp(self.context_before, 0, 20);
         self.context_after = clamp(self.context_after, 0, 10);
@@ -444,14 +453,16 @@ mod tests {
     }
     #[test]
     fn config_survives_a_json_round_trip_and_missing_fields() {
-        let config = Config { enabled: true, session_provider: "relay".into(), bindings: vec![binding("cidA")], ..Config::default() };
+        let config = Config { enabled: true, session_provider: "relay".into(), session_model: "model-a".into(), bindings: vec![binding("cidA")], ..Config::default() };
         let text = serde_json::to_string(&config).unwrap();
         assert!(text.contains(r#""sessionProvider":"relay""#));
+        assert!(text.contains(r#""sessionModel":"model-a""#));
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), config);
         // 旧版本写下的文件缺字段：补默认，不是整份丢掉。
         let partial: Config = serde_json::from_str(r#"{"enabled":true,"bindings":[{"conversationId":"cidA","cwd":"/x"}]}"#).unwrap();
         assert!(partial.enabled);
         assert!(partial.session_provider.is_empty());
+        assert!(partial.session_model.is_empty());
         assert!(!partial.hindsight_personal);
         assert!(partial.junk_filter, "the draft agent may ignore abuse and spam unless the user turns the filter off");
         assert_eq!(partial.mode, MODE_AUTO);

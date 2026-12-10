@@ -62,7 +62,7 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
   };
   const { binding, config } = await liveBinding();
   const { systemPrompt, message, images, skillPaths } = await taskParts(record, binding, config, roots, context, task.workspaces);
-  const model = await applySessionProvider(id, config.sessionProvider, state.model, Boolean(images?.length));
+  const model = await applySessionProvider(id, config.sessionProvider, state.model, Boolean(images?.length), config.sessionModel);
   if (images?.length && model?.input && !model.input.includes("image")) {
     throw new Error("当前开发模型不支持图片输入");
   }

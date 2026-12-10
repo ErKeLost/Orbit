@@ -254,13 +254,24 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
     patch(id,{transcript:primed.transcript})
    }).catch(()=>undefined)
   }
-  await invoke('pi_connect',{cwd,onEvent,connectionId:id})
+  const launch = await invoke<{ defaultModel?: { provider: string; id: string } | null }>('pi_connect',{cwd,onEvent,connectionId:id})
+  const defaultModel = launch?.defaultModel
   if(options?.signal?.aborted){await invoke('pi_disconnect',{project:id}).catch(()=>{});throw new DOMException("Aborted","AbortError")}
   const state=await request<RpcSessionState>({type:'get_state'},45000,id)
   if(connections.get(id)?.token!==token)return
   patch(id,{state})
+  const deferred = !options?.background && deferredModels.has(projectKey(id))
+  // 不把新会话的默认模型应用到从历史打开的会话。
+  if (defaultModel && !deferred && !options?.sessionPath && !(options?.restoreLast && persistedSessionFile(cwd)) && !sameModel(defaultModel, state.model)) {
+   // 扩展可能在 Pi 选择初始模型后才注册目录。此时 RPC 已经能选中默认模型。
+   try {
+    await request({ type: 'set_model', provider: defaultModel.provider, modelId: defaultModel.id }, 30_000, id)
+   } catch {
+    patch(id, { notices: [`Pi 无法加载默认模型 ${defaultModel.provider}/${defaultModel.id}`] })
+   }
+  }
   // 后台连接（收件箱问数之类）不消费用户的意图：它是给前台那条选的。
-  if(!options?.background)await applyDeferredModel(id,state).catch(report)
+  if(deferred)await applyDeferredModel(id,state).catch(report)
   if(connections.get(id)?.token!==token)return
   // 模式同步不挡连接：发送前 `ensureSessionModes` 会再确认一次键，这里错了也会被纠正。
   void ensureSessionModes(id).catch(()=>{})

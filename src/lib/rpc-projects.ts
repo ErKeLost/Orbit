@@ -1,7 +1,7 @@
 import { invoke } from "./native";
 import { useWorkspace } from "./store";
 import { runRemoteHostOperation } from "./remote-runtime";
-import { activeTarget, request } from "./rpc-core";
+import { activeTarget, queryClient, request } from "./rpc-core";
 import { desktopRuntime, mobileRuntime, native, workspaceBackend } from "./runtime";
 
 /** Rust commands that are not connection state: providers, models, MCP,
@@ -53,7 +53,12 @@ export async function syncProviderModels(provider:string) {
     'sync_provider_models', { provider },
   );
 }
-export async function persistDefaultModel(provider:string,modelId:string):Promise<{provider:string;id:string}> { if(!workspaceBackend()) throw new Error('默认模型请在电脑端设置'); return invoke<{provider:string;id:string}>('set_default_model',{provider,modelId}) }
+export async function persistDefaultModel(provider: string, modelId: string): Promise<{ provider: string; id: string }> {
+  if (!workspaceBackend()) throw new Error('默认模型请在电脑端设置');
+  const result = await invoke<{ provider: string; id: string }>('set_default_model', { provider, modelId });
+  void queryClient.invalidateQueries({ queryKey: ['provider-profiles'] });
+  return result;
+}
 export type ProjectTrustMode = 'ask' | 'always' | 'never'
 export async function getProjectTrustMode():Promise<ProjectTrustMode> { if(!workspaceBackend()) throw new Error('项目权限请在电脑端设置'); return invoke<ProjectTrustMode>('get_project_trust_mode') }
 // --- MCP servers (Pi) -----------------------------------------------------

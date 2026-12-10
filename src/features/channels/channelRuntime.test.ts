@@ -257,15 +257,16 @@ test("a group keeps one ongoing session: an @ continues the session the binding 
   const { bindingId, conversationId, cwd } = currentRecord();
   const groupSession = "/sessions/group-测试2027.jsonl";
   vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({ auth: { authenticated: true, ownerProfile: "org:me" }, config: {
-    memory: false, maxReplyChars: 300, turnTimeoutSecs: 60, sessionProvider: "relay",
+    memory: false, maxReplyChars: 300, turnTimeoutSecs: 60, sessionProvider: "relay", sessionModel: "team-model",
     bindings: [{ id: bindingId, enabled: true, conversationId, cwd, permission: "full", sessionPath: groupSession }],
   } } as dingtalk.DingtalkStatusReport);
   vi.spyOn(dingtalk, "dingtalkMemoryRecall").mockResolvedValue({ personal: [], thread: [], facts: [], replies: [], context: [] });
   const open = vi.spyOn(dingtalkTabs.workspaceTabs, "openBackground");
-  mocks.models = [{ provider: "default", id: "default-model" }, { provider: "relay", id: "team-model" }];
-  // 这个会话已经在侧栏里开着：接着用那条连接，不再开第二个进程。
+  const previousModel = { provider: "relay", id: "previous-model", input: ["text"] };
+  mocks.models = [previousModel, { provider: "relay", id: "team-model" }];
+  // 这个会话已经在侧栏里开着：即使 Provider 没变，也要切到指定的模型。
   mocks.owners.set(groupSession, "group-connection");
-  snapshots.set("group-connection", { ...fresh(), state: { sessionFile: groupSession, sessionId: "s-group", isStreaming: false, isCompacting: false }, connection: "online" });
+  snapshots.set("group-connection", { ...fresh(), state: { sessionFile: groupSession, sessionId: "s-group", isStreaming: false, isCompacting: false, model: { ...previousModel, name: "Previous", reasoning: false, contextWindow: 1, maxTokens: 1 } }, connection: "online" });
   const live = queuedAdapter(dingtalkDraftAdapter.prepare, currentRecord());
   await new ChannelRuntime(live.adapter).pump();
   await flush();

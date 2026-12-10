@@ -343,24 +343,85 @@ pub(crate) fn channel_text_turn(app: &AppHandle, cwd: &str, system_prompt: &str,
     {
         let path = project(cwd)?;
         let runtime = RuntimePaths::resolve(app, &path)?;
-        let mut command = runtime.command();
-        command.current_dir(path).args([
-            "--print", "--no-extensions", "--no-skills", "--no-tools",
-            "--no-context-files", "--system-prompt", system_prompt,
-        ]);
-        if let Some(session) = session {
-            command.arg("--session").arg(session);
-        } else {
-            command.arg("--no-session");
-        }
-        command.args(["--", evidence]);
-        let output = crate::channels::cli_process::run_command(&mut command, timeout)?;
-        if output.timed_out { return Err("后台 Pi 超时".into()); }
-        if !output.success() {
-            return Err(format!("后台 Pi 进程退出，状态码 {:?}", output.code));
-        }
-        Ok(output.stdout)
+        run_channel_text(&runtime, &path, system_prompt, evidence, session, timeout, None)
     }
+}
+
+/// Host drafts keep tools and extensions disabled. Defer to a project session
+/// when the requested model relies on an extension or is unavailable here.
+pub(crate) fn host_draft_text_turn(
+    app: &AppHandle,
+    cwd: &str,
+    system_prompt: &str,
+    evidence: &str,
+    session: &Path,
+    timeout: Duration,
+    selection: (&str, &str),
+) -> Result<Option<String>, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, cwd, system_prompt, evidence, session, timeout, selection);
+        Ok(None)
+    }
+    #[cfg(desktop)]
+    {
+        let path = project(cwd)?;
+        let runtime = RuntimePaths::resolve(app, &path)?;
+        let settings = crate::bridge::settings_path(&runtime.agent_dir);
+        let defaults = if selection.0.is_empty() && settings.is_file() {
+            crate::bridge::read_json_file(settings, "Pi settings.json")?
+        } else {
+            Value::Null
+        };
+        let (provider, model_id) = if selection.0.is_empty() {
+            (defaults["defaultProvider"].as_str().unwrap_or_default(), defaults["defaultModel"].as_str().unwrap_or_default())
+        } else {
+            selection
+        };
+        let catalog;
+        let model = if provider.is_empty() {
+            None
+        } else {
+            catalog = crate::providers::read_runtime_catalog(&runtime, &path, false)?;
+            let Some(id) = catalog.get(provider).and_then(|models| models.iter()
+                .filter_map(|model| model["id"].as_str())
+                .find(|id| model_id.is_empty() || *id == model_id)) else { return Ok(None) };
+            Some((provider, id))
+        };
+        run_channel_text(&runtime, &path, system_prompt, evidence, Some(session), timeout, model).map(Some)
+    }
+}
+
+#[cfg(desktop)]
+fn run_channel_text(
+    runtime: &RuntimePaths,
+    path: &Path,
+    system_prompt: &str,
+    evidence: &str,
+    session: Option<&Path>,
+    timeout: Duration,
+    model: Option<(&str, &str)>,
+) -> Result<String, String> {
+    let mut command = runtime.command();
+    command.current_dir(path).args([
+        "--print", "--no-extensions", "--no-skills", "--no-tools",
+        "--no-context-files", "--system-prompt", system_prompt,
+    ]);
+    if let Some((provider, model_id)) = model {
+        command.args(["--provider", provider, "--model", model_id]);
+    }
+    if let Some(session) = session {
+        command.arg("--session").arg(session);
+    } else {
+        command.arg("--no-session");
+    }
+    command.args(["--", evidence]);
+    let output = crate::channels::cli_process::run_command(&mut command, timeout)?;
+    if output.timed_out { return Err("后台 Pi 超时".into()); }
+    if !output.success() {
+        return Err(format!("后台 Pi 进程退出，状态码 {:?}", output.code));
+    }
+    Ok(output.stdout)
 }
 
 /// 一行 JSON 里是否可能有内联图片。字节串扫描比先解析再递归找便宜得多，所以
@@ -505,6 +566,22 @@ fn spawn_exit_watcher(
     });
 }
 
+#[cfg(desktop)]
+fn startup_default_model(runtime: &RuntimePaths, cwd: &Path) -> Option<Value> {
+    if runtime.launch_args.iter().any(|arg| matches!(arg.as_str(), "--model" | "--models")) {
+        return None;
+    }
+    let has_project_model = crate::bridge::read_json_file(cwd.join(".pi/settings.json"), "Pi project settings.json")
+        .is_ok_and(|settings| ["defaultProvider", "defaultModel", "enabledModels"].iter().any(|key| settings.get(key).is_some()));
+    if has_project_model {
+        return None;
+    }
+    let settings = crate::bridge::read_json_file(crate::bridge::settings_path(&runtime.agent_dir), "Pi settings.json").ok()?;
+    let provider = settings["defaultProvider"].as_str()?.trim();
+    let model_id = settings["defaultModel"].as_str()?.trim();
+    (!provider.is_empty() && !model_id.is_empty()).then(|| json!({"provider": provider, "id": model_id}))
+}
+
 #[tauri::command]
 pub async fn pi_connect(
     app: AppHandle,
@@ -636,7 +713,7 @@ pub async fn pi_connect(
             diagnostic_home,
         );
         Ok(
-            json!({"pid":pid,"cwd":path,"pi":pi,"node":node,"piSource":runtime.pi_source,"piVersion":runtime.pi_version,"connectionId":id}),
+            json!({"pid":pid,"cwd":path,"pi":pi,"node":node,"piSource":runtime.pi_source,"piVersion":runtime.pi_version,"connectionId":id,"defaultModel":startup_default_model(&runtime, &path)}),
         )
     }
 }

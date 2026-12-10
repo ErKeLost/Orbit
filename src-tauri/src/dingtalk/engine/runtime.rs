@@ -70,7 +70,6 @@ impl Core {
         inner.host_dispatch
             && config.enabled
             && config.host_drafts
-            && config.session_provider.is_empty()
             && record.source == crate::channels::record::SOURCE_DINGTALK
             && !record.owner_profile.is_empty()
             && !record.host_deferred
@@ -222,7 +221,7 @@ impl Core {
         }
     }
 
-    fn defer_host_draft(&self, claimed: &Record) -> Result<(), String> {
+    fn defer_host_draft(&self, claimed: &Record, note: &str) -> Result<(), String> {
         let (mut inner, owner) = self.verified_owner()?;
         let (record, _) = inner.draft_scope(&claimed.id).ok_or("后台起草已结束")?;
         if owner != record.owner_profile
@@ -240,7 +239,7 @@ impl Core {
         row.host_deferred = true;
         row.host_run = false;
         row.draft_run.clear();
-        row.notes.push("需要项目会话，在桌面窗口可用时继续".into());
+        row.notes.push(note.into());
         write_json(&self.dir.join("dingtalk-inbox.json"), &inbox)?;
         inner.inbox = inbox;
         drop(inner);
@@ -265,17 +264,20 @@ impl Core {
             "groupContext": memory.context, "thread": memory.thread, "taskStatus": memory.work, "historyCorrections": memory.history_reviews,
             "personal": memory.personal, "replies": replies, "facts": memory.facts, "methods": memory.lessons,
             "persona": memory.persona, "maxChars": config.max_reply_chars });
-        let output = crate::pi_session::channel_text_turn(
+        let Some(output) = crate::pi_session::host_draft_text_turn(
             app,
             &record.cwd,
             SYSTEM_PROMPT,
             &prompt.to_string(),
-            Some(&session),
+            &session,
             Duration::from_secs(config.turn_timeout_secs),
-        )?;
+            (&config.session_provider, &config.session_model),
+        )? else {
+            return self.defer_host_draft(record, "后台起草无法加载所选模型，在桌面项目会话中继续");
+        };
         let draft = parse_draft(&output, config.max_reply_chars)?;
         if draft.action == "desktop" {
-            return self.defer_host_draft(record);
+            return self.defer_host_draft(record, "需要项目会话，在桌面窗口可用时继续");
         }
         let mut notes = record.notes.clone();
         notes.extend(memory.notes);

@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.109
+
+- 「模型端点」可为新会话分别选择默认 Provider 和模型。OpenCode 等 Pi 扩展注册的模型也会显示在设置中。
+- 「钉钉 → 回复方式」可独立选择会话 Provider 和模型，保存后从下一轮起草、流程或开发会话生效。依赖 Pi 扩展的模型会交给桌面项目会话处理。
+
 ## v1.0.108
 
 - Provider 设置页新增「Pi 运行时」分组，展示通过 Pi 扩展或运行环境动态注册的 Provider 与模型目录（只读来源），支持直接刷新运行时目录、应用配置并持久化默认模型到 `settings.json`。

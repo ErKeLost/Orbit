@@ -718,6 +718,62 @@ pub async fn discover(app: AppHandle) -> Result<Value, String> {
     .map_err(|e| e.to_string())?
 }
 
+/// Read the actual Pi model registry, including globally configured extensions.
+#[cfg(desktop)]
+fn runtime_catalog(app: &AppHandle) -> Result<RuntimeCatalog, String> {
+    let cwd = tempfile::tempdir().map_err(|error| error.to_string())?;
+    let runtime = RuntimePaths::resolve(app, cwd.path())?;
+    read_runtime_catalog(&runtime, cwd.path(), true)
+}
+
+type RuntimeCatalog = std::collections::BTreeMap<String, Vec<Value>>;
+
+#[cfg(desktop)]
+pub(crate) fn read_runtime_catalog(runtime: &RuntimePaths, cwd: &std::path::Path, extensions: bool) -> Result<RuntimeCatalog, String> {
+    use std::io::{Seek, Write};
+    use std::process::Stdio;
+
+    let mut input = tempfile::tempfile().map_err(|error| error.to_string())?;
+    input.write_all(b"{\"id\":\"orbit-catalog\",\"type\":\"get_available_models\"}\n")
+        .and_then(|()| input.rewind()).map_err(|error| error.to_string())?;
+    let mut command = runtime.command();
+    if extensions { command.args(&runtime.launch_args); } else { command.arg("--no-extensions"); }
+    command.current_dir(cwd).args(["--mode", "rpc", "--offline", "--no-session", "--no-tools", "--no-skills", "--no-context-files"]);
+    command.env("NODE_PATH", &runtime.node_modules).env("JITI_FS_CACHE", "false");
+    let output = crate::channels::cli_process::run_command_with_stdin(&mut command, Stdio::from(input), Duration::from_secs(12))?;
+    if output.timed_out { return Err("读取 Pi 运行时模型目录超时".into()); }
+    parse_runtime_catalog(&output.stdout)
+}
+
+#[cfg(any(desktop, test))]
+fn parse_runtime_catalog(stdout: &str) -> Result<RuntimeCatalog, String> {
+    let response = stdout.lines().filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|line| line["id"] == "orbit-catalog" && line["type"] == "response"
+            && line["command"] == "get_available_models" && line["success"] == true);
+    let models = response.as_ref().and_then(|value| value["data"]["models"].as_array())
+        .ok_or("Pi 没有返回运行时模型目录，请检查扩展是否已加载")?;
+    let mut catalog = RuntimeCatalog::new();
+    for model in models {
+        let Some(provider) = model["provider"].as_str().filter(|id| valid_provider_id(id)) else { continue };
+        let Some(id) = model["id"].as_str().filter(|id| !id.is_empty()) else { continue };
+        let entries = catalog.entry(provider.to_owned()).or_default();
+        if entries.iter().any(|entry| entry["id"] == id) { continue; }
+        // Return model metadata only. Extension models can carry headers or credentials.
+        let mut display = model_catalog_display(model, &Value::Null);
+        display["type"] = json!("chat");
+        display["output_modalities"] = json!(["text"]);
+        entries.push(display);
+    }
+    Ok(catalog)
+}
+
+async fn get_runtime_catalog(app: AppHandle) -> Result<RuntimeCatalog, String> {
+    #[cfg(desktop)]
+    { tauri::async_runtime::spawn_blocking(move || runtime_catalog(&app)).await.map_err(|error| error.to_string())? }
+    #[cfg(not(desktop))]
+    { let _ = app; Ok(RuntimeCatalog::new()) }
+}
+
 /// Query the OpenAI-compatible provider catalog configured in Pi's own files.
 /// The API key is read and used only inside this process and is never returned.
 #[tauri::command]
@@ -870,16 +926,30 @@ pub async fn list_provider_profiles(app: AppHandle) -> Result<Value, String> {
     // A missing login helper must not hide keys already stored in auth.json.
     // Package updates replace /usr/lib/Orbit; they must not be treated as a
     // credential reset. OAuth discovery can fail closed; API keys cannot.
-    let native = crate::provider_auth::query(app, "list", None).await.unwrap_or_else(|_| json!({"profiles": []}));
-    let native_profiles = native["profiles"].as_array().cloned().unwrap_or_default();
-    Ok(Value::Array(build_provider_profiles(
-        &dir,
-        &models,
-        &auth,
-        &settings,
-        &store,
-        &native_profiles,
-    )))
+    let (native, runtime) = tokio::join!(crate::provider_auth::query(app.clone(), "list", None), get_runtime_catalog(app));
+    let native = native.unwrap_or_else(|_| json!({"profiles": []}));
+    let native_profiles = native["profiles"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let mut profiles = build_provider_profiles(&dir, &models, &auth, &settings, &store, native_profiles);
+    match runtime {
+        Ok(runtime) => merge_runtime_catalog(&mut profiles, runtime),
+        Err(error) => log::debug!("无法读取 Pi 运行时模型：{error}"),
+    }
+    Ok(Value::Array(profiles))
+}
+
+fn merge_runtime_catalog(profiles: &mut Vec<Value>, runtime: RuntimeCatalog) {
+    for (id, models) in runtime {
+        let count = models.len();
+        if let Some(profile) = profiles.iter_mut().find(|profile| profile["id"] == id) {
+            if profile["dynamic"] == true {
+                profile["models"] = json!(models);
+                profile["modelCount"] = json!(count);
+            }
+        } else {
+            profiles.push(json!({"id": id, "dynamic": true, "native": false, "isDefault": false,
+                "hasApiKey": false, "models": models, "modelCount": count}));
+        }
+    }
 }
 
 #[tauri::command]

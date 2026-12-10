@@ -86,6 +86,7 @@ export type DingtalkConfig = {
   profile: string;
   /** Pi provider for DingTalk sessions. Empty uses the session's existing model selection. */
   sessionProvider?: string;
+  sessionModel?: string;
   mode: DingtalkMode;
   replyStyle: "plain" | "quote";
   atSender: boolean;

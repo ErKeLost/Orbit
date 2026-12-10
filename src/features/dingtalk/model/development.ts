@@ -59,7 +59,7 @@ export function openDevelopmentSession(record: DingtalkRecord, task: DingtalkPre
     const binding = config?.bindings.find(item => item.id === record.bindingId);
     if (!binding || !config || !inScope()) throw new Error("群绑定已变更");
     const { systemPrompt, message, images } = await taskParts(record, binding, config, roots, undefined, task.workspaces);
-    const model = await applySessionProvider(id, config.sessionProvider, state.model, Boolean(images?.length));
+    const model = await applySessionProvider(id, config.sessionProvider, state.model, Boolean(images?.length), config.sessionModel);
     if (images?.length && model?.input && !model.input.includes("image")) {
       throw new Error("当前开发模型不支持图片输入");
     }

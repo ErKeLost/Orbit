@@ -7,12 +7,21 @@ export async function applySessionProvider(
   provider: string | undefined,
   current: Model | undefined,
   needsImages = false,
+  modelId?: string,
 ): Promise<Model | undefined> {
   if (!provider) return current;
-  if (current?.provider === provider && (!needsImages || current.input?.includes("image"))) return current;
+  const supportsInput = (model: Model) => !needsImages || model.input?.includes("image");
+  if (current?.provider === provider && (!modelId || current.id === modelId) && supportsInput(current)) return current;
 
   const { models } = await request<{ models: Model[] }>({ type: "get_available_models" }, 30_000, connectionId);
-  const model = models.find((candidate) => candidate.provider === provider && (!needsImages || candidate.input?.includes("image")));
+  const candidates = models.filter((candidate) => candidate.provider === provider);
+  const model = modelId ? candidates.find((candidate) => candidate.id === modelId) : candidates.find(supportsInput);
+  if (modelId && !model) {
+    throw new Error(`钉钉会话模型「${provider}/${modelId}」不可用，请检查模型设置。`);
+  }
+  if (modelId && model && !supportsInput(model)) {
+    throw new Error(`钉钉会话模型「${provider}/${modelId}」不支持图片输入，请在钉钉设置里选择支持图片的模型。`);
+  }
   if (!model) {
     throw new Error(needsImages
       ? `Provider「${provider}」没有可用的图片输入模型，请检查钉钉会话的 Provider 设置。`
