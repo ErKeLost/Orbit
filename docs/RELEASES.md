@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.113
+
+- **新会话的第一句话现在真的能发出去**：新建会话、选「不在文件夹里工作」、或项目里还没开过会话时，输入框以前是灰的——这个页面没有绑定连接，也从来没有人去启动 pi。现在这一刻不预先挂 runtime：按下发送才起 pi，起完把这条消息直接送出去，并把这张页面绑到新连接上（不绑的话消息进了连接、屏幕上还是空的）。草稿会跟着会话一起搬过去，不会因为连接出现而丢掉刚打的字。手机端照旧等电脑端那条进程。
+- 上一版的内容（引导模式开关、消息直接进会话、```diff 红绿、本轮改动卡）在 v1.0.111 已经上车。
+
 ## v1.0.112
 
 - **用量页重做**（设置 → 用量）：新增「按渠道」，用供应商的真实品牌标记列出每个渠道花了多少钱，环形图悬停任一渠道时中心切到该渠道的读数；每日趋势改为按渠道堆叠的柱状图，费用 / Token / 请求数三种指标原地切换，补齐区间内没调用的日期，图例悬停会高亮对应渠道的色段。四张指标卡各带一条走势缩略图。
