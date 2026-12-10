@@ -6,11 +6,13 @@ import type { RpcSessionState } from "../../lib/protocol";
 import { patchConnectionSnapshot, primeConnectionSnapshot } from "../../lib/rpc";
 import { workspaceStore } from "../../lib/store";
 import { SessionScope } from "../shell/session-scope";
+import { HOME_WORKSPACE_ID, newHomeWorkspace, useShell } from "../shell/shellStore";
 import { Composer } from "./Composer";
 
 type NativeDrop = { payload: { type: "drop"; position: { x: number; y: number }; paths: string[] } };
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(),
+  connect: vi.fn(),
   ensureSessionModes: vi.fn(),
   sendPrompt: vi.fn(),
   report: vi.fn(),
@@ -27,6 +29,7 @@ vi.mock("@tauri-apps/api/webview", () => ({
 vi.mock("../../lib/native", () => ({ invoke: bridge.invoke }));
 vi.mock("../../lib/rpc", async (original) => ({
   ...await original<typeof import("../../lib/rpc")>(),
+  connect: bridge.connect,
   ensureSessionModes: bridge.ensureSessionModes,
   listProjectFiles: async () => [],
   request: async () => ({ commands: [] }),
@@ -49,6 +52,7 @@ beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("createImageBitmap", async () => ({ width: 8, height: 8, close: noop }));
   bridge.invoke.mockReset().mockResolvedValue(undefined);
+  bridge.connect.mockReset();
   bridge.ensureSessionModes.mockReset().mockResolvedValue(undefined);
   bridge.sendPrompt.mockReset();
   bridge.report.mockReset();
@@ -240,4 +244,74 @@ test("mode toggles work while Pi is still starting; sending still waits", async 
   expect(pane("starting-pane").querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.disabled).toBe(true);
   localStorage.removeItem("pi-gui.multiAgentEnabled");
   workspaceStore.setState({ multiAgentEnabled: false });
+});
+
+/** 敲一句进去（走 textarea 的 input，和真人打字同一条路径）。 */
+async function type(id: string, text: string) {
+  await act(async () => {
+    const textarea = field(id);
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, text);
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+}
+
+const pressEnter = async (id: string) => {
+  await act(async () => {
+    field(id).dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  });
+};
+
+test("a new session with no worker sends anyway: the first message starts pi", async () => {
+  // 新会话 / 主目录：这条面背后没有进程，也没有绑定连接（`connection: "offline"`）。
+  bridge.connect.mockImplementation(async () => {
+    workspaceStore.setState({
+      ...workspaceStore.getState(),
+      connection: "online",
+      connectionId: "/repo#fresh",
+      state: session("fresh"),
+    });
+  });
+  // 一条还没有连接、范围相同的空会话面（就是「新建会话」那张页面）。
+  useShell.setState({ workspaces: [{ ...newHomeWorkspace("/repo"), connectionId: "" }], activeWorkspaceId: HOME_WORKSPACE_ID } as never);
+
+  await render({ id: "fresh", connection: "" });
+
+  await type("fresh", "第一句");
+  expect(pane("fresh").querySelector<HTMLButtonElement>('button[aria-label="发送"]')?.disabled).toBe(false);
+  await pressEnter("fresh");
+
+  // 页面本身不预先挂 runtime：连接是在这一下按发送才起来的。
+  expect(bridge.connect).toHaveBeenCalledWith("/repo", "project");
+  expect(bridge.sendPrompt).toHaveBeenCalledOnce();
+  expect(bridge.sendPrompt.mock.calls[0]?.[1]).toBe("/repo#fresh");
+  expect(JSON.stringify(bridge.sendPrompt.mock.calls[0]?.[0])).toContain("第一句");
+  // 面跟着绑到那条连接上，否则消息送出去了、屏幕上还是空的。
+  expect(useShell.getState().workspaces[0]?.connectionId).toBe("/repo#fresh");
+});
+
+test("the draft survives the connection appearing: the typed words are not stranded", async () => {
+  bridge.connect.mockImplementation(async () => {
+    workspaceStore.setState({
+      ...workspaceStore.getState(),
+      connection: "online",
+      connectionId: "/repo#fresh",
+      state: session("fresh"),
+    });
+  });
+  await render({ id: "fresh", connection: "" });
+  await type("fresh", "别丢了我");
+  await pressEnter("fresh");
+  expect(JSON.stringify(bridge.sendPrompt.mock.calls[0]?.[0])).toContain("别丢了我");
+  // 发出去之后框里是空的，不会留下一条「已经发过的草稿」。
+  expect(field("fresh").value).toBe("");
+});
+
+test("a phone cannot start a worker of its own, so the composer stays disabled", async () => {
+  workspaceStore.setState({ ...workspaceStore.getState(), runtimeTarget: "mobile", cwd: "/repo" });
+  await render({ id: "phone", connection: "" });
+  await type("phone", "手机上发不出去");
+  expect(pane("phone").querySelector<HTMLButtonElement>('button[aria-label="发送"]')?.disabled).toBe(true);
+  await pressEnter("phone");
+  expect(bridge.connect).not.toHaveBeenCalled();
+  expect(bridge.sendPrompt).not.toHaveBeenCalled();
 });
