@@ -243,17 +243,61 @@ export function canSubmitPrompt(text: string, attachmentCount: number): boolean 
   return Boolean(text.trim()) || attachmentCount > 0;
 }
 
-/** Enter steers a running turn; ⌥Enter queues it as a follow-up. */
-export function sendBehavior(altKey: boolean): "steer" | "followUp" {
-  return altKey ? "followUp" : "steer";
+/**
+ * Enter sends with the user's preferred behavior; ⌥Enter sends the other one.
+ *
+ * The preference is "引导模式" (`steerMode` in settings): off means a running
+ * turn keeps queueing the message as a follow-up, on means it steers into the
+ * turn. `altKey` stays the escape hatch either way, so neither side needs the
+ * settings page to send once with the other behavior.
+ */
+export function sendBehavior(altKey: boolean, steerMode = false): "steer" | "followUp" {
+  const preferred = steerMode ? "steer" : "followUp";
+  if (!altKey) return preferred;
+  return preferred === "steer" ? "followUp" : "steer";
 }
 
 /**
- * A steer goes into the running turn, so it gets no bubble of its own; a fresh
- * prompt or a follow-up appears optimistically right away.
+ * A message the user just sent always becomes a bubble in the conversation right
+ * away — including one that pi will only pick up at the next turn boundary.
+ *
+ * The old rule hid steering messages until pi confirmed them, which left the
+ * words sitting in the strip above the composer and made a steer look like a
+ * queue entry. The bubble is optimistic: `message_start` replaces it in place
+ * when pi delivers, `queue_update` drops it if pi stopped listing the text, and
+ * a failed send reverts it.
  */
-export function showsOptimisticPreview(partCount: number, running: boolean, behavior: "steer" | "followUp"): boolean {
-  return partCount > 0 && !(running && behavior === "steer");
+export function showsOptimisticPreview(partCount: number): boolean {
+  return partCount > 0;
+}
+
+/**
+ * Queue rows that still have nothing to show for themselves in the conversation.
+ *
+ * Matching is by text because that is what pi's queue carries (`queue_update`
+ * only has strings) and what the optimistic bubble was built from. A bubble with
+ * an image and no words has no text to match, so an empty `shown` entry hides the
+ * next empty queue row instead — one attachment, one hidden row.
+ */
+export function pendingQueueRows(
+  steering: readonly string[],
+  followUp: readonly string[],
+  shown: readonly string[] = [],
+): { text: string; kind: "steer" | "followUp" }[] {
+  const visible = new Set(shown.map((text) => text.trim()).filter(Boolean));
+  let blankShown = shown.filter((text) => !text.trim()).length;
+  const keep = (text: string) => {
+    if (visible.has(text.trim())) return false;
+    if (!text.trim() && blankShown > 0) {
+      blankShown -= 1;
+      return false;
+    }
+    return true;
+  };
+  return [
+    ...steering.filter(keep).map((text) => ({ text, kind: "steer" as const })),
+    ...followUp.filter(keep).map((text) => ({ text, kind: "followUp" as const })),
+  ];
 }
 
 type PreviewPart = { type: "text"; text: string } | { type: "image"; mimeType: string; url: string };

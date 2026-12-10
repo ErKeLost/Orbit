@@ -16,6 +16,7 @@ import { useRuntimeDiscovery, type RuntimeDiscovery } from "../../../lib/runtime
 import { clearSessionHistory, connect, deleteMcpServer, desktopRuntime, disconnect, getGuiSettings, getProjectTrustMode, imageConfig, listMcpServers, loadMessages, mcpConfigLocation, PI_NOTICE_KEYS, refresh, refreshCapabilities, report, request, saveImageConfig, saveMcpServer, setGuiSetting, setProjectTrustMode, type ImageConfigPatch, type McpServerView, type PiNoticeKey, type ProjectTrustMode } from "../../../lib/rpc";
 import { CACHE_WARMING_LABELS, CODEMODE_TOOL, MCP_EXPOSURE_LABELS, TOOL_SEARCH_TOOL, inactiveCapabilityTools, parseCapabilities, availableMediaModels } from "../../../lib/capabilities";
 import { persistState } from "../../../lib/persistent";
+import { setSteerMode, useSteerMode } from "../../../lib/steer-mode";
 import { getRemoteHost, relaySettingsStatus, rememberRemoteHostEnabled, saveRelaySettings, startRemoteHost, stopRemoteHost, type RelaySettingsStatus, type RemoteHostInfo } from "../../../lib/remote-host";
 import { GLOBAL_SHORTCUT, NOTIFY_ON_COMPLETE_KEY, readAutostart, readGlobalShortcut, readKeepAwake, writeAutostart, writeGlobalShortcut, writeKeepAwake } from "../../../lib/desktop-integration";
 import { readStartupPanel, STARTUP_PANELS, writeStartupPanel } from "../../../lib/startup-panel";
@@ -319,7 +320,13 @@ function ContextSettings({ cwd, desktop, status, running, state, onCompact }: { 
 }
 
 function QueueSettings({ status, state }: { status: string; state: RpcSessionState | null }) {
-  return <>{(["steering", "followUp"] as const).map(kind => <SettingRow key={kind} title={kind === "steering" ? "引导消息" : "跟进消息"} description={kind === "steering" ? "当前工具调用完成后交给模型。" : "本轮任务全部结束后交给模型。"}><Select label={kind === "steering" ? "引导消息模式" : "跟进消息模式"} disabled={status !== "online"} value={(kind === "steering" ? state?.steeringMode : state?.followUpMode) ?? ""} options={QUEUE_MODE_OPTIONS} onChange={value => void applySetting({ type: kind === "steering" ? "set_steering_mode" : "set_follow_up_mode", mode: value as "all" | "one-at-a-time" }).catch(report)} /></SettingRow>)}</>;
+  const steerMode = useSteerMode();
+  return <>
+    <SettingRow title="引导模式" description="开启后，回合进行中回车插进当前回合（下一次模型调用前生效）；关闭则排到本轮结束之后。两种状态下 ⌥Enter 都走另一个行为。">
+      <Toggle label="引导模式" on={steerMode} onChange={setSteerMode} />
+    </SettingRow>
+    {(["steering", "followUp"] as const).map(kind => <SettingRow key={kind} title={kind === "steering" ? "引导消息" : "跟进消息"} description={kind === "steering" ? "当前工具调用完成后交给模型。" : "本轮任务全部结束后交给模型。"}><Select label={kind === "steering" ? "引导消息模式" : "跟进消息模式"} disabled={status !== "online"} value={(kind === "steering" ? state?.steeringMode : state?.followUpMode) ?? ""} options={QUEUE_MODE_OPTIONS} onChange={value => void applySetting({ type: kind === "steering" ? "set_steering_mode" : "set_follow_up_mode", mode: value as "all" | "one-at-a-time" }).catch(report)} /></SettingRow>)}
+  </>;
 }
 
 function DesktopIntegrationSettings({ desktop }: { desktop: boolean }) {
