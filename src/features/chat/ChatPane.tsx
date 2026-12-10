@@ -19,6 +19,7 @@ import { TerminalDock } from "../terminal/TerminalDock";
 import { CHAT_PANE_ID, useShell } from "../shell/shellStore";
 import { useAppearance } from "../../lib/appearance";
 import { ErrorRow, InitialWorking, TranscriptGroupView, TranscriptSkeleton } from "./Transcript";
+import { TurnChangesCard } from "./TurnChanges";
 import { Composer } from "./Composer";
 import { DevelopmentSessionBar } from "../dingtalk/DevelopmentSessionBar";
 import { isDevelopmentSession } from "../dingtalk/model/development";
@@ -356,6 +357,8 @@ export function ChatPane({
               </>
             )}
             {transcript.error && !transcript.running && transcript.error !== lastMessageError ? <ErrorRow error={transcript.error} /> : null}
+            {/* 这一轮改了什么：工具卡说每次调用，这张卡说整轮。 */}
+            <TurnChangesCard running={transcript.running} />
           </div>
           </div>
         </div>
