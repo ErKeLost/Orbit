@@ -25,6 +25,7 @@ import {
   prepareImageFiles,
   previewUserMessage,
   sendBehavior,
+  pendingQueueRows,
   showsOptimisticPreview,
   splitAttachments,
   stripPastedSuffix,
@@ -85,16 +86,41 @@ describe("send conditions", () => {
     expect(canSubmitPrompt("", 1)).toBe(true);
   });
 
-  test("⌥Enter queues a follow-up, Enter steers", () => {
-    expect(sendBehavior(false)).toBe("steer");
-    expect(sendBehavior(true)).toBe("followUp");
+  test("without 引导模式 Enter queues a follow-up and ⌥Enter steers", () => {
+    expect(sendBehavior(false)).toBe("followUp");
+    expect(sendBehavior(true)).toBe("steer");
   });
 
-  test("a steer into a running turn gets no optimistic bubble", () => {
-    expect(showsOptimisticPreview(0, false, "steer")).toBe(false);
-    expect(showsOptimisticPreview(1, false, "steer")).toBe(true);
-    expect(showsOptimisticPreview(1, true, "steer")).toBe(false);
-    expect(showsOptimisticPreview(1, true, "followUp")).toBe(true);
+  test("with 引导模式 Enter steers and ⌥Enter still queues", () => {
+    expect(sendBehavior(false, true)).toBe("steer");
+    expect(sendBehavior(true, true)).toBe("followUp");
+  });
+
+  test("a sent message gets a bubble right away, steering included", () => {
+    expect(showsOptimisticPreview(0)).toBe(false);
+    expect(showsOptimisticPreview(1)).toBe(true);
+    expect(showsOptimisticPreview(2)).toBe(true);
+  });
+
+
+  test("a message that already has a bubble is not repeated above the composer", () => {
+    expect(pendingQueueRows(["改方向"], ["稍后再补一个测试"], ["改方向"])).toEqual([
+      { text: "稍后再补一个测试", kind: "followUp" },
+    ]);
+  });
+
+  test("nothing to show means the strip is gone, not an empty hairline", () => {
+    expect(pendingQueueRows(["改方向"], [], ["改方向"])).toEqual([]);
+    expect(pendingQueueRows([], [], [])).toEqual([]);
+  });
+
+  test("an attachment-only bubble hides the empty queue row, not a neighbouring one", () => {
+    expect(pendingQueueRows(["", "改方向"], [], [" "])).toEqual([{ text: "改方向", kind: "steer" }]);
+    expect(pendingQueueRows(["", ""], [], [" "])).toEqual([{ text: "", kind: "steer" }]);
+  });
+
+  test("order is steering first, then follow-ups, same as pi reports them", () => {
+    expect(pendingQueueRows(["a", "b"], ["c"], []).map((row) => row.kind)).toEqual(["steer", "steer", "followUp"]);
   });
 
   test("a text-only preview stays a string; an image makes it parts", () => {

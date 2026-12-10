@@ -60,6 +60,9 @@ const DURABLE_KEYS = [
   // the background. A phone that lost this would silently stop being reachable
   // between two launches, which is the same class as losing the pairing itself.
   "orbit.background.connection",
+  // 引导模式：运行中回车是插进当前回合还是排队。改错了会让每一轮的手感都不对，
+  // 所以它和别的偏好一样要能挺过一次 WebView 存储清理。
+  "orbit.steerMode",
 ] as const
 
 const STORE_FILE = "orbit-state.json"

@@ -117,6 +117,23 @@ const queuedStillPending = (item: DisplayMessage, queue: Transcript['queue']) =>
   const text = messagePlainText(item.message)
   return queue.steering.includes(text) || queue.followUp.includes(text)
 }
+/**
+ * 会话里已经画成气泡、但 pi 还没确认的排队消息。
+ *
+ * 拼成一条字符串是为了能当选择器的原始值用：数组每次都新建，会让 composer 在
+ * 每个流式事件上重渲；没有排队预览时它一直是空字符串。
+ *
+ * 只有图、没有正文的那条在 pi 的队列里也是空字符串，所以这里占一个空格：
+ * 分隔之后它仍然是一个“空文字”的位置，排队条知道该少画哪一行。
+ */
+export function queuedPreviewTexts(transcript: Pick<Transcript, 'messages'>): string {
+  const texts: string[] = []
+  for (const item of transcript.messages) {
+    if (!isQueuedPreview(item)) continue
+    texts.push(messagePlainText(item.message).trim() || ' ')
+  }
+  return texts.join('\u0000')
+}
 // Removing a queued row can move the assistant that still owns incoming deltas.
 function keepMessages(state: Transcript, keep: (item: DisplayMessage, index: number) => boolean): Transcript {
   const messages = state.messages.filter(keep)

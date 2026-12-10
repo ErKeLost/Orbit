@@ -6,6 +6,7 @@ import {
   type ReactElement,
   type ReactNode,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -13,6 +14,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { FileTypeIcon } from "../features/shell/FileTypeIcon";
 import { useShell } from "../features/shell/shellStore";
 import { highlightToHtml, peekHtml } from "../lib/highlight";
+import { diffFenceLines, diffFenceStat, isDiffFence } from "../lib/diff-fence";
 import { navigatesWebview } from "../lib/link-safety";
 import type { RenderOptions } from "beautiful-mermaid";
 
@@ -442,6 +444,46 @@ function CodeFrame({ language, code, children }: { language?: string; code: stri
   );
 }
 
+const DIFF_ROW: Record<string, string> = {
+  add: "bg-diff-add-bg text-diff-add-fg",
+  del: "bg-diff-del-bg text-diff-del-fg",
+  hunk: "bg-fill-weak text-ink-3",
+  meta: "text-ink-3",
+  context: "text-ink-2",
+};
+
+/**
+ * 聊天里的 ```diff：红绿加减号，一行一行画。
+ *
+ * 不走 shiki：diff 的颜色是主题里那四个 `--color-diff-*`，和源码管理面板同源，
+ * 明暗切换不用重新 tokenize；行数概览也直接数围栏里的增减行。
+ */
+const DiffBlock = memo<{ code: string }>(({ code }) => {
+  const lines = useMemo(() => diffFenceLines(code), [code]);
+  const stat = useMemo(() => diffFenceStat(lines), [lines]);
+  return (
+    <div className="min-w-0" dir="ltr">
+      {stat.additions || stat.deletions ? (
+        <div className="flex items-center justify-end gap-2 px-3 py-1 text-2xs tabular-nums">
+          <span className="text-diff-add-fg">+{stat.additions}</span>
+          <span className="text-diff-del-fg">−{stat.deletions}</span>
+        </div>
+      ) : null}
+      <div className="overflow-x-auto pb-1">
+        {lines.map((line, index) =>
+          line.text ? (
+            <div key={index} className={`whitespace-pre px-3 font-mono text-xs leading-5 ${DIFF_ROW[line.kind]}`}>
+              {line.text}
+            </div>
+          ) : (
+            <div key={index} className="h-2" />
+          ),
+        )}
+      </div>
+    </div>
+  );
+});
+
 export function Pre({
   children,
   settleDelay = 180,
@@ -457,6 +499,8 @@ export function Pre({
   const body =
     language === "mermaid" ? (
       <Mermaid code={code} settleDelay={settleDelay} />
+    ) : isDiffFence(language) ? (
+      <DiffBlock code={code} />
     ) : language && DIAGRAM_LANGUAGES.has(language) ? (
       <div className="markdown-diagram-shell" dir="ltr">
         <Diagram code={code} language={language} />
