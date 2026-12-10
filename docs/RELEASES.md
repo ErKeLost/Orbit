@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.111
+
+- 运行中发出的消息立刻进会话：以前它只停在输入框顶上那行「正在引导…」，因为 steer 投递被排除在乐观气泡之外；现在一发送就是一条用户气泡，Pi 确认时原地替换，本轮结束而 Pi 队列里已没有这条文字就撤掉，发送失败则连草稿一起退回。排队条也不再重复已经在会话里的话，只留别处排进来的那几条。
+- 设置 → 对话 → 队列新增 **引导模式**：关闭（默认）时运行中回车排到本轮结束之后（follow-up），打开则插进当前回合（steer）；两种状态下 ⌥Enter 都走另一个行为，输入框提示和发送按钮提示跟着变。这是本机偏好，不写进 `settings.json`。
+- 会话里的 ```diff 段围栏按主题的 diff 配色画成红绿加减号，并给出「+N −M」概览；文件头和 hunk 头不算增删行。
+- 一轮结束后，会话末尾出现「N 个文件改动 +X −Y」的汇总卡：一行一个文件，行数可展开成那次改动自己的 diff（与源码管理面板同一套渲染），「查看改动」直达侧边栏的变更页。只统计本轮工具真的改过的文件，命令输出里夹带的 patch 和读取内容不算。
+
 ## v1.0.110
 
 - 内置 Pi 运行时升到 1.9.0，新增 **Google AI Ultra 订阅登录**：设置 → 供应商 → 订阅与账户里可直接登录个人 Ultra 账户，使用 Gemini 4 Hydrogen / Neon / Carbon 与 Gemini 3.5 Flash-Lite，额度算在 Ultra 的第三方月度额度上，不影响 Antigravity 和 Gemini app。同意屏显示的是 Pi（Google 只批准了 Pi 的 client）。
