@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.114
+
+- **模型现在知道今天是几号**：组 context 时会在 system prompt 里放一段 `<current_date>`——当地日期、星期、时区和偏移，每个 run 开始时重读一次（跑过午夜的会话不会一直以为昨天是今天）。此前问「最新的日本动漫」，模型会拿训练数据里的年份去猜，搜索 query 里带着错的年份，工具再准也搜不到；现在这类问题有了参照，说明里也明确「以此为准，不要用训练数据里的年份推断」。日期和星期按本机时区算而不是 UTC，跨年跨时区不会写错一天；段落里不含具体时刻，避免每次请求的 system prompt 都变、把前缀缓存废掉。
+
 ## v1.0.113
 
 - **新会话的第一句话现在真的能发出去**：新建会话、选「不在文件夹里工作」、或项目里还没开过会话时，输入框以前是灰的——这个页面没有绑定连接，也从来没有人去启动 pi。现在这一刻不预先挂 runtime：按下发送才起 pi，起完把这条消息直接送出去，并把这张页面绑到新连接上（不绑的话消息进了连接、屏幕上还是空的）。草稿会跟着会话一起搬过去，不会因为连接出现而丢掉刚打的字。手机端照旧等电脑端那条进程。
