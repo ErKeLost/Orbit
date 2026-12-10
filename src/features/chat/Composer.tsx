@@ -13,6 +13,7 @@ import { CHAT_PANE_ID, useActiveWorkspace } from "../shell/shellStore";
 import { base64ToBlob } from "../../lib/image-bytes";
 import { encodeBlobToBase64, encodeClipboardImage } from "../../lib/image-encode";
 import { shouldFocusComposer, shouldSubmitComposer } from "../../lib/composer";
+import { useSteerMode } from "../../lib/steer-mode";
 import { withInboxAsk } from "../../lib/inbox-ask";
 import { useMetrics } from "../../hooks/use-metrics";
 import { Popover } from "../../shared/ui/Popover";
@@ -27,6 +28,7 @@ import { ModelPicker } from "./ModelPicker";
 import { MessageQueueView } from "./MessageQueueView";
 import { ComposerTasks } from "./TaskList";
 import { parsePlanKey, sessionPlanKey } from "./todos";
+import { queuedPreviewTexts } from "../../lib/protocol/transcript";
 import { ComposerPalette, type PalettePick, type PaletteRequest } from "./ComposerPalette";
 import { DraftField, type DraftHandle } from "./ComposerDraftField";
 import { moveComposerDraft, readComposerDraft, updateComposerDraft, useComposerDraft } from "./composerDrafts";
@@ -309,7 +311,7 @@ function editingSomewhereElse(field: HTMLElement | null) {
 
 /** Orbit `AccessPicker`-shaped pills for Pi's session modes. */
 /** Orbit `ComposerAction`: white square send / stop. */
-function ComposerAction({ busy, disabled, hasValue, onSend, onStop }: { busy: boolean; disabled: boolean; hasValue: boolean; onSend: () => void; onStop: () => void }) {
+function ComposerAction({ busy, steerMode, disabled, hasValue, onSend, onStop }: { busy: boolean; steerMode: boolean; disabled: boolean; hasValue: boolean; onSend: () => void; onStop: () => void }) {
   if (disabled) {
     return (
       <button type="button" title="Send" aria-label="发送" disabled className="composer-send primary-action grid size-6.5 place-items-center rounded-md disabled:cursor-default">
@@ -319,7 +321,13 @@ function ComposerAction({ busy, disabled, hasValue, onSend, onStop }: { busy: bo
   }
   if (busy) {
     return hasValue ? (
-      <button type="button" title="引导当前回复 (Enter) · 排队 (⌥Enter)" aria-label="发送引导" onClick={onSend} className="composer-send primary-action grid size-6.5 place-items-center rounded-md">
+      <button
+        type="button"
+        title={steerMode ? "引导当前回复 (Enter) · 排队 (⌥Enter)" : "排到本轮结束 (Enter) · 引导 (⌥Enter)"}
+        aria-label={steerMode ? "发送引导" : "发送排队"}
+        onClick={onSend}
+        className="composer-send primary-action grid size-6.5 place-items-center rounded-md"
+      >
         <ArrowUp className="size-3.5" strokeWidth={2.25} />
       </button>
     ) : (
@@ -336,6 +344,8 @@ function ComposerAction({ busy, disabled, hasValue, onSend, onStop }: { busy: bo
 }
 
 type ComposerProps = { onSubmitted: () => void; centered?: boolean; paneId?: string; visible?: boolean };
+
+const EMPTY_TEXTS: string[] = [];
 
 /** A pending edit may outlive its composer (system picker, clipboard read, image encoding). */
 type DraftOwner = { key: string };
@@ -370,6 +380,8 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
   const compacting = useWorkspace((state) => state.transcript.compacting);
   const queue = useWorkspace((state) => state.transcript.queue);
   const online = useWorkspace((state) => state.connection === "online");
+  // 引导模式（设置 › 对话 › 队列）：运行中回车是插进当前回合，还是排到回合结束。
+  const steerMode = useSteerMode();
   // 三个模式开关在 Pi 启动中就能点：开关值先落在本地，连上后 `ensureSessionModes` 推给 Pi（发送前还会再核对一次）。
   const live = useWorkspace((state) => state.connection === "online" || state.connection === "connecting");
   const runtimeTarget = useWorkspace((state) => state.runtimeTarget);
@@ -631,9 +643,9 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
           return { type: "image" as const, mimeType: item.mimeType, url };
         }),
       ];
-      // Steering goes into the running turn; only a fresh prompt or a
-      // follow-up appears optimistically as a new bubble.
-      const showPreview = showsOptimisticPreview(previewContent.length, running, streamingBehavior);
+      // 话已经发出去了，就先在会话里出现（pi 确认时原地替换；撤回或发送失败再消失）。
+      // 没这一步，运行中发出的消息只会停在 composer 顶部那行排队条里，看着像“被收起来了”。
+      const showPreview = showsOptimisticPreview(previewContent.length);
       if (showPreview) {
         applyLocalEvent(target, {
           type: "queued_preview",
@@ -691,10 +703,10 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
       if (!shouldSubmitComposer({ key: event.key, shiftKey: event.shiftKey, isComposing: event.nativeEvent.isComposing, keyCode: event.keyCode }, false)) return;
       event.preventDefault();
       if (!online) return;
-      // Enter steers a running turn; ⌥Enter queues it as a follow-up.
-      void submit(sendBehavior(event.altKey));
+      // Enter uses the 引导模式 preference; ⌥Enter sends the other behavior.
+      void submit(sendBehavior(event.altKey, steerMode));
     },
-    [online, submit],
+    [online, steerMode, submit],
   );
 
   // 语音输入：录音 → speech.json 配置的转写端点 → 文字追加进草稿。没检测到人声
@@ -734,6 +746,9 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
   // 流式回复的每个 tick 都不会让整个 Composer 重渲。
   const planKey = useWorkspace((state) => sessionPlanKey(state.transcript));
   const plan = useMemo(() => parsePlanKey(planKey), [planKey]);
+  // 已经在会话里画成气泡的那几条不再占着这一行（否则同一句话出现两次）。
+  const shownQueueKey = useWorkspace((state) => queuedPreviewTexts(state.transcript));
+  const shownQueue = useMemo(() => (shownQueueKey ? shownQueueKey.split("\u0000") : EMPTY_TEXTS), [shownQueueKey]);
 
   return (
     <div className={`relative mx-auto w-full max-w-4xl ${centered ? "" : "p-1.5 pt-0"}`} data-session-composer>
@@ -760,6 +775,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
               steering={queue.steering}
               followUp={queue.followUp}
               running={running}
+              shown={shownQueue}
               onSteer={(text) => void steerFollowUp(text, target).catch(report)}
               onClear={() => void recallQueue(target).catch(report)}
             />
@@ -798,7 +814,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
             turnKey={turnKey}
             nextStepSeq={settleSeq}
             onSuggest={requestSuggestion}
-            placeholder={running ? "引导当前回复，⌥Enter 排队…" : "Ask, build, / for commands, @ for references..."}
+            placeholder={running ? (steerMode ? "引导当前回复，⌥Enter 排队…" : "排到本轮结束，⌥Enter 引导…") : "Ask, build, / for commands, @ for references..."}
             onKeyDown={onKeyDown}
             onPalette={setPalette}
             onHistory={navigateHistory}
@@ -973,9 +989,10 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
               />
               <ComposerAction
                 busy={running}
+                steerMode={steerMode}
                 disabled={!online}
                 hasValue={hasValue || attachments.length > 0}
-                onSend={() => void submit("steer")}
+                onSend={() => void submit(sendBehavior(false, steerMode))}
                 onStop={() => void stop(target).catch(report)}
               />
             </div>

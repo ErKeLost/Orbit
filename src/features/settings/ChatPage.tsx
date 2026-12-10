@@ -1,6 +1,7 @@
 import { useWorkspace } from "../../lib/store";
 import { useMetrics } from "../../hooks/use-metrics";
 import { request, report } from "../../lib/rpc";
+import { setSteerMode, useSteerMode } from "../../lib/steer-mode";
 import { Group, Row, Select, Toggle } from "../../shared/ui/controls";
 import { ImageHistorySettings } from "./ImageHistorySettings";
 import { toast } from "../../shared/ui/toast";
@@ -11,6 +12,7 @@ export function ChatPage() {
   const running = useWorkspace((state) => state.transcript.running);
   const state = useWorkspace((workspace) => workspace.state);
   const { runtime } = useMetrics();
+  const steerMode = useSteerMode();
 
   const apply = async (command: Parameters<typeof request>[0], label: string) => {
     try {
@@ -35,6 +37,9 @@ export function ChatPage() {
         </Row>
       </Group>
       <Group title="队列" description="回合进行中发来的消息如何交给模型。">
+        <Row label="引导模式" description="开启后，回合进行中回车插进当前回合（下一次模型调用前生效）；关闭则排到本轮结束之后。两种状态下 ⌥Enter 都走另一个行为。">
+          <Toggle label="引导模式" on={steerMode} onChange={setSteerMode} />
+        </Row>
         <Row label="引导消息" description="当前工具调用完成后交给模型。">
           <Select
             label="引导消息模式"

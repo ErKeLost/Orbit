@@ -1,37 +1,44 @@
 import { CornerDownRight, ListEnd, Trash } from "../../shared/ui/icons";
+import { pendingQueueRows } from "./composerModel";
 
 /**
  * Queued messages sit at the *top* of the composer box — the same hairline
  * and surface as the field, never a card riding above it and never a footer
- * under the toolbar. The words
- * still have not reached the turn: follow-ups wait for it, steering messages
- * are already on their way into the running turn. "Steer" promotes a
- * follow-up; the trash removes the whole queue back into the draft (Pi has no
- * per-item delete), so it is one control per row rather than a fake per-item
- * delete.
+ * under the toolbar.
+ *
+ * This strip is only for messages that are **not** in the conversation yet:
+ * a message the user just sent is drawn as a bubble in the transcript, so it is
+ * filtered out here (see `shown`). What is left is what nothing else shows —
+ * messages queued from another device, or by an extension that never went
+ * through this composer.
+ *
+ * "Steer" promotes a follow-up; the trash removes the whole queue back into the
+ * draft (Pi has no per-item delete), so it is one control per row rather than a
+ * fake per-item delete.
  *
  * `running` makes the wording honest: steering messages are only consumed by a
  * turn that is actually running. Once the turn has settled, the row is not
  * 「正在引导」 — it goes out at the start of the next turn, so say that instead
  * of showing progress that is not happening.
  */
+
 export function MessageQueueView({
   steering,
   followUp,
   running,
+  shown,
   onSteer,
   onClear,
 }: {
   steering: string[];
   followUp: string[];
   running?: boolean;
+  /** 已经在会话里画出气泡的文字：它们不属于这一行。 */
+  shown?: readonly string[];
   onSteer?: (text: string) => void;
   onClear?: () => void;
 }) {
-  const rows = [
-    ...steering.map((text) => ({ text, kind: "steer" as const })),
-    ...followUp.map((text) => ({ text, kind: "followUp" as const })),
-  ];
+  const rows = pendingQueueRows(steering, followUp, shown);
   if (rows.length === 0) return null;
   const inFlight = running !== false;
   return (
