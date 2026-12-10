@@ -786,22 +786,20 @@ fn model_catalog_display(model: &Value, overrides: &Value) -> Value {
     display
 }
 
-#[tauri::command]
-pub async fn list_provider_profiles(app: AppHandle) -> Result<Value, String> {
-    let dir = agent_dir()?;
-    let models = read_json_file(dir.join("models.json"), "Pi models.json")
-        .unwrap_or_else(|_| json!({"providers": {}}));
-    let auth = read_json_file(dir.join("auth.json"), "Pi auth.json").unwrap_or_else(|_| json!({}));
-    let settings =
-        read_json_file(dir.join("settings.json"), "Pi settings.json").unwrap_or_else(|_| json!({}));
-    let default_provider = settings.get("defaultProvider").and_then(Value::as_str);
+fn build_provider_profiles(
+    dir: &std::path::Path,
+    models: &Value,
+    auth: &Value,
+    settings: &Value,
+    store: &Value,
+    native_profiles: &[Value],
+) -> Vec<Value> {
+    let default_provider = settings
+        .get("defaultProvider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let default_model = settings.get("defaultModel").and_then(Value::as_str);
-    let store = load_provider_store(&dir).unwrap_or_else(|_| json!({"providers": {}}));
-    // A missing login helper must not hide keys already stored in auth.json.
-    // Package updates replace /usr/lib/Orbit; they must not be treated as a
-    // credential reset. OAuth discovery can fail closed; API keys cannot.
-    let native = crate::provider_auth::query(app, "list", None).await.unwrap_or_else(|_| json!({"profiles": []}));
-    let native_profiles = native["profiles"].as_array().cloned().unwrap_or_default();
     let mut ids = std::collections::BTreeSet::new();
     ids.extend(native_profiles.iter().filter_map(|profile| profile["id"].as_str().map(str::to_owned)));
     if let Some(providers) = models.get("providers").and_then(Value::as_object) {
@@ -810,11 +808,19 @@ pub async fn list_provider_profiles(app: AppHandle) -> Result<Value, String> {
     if let Some(providers) = store.get("providers").and_then(Value::as_object) {
         ids.extend(providers.keys().cloned());
     }
-    let profiles = ids.into_iter().map(|id| {
+    // Extensions (e.g. via settings.json `extensions`) register providers only
+    // inside the live Pi process; they never appear in models.json or auth.json.
+    // Carry an active defaultProvider forward as a dynamic profile so the UI
+    // knows its default status and defaultModel even before Pi finishes booting.
+    if let Some(provider) = default_provider.filter(|value| valid_provider_id(value)) {
+        ids.insert(provider.to_owned());
+    }
+    ids.into_iter().map(|id| {
         let config = models.get("providers").and_then(|items| items.get(&id)).unwrap_or(&Value::Null);
         let saved = store.get("providers").and_then(|items| items.get(&id)).unwrap_or(&Value::Null);
         let native_profile = native_profiles.iter().find(|profile| profile["id"] == id);
-        let native = auth_type(&auth, &id) == Some("oauth") || config.get("baseUrl").is_none();
+        let dynamic = config.is_null() && saved.is_null() && native_profile.is_none();
+        let native = auth_type(auth, &id) == Some("oauth") || config.get("baseUrl").is_none();
         let profile_models = if native {
             native_profile.and_then(|profile| profile.get("models")).cloned()
         } else {
@@ -842,14 +848,38 @@ pub async fn list_provider_profiles(app: AppHandle) -> Result<Value, String> {
             "defaultModel": if default_provider == Some(id.as_str()) { default_model } else { saved.get("defaultModel").and_then(Value::as_str) },
             "models": profile_models,
             "native": native && native_profile.is_some(),
-            "hasApiKey": stored_api_key(&auth, &id).is_some(),
-            "secretRef": crate::secrets::ref_for(&dir, &id),
-            "authType": auth_type(&auth, &id),
-            "isOAuth": auth_type(&auth, &id) == Some("oauth"),
+            "dynamic": dynamic,
+            "hasApiKey": stored_api_key(auth, &id).is_some(),
+            "secretRef": crate::secrets::ref_for(dir, &id),
+            "authType": auth_type(auth, &id),
+            "isOAuth": auth_type(auth, &id) == Some("oauth"),
             "modelCount": profile_models.as_array().map(Vec::len).unwrap_or(0)
         })
-    }).collect::<Vec<_>>();
-    Ok(Value::Array(profiles))
+    }).collect()
+}
+
+#[tauri::command]
+pub async fn list_provider_profiles(app: AppHandle) -> Result<Value, String> {
+    let dir = agent_dir()?;
+    let models = read_json_file(dir.join("models.json"), "Pi models.json")
+        .unwrap_or_else(|_| json!({"providers": {}}));
+    let auth = read_json_file(dir.join("auth.json"), "Pi auth.json").unwrap_or_else(|_| json!({}));
+    let settings =
+        read_json_file(dir.join("settings.json"), "Pi settings.json").unwrap_or_else(|_| json!({}));
+    let store = load_provider_store(&dir).unwrap_or_else(|_| json!({"providers": {}}));
+    // A missing login helper must not hide keys already stored in auth.json.
+    // Package updates replace /usr/lib/Orbit; they must not be treated as a
+    // credential reset. OAuth discovery can fail closed; API keys cannot.
+    let native = crate::provider_auth::query(app, "list", None).await.unwrap_or_else(|_| json!({"profiles": []}));
+    let native_profiles = native["profiles"].as_array().cloned().unwrap_or_default();
+    Ok(Value::Array(build_provider_profiles(
+        &dir,
+        &models,
+        &auth,
+        &settings,
+        &store,
+        &native_profiles,
+    )))
 }
 
 #[tauri::command]
@@ -1149,6 +1179,30 @@ fn persist_model_selection(dir: &std::path::Path, provider: String, model_id: St
     Ok(json!({"provider":provider,"id":model_id}))
 }
 
+fn validate_unlisted_default_model(
+    is_oauth: bool,
+    catalog_models: Option<&[Value]>,
+    model_id: &str,
+) -> Result<(), String> {
+    match catalog_models {
+        Some(items) if !items.is_empty() => {
+            if items.iter().any(|item| item["id"] == model_id) {
+                Ok(())
+            } else {
+                Err("Pi 没有返回这个 Provider 的模型".into())
+            }
+        }
+        // `provider-auth.js` intentionally loads no Pi extensions. Dynamic
+        // providers registered by an extension (or env-key providers outside
+        // auth.json) therefore report an empty stored catalog, even after Pi's
+        // live session already confirmed `set_model`. Persist them to
+        // settings.json without touching models.json; keep strict validation
+        // for OAuth accounts whose catalog must exist.
+        _ if !is_oauth => Ok(()),
+        _ => Err("Pi 没有返回这个 Provider 的模型".into()),
+    }
+}
+
 #[tauri::command]
 pub async fn set_default_model(app: AppHandle, provider: String, model_id: String) -> Result<Value, String> {
     let dir = agent_dir()?;
@@ -1157,11 +1211,10 @@ pub async fn set_default_model(app: AppHandle, provider: String, model_id: Strin
     }
     let models = read_json_file(dir.join("models.json"), "Pi models.json").unwrap_or_else(|_| json!({}));
     let auth = read_json_file(dir.join("auth.json"), "Pi auth.json").unwrap_or_else(|_| json!({}));
-    if auth_type(&auth, &provider) == Some("oauth") || models["providers"].get(&provider).is_none() {
+    let is_oauth = auth_type(&auth, &provider) == Some("oauth");
+    if is_oauth || models["providers"].get(&provider).is_none() {
         let catalog = crate::provider_auth::query(app, "catalog-stored", Some(provider.clone())).await?;
-        if !catalog["data"].as_array().is_some_and(|items| items.iter().any(|item| item["id"] == model_id)) {
-            return Err("Pi 没有返回这个 Provider 的模型".into());
-        }
+        validate_unlisted_default_model(is_oauth, catalog["data"].as_array().map(Vec::as_slice), &model_id)?;
         return persist_model_selection(&dir, provider, model_id);
     }
     set_default_model_in(&dir, provider, model_id)
@@ -1248,6 +1301,39 @@ mod default_model_tests {
         assert_eq!(settings["defaultModel"], "private-model-v2");
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dynamic_default_provider_is_included_without_static_config() {
+        let dir = std::env::temp_dir().join(format!("orbit-dynamic-profile-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let models = json!({"providers": {"deepseek": {"baseUrl": "https://api.deepseek.com/v1", "models": []}}});
+        let auth = json!({"deepseek": {"type": "api_key", "key": "secret"}});
+        let settings = json!({"defaultProvider": "opencode", "defaultModel": "claude-sonnet-5-5"});
+        let store = json!({"providers": {"deepseek": {"name": "deepseek", "baseUrl": "https://api.deepseek.com/v1"}}});
+
+        let profiles = build_provider_profiles(&dir, &models, &auth, &settings, &store, &[]);
+        let opencode = profiles.iter().find(|p| p["id"] == "opencode").expect("dynamic default provider present");
+        assert_eq!(opencode["dynamic"], true);
+        assert_eq!(opencode["native"], false);
+        assert_eq!(opencode["isDefault"], true);
+        assert_eq!(opencode["defaultModel"], "claude-sonnet-5-5");
+
+        let deepseek = profiles.iter().find(|p| p["id"] == "deepseek").expect("static provider present");
+        assert_eq!(deepseek["dynamic"], false);
+        assert_eq!(deepseek["isDefault"], false);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unlisted_model_validation_allows_dynamic_providers_but_guards_oauth() {
+        let catalog = vec![json!({"id": "claude-sonnet-4"})];
+        assert!(validate_unlisted_default_model(true, Some(&catalog), "claude-sonnet-4").is_ok());
+        assert!(validate_unlisted_default_model(true, Some(&catalog), "wrong-model").is_err());
+        assert!(validate_unlisted_default_model(true, Some(&[]), "any-model").is_err());
+        assert!(validate_unlisted_default_model(false, Some(&[]), "gemini-4-neon").is_ok());
+        assert!(validate_unlisted_default_model(false, Some(&catalog), "wrong-model").is_err());
     }
 }
 

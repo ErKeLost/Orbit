@@ -218,7 +218,6 @@ function ModelPickerImpl() {
               <Search strokeWidth={1.75} />
               <input autoFocus value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索模型" />
             </label>
-            {sessionBusy ? <p role="status" className="px-3 pb-2 text-2xs text-ink-3">会话运行中，暂不可切换模型或调整思考强度</p> : null}
             {!online && groups.length > 0 ? <p role="status" className="px-3 pb-2 text-2xs text-ink-3">{waiting}，现在选的模型连上后立即生效</p> : null}
           </div>
           <div className="composer-model-groups">

@@ -29,6 +29,7 @@ export default defineConfig({
       "src/features/chat/**/*.test.tsx",
       "src/features/terminal/**/*.test.tsx",
       "src/features/voice/**/*.test.ts",
+      "src/features/providers/**/*.test.ts",
       "src/features/providers/**/*.test.tsx",
       "src/components/**/*.test.tsx",
     ],

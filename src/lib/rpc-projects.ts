@@ -25,7 +25,7 @@ export type PiRuntimeSettingsView={driver:'pi';environment:'local';config:PiRunt
 export async function getPiRuntimeSettings():Promise<PiRuntimeSettingsView> { if(!desktopRuntime()) throw new Error('Pi 运行配置只在本机管理'); return invoke('get_pi_runtime_settings') }
 export async function savePiRuntimeSettings(config:PiRuntimeSettings):Promise<PiRuntimeSettingsView> { if(!desktopRuntime()) throw new Error('Pi 运行配置只在本机管理'); return invoke('save_pi_runtime_settings',{config}) }
 export async function probePiRuntime(config:PiRuntimeSettings):Promise<{ok:boolean;pi:string;version:string;source:string}> { if(!desktopRuntime()) throw new Error('Pi 运行配置只在本机管理'); return invoke('probe_pi_runtime',{config}) }
-export type ProviderProfile={id:string;name?:string;baseUrl?:string;modelsUrl?:string;api?:string;authHeader?:boolean;contextWindow?:number;isDefault:boolean;defaultModel?:string;models?:ProviderModel[];hasApiKey:boolean;secretRef?:string|null;authType?:string;isOAuth?:boolean;native?:boolean;modelCount:number}
+export type ProviderProfile={id:string;name?:string;baseUrl?:string;modelsUrl?:string;api?:string;authHeader?:boolean;contextWindow?:number;isDefault:boolean;defaultModel?:string;models?:ProviderModel[];hasApiKey:boolean;secretRef?:string|null;authType?:string;isOAuth?:boolean;native?:boolean;dynamic?:boolean;modelCount:number}
 /** Redacted credentials: raw OAuth tokens stay in Pi's auth.json. */
 export type ProviderAuth={id:string;name:string;type?:string;configured:boolean;oauth:boolean;expiresAt?:number;isSubscription:boolean}
 export type ProviderLoginPrompt={type:'text'|'secret'|'manual_code'|'select';message:string;placeholder?:string;options?:{id:string;label:string;description?:string}[]}

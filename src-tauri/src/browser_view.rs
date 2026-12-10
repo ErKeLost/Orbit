@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::webview::PageLoadEvent;
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Url, Webview, WebviewBuilder,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, Url, Webview, WebviewBuilder,
     WebviewUrl,
 };
 
@@ -271,13 +271,24 @@ pub fn browser_view_sync(
     if scope.is_some() {
         state.scope = scope;
     }
+    // One `set_bounds`, never `set_position` followed by `set_size`.
+    //
+    // The CEF runtime answers each of those two by reading the view's current
+    // bounds back from Win32 and rewriting one half of them. That read
+    // (`GetWindowRect` + `MapWindowPoints`) is taken to have failed when
+    // `MapWindowPoints` returns 0 — which it also does on *success* whenever the
+    // parent's client area sits at the screen origin, i.e. for every maximized
+    // window. The read then yields a default rect at (0, 0), so the `set_size`
+    // after `set_position` moved the page back to the window's top-left corner
+    // with the right size: a page drawn over the chat column while the browser
+    // column beside it stayed empty. `set_bounds` carries the whole rect in one
+    // message and consults nothing, so there is no stale half to restore.
     state
         .view
-        .set_position(LogicalPosition::new(rect.x, rect.y))
-        .map_err(|error| error.to_string())?;
-    state
-        .view
-        .set_size(LogicalSize::new(rect.width.max(1.0), rect.height.max(1.0)))
+        .set_bounds(Rect {
+            position: LogicalPosition::new(rect.x, rect.y).into(),
+            size: LogicalSize::new(rect.width.max(1.0), rect.height.max(1.0)).into(),
+        })
         .map_err(|error| error.to_string())?;
     if let Some(target) = wanted {
         // `about:blank` is what an empty tab starts on; navigating away from it

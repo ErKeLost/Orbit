@@ -159,7 +159,7 @@ test.each(["submitted", "running", "compacting"] as const)("keeps the model menu
     expect(document.querySelectorAll(".composer-model-row")).toHaveLength(2);
     expect(slider()?.disabled).toBe(true);
   });
-  expect(document.querySelector('[role="status"]')?.textContent).toContain("暂不可切换模型");
+  expect(document.body.textContent).not.toContain("暂不可切换模型");
 
   const search = document.querySelector<HTMLInputElement>('input[placeholder="搜索模型"]')!;
   await act(async () => {

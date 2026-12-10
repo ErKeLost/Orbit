@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.108
+
+- Provider 设置页新增「Pi 运行时」分组，展示通过 Pi 扩展或运行环境动态注册的 Provider 与模型目录（只读来源），支持直接刷新运行时目录、应用配置并持久化默认模型到 `settings.json`。
+- 修 Windows 最大化窗口下内置浏览器视图偏移遮盖聊天区：将 `set_position` 与 `set_size` 合并为单次 `set_bounds`，避免 CEF 读回 `(0, 0)` 坐标。
+- 移除模型选择菜单在会话运行中多余的文字提示（运行中控件仍保持禁用）。
+
 ## v1.0.107
 
 - 钉钉开发任务可以跟进关联的 GitLab MR。评审评论、提交和 CI 终态变化会触发只读复核。原任务显示复核详情，原群按回复设置接收关键状态。

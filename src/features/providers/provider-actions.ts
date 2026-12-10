@@ -58,6 +58,54 @@ async function activateProvider(plan: ActivationPlan, ctx: ActivationContext, pr
   }
 }
 
+/**
+ * 启用由 Pi 运行时 / 扩展动态注册的 Provider：跳过 `syncProviderModels`（它们不在
+ * `models.json` 里）。若 Pi 已在线且运行时目录里已有该 Provider 的模型，直接切换模型
+ * 并落盘默认值，避免无谓重启；否则先连接/重连再认领目标模型。
+ */
+export async function activateRuntimeProvider(
+  plan: ActivationPlan,
+  ctx: ActivationContext,
+  previous?: RpcSessionState | null,
+): Promise<{ provider: string; modelId: string }> {
+  const { cwd, online } = ctx;
+  const provider = plan.provider;
+  const pickTarget = (models: { provider: string; id: string }[]) => {
+    const choices = models.filter(model => model.provider === provider);
+    return choices.find(model => model.id === plan.defaultModel)
+      ?? choices.find(model => model.id === plan.firstModelId)
+      ?? choices[0];
+  };
+  try {
+    const intended = plan.defaultModel ?? plan.firstModelId;
+    if (intended) expectModel(cwd, { provider, id: intended });
+    let target: { provider: string; id: string } | undefined;
+    if (online) {
+      const available = await request<{ models: { provider: string; id: string }[] }>({ type: "get_available_models" }, 30_000, cwd);
+      target = pickTarget(available.models);
+    }
+    if (!target) {
+      if (online) await disconnect();
+      await connect(cwd);
+      const available = await request<{ models: { provider: string; id: string }[] }>({ type: "get_available_models" }, 30_000, cwd);
+      target = pickTarget(available.models);
+    }
+    if (!target) throw new Error(`${plan.label || provider} 没有可用模型，请检查对应 Pi 扩展是否已加载`);
+    expectModel(cwd, { provider, id: target.id });
+    await request({ type: "set_model", provider, modelId: target.id }, 30_000, cwd);
+    const [current] = await Promise.all([refresh(cwd), persistDefaultModel(provider, target.id)]);
+    if (current.model?.provider !== provider || current.model.id !== target.id) {
+      settleModel(cwd, current);
+      throw new Error("Pi 没有确认 Provider 切换");
+    }
+    settleModel(cwd);
+    return { provider, modelId: target.id };
+  } catch (error) {
+    settleModel(cwd, previous ?? undefined);
+    throw error;
+  }
+}
+
 /** 目录同步 + 启用，返回启用的模型 id。同步结果同时作为目标模型的兜底。 */
 export async function syncAndActivate(plan: ActivationPlan, ctx: ActivationContext, previous?: RpcSessionState | null) {
   const synced = await syncProviderModels(plan.provider);
