@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.112
+
+- **用量页重做**（设置 → 用量）：新增「按渠道」，用供应商的真实品牌标记列出每个渠道花了多少钱，环形图悬停任一渠道时中心切到该渠道的读数；每日趋势改为按渠道堆叠的柱状图，费用 / Token / 请求数三种指标原地切换，补齐区间内没调用的日期，图例悬停会高亮对应渠道的色段。四张指标卡各带一条走势缩略图。
+- 算不了钱的不再捣乱：模型目录里没配价格的渠道和模型费用恒为 0，现在收在最后一行的折叠项里，不进环形图、不参与百分比，只保留次数和 token 供对照。
+- 渠道名与品牌标记共用同一套别名表（`src/components/providerIdentity.ts`）：`kimi`、`zai-coding-cn`、`github-copilot` 这类带渠道后缀或不同写法的 id，在供应商页和用量页显示成同一个名字。
+- 标题栏标签页右键菜单改为「关闭其他标签页 / 关闭右侧标签页」，按标签栏里实际可见的全部标签页计算（包括还没起进程、只是保存过的会话）；当前页被关掉时自动切到保留的那一页。
+
 ## v1.0.111
 
 - 运行中发出的消息立刻进会话：以前它只停在输入框顶上那行「正在引导…」，因为 steer 投递被排除在乐观气泡之外；现在一发送就是一条用户气泡，Pi 确认时原地替换，本轮结束而 Pi 队列里已没有这条文字就撤掉，发送失败则连草稿一起退回。排队条也不再重复已经在会话里的话，只留别处排进来的那几条。

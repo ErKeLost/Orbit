@@ -52,7 +52,7 @@ test("streaming preserves the focused tab and commits only changed labels and wo
     expect(commit).toHaveBeenCalledTimes(1);
     expect(button.title).toBe("Review · 运行中");
     await act(async () => button.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })));
-    expect(document.body.textContent).toContain("关闭其他工作区");
+    expect(document.body.textContent).toContain("关闭其他标签页");
   } finally {
     await act(async () => root.unmount());
     host.remove();

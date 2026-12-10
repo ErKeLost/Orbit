@@ -53,6 +53,7 @@ import CloudflareMono from "@lobehub/icons/es/Cloudflare/components/Mono";
 import GithubCopilotMono from "@lobehub/icons/es/GithubCopilot/components/Mono";
 import OpenCodeMono from "@lobehub/icons/es/OpenCode/components/Mono";
 import { DCloudMark, RadiusMark } from "./providerBrandMarks";
+import { normalizeProviderId } from "./providerIdentity";
 
 /**
  * 供应商标记不走 `@lobehub/icons` 的 barrel：那个入口是 1.9 MB / 351 个供应商，
@@ -101,62 +102,6 @@ const LOGOS: Record<string, BrandLogo> = {
   radius: { mono: RadiusMark },
 };
 
-const providerIconAliases: Record<string, string> = {
-  anthropicclaude: "anthropic",
-  claude: "anthropic",
-  openaiapi: "openai",
-  chatgpt: "openai",
-  googleai: "google",
-  geminiai: "google",
-  vertexai: "google",
-  googlevertex: "google",
-  // Pi 的 Google AI Ultra 订阅通道（google-ai-ultra）。
-  googleaiultra: "google",
-  azureopenai: "azure",
-  amazonbedrock: "bedrock",
-  awsbedrock: "bedrock",
-  aws: "bedrock",
-  togetherai: "together",
-  deepseekapi: "deepseek",
-  bigmodel: "zhipu",
-  zhipuai: "zhipu",
-  // Pi 内建的 GLM Coding Plan 通道（zai / zai-coding-cn）也是智谱的模型。
-  zai: "zhipu",
-  zaicoding: "zhipu",
-  zaicodingcn: "zhipu",
-  zaicodingglobal: "zhipu",
-  智谱: "zhipu",
-  glm: "zhipu",
-  alibabadashscope: "bailian",
-  dashscope: "bailian",
-  阿里云: "bailian",
-  aliyun: "bailian",
-  siliconflow: "siliconcloud",
-  硅基流动: "siliconcloud",
-  vercelaigateway: "vercel",
-  volcengine: "volcengine",
-  火山引擎: "volcengine",
-  arkcode: "volcengine",
-  doubaoapi: "doubao",
-  moonshotai: "moonshot",
-  kimi: "moonshot",
-  mistralai: "mistral",
-  grok: "xai",
-  fireworksai: "fireworks",
-  perplexityai: "perplexity",
-  nvidianim: "nvidia",
-  tongyi: "qwen",
-  qwenapi: "qwen",
-  copilot: "githubcopilot",
-  githubcopilotapi: "githubcopilot",
-  ghubcopilot: "githubcopilot",
-  // opencode 的 id 也常写成一个单词，统一归到 OpenCode 的官方标记。
-  opencodeai: "opencode",
-  uniapp: "dcloud",
-  unicloud: "dcloud",
-  数字天堂: "dcloud",
-};
-
 /** 没有 `Color` 变体的品牌，用单色才是它的正规形态。 */
 const monochromeProviderIcons = new Set([
   "anthropic",
@@ -171,8 +116,8 @@ const monochromeProviderIcons = new Set([
   "radius",
 ]);
 
-/** 渠道后缀：先试长的，避免 `codingplan` 被 `plan` 截成半个单词。 */
-const providerIconSuffixes = ["subscriptionplan", "codingplan", "subscription", "coding", "plan"];
+/** `normalizeProviderId` 只认有品牌标记的键：`LOGOS` 就是那张表。 */
+const resolveProviderIcon = (value: string) => normalizeProviderId(value, (key) => key in LOGOS);
 
 /** No logo means one letter, not an abbreviation: "T" reads as a mark, "TA" reads as a typo. */
 function fallbackProviderMark(id: string, name?: string) {
@@ -183,20 +128,6 @@ function fallbackProviderMark(id: string, name?: string) {
   let hash = 2166136261;
   for (const char of id) { hash ^= char.charCodeAt(0); hash = Math.imul(hash, 16777619); }
   return <span className="provider-fallback-mark" data-tone={(hash >>> 0) % 4}>{initial.toUpperCase()}</span>;
-}
-
-function resolveProviderIcon(value: string): string | null {
-  // Provider id 经常带渠道后缀（`zai-coding-cn`、`kimi-coding`、`openai-subscription`），
-  // 逐层剥掉能认出来的尾巴，让同一家的订阅版和普通版拿到同一个标记。
-  let key = value.toLowerCase().replace(/[\s._\-/()]+/g, "");
-  for (let depth = 0; depth < 4 && key; depth += 1) {
-    const aliased = providerIconAliases[key] ?? key;
-    if (LOGOS[aliased]) return aliased;
-    const suffix = providerIconSuffixes.find(item => key.length > item.length && key.endsWith(item));
-    if (!suffix) return null;
-    key = key.slice(0, -suffix.length);
-  }
-  return null;
 }
 
 export function ProviderMark({ id, name }: { id: string; name?: string }) {
