@@ -9,7 +9,7 @@ type DiffFile = {
   blocks: readonly UnifiedBlock[];
 };
 
-/** 一段被上色的 diff 文字。`darkColor` 是 `--shiki-dark`，由 CSS 决定何时生效。 */
+/** 一段被上色的 diff 文字。`color` 是主题变量（`var(--syntax-*)`）。 */
 export type SyntaxToken = HighlightToken;
 
 const MAX_DIFF_HIGHLIGHT_CHARS = 250_000;
@@ -30,8 +30,8 @@ function currentSideLines(file: DiffFile): UnifiedLine[] {
 
 /**
  * 整个「当前侧」拼成一段连续源码再交给 shiki —— 只有连续文本才有正确的语法
- * 状态（字符串、注释、模板字面量跨行）。tokenize 在 Worker 里做，两个调色板
- * 一次产出，所以切明暗主题不再重新计算（旧实现按 scheme 分别缓存、切换即重跑）。
+ * 状态（字符串、注释、模板字面量跨行）。tokenize 在 Worker 里做；颜色是
+ * `var(--syntax-*)`，所以切明暗主题或工作区主题都不需要重新计算。
  */
 export async function highlightDiffFile(
   file: DiffFile,

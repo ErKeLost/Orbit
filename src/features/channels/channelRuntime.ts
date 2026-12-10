@@ -19,6 +19,7 @@ import { workspaceTabs } from "../shell/use-workspace-tabs";
 import { toast } from "../../shared/ui/toast";
 import { parseDraft, draftSummary } from "../dingtalk/model/draft";
 import { armContext } from "./channelContext";
+import { widenConfiguredTools } from "./channelTools";
 import { applySessionProvider } from "./sessionProvider";
 
 /** 同时最多起草几条（每个频道）：连接预算是 8 条，别让一波来话把用户自己开的会话挤休眠了。 */
@@ -191,6 +192,15 @@ export class ChannelRuntime {
     if (target.readonly && !(await armGuard(connectionId, target.cwd, roots, target.singleTurnGuard))) {
       if (adapter.source === "dingtalk") throw new Error("钉钉只读保护未就绪，已停止本轮起草");
       notes.push("只读 guard 没有生效：这一轮 agent 没有被限制成只读");
+    }
+    // 非只读 = 群配置的是「全部工具」：会话里被历史只读回合收窄掉的工具要补回来。
+    // 群会话是长期会话，Pi 按会话文件里的工具集恢复，不补就永远没有 bash。
+    if (!target.readonly) {
+      const added = await widenConfiguredTools(connectionId).catch((error) => {
+        notes.push(`工具集没有跟「全部工具」对上：${describe(error)}`);
+        return [];
+      });
+      if (added.length) notes.push(`补回会话被收窄掉的工具：${added.join("/")}`);
     }
     // 规范进系统提示，用户消息只剩数据。装不上就不提交：没有规范的起草等于让模型自己决定怎么回群。
     if (systemPrompt && !(await armContext(connectionId, systemPrompt))) {

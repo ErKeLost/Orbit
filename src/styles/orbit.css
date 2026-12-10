@@ -313,24 +313,9 @@ html.has-user-accent.theme-light {
   font: inherit;
 }
 
-/* Shiki dual-theme tokens: light keeps the inline colours, dark swaps to the
- * `--shiki-dark*` variables. Every shiki surface needs this — chat fences
- * (`.code-block`), tool cards / file previews (`.file-highlighter`) — so the
- * rule is global instead of scoped to `.agent-markdown`, where tool-result
- * cards were left on vitesse-light's white background in dark mode. */
-html:not(.theme-light) .shiki,
-html:not(.theme-light) .shiki span {
-  color: var(--shiki-dark) !important;
-  background-color: transparent !important;
-  font-style: var(--shiki-dark-font-style) !important;
-  font-weight: var(--shiki-dark-font-weight) !important;
-}
-
-/* Diff rows paint their own token spans instead of shiki's `.shiki` markup, so
- * they need the same swap. Both palettes arrive from one Worker pass. */
-html:not(.theme-light) .syntax-token {
-  color: var(--shiki-dark) !important;
-}
+/* 代码块的配色全部来自主题变量：shiki 只写 `var(--syntax-*)`，`<pre>` 的底色是
+ * 完全透明的（`#00000000`）；diff 行自己画 token span，也是同一套变量。所以深浅
+ * 主题、工作区主题和强调色都是 CSS 的事，不需要任何 `--shiki-dark` 式的第二套值。 */
 
 .agent-markdown .mermaid {
   margin-block: 14px;

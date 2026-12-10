@@ -44,8 +44,14 @@ draft and the redacted native projection.
 ## Accounts and model endpoints
 
 The **订阅与账户** section discovers every OAuth method from the bundled Pi SDK:
-Anthropic, OpenAI ChatGPT, OpenAI Codex, GitHub Copilot, Kimi Coding, OpenRouter,
-Meta, xAI, and Radius. OAuth does not necessarily imply a paid subscription.
+Anthropic, OpenAI ChatGPT, OpenAI Codex, GitHub Copilot, Google AI Ultra plan,
+Kimi Coding, OpenRouter, Meta, xAI, and Radius. OAuth does not necessarily imply
+a paid subscription.
+
+The Google AI Ultra sign-in (Pi 1.9.0, `google-ai-ultra`) uses Pi's own Google
+OAuth client, so Google's consent screen names **Pi**: Google approves each app's
+client separately, and a fork that replaces the bundled runtime has to register
+its own (`PI_GOOGLE_AI_ULTRA_CLIENT` in `pi-coding-agent/dist/core/client-identity.js`).
 
 `provider_auth.rs` owns one cancellable login helper at a time. The helper uses
 Pi's `ModelRuntime.login/logout`, credential file lock, and stable device ID.

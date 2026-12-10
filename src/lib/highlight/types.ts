@@ -7,10 +7,10 @@
  */
 
 /**
- * 一段被高亮的文字。`darkColor` 是 shiki 双主题产出的 `--shiki-dark` 值，
- * 两个调色板一次算完，切主题时不再重新 tokenize。
+ * 一段被高亮的文字。`color` 是 CSS 变量引用（`var(--syntax-*)`），
+ * 所以同一份结果在任何主题下都成立：切主题不重新 tokenize，也不存第二份颜色。
  */
-export type HighlightToken = { text: string; color?: string; darkColor?: string };
+export type HighlightToken = { text: string; color?: string };
 
 export type HighlightResult =
   | { kind: "html"; html: string }

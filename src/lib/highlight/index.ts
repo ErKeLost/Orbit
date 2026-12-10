@@ -24,7 +24,7 @@ const JOB_TIMEOUT_MS = 20_000;
 const CACHE_BYTES = 12 * 1024 * 1024;
 /** 同一个 Worker 连续失败这么多次，就认为这个环境跑不了它，本会话退回纯文本。 */
 const FAILURE_LIMIT = 2;
-/** 单个 token 对象的粗略开销（`{text, color, darkColor}` + 两个指针）。 */
+/** 单个 token 对象的粗略开销（`{text, color}` + 两个指针）。 */
 const TOKEN_OVERHEAD_BYTES = 40;
 
 type HighlightTransport = (

@@ -197,9 +197,14 @@ export function registerSessionGuard(pi: ExtensionAPI): SessionGuardHandle {
     const tools = (input.level === "worktree" ? WORKTREE_TOOLS : READONLY_TOOLS).filter((name) => available.has(name))
     if (input.level === "worktree" && (!tools.includes("edit") || !tools.includes("write"))) throw new Error("任务编辑工具不可用")
     if (!tools.length) throw new Error("No read-only tools are available")
-    // 重复打开时不能把「只读那四个」当成「之前的工具集」存起来。
-    if (!state) previousTools = pi.getActiveTools()
-    pi.setActiveTools([...tools])
+    // 单轮只读（进度查询、复盘、评审这类回合）不收窄激活集：边界在 `tool_call`，模型试一次
+    // 就会被拦下。收窄会被写进会话文件（Pi 按每轮的工具集恢复会话），一次只读回合就让这个
+    // 长期会话再也长不回 bash——群的「全部工具」配置就失效了。
+    if (!input.once) {
+      // 重复打开时不能把「只读那四个」当成「之前的工具集」存起来。
+      if (!state) previousTools = pi.getActiveTools()
+      pi.setActiveTools([...tools])
+    }
     state = { ...input, roots: [...input.roots], tools: [...tools], blocked: 0 }
     publish(ctx)
   }

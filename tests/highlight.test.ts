@@ -20,15 +20,18 @@ afterEach(() => {
 });
 
 describe("shiki core (runs wherever it is asked to)", () => {
-  test("html carries both palettes so a theme switch needs no second pass", async () => {
+  test("html points at theme variables, so one pass serves every theme", async () => {
     const html = await highlightHtml("const a = 1", "ts");
-    expect(html).toContain("shiki-themes");
-    expect(html).toContain("--shiki-dark");
-    // 浅色是行内 color 的默认值，深色只作为变量存在。
-    expect(html).toMatch(/color:#[0-9a-f]{6}/i);
+    // 颜色是主题变量，不是某个调色板写死的十六进制值。
+    expect(html).toContain("var(--syntax-keyword)");
+    expect(html).not.toContain("--shiki-dark");
+    // 行内 `color` 只剩主题变量（`#00000000` 是那个透传的底色）。
+    expect(html).not.toMatch(/(?:^|[;"\s])color:#/i);
+    // 底色透传：代码块落在哪张卡片上，就沿用哪张卡片的表面。
+    expect(html).toContain("background-color:#00000000");
   });
 
-  test("diff lines keep their text and expose a dark variant per token", async () => {
+  test("diff lines keep their text and carry the same theme variables", async () => {
     const lines = await highlightLines("const a = 1;\nreturn a;", "ts");
     expect(lines.join("\n")).not.toBe("");
     expect(lines.map((line) => line.map((token) => token.text).join("")).join("\n")).toBe(
@@ -36,7 +39,7 @@ describe("shiki core (runs wherever it is asked to)", () => {
     );
     const colored = lines.flat().filter((token) => token.color);
     expect(colored.length).toBeGreaterThan(0);
-    expect(colored.every((token) => Boolean(token.darkColor))).toBe(true);
+    expect(colored.every((token) => token.color?.startsWith("var(--"))).toBe(true);
   });
 
   test("an oversized or empty source is declined instead of blocking a frame", async () => {
@@ -53,7 +56,7 @@ describe("highlight transport", () => {
       calls += 1;
       return kind === "html"
         ? ({ kind: "html", html: `<pre class="shiki">${code}</pre>` } as HighlightResult)
-        : ({ kind: "lines", lines: [[{ text: code, color: "#000", darkColor: "#fff" }]] } as HighlightResult);
+        : ({ kind: "lines", lines: [[{ text: code, color: "var(--syntax-keyword)" }]] } as HighlightResult);
     });
 
     const [first, second] = await Promise.all([
@@ -71,7 +74,7 @@ describe("highlight transport", () => {
 
     // 命中缓存：重开会话时第一帧就能上色，不必等一次往返。
     expect(peekHtml("same()", "ts")).toBe(first);
-    expect(peekLines("same()", "ts")?.[0]?.[0]?.darkColor).toBe("#fff");
+    expect(peekLines("same()", "ts")?.[0]?.[0]?.color).toBe("var(--syntax-keyword)");
   });
 
   test("the same source in another kind or language is a separate entry", async () => {

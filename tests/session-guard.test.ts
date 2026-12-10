@@ -205,14 +205,16 @@ function harness(activeTools = ["read", "bash", "edit", "write", "grep", "find",
 }
 
 describe("registered guard", () => {
-  test("a single-turn guard restores the original tools when the turn settles", async () => {
+  test("a single-turn guard blocks the tools without narrowing the session", async () => {
     const { root } = project()
     const original = ["read", "bash", "write"]
     const h = harness(original)
     await h.run({ level: "readonly", once: true }, root)
-    expect(h.active()).toEqual([...READONLY_TOOLS])
+    // 不收窄激活集：Pi 会把这轮的工具集写进会话文件，收窄一次这个长期会话就再也长不回 bash。
+    expect(h.active()).toEqual(original)
     expect(h.status()).toMatchObject({ armed: true, once: true })
     expect(h.emit("tool_call", { toolName: "bash" }, root)).toMatchObject({ block: true })
+    expect(h.emit("tool_call", { toolName: "read", input: { path: "src/app.ts" } }, root)).toBeUndefined()
     h.emit("agent_settled", { aborted: true }, root)
     expect(h.active()).toEqual(original)
     expect(h.status()).toEqual({ armed: false })

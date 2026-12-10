@@ -339,7 +339,7 @@ const FileSection = memo(function FileSection({
   useEffect(() => {
     if (!expanded || !near) return;
     let cancelled = false;
-    // 两个调色板一次算出，切主题不再重新 tokenize，所以这里不依赖 colorScheme。
+    // token 里存的是 `var(--syntax-*)`，切主题不再重新 tokenize，所以这里不依赖 colorScheme。
     void highlightDiffFile(file).then((next) => {
       if (!cancelled) setTokens(next);
     });
@@ -1073,11 +1073,7 @@ function renderLineText(line: UnifiedLine, tokens?: SyntaxToken[]) {
   return (
     <>
       {pieces.map((piece, index) => (
-        <span
-          key={index}
-          className={piece.darkColor ? "syntax-token" : undefined}
-          style={tokenStyle(piece)}
-        >
+        <span key={index} style={tokenStyle(piece)}>
           {piece.text}
         </span>
       ))}
@@ -1085,15 +1081,9 @@ function renderLineText(line: UnifiedLine, tokens?: SyntaxToken[]) {
   );
 }
 
-/**
- * 两套颜色同时挂在行内样式上：浅色直接生效，深色由 CSS 在
- * `html:not(.theme-light) .syntax-token` 下换成 `--shiki-dark`。
- */
+/** 颜色是主题变量（`var(--syntax-*)`），明暗都自己跟着走，不需要第二套值。 */
 function tokenStyle(piece: SyntaxToken): CSSProperties | undefined {
-  if (!piece.color) return undefined;
-  return piece.darkColor
-    ? ({ color: piece.color, "--shiki-dark": piece.darkColor } as CSSProperties)
-    : { color: piece.color };
+  return piece.color ? { color: piece.color } : undefined;
 }
 
 function EmptyBody({ children }: { children: string }) {

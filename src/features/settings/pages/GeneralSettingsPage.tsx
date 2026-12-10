@@ -188,7 +188,7 @@ function PiCapabilitiesSettings({ desktop, online, running, tools }: { desktop: 
   }
   const images = availableMediaModels(capabilities?.media.image ?? []);
   const endpointImages = images.filter(model => !model.api || model.api === "openai-images");
-  const piImages = images.filter(model => model.api === "openrouter-images" || (model.provider === "radius" && model.api === "pi-image"));
+  const piImages = images.filter(model => model.api === "openrouter-images" || model.api === "openrouter-chat-images" || (model.provider === "radius" && model.api === "pi-image"));
   const classifiers = availableMediaModels(capabilities?.media.classifier ?? []);
   // Pi 1.4 起部分分类器能同时看图和文字（Jev 1.14、Clef Omni），模型目录的 `input` 里会带 "image"。
   const imageCapable = classifiers.filter(model => model.input?.includes("image"));

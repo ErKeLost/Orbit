@@ -16,6 +16,7 @@ import { search, searchKeymap } from "@codemirror/search"
 import type { BundledLanguage } from "shiki"
 import { languageForFileName } from "../../../components/FileHighlighter"
 import { highlightField, highlightSpans, setHighlights } from "../../../lib/editor-highlight"
+import { ORBIT_SYNTAX_THEME } from "../../../lib/highlight/theme"
 import { useColorScheme } from "../../../lib/appearance"
 import type { ResolvedTheme } from "../../../lib/theme"
 import { OrbitFindPanel, registerFindTarget } from "./editor-find"
@@ -29,10 +30,11 @@ import { OrbitFindPanel, registerFindTarget } from "./editor-find"
  * search engine this app's diffs use.
  *
  * Highlighting is shiki's, painted as decorations (see `lib/editor-highlight`):
- * the same tokens and themes as the read-only preview, so a file does not change
+ * the same tokens and theme as the read-only preview, so a file does not change
  * colour when it becomes editable. Tokenizing is deferred until typing pauses,
  * and positions are carried through every edit by CodeMirror's decoration
- * mapping, so the caret never waits for a parser.
+ * mapping, so the caret never waits for a parser. The token colours are theme
+ * variables, so switching themes repaints without a second token pass.
  *
  * The component owns a view per file (`key` on the parent side); the parent owns
  * the buffer. Nothing here decides whether to save.
@@ -69,7 +71,7 @@ export function CodeEditor({
       parent,
       state: EditorState.create({
         doc: value,
-        extensions: editorExtensions(handlers, () => themeRef.current, (current) => scheduleTokenize(current, tokenTimer, fileName, () => themeRef.current)),
+        extensions: editorExtensions(handlers, () => themeRef.current, (current) => scheduleTokenize(current, tokenTimer, fileName)),
       }),
     })
     view.current = instance
@@ -77,7 +79,7 @@ export function CodeEditor({
     // typing works immediately and the find keys are live without a click.
     instance.focus()
     const stopFind = registerFindTarget(instance)
-    void tokenizeFile(instance, fileName, themeRef.current)
+    void tokenizeFile(instance, fileName)
     return () => {
       if (tokenTimer.current !== null) window.clearTimeout(tokenTimer.current)
       tokenTimer.current = null
@@ -91,13 +93,6 @@ export function CodeEditor({
     // edit. A different file arrives as a new `fileName`, which recreates it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fileName])
-
-  // A theme switch re-tokenizes: the colours come from the tokens, not CSS.
-  useEffect(() => {
-    const instance = view.current
-    if (!instance) return
-    void tokenizeFile(instance, fileName, theme)
-  }, [theme, fileName])
 
   return <div ref={host} className="orbit-editor" />
 }
@@ -142,16 +137,16 @@ const RETOKENIZE_DELAY = 350
 /** Past this, the file is plain text: a preview is not worth a parser grind. */
 const MAX_HIGHLIGHT_CHARS = 200_000
 
-function scheduleTokenize(view: EditorView, timer: { current: number | null }, fileName: string, theme: () => ResolvedTheme) {
+function scheduleTokenize(view: EditorView, timer: { current: number | null }, fileName: string) {
   if (timer.current !== null) window.clearTimeout(timer.current)
   timer.current = window.setTimeout(() => {
     timer.current = null
-    void tokenizeFile(view, fileName, theme())
+    void tokenizeFile(view, fileName)
   }, RETOKENIZE_DELAY)
 }
 
 /** Paint `fileName`'s syntax onto the view's current document. */
-async function tokenizeFile(view: EditorView, fileName: string, theme: ResolvedTheme) {
+async function tokenizeFile(view: EditorView, fileName: string) {
   const code = view.state.doc.toString()
   const language = languageForFileName(fileName)
   if (language === "text" || code.length > MAX_HIGHLIGHT_CHARS) {
@@ -162,7 +157,7 @@ async function tokenizeFile(view: EditorView, fileName: string, theme: ResolvedT
     const { codeToTokens } = await import("shiki")
     const result = await codeToTokens(code, {
       lang: language as BundledLanguage,
-      theme: theme === "light" ? "vitesse-light" : "vitesse-dark",
+      theme: ORBIT_SYNTAX_THEME,
     })
     // The document may have moved on while shiki worked; the decorations are
     // positions, so tokenizing stale text would paint the wrong columns.

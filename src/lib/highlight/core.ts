@@ -1,25 +1,22 @@
 import { codeToHtml, codeToTokens } from "shiki";
 import type { HighlightResult, HighlightToken } from "./types";
+import { ORBIT_SYNTAX_THEME } from "./theme";
 
 /**
  * 真正跑 shiki 的地方。这里不碰 DOM、不读 `document`，所以既能在 Worker 里跑，
- * 也能在测试里直接调（`tests/highlight.test.ts` 用它验证双主题产出）。
+ * 也能在测试里直接调（`tests/highlight.test.ts` 用它验证产出）。
+ *
+ * 只用**一个**主题（见 `theme.ts`）：它的颜色全是 `var(--syntax-*)`，所以
+ * 明暗方案、工作区主题、强调色切换都不需要重新 tokenize，也不需要为每个
+ * token 存一份「深色版」。
  */
-
-/** 两套调色板一起进出：切主题只换 CSS 变量，不用重算。 */
-const HIGHLIGHT_THEMES = {
-  light: "vitesse-light",
-  dark: "vitesse-dark",
-} as const;
 
 /** 超过这个长度，一次 pass 的时间已经长过读者愿意等的程度。 */
 export const MAX_HIGHLIGHT_CHARS = 400_000;
 
-const DARK_STYLE_KEY = "--shiki-dark";
-
 export async function highlightHtml(code: string, lang: string): Promise<string> {
   if (!code || code.length > MAX_HIGHLIGHT_CHARS) return "";
-  return codeToHtml(code, { lang: lang as never, themes: HIGHLIGHT_THEMES });
+  return codeToHtml(code, { lang: lang as never, theme: ORBIT_SYNTAX_THEME });
 }
 
 /**
@@ -33,23 +30,15 @@ export async function highlightLines(
   if (!code.trim() || code.length > MAX_HIGHLIGHT_CHARS) return [];
   const { tokens } = await codeToTokens(code, {
     lang: lang as never,
-    themes: HIGHLIGHT_THEMES,
+    theme: ORBIT_SYNTAX_THEME,
   });
   return tokens.map((line) =>
-    line.map((token) => toToken(token.content, token.htmlStyle)),
+    line.map((token) => toToken(token.content, token.color)),
   );
 }
 
-function toToken(text: string, style: unknown): HighlightToken {
-  if (!style || typeof style !== "object") return { text };
-  const record = style as Record<string, string | undefined>;
-  const color = record.color;
-  const darkColor = record[DARK_STYLE_KEY];
-  return {
-    text,
-    ...(color ? { color } : {}),
-    ...(darkColor ? { darkColor } : {}),
-  };
+function toToken(text: string, color: string | undefined): HighlightToken {
+  return color ? { text, color } : { text };
 }
 
 export function runHighlight(

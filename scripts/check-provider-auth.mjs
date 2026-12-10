@@ -29,7 +29,7 @@ try {
     return JSON.parse(result.stdout.trim());
   }
   const snapshot = run("list").data;
-  const expected = ["anthropic", "openai", "openai-codex", "github-copilot", "kimi-coding", "openrouter", "meta", "xai", "radius"];
+  const expected = ["anthropic", "openai", "openai-codex", "github-copilot", "google-ai-ultra", "kimi-coding", "openrouter", "meta", "xai", "radius"];
   assert.deepEqual(snapshot.auth.map(item => item.id).sort(), expected.sort());
   assert(snapshot.auth.find(item => item.id === "anthropic").oauth);
   assert(snapshot.profiles.find(item => item.id === "anthropic").models.length > 0);
@@ -64,7 +64,7 @@ try {
   const terminal = spawnSync(process.execPath, [join(runtimeDir, "terminal.js"), localSettings, fixture, process.execPath, "-e", "require('node:assert/strict').equal(process.env.PI_TEST_SECRET, 'terminal-test-secret'); console.log('environment-applied')"], { encoding: "utf8", timeout: 10_000 });
   assert.equal(terminal.status, 0, terminal.stderr);
   assert.equal(terminal.stdout.trim(), "environment-applied");
-  console.log("provider auth ok: 9 bundled OAuth flows, redacted discovery, read-only status, isolated logout and private terminal environment");
+  console.log("provider auth ok: 10 bundled OAuth flows, redacted discovery, read-only status, isolated logout and private terminal environment");
 } finally {
   rmSync(fixture, { recursive: true, force: true });
 }

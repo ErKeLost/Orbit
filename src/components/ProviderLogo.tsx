@@ -50,6 +50,9 @@ import HunyuanColor from "@lobehub/icons/es/Hunyuan/components/Color";
 import HunyuanMono from "@lobehub/icons/es/Hunyuan/components/Mono";
 import CloudflareColor from "@lobehub/icons/es/Cloudflare/components/Color";
 import CloudflareMono from "@lobehub/icons/es/Cloudflare/components/Mono";
+import GithubCopilotMono from "@lobehub/icons/es/GithubCopilot/components/Mono";
+import OpenCodeMono from "@lobehub/icons/es/OpenCode/components/Mono";
+import { DCloudMark, RadiusMark } from "./providerBrandMarks";
 
 /**
  * 供应商标记不走 `@lobehub/icons` 的 barrel：那个入口是 1.9 MB / 351 个供应商，
@@ -59,7 +62,7 @@ import CloudflareMono from "@lobehub/icons/es/Cloudflare/components/Mono";
  * `ModelMeta` 那份懒加载继续负责模型标记。
  */
 type BrandIcon = ComponentType<{ size?: number }>;
-type BrandLogo = { color?: BrandIcon; mono: BrandIcon };
+type BrandLogo = { color?: BrandIcon; mono?: BrandIcon };
 
 const LOGOS: Record<string, BrandLogo> = {
   anthropic: { mono: AnthropicMono },
@@ -91,6 +94,11 @@ const LOGOS: Record<string, BrandLogo> = {
   doubao: { color: DoubaoColor, mono: DoubaoMono },
   hunyuan: { color: HunyuanColor, mono: HunyuanMono },
   cloudflare: { color: CloudflareColor, mono: CloudflareMono },
+  githubcopilot: { mono: GithubCopilotMono },
+  opencode: { mono: OpenCodeMono },
+  // 这两家在 `@lobehub/icons` 里没有条目，标记内置在 `providerBrandMarks.tsx`。
+  dcloud: { color: DCloudMark },
+  radius: { mono: RadiusMark },
 };
 
 const providerIconAliases: Record<string, string> = {
@@ -102,6 +110,8 @@ const providerIconAliases: Record<string, string> = {
   geminiai: "google",
   vertexai: "google",
   googlevertex: "google",
+  // Pi 的 Google AI Ultra 订阅通道（google-ai-ultra）。
+  googleaiultra: "google",
   azureopenai: "azure",
   amazonbedrock: "bedrock",
   awsbedrock: "bedrock",
@@ -137,10 +147,32 @@ const providerIconAliases: Record<string, string> = {
   nvidianim: "nvidia",
   tongyi: "qwen",
   qwenapi: "qwen",
+  copilot: "githubcopilot",
+  githubcopilotapi: "githubcopilot",
+  ghubcopilot: "githubcopilot",
+  // opencode 的 id 也常写成一个单词，统一归到 OpenCode 的官方标记。
+  opencodeai: "opencode",
+  uniapp: "dcloud",
+  unicloud: "dcloud",
+  数字天堂: "dcloud",
 };
 
 /** 没有 `Color` 变体的品牌，用单色才是它的正规形态。 */
-const monochromeProviderIcons = new Set(["anthropic", "openai", "vercel", "moonshot", "ollama", "groq", "xai"]);
+const monochromeProviderIcons = new Set([
+  "anthropic",
+  "openai",
+  "vercel",
+  "moonshot",
+  "ollama",
+  "groq",
+  "xai",
+  "githubcopilot",
+  "opencode",
+  "radius",
+]);
+
+/** 渠道后缀：先试长的，避免 `codingplan` 被 `plan` 截成半个单词。 */
+const providerIconSuffixes = ["subscriptionplan", "codingplan", "subscription", "coding", "plan"];
 
 /** No logo means one letter, not an abbreviation: "T" reads as a mark, "TA" reads as a typo. */
 function fallbackProviderMark(id: string, name?: string) {
@@ -154,15 +186,25 @@ function fallbackProviderMark(id: string, name?: string) {
 }
 
 function resolveProviderIcon(value: string): string | null {
-  const key = value.toLowerCase().replace(/[\s._\-/]+/g, "");
-  const aliased = providerIconAliases[key] ?? key;
-  return LOGOS[aliased] ? aliased : null;
+  // Provider id 经常带渠道后缀（`zai-coding-cn`、`kimi-coding`、`openai-subscription`），
+  // 逐层剥掉能认出来的尾巴，让同一家的订阅版和普通版拿到同一个标记。
+  let key = value.toLowerCase().replace(/[\s._\-/()]+/g, "");
+  for (let depth = 0; depth < 4 && key; depth += 1) {
+    const aliased = providerIconAliases[key] ?? key;
+    if (LOGOS[aliased]) return aliased;
+    const suffix = providerIconSuffixes.find(item => key.length > item.length && key.endsWith(item));
+    if (!suffix) return null;
+    key = key.slice(0, -suffix.length);
+  }
+  return null;
 }
 
 export function ProviderMark({ id, name }: { id: string; name?: string }) {
   const iconId = resolveProviderIcon(id) ?? resolveProviderIcon(name ?? "");
   const logo = iconId ? LOGOS[iconId] : null;
   if (!logo || !iconId) return <span className="provider-brand-mark" aria-hidden="true">{fallbackProviderMark(id, name)}</span>;
-  const Icon = monochromeProviderIcons.has(iconId) || !logo.color ? logo.mono : logo.color;
+  // 单色品牌（以及只有单色标记可用的品牌）优先，其余的用彩色标记。
+  const Icon = (monochromeProviderIcons.has(iconId) ? logo.mono ?? logo.color : logo.color ?? logo.mono);
+  if (!Icon) return <span className="provider-brand-mark" aria-hidden="true">{fallbackProviderMark(id, name)}</span>;
   return <span className="provider-brand-mark" aria-hidden="true"><Icon size={19} /></span>;
 }

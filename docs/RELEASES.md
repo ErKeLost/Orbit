@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.110
+
+- 内置 Pi 运行时升到 1.9.0，新增 **Google AI Ultra 订阅登录**：设置 → 供应商 → 订阅与账户里可直接登录个人 Ultra 账户，使用 Gemini 4 Hydrogen / Neon / Carbon 与 Gemini 3.5 Flash-Lite，额度算在 Ultra 的第三方月度额度上，不影响 Antigravity 和 Gemini app。同意屏显示的是 Pi（Google 只批准了 Pi 的 client）。
+- 代码高亮改用 Orbit 自己的 shiki 主题：每个 scope 指向主题里的 `--syntax-*`，一份 token 适用于所有明暗方案和工作区主题，切换主题、强调色不再重跑 shiki，Diff、编辑器、文件预览共用同一个调色来源，旧的 `--shiki-dark` 双色调机制整套移除。
+- 钉钉群选「全部工具」时，每轮起草前先把会话被历史只读回合收窄掉的工具补回来（`/gui-tools-set`，`src/features/channels/channelTools.ts`）：Pi 按会话文件里的工具集恢复长期会话，改设置不会自己长回 `bash`。进度查询、复盘这类「单轮只读」现在只在 `tool_call` 上拦截，不再把只读写进会话文件。抖音沿用同一套起草流程。
+- Provider 图标补齐 Google AI Ultra 的 Google 标记，未识别的订阅通道也不再退回字母占位。
+
 ## v1.0.109
 
 - 「模型端点」可为新会话分别选择默认 Provider 和模型。OpenCode 等 Pi 扩展注册的模型也会显示在设置中。
