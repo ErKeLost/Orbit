@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import { applyGuiToolSelection, parseSessionMetadata, parseSuggestionText, readClassifierImages, suggestionConversation, suggestionFailure, suggestionUserText } from '../src-tauri/resources/gui-extension'
 import { enableFastSearchTools, FAST_SEARCH_TOOLS } from '../src-tauri/resources/search-tools'
+import { currentDateSection } from '../src-tauri/resources/current-date'
 import { enableWebSearchTool, formatWebSearchResult, resolveWebSearchSettings, webSearchRequest, WEB_SEARCH_TOOL } from '../src-tauri/resources/web-search'
 
 describe('agent-generated session metadata', () => {
@@ -271,5 +272,30 @@ describe('classifier image input', () => {
 
   test('rejects a file the classifier cannot read before the request is made', () => {
     expect(() => readClassifierImages(['/tmp/notes.txt'])).toThrow('分类器不支持这种图片')
+  })
+})
+
+describe('今天的日期', () => {
+  test('写清楚日期、星期和时区，让「最新」有参照', () => {
+    const text = currentDateSection(new Date('2026-12-10T09:30:00+08:00'), 'Asia/Shanghai')
+    expect(text).toContain('2026-12-10')
+    expect(text).toContain('星期四')
+    expect(text).toContain('Asia/Shanghai')
+    expect(text).toContain('UTC+08:00')
+    // 时间只在说明里出现一次，不参与「今天」的判断
+    expect(text).toContain('09:30')
+  })
+
+  test('按给定时区算日期，而不是按 UTC：东京的 1 月 1 日不能写成 12 月 31 日', () => {
+    const tokyo = currentDateSection(new Date('2026-12-31T16:30:00Z'), 'Asia/Tokyo')
+    expect(tokyo).toContain('2027-01-01')
+    const utc = currentDateSection(new Date('2026-12-31T16:30:00Z'), 'UTC')
+    expect(utc).toContain('2026-12-31')
+  })
+
+  test('星期跟着同一时区走', () => {
+    // 2026-12-10 是周四；UTC 那边还是 12-09 周三
+    expect(currentDateSection(new Date('2026-12-10T02:00:00Z'), 'Asia/Shanghai')).toContain('星期四')
+    expect(currentDateSection(new Date('2026-12-10T02:00:00Z'), 'America/New_York')).toContain('星期三')
   })
 })
