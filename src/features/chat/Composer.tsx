@@ -5,14 +5,15 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readImage } from "@tauri-apps/plugin-clipboard-manager";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
-import { useWorkspace, useWorkspaceStore } from "../../lib/store";
+import { useWorkspace, useWorkspaceStore, workspaceStore } from "../../lib/store";
 import { perfMarkSend } from "../../lib/perf-log";
-import { applyLocalEvent, ensureSessionModes, isSessionReplacing, recallQueue, report, request, sendPrompt, setBrowserUseMode, setComputerUseMode, setMultiAgentMode, steerFollowUp, stop, transcribeAudio } from "../../lib/rpc";
+import { applyLocalEvent, connect, ensureSessionModes, isSessionReplacing, recallQueue, report, request, sendPrompt, setBrowserUseMode, setComputerUseMode, setMultiAgentMode, steerFollowUp, stop, transcribeAudio } from "../../lib/rpc";
 import { useSessionTarget } from "../shell/use-session-target";
-import { CHAT_PANE_ID, useActiveWorkspace } from "../shell/shellStore";
+import { CHAT_PANE_ID, useActiveWorkspace, useShell } from "../shell/shellStore";
 import { base64ToBlob } from "../../lib/image-bytes";
 import { encodeBlobToBase64, encodeClipboardImage } from "../../lib/image-encode";
 import { shouldFocusComposer, shouldSubmitComposer } from "../../lib/composer";
+import { normalizeProjectPath } from "../../lib/projects";
 import { useSteerMode } from "../../lib/steer-mode";
 import { withInboxAsk } from "../../lib/inbox-ask";
 import { useMetrics } from "../../hooks/use-metrics";
@@ -343,6 +344,26 @@ function ComposerAction({ busy, steerMode, disabled, hasValue, onSend, onStop }:
   );
 }
 
+
+/**
+ * 把「还没有连接、并且在同一个范围」的空会话面绑到刚起出来的那条连接上。
+ *
+ * 不绑的话，composer 把消息送进那条新连接，而它自己那条面还在读空投影：
+ * 发出的字不会出现在屏幕上（看起来就像「发不出去」）。
+ */
+function bindEmptySurface(paneId: string, cwd: string, connectionId: string) {
+  if (!connectionId) return;
+  const shell = useShell.getState();
+  const same = (workspace: { cwd: string }) => normalizeProjectPath(workspace.cwd) === normalizeProjectPath(cwd);
+  for (const workspace of shell.workspaces) {
+    if (workspace.connectionId || !same(workspace)) continue;
+    // 有多个同范围的空面时只绑当前这个，别的留给它们自己。
+    if (paneId && !(paneId in workspace.sessions)) continue;
+    shell.bindWorkspaceConnection(workspace.id, connectionId);
+    return;
+  }
+}
+
 type ComposerProps = { onSubmitted: () => void; centered?: boolean; paneId?: string; visible?: boolean };
 
 const EMPTY_TEXTS: string[] = [];
@@ -360,9 +381,14 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const previousOwner = useRef<DraftOwner | null>(null);
   useLayoutEffect(() => {
     const pending = previousOwner.current;
-    if (sessionKey && pending?.key === pendingKey) {
+    // 会话出现时把草稿搬到会话名下。搬的是**上一次真正用的那个 key**：连上之前它可能是
+    // `pending-composer:<instance>`（还没有连接），连上之后按现在的规则重算会得到
+    // `pending-connection:<id>`，两者不相等——按重算值比就永远搬不动，用户刚打的话
+    // 会留在一个没人再读的 key 上。
+    if (sessionKey && pending && pending.key !== sessionKey && pending.key.startsWith("pending-")) {
+      const from = pending.key;
       pending.key = sessionKey;
-      moveComposerDraft(pendingKey, sessionKey);
+      moveComposerDraft(from, sessionKey);
     }
     previousOwner.current = owner;
   }, [owner, pendingKey, sessionKey]);
@@ -380,11 +406,23 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
   const compacting = useWorkspace((state) => state.transcript.compacting);
   const queue = useWorkspace((state) => state.transcript.queue);
   const online = useWorkspace((state) => state.connection === "online");
+  const connection = useWorkspace((state) => state.connection);
+  const scopeCwd = useWorkspace((state) => state.cwd);
+  const scopeMode = useWorkspace((state) => state.workspaceMode);
   // 引导模式（设置 › 对话 › 队列）：运行中回车是插进当前回合，还是排到回合结束。
   const steerMode = useSteerMode();
   // 三个模式开关在 Pi 启动中就能点：开关值先落在本地，连上后 `ensureSessionModes` 推给 Pi（发送前还会再核对一次）。
   const live = useWorkspace((state) => state.connection === "online" || state.connection === "connecting");
   const runtimeTarget = useWorkspace((state) => state.runtimeTarget);
+  /**
+   * 空会话面（新建会话、主目录、项目里还没开过会话）背后没有 pi 进程，也没有绑定
+   * 连接，输入框看到的永远是 `offline`。这里不能因此禁用：电脑端拿得到 pi 时，按下
+   * 发送就是要现在起一条（`submit` 里做），页面本身不预先挂 runtime。
+   *
+   * 手机端不适用：那条进程由电脑端起，本地只能等它给连接。
+   */
+  const canStartConnection = runtimeTarget === "desktop" && Boolean(scopeCwd);
+  const sendable = online || (canStartConnection && connection !== "connecting");
   const runtimePlatform = useWorkspace((state) => state.runtimePlatform);
   const multiAgent = useWorkspace((state) => state.multiAgentEnabled);
   const computerUse = useWorkspace((state) => state.computerUseEnabled);
@@ -613,14 +651,35 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
 
   const submit = useCallback(
     async (streamingBehavior: "steer" | "followUp") => {
-      const { text: draftText, attachments: attachmentsAtSend } = readComposerDraft(composerKey);
+      const { text: draftText, attachments: attachmentsAtSend } = readComposerDraft(owner.key);
       if (!canSubmitPrompt(draftText, attachmentsAtSend.length)) return;
+      // 空会话面：按下发送才起 pi（页面本身不预先挂 runtime）。草稿先不动——起失败
+      // 的话它还得留在框里。连上之后 `owner.key` 会被搬到这条会话名下，所以下面
+      // 一律用它，而不是这次渲染时抓到的旧 key。
+      let sendTarget = target;
+      const startedConnection = !online;
+      if (startedConnection) {
+        if (!canStartConnection) return;
+        try {
+          await connect(scopeCwd, scopeMode);
+        } catch (error) {
+          report(error);
+          return;
+        }
+        // 这条面还没有连接，`connect` 起出来的那条在**全局投影**里（这条面的 scope 仍旧
+        // 是空的）。不把面绑过去的话，消息送出去了但面读的还是空投影——等于没发。
+        sendTarget = workspaceStore.getState().connectionId || scopeCwd;
+        bindEmptySurface(paneId, scopeCwd, sendTarget);
+      }
       const stillOwnsTarget = () => {
-        const state = workspace.getState();
-        return (state.connectionId || state.cwd) === target
-          && sessionComposerKey(state.state?.sessionFile, state.state?.sessionId) === composerKey;
+        // 自己刚起的那条连接只存在于全局投影；已经绑定的面照旧读它自己的 scope。
+        const state = startedConnection ? workspaceStore.getState() : workspace.getState();
+        if ((state.connectionId || state.cwd) !== sendTarget) return false;
+        // 会话 key 会从 pending 变成 session-file：那不是「用户切走了」。
+        if (owner.key.startsWith("pending-")) return true;
+        return sessionComposerKey(state.state?.sessionFile, state.state?.sessionId) === owner.key;
       };
-      if (!stillOwnsTarget() || isSessionReplacing(target)) return;
+      if (!stillOwnsTarget() || isSessionReplacing(sendTarget)) return;
       // The composer shows `@name`; the harness gets a path it can resolve.
       const text = expandMentionLabels(draftText, mentionLabels);
       perfMarkSend();
@@ -630,8 +689,8 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
       const sentQuote = quote;
       if (sentQuote) setQuote(null);
       // The first prompt can remount the composer at the bottom of the transcript.
-      updateComposerDraft(composerKey, () => ({ text: "", attachments: [] }));
-      applyLocalEvent(target, { type: "prompt_submitted" });
+      updateComposerDraft(owner.key, () => ({ text: "", attachments: [] }));
+      applyLocalEvent(sendTarget, { type: "prompt_submitted" });
       historyIndex.current = null;
       historyStash.current = "";
       const previewUrls: string[] = [];
@@ -647,7 +706,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
       // 没这一步，运行中发出的消息只会停在 composer 顶部那行排队条里，看着像“被收起来了”。
       const showPreview = showsOptimisticPreview(previewContent.length);
       if (showPreview) {
-        applyLocalEvent(target, {
+        applyLocalEvent(sendTarget, {
           type: "queued_preview",
           id: previewId,
           message: { role: "user", content: previewUserMessage(message, previewContent), timestamp: Date.now() },
@@ -657,34 +716,34 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
       try {
         const payload = await Promise.all(images.map(async (item) => ({ type: "image" as const, data: await encodeBlobToBase64(item.blob), mimeType: item.mimeType })));
         const assertTarget = () => {
-          if (!stillOwnsTarget() || isSessionReplacing(target)) throw new Error("会话已切换，请返回原会话重试");
+          if (!stillOwnsTarget() || isSessionReplacing(sendTarget)) throw new Error("会话已切换，请返回原会话重试");
         };
         if (!running) {
           assertTarget();
-          await ensureSessionModes(target);
+          await ensureSessionModes(sendTarget);
         }
         assertTarget();
         // An Ask pane's connection carries its inbox item: the model gets the item
         // as reference data and the read-only rules, while the bubble the user sees
         // stays exactly what they typed (monocode's `inboxAskPrompt`).
-        await sendPrompt({ type: "prompt", message: withInboxAsk(target, message), images: payload, ...(running ? { streamingBehavior } : {}) }, target, running, assertTarget);
+        await sendPrompt({ type: "prompt", message: withInboxAsk(sendTarget, message), images: payload, ...(running ? { streamingBehavior } : {}) }, sendTarget, running, assertTarget);
         if (!showPreview && stillOwnsTarget()) onSubmitted();
         window.setTimeout(() => previewUrls.forEach((url) => URL.revokeObjectURL(url)), 15000);
       } catch (error) {
         previewUrls.forEach((url) => URL.revokeObjectURL(url));
         if (stillOwnsTarget()) {
-          applyLocalEvent(target, { type: "queued_preview_revert", id: previewId });
-          applyLocalEvent(target, { type: "prompt_settled" });
+          applyLocalEvent(sendTarget, { type: "queued_preview_revert", id: previewId });
+          applyLocalEvent(sendTarget, { type: "prompt_settled" });
           if (sentQuote) setQuote(sentQuote);
         }
-        updateComposerDraft(composerKey, (draft) => ({
+        updateComposerDraft(owner.key, (draft) => ({
           text: draftText + draft.text,
           attachments: [...attachmentsAtSend, ...draft.attachments],
         }));
         report(error);
       }
     },
-    [composerKey, mentionLabels, onSubmitted, quote, running, target, workspace],
+    [canStartConnection, mentionLabels, online, onSubmitted, owner, quote, running, scopeCwd, scopeMode, target, workspace],
   );
 
   /** 把草稿交给 Pi 的扩展命令续写；结果由 `gui-suggest` 的 status 回来。 */
@@ -702,11 +761,11 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
     (event: KeyboardEvent<HTMLTextAreaElement>) => {
       if (!shouldSubmitComposer({ key: event.key, shiftKey: event.shiftKey, isComposing: event.nativeEvent.isComposing, keyCode: event.keyCode }, false)) return;
       event.preventDefault();
-      if (!online) return;
+      if (!sendable) return;
       // Enter uses the 引导模式 preference; ⌥Enter sends the other behavior.
       void submit(sendBehavior(event.altKey, steerMode));
     },
-    [online, steerMode, submit],
+    [sendable, steerMode, submit],
   );
 
   // 语音输入：录音 → speech.json 配置的转写端点 → 文字追加进草稿。没检测到人声
@@ -990,7 +1049,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
               <ComposerAction
                 busy={running}
                 steerMode={steerMode}
-                disabled={!online}
+                disabled={!sendable}
                 hasValue={hasValue || attachments.length > 0}
                 onSend={() => void submit(sendBehavior(false, steerMode))}
                 onStop={() => void stop(target).catch(report)}
