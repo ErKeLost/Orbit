@@ -288,6 +288,9 @@ pub(crate) fn report(agent_dir: &Path, days: u32, now_ms: i64) -> Value {
 
     let mut totals = Totals::default();
     let mut by_day: BTreeMap<String, Totals> = BTreeMap::new();
+    // 每天再按 provider 切一刀：趋势图要画堆叠柱，「哪个渠道在这一天花掉了它」才看得出来。
+    let mut by_day_provider: BTreeMap<(String, String), Totals> = BTreeMap::new();
+    let mut by_provider: BTreeMap<String, Totals> = BTreeMap::new();
     let mut by_model: BTreeMap<String, Totals> = BTreeMap::new();
     let mut by_project: BTreeMap<String, Totals> = BTreeMap::new();
     let mut by_kind: BTreeMap<String, Totals> = BTreeMap::new();
@@ -313,6 +316,17 @@ pub(crate) fn report(agent_dir: &Path, days: u32, now_ms: i64) -> Value {
             totals.merge(point);
             by_day.entry(key.day.clone()).or_default().merge(point);
             by_kind.entry(key.kind.clone()).or_default().merge(point);
+            // 没有 provider 的条目归到一个单独的桶，界面负责给它起中文名。
+            let provider = if key.provider.is_empty() || key.provider == "unknown" {
+                UNKNOWN_PROVIDER
+            } else {
+                key.provider.as_str()
+            };
+            by_day_provider
+                .entry((key.day.clone(), provider.to_string()))
+                .or_default()
+                .merge(point);
+            by_provider.entry(provider.to_string()).or_default().merge(point);
             if !key.model.is_empty() {
                 let label = if key.provider.is_empty() || key.provider == "unknown" {
                     key.model.clone()
@@ -344,7 +358,19 @@ pub(crate) fn report(agent_dir: &Path, days: u32, now_ms: i64) -> Value {
             value
         })
         .collect();
+    let series_providers: Vec<Value> = by_day_provider
+        .iter()
+        .map(|((day, provider), totals)| {
+            let mut value = serde_json::to_value(totals).unwrap_or(Value::Null);
+            if let Some(object) = value.as_object_mut() {
+                object.insert("day".into(), Value::String(day.clone()));
+                object.insert("provider".into(), Value::String(provider.clone()));
+            }
+            value
+        })
+        .collect();
     let models: Vec<Value> = ranked(by_model);
+    let providers: Vec<Value> = ranked(by_provider);
     let projects: Vec<Value> = ranked(by_project);
     let kinds: Vec<Value> = ranked(by_kind);
 
@@ -353,6 +379,8 @@ pub(crate) fn report(agent_dir: &Path, days: u32, now_ms: i64) -> Value {
         "totals": totals,
         "cacheReadShare": cache_read_share,
         "series": series,
+        "seriesProviders": series_providers,
+        "providers": providers,
         "models": models,
         "projects": projects,
         "kinds": kinds,
@@ -362,6 +390,9 @@ pub(crate) fn report(agent_dir: &Path, days: u32, now_ms: i64) -> Value {
         "root": root.display().to_string(),
     })
 }
+
+/// 没有记录 provider 的条目用的桶名；前端据此显示「未标注渠道」。
+const UNKNOWN_PROVIDER: &str = "unknown";
 
 fn ranked(map: BTreeMap<String, Totals>) -> Vec<Value> {
     let mut rows: Vec<(String, Totals)> = map.into_iter().collect();
@@ -506,6 +537,11 @@ mod tests {
         assert!((value["cacheReadShare"].as_f64().unwrap() - 1200.0 / 1350.0).abs() < 1e-9);
         assert_eq!(value["series"].as_array().unwrap().len(), 2);
         assert_eq!(value["models"][0]["key"], "anthropic/claude");
+        assert_eq!(value["providers"][0]["key"], "anthropic");
+        // 两天 × 同一个 provider：堆叠柱每天只需要一根。
+        assert_eq!(value["seriesProviders"].as_array().unwrap().len(), 2);
+        assert_eq!(value["seriesProviders"][0]["day"], "2026-11-20");
+        assert_eq!(value["seriesProviders"][0]["provider"], "anthropic");
         assert_eq!(value["projects"][0]["key"], "/work/a");
         fs::remove_dir_all(root).unwrap();
     }

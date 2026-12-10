@@ -12,7 +12,6 @@ import { compactTitle, sessionTitle } from "../../../lib/session-visual";
 import { useArchivedSessionPaths } from "../../../lib/session-archive";
 import { sessionPathKey } from "../../../hooks/use-project-sessions";
 import { useRailSessions, type RailSession } from "../sessions/use-rail-sessions";
-import { owningProject } from "../../../lib/worktree-projects";
 import { connectionSnapshot, firstUserTitle, report, subscribeSnapshot } from "../../../lib/rpc";
 import type { Snapshot } from "../../../lib/rpc";
 import { MenuItem, MenuSeparator, PointMenu } from "../../../shared/ui/controls";
@@ -201,18 +200,22 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
   const paneToTabDrop = useTitleTabDrop();
   const [menu, setMenu] = useState<{ id: string; x: number; y: number } | null>(null);
   const menuTab = menu && titleTabs.find(tab => tab.id === menu.id);
-  const openProjectTabs = menuTab ? titleTabs.filter(tab => tab.workspace && tab.workspace.id !== HOME_WORKSPACE_ID
-    && sessionPathKey(owningProject(tab.cwd)) === sessionPathKey(owningProject(menuTab.cwd))) : [];
+  // 标题栏里能看到的标签页都算，包括还没起进程、只是保存过的会话。
+  const menuIndex = menuTab ? titleTabs.indexOf(menuTab) : -1;
 
   const closeTab = (tab: TitleTab) => tabs.closeTitleTab(tab.workspace?.id, tab.sessionPath);
 
-  const closeWorkspaceTabs = async (id: string, rightOnly: boolean) => {
-    const index = openProjectTabs.findIndex(tab => tab.id === id);
+  const closeOtherTabs = async (keep: TitleTab, rightOnly: boolean) => {
+    const index = titleTabs.indexOf(keep);
     if (index < 0) return;
     setMenu(null);
-    const others = rightOnly ? openProjectTabs.slice(index + 1) : openProjectTabs.filter(tab => tab.id !== id);
+    const others = rightOnly ? titleTabs.slice(index + 1) : titleTabs.filter(tab => tab !== keep);
+    const closingSelected = Boolean(selectedTab && others.includes(selectedTab));
     for (const tab of others) await closeTab(tab);
-    await tabs.show(openProjectTabs[index].workspace!.id);
+    if (!closingSelected) return;
+    // 当前页被关掉了：切到保留的那一页。
+    if (keep.workspace && keep.workspace.id !== HOME_WORKSPACE_ID) await tabs.show(keep.workspace.id);
+    else if (keep.entry) openSession(keep.entry.session, keep.entry.project);
   };
 
   return (
@@ -334,15 +337,11 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
         ) : null}
       </div>
       {menu && menuTab ? (
-        <PointMenu x={menu.x} y={menu.y} label="工作区操作" onClose={() => setMenu(null)}>
+        <PointMenu x={menu.x} y={menu.y} label="标签页操作" onClose={() => setMenu(null)}>
           <MenuItem onClick={() => { setMenu(null); void tabs.create(menuTab.cwd).catch(report); }}>新建会话</MenuItem>
           <MenuSeparator />
-          {menuTab.workspace && menuTab.workspace.id !== HOME_WORKSPACE_ID ? (
-            <>
-              <MenuItem disabled={openProjectTabs.length < 2} onClick={() => void closeWorkspaceTabs(menuTab.id, false).catch(report)}>关闭其他工作区</MenuItem>
-              <MenuItem disabled={openProjectTabs.at(-1) === menuTab} onClick={() => void closeWorkspaceTabs(menuTab.id, true).catch(report)}>关闭右侧工作区</MenuItem>
-            </>
-          ) : null}
+          <MenuItem disabled={titleTabs.length < 2} onClick={() => void closeOtherTabs(menuTab, false).catch(report)}>关闭其他标签页</MenuItem>
+          <MenuItem disabled={menuIndex >= titleTabs.length - 1} onClick={() => void closeOtherTabs(menuTab, true).catch(report)}>关闭右侧标签页</MenuItem>
           <MenuItem onClick={() => { setMenu(null); void closeTab(menuTab).catch(report); }}>关闭标签页</MenuItem>
         </PointMenu>
       ) : null}
