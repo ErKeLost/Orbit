@@ -7,9 +7,16 @@ describe("引导模式", () => {
     setSteerMode(false);
   });
 
-  test("defaults to queueing when nothing was ever chosen", async () => {
+  test("defaults to steering when nothing was ever chosen", async () => {
     localStorage.clear();
     // 模块在导入时读一次 localStorage，所以「从没选过」只能重新导入一次来量。
+    vi.resetModules();
+    const fresh = await import("./steer-mode");
+    expect(fresh.steerModeEnabled()).toBe(true);
+  });
+
+  test("an explicit off choice still wins (old installs keep queueing)", async () => {
+    localStorage.setItem("orbit.steerMode", "false");
     vi.resetModules();
     const fresh = await import("./steer-mode");
     expect(fresh.steerModeEnabled()).toBe(false);

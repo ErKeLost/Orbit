@@ -55,7 +55,7 @@ export function MessageQueueView({
             <p className="min-w-0 flex-1 truncate text-sm leading-5 text-ink-2" title={row.text.length > 200 ? `${row.text.slice(0, 200)}…` : row.text}>
               {row.text.trim() || "附件"}
             </p>
-            <span className="shrink-0 text-2xs text-ink-3">{row.kind === "steer" && inFlight ? "正在引导…" : "下一轮送出"}</span>
+            <span className="shrink-0 text-2xs text-ink-3">{row.kind === "steer" ? (inFlight ? "当前步骤结束后插入" : "下一轮开始时插入") : "本轮结束后送出"}</span>
             {row.kind === "followUp" && onSteer ? (
               <button
                 type="button"

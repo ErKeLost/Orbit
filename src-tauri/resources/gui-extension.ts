@@ -17,6 +17,7 @@ import {applyRequestBudget,resolveRequestBudgetSettings} from './request-budget.
 import type {BudgetMessage,RequestBudgetSettings} from './request-budget.ts'
 import {enableFastSearchTools,FAST_SEARCH_GUIDELINE} from './search-tools.ts'
 import {CURRENT_DATE_SECTION,currentDateSection} from './current-date.ts'
+import {STEERING_GUIDELINE} from './steering.ts'
 import {enableWebSearchTool,registerWebSearch,resolveWebSearchSettings} from './web-search.ts'
 import {QUESTION_DESCRIPTION,QUESTION_DISMISSED,QUESTION_TITLE,answersFromValue,formatQuestionAnswers,parseQuestions,questionPayload} from './question.ts'
 // Pi official docs/extensions.md: registerCommand, getAllTools, setActiveTools,
@@ -1190,6 +1191,8 @@ export default async function (pi: ExtensionAPI) {
   // 搜索类工具的提示词引导：`grep` 激活后 pi 自己的「用 bash 搜索」规则会消失，
   // 这里再明确一次，手动关掉内置 grep 时也不至于退回 `grep -r`。
   pi.on('before_agent_start',event=>{const lines=event.systemPromptOptions.promptGuidelines;if(!lines.includes(FAST_SEARCH_GUIDELINE))lines.push(FAST_SEARCH_GUIDELINE)})
+  // steering 送达之后的行为：先回应那条插话，再继续干——否则用户会觉得「说了没用」。
+  pi.on('before_agent_start',event=>{const lines=event.systemPromptOptions.promptGuidelines;if(!lines.includes(STEERING_GUIDELINE))lines.push(STEERING_GUIDELINE)})
   // 今天的日期：模型不知道自己在什么时候，问「最新」会拿训练数据里的年份去猜。
   // 每个 run 重新读一次（跑过午夜的会话不会一直停留在昨天），写在 `sections` 里是
   // 幂等的：同名 tag 覆盖，不会一轮一轮堆出好几段日期。
