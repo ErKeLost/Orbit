@@ -51,7 +51,6 @@ pub(crate) fn default_user_bin() -> PathBuf {
         )
 }
 
-#[cfg(any(windows, test))]
 fn prefer_windows_exe(path: PathBuf) -> PathBuf {
     let is_wrapper = path
         .extension()
@@ -90,11 +89,7 @@ pub(crate) fn resolve(configured: &str, data_dir: &Path) -> Result<Resolved, Str
     let resolved = if cfg!(windows) {
         crate::github_inbox::resolve_gui_binary("douyin-open-cli.exe")
             .or_else(|| crate::github_inbox::resolve_gui_binary(CLI_NAME))
-            .map(|path| {
-                #[cfg(windows)]
-                let path = prefer_windows_exe(path);
-                path
-            })
+            .map(prefer_windows_exe)
     } else {
         crate::github_inbox::resolve_gui_binary(CLI_NAME)
     };

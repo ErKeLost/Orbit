@@ -670,6 +670,9 @@ fn multi_task_dispatch_creates_parallel_and_stacked_children_and_rolls_up_progre
     f.core.intake(incoming("multi-req", "cidBound"));
     let parent = f.core.inbox()[0].clone();
     let claimed = f.core.update_record(&parent.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).unwrap();
+    // `dispatch_multi_tasks` claims the parent with its draft run, which only
+    // holds for a task that has been taken into Orbit (`orbit_only`).
+    f.core.update_record(&parent.id, RecordPatch { expected_draft_run: Some(claimed.draft_run.clone()), orbit_only: Some(true), ..Default::default() }).unwrap();
 
     let children = f.core.dispatch_multi_tasks(
         &parent.id,
@@ -696,15 +699,16 @@ fn multi_task_dispatch_creates_parallel_and_stacked_children_and_rolls_up_progre
         0.9,
     ).unwrap();
     assert_eq!(children.len(), 2);
-    assert_eq!(children[0].parent_id.as_deref(), Some(parent.id.as_str()));
-    assert_eq!(children[1].depends_on_id.as_deref(), Some(children[0].id.as_str()));
+    assert_eq!(children[0].parent_id, parent.id);
+    assert_eq!(children[1].depends_on_id, children[0].id);
 
     // Stacked child 1 must NOT be claimed before upstream child 0 finishes.
-    let first_claim = f.core.claim_frontend().unwrap().expect("child 0 claimed");
+    let first_claim = f.core.claim_frontend(&[], &[]).unwrap().expect("child 0 claimed");
     assert_eq!(first_claim.id, children[0].id);
-    assert!(f.core.claim_frontend().unwrap().is_none(), "dependent child waits for upstream");
+    assert!(f.core.claim_frontend(&[], &[]).unwrap().is_none(), "dependent child waits for upstream");
 
     // Finish child 0 -> child 1 becomes claimable and parent notes record progress rollup.
+    f.core.update_record(&first_claim.id, RecordPatch { expected_draft_run: Some(first_claim.draft_run.clone()), orbit_only: Some(true), ..Default::default() }).unwrap();
     let storage = f.dir.join("worktrees");
     let prepared = f.core.prepare_project_session_in(&storage, &first_claim.id, Some(&first_claim.draft_run), &[]).unwrap();
     let _session = ReservedSession(PathBuf::from(&prepared.session.session_path));
@@ -718,7 +722,7 @@ fn multi_task_dispatch_creates_parallel_and_stacked_children_and_rolls_up_progre
         vec![],
     ).unwrap();
 
-    let second_claim = f.core.claim_frontend().unwrap().expect("dependent child unblocked");
+    let second_claim = f.core.claim_frontend(&[], &[]).unwrap().expect("dependent child unblocked");
     assert_eq!(second_claim.id, children[1].id);
     let updated_parent = f.core.inbox().into_iter().find(|r| r.id == parent.id).unwrap();
     assert_eq!(updated_parent.sub_task_ids.len(), 2);
@@ -750,6 +754,8 @@ fn colloquial_release_alias_resolves_against_real_repo_branches_and_relabel_sync
     f.core.intake(incoming("relabel-req", "cidBound"));
     let row = f.core.inbox()[0].clone();
     let claimed = f.core.update_record(&row.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).unwrap();
+    // 开发会话只能开在被 Orbit 接手（`orbit_only`）的任务上。
+    f.core.update_record(&row.id, RecordPatch { expected_draft_run: Some(claimed.draft_run.clone()), orbit_only: Some(true), ..Default::default() }).unwrap();
     let prepared = f.core.prepare_project_session_in(&storage, &row.id, Some(&claimed.draft_run), &[]).unwrap();
     let _session = ReservedSession(PathBuf::from(&prepared.session.session_path));
 

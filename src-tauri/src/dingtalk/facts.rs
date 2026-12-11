@@ -43,15 +43,6 @@ impl FactCategory {
             _ => None,
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::ReleaseBranch => "发版/分支基线",
-            Self::Glossary => "术语/模块映射",
-            Self::Ownership => "职责边界",
-            Self::Convention => "团队约定",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

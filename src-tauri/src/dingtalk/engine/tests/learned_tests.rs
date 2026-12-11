@@ -223,11 +223,10 @@ fn a_confirmed_send_recovers_the_lesson_after_a_failed_ledger_write_without_send
     let repo = configure(&f);
     let row = finish(&f.core, qa("source", "cidBound"), &repo, sample(&repo, METHOD));
     // Fail only the ledger rename path. The inbox can still record the delivery receipt.
-    let blocker = f.dir.join("dingtalk-memory.json.tmp");
-    std::fs::create_dir(&blocker).unwrap();
+    let blocked = block_next_write(&f.dir.join("dingtalk-memory.json"));
     f.core.send(&row.id, ANSWER, true).unwrap();
     assert!(f.core.inbox()[0].pending_lesson.is_some());
-    std::fs::remove_dir(blocker).unwrap();
+    drop(blocked);
     let again = Core::new(f.dir.clone(), f.sink.clone());
     assert!(again.inbox()[0].pending_lesson.is_none());
     assert!(again.learned_method(&row.id, false).unwrap().unwrap().contains(METHOD));

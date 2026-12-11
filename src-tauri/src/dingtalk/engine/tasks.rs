@@ -571,6 +571,8 @@ impl Core {
         let updated = workspaces.clone();
         claim.save(|row| {
             row.task_workspaces = Some(updated.clone());
+            // 台账跟着工作树走：总汇报的「（分支 …）」标签优先读工作树，这里是它的回退。
+            row.task_branch = branch.to_owned();
             row.notes.push(format!("任务分支已按规范重命名为 {branch}"));
         })?;
         Ok(workspaces)
@@ -691,6 +693,9 @@ impl Core {
     }
 
     #[allow(clippy::too_many_arguments, reason = "one field per column the finish writes")]
+    /// `finish_automatic_task_with_lesson` 的无经验捕获入口；宿主循环走的是带经验的那个，
+    /// 这一层目前只有测试在用。
+    #[cfg(test)]
     pub(crate) fn finish_automatic_task(
         &self,
         id: &str,

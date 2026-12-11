@@ -375,7 +375,7 @@ struct MessageText {
 
 #[derive(Deserialize)]
 struct RoleAndContent {
-    role: Option<String>,
+    // `role` 已由轻量视图 `MessageLine` 判过，这里只需要正文。
     content: Option<Value>,
 }
 
