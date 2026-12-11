@@ -167,7 +167,9 @@ export function evaluateToolCall(toolName: string, input: unknown, policy: Guard
     return deny(`只读模式：钉钉触发的会话不能使用 ${toolName}。只能用 read / grep / find / ls / git_archaeology 读取项目内的文件与只读 Git 历史。`)
   }
   const args = input && typeof input === "object" ? (input as Record<string, unknown>) : {}
-  const fences = [policy.root, ...(policy.roots ?? [])]
+  // 围栏本身也按真实路径算：macOS 的 /var 是 /private/var 的符号链接，只把仓库 realpath
+  // 会让同一棵树被判成「项目之外」（fail-closed，但边界测试在 macOS 上必挂）。
+  const fences = [policy.root, ...(policy.roots ?? [])].map(canonicalPath)
   if (toolName === "git_archaeology") {
     const repoBase = typeof args.repo === "string" && args.repo.trim()
       ? canonicalPath(resolveLikePi(args.repo, policy.cwd))
