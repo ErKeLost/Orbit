@@ -1,4 +1,4 @@
-import type { PointerEvent as ReactPointerEvent } from "react";
+import { memo, type PointerEvent as ReactPointerEvent } from "react";
 import { ARTIFACT_PREVIEW_DEFAULT_WIDTH, useActiveWorkspace, useShell, type InspectorTab } from "../shellStore";
 import { currentShortcut, shortcutLabel } from "../../../lib/keybindings";
 import { normalizeProjectPath } from "../../../lib/projects";
@@ -64,8 +64,10 @@ function ArtifactPreview({ id, onClose }: { id: string; onClose: () => void }) {
 
 /**
  * 独立产物预览面板：纳入统一 `WorkbenchLayout` 自由拖拽与分屏，不再覆盖顶替文件树栏。
+ *
+ * memo：壳层画拖拽落点时重渲，面板的 props（把手、拖拽 handler）没变就不进这棵树。
  */
-export function ArtifactPanel({
+export const ArtifactPanel = memo(function ArtifactPanel({
   showGrip = false,
   onPaneDragStart,
 }: {
@@ -90,14 +92,14 @@ export function ArtifactPanel({
       />
     </aside>
   );
-}
+});
 
 /**
  * 项目检视栏（文件树 + 变更/提交历史）：
  * 在统一 `WorkbenchLayout` 中以 `embedded` 模式常驻挂载（收起时仅 `hidden`，保留滚动位置与展开目录），
  * 支持抓着顶栏把手拖到工作台任意上 / 下 / 左 / 右分屏位置。
  */
-export function InspectorPanel({
+export const InspectorPanel = memo(function InspectorPanel({
   visible = true,
   online,
   embedded = false,
@@ -361,4 +363,4 @@ export function InspectorPanel({
       </div>
     </aside>
   );
-}
+});

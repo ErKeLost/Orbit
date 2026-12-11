@@ -171,7 +171,7 @@ export function PaneDropHint({ edge }: { edge: PaneEdge }) {
           ? "absolute inset-x-0 top-0 h-0.5 bg-accent"
           : "absolute inset-x-0 bottom-0 h-0.5 bg-accent";
   return (
-    <div className="pointer-events-none absolute inset-0 z-20">
+    <div data-pane-drop-hint="" className="pointer-events-none absolute inset-0 z-20">
       <div className={wash} />
       <div className={line} />
     </div>

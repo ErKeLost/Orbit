@@ -22,6 +22,7 @@ export default defineConfig({
       "src/features/douyin/**/*.test.tsx",
       "src/features/settings/**/*.test.tsx",
       "src/shared/hooks/**/*.test.ts",
+      "src/shared/lib/**/*.test.ts",
       "src/shared/ui/**/*.test.tsx",
       "src/lib/**/*.test.ts",
       "src/features/shell/**/*.test.tsx",

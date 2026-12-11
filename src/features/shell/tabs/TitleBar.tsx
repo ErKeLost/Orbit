@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from "react";
+import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { normalizeProjectPath } from "../../../lib/projects";
 import { useWorkspace } from "../../../lib/store";
@@ -144,8 +144,9 @@ function WorkspaceTabItem({
   );
 }
 
-/** Window actions and the selected project's conversation tabs. */
-export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
+/** Window actions and the selected project's conversation tabs.
+ * memo：`WorkArea` 为画拖拽落点重渲时，这里只有一个布尔 prop，没变就不重画整条标签栏。 */
+export const TitleBar = memo(function TitleBar({ railsHidden }: { railsHidden: boolean }) {
   const terminalOpen = useShell((state) => isWorkbenchPanelVisible(state, "terminal"));
   const inspectorOpen = useShell((state) => isWorkbenchPanelVisible(state, "inspector"));
   const artifactOpen = useShell((state) => isWorkbenchPanelVisible(state, "artifact"));
@@ -401,4 +402,4 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
       ) : null}
     </header>
   );
-}
+});

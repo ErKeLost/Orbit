@@ -1,4 +1,4 @@
-import { startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useWorkspace } from "../../lib/store";
 import { getSessionTurnDurations, persistedSessionFile, report } from "../../lib/rpc";
@@ -89,8 +89,11 @@ const noop = () => undefined;
 /**
  * `onSubmitted` 由壳层传入：首页工作区在发出第一条消息后要升格成真正的标签页。
  * 会话内的 ChatPane 不传，落到 `noop`。
+ *
+ * memo：壳层为了画拖拽落点、面板焦点这类 chrome 重渲时，props 没变就不进这棵树。
+ * 这里一跑就是整段 transcript 分组 + 每个会话面板一份，拖一下面板不该付这笔钱。
  */
-export function ChatPane({
+export const ChatPane = memo(function ChatPane({
   onSubmitted,
   paneId = CHAT_PANE_ID,
   withTerminal = false,
@@ -375,4 +378,4 @@ export function ChatPane({
       <Composer onSubmitted={onSubmitted ?? noop} paneId={paneId} visible={visible} />
     </>,
   );
-}
+});

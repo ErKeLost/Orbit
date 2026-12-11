@@ -1,7 +1,9 @@
 // @vitest-environment happy-dom
+import { memo } from "react";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { stableHandlerFor } from "../../shared/lib/drag";
 import { defaultWorkbenchLayout } from "./shellModel";
 import {
   newWorkspaceTab,
@@ -196,5 +198,61 @@ describe("WorkbenchLayout 统一面板布局与拖拽", () => {
       useShell.getState().resetWorkbenchSplitRatio("wb-root", 0);
     });
     expect(pct(leafEl(STAGE_PANE_ID).style.width)).toBeCloseTo((1 / 1.26) * 100, 1);
+  });
+
+  test("拖拽换位只重画框架：落点和透明度跟手画，面板内容不跟 paneDrag 重渲", async () => {
+    // 壳层（App.tsx 的 WorkArea）把 paneDrag 放在自己的 state 里，落点一变整棵壳层重渲。
+    // 这里按它的方式挂载：render props 每次都是新函数，handler 工厂按面板缓存闭包。
+    // 每个面板内容都是一个 memo 过的计数组件：props 没变就该一次都不多渲。
+    const renders: Record<string, number> = {};
+    const slot = (kind: string) =>
+      memo(function Slot(_props: { showGrip?: boolean; gutter?: BrowserSashGutter; onPaneDragStart?: () => void }) {
+        renders[kind] = (renders[kind] ?? 0) + 1;
+        return <div data-testid={`${kind}-slot`} />;
+      });
+    const slots = { stage: slot("stage"), inspector: slot("inspector"), terminal: slot("terminal"), artifact: slot("artifact"), browser: slot("browser") };
+    const once = { stage: 1, inspector: 1, terminal: 1, artifact: 1, browser: 1 };
+    const onPaneDragStart = stableHandlerFor((_fromId: string) => () => undefined);
+    const mount = (paneDrag: Parameters<typeof WorkbenchLayout>[0]["paneDrag"], factory = onPaneDragStart) =>
+      act(async () => {
+        root.render(
+          <WorkbenchLayout
+            visible
+            paneDrag={paneDrag}
+            onPaneDragStart={factory}
+            renderStage={({ workbenchSplit }) => (
+              <div data-testid="stage-wrap" data-split={String(workbenchSplit)}><slots.stage /></div>
+            )}
+            renderInspector={(props) => <div><slots.inspector {...props} /></div>}
+            renderTerminal={(props) => <div><slots.terminal {...props} /></div>}
+            renderArtifact={(props) => <div><slots.artifact {...props} /></div>}
+            renderBrowser={(props) => <div><slots.browser {...props} /></div>}
+          />,
+        );
+      });
+
+    await act(async () => {
+      useShell.getState().toggleWorkbenchPanel("inspector");
+      useShell.getState().toggleWorkbenchPanel("terminal");
+    });
+    await mount(null);
+    expect(renders).toEqual(once);
+
+    // 终端拖过舞台：左右两边各停一下，再拖到检视栏下边。
+    await mount({ fromId: WORKBENCH_PANELS.terminal.id, overId: STAGE_PANE_ID, edge: "left" });
+    expect(leafEl(WORKBENCH_PANELS.terminal.id).className).toContain("opacity-60");
+    expect(leafEl(STAGE_PANE_ID).querySelector("[data-pane-drop-hint]")).not.toBeNull();
+    await mount({ fromId: WORKBENCH_PANELS.terminal.id, overId: STAGE_PANE_ID, edge: "right" });
+    await mount({ fromId: WORKBENCH_PANELS.terminal.id, overId: WORKBENCH_PANELS.inspector.id, edge: "bottom" });
+    expect(leafEl(WORKBENCH_PANELS.terminal.id).className).toContain("opacity-60");
+    expect(leafEl(WORKBENCH_PANELS.inspector.id).querySelector("[data-pane-drop-hint]")).not.toBeNull();
+    expect(leafEl(STAGE_PANE_ID).querySelector("[data-pane-drop-hint]")).toBeNull();
+    expect(leafEl(STAGE_PANE_ID).className).not.toContain("opacity-60");
+    // 框架确实在跟手画，内容一次都没重渲。
+    expect(renders).toEqual(once);
+
+    // 反过来：工厂换成每次都 new 闭包的写法（WorkArea 以前的样子），memo 就被打破了。
+    await mount(null, (fromId: string) => () => fromId);
+    expect(renders).toEqual({ ...once, inspector: 2, terminal: 2, artifact: 2, browser: 2 });
   });
 });
