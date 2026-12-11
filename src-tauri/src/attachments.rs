@@ -267,9 +267,10 @@ mod tests {
             sanitize_staged_filename(r"C:\Users\Alice\Screenshot 14:28:05.png"),
             "Screenshot 14_28_05.png"
         );
+        // 8 个非法字符（含控制字符 \x07）各换成一个下划线。
         assert_eq!(
             sanitize_staged_filename("bad<>:\"|?*\x07name.png . "),
-            "bad_______name.png"
+            "bad________name.png"
         );
         assert_eq!(sanitize_staged_filename("con.png"), "_con.png");
         assert_eq!(sanitize_staged_filename("NUL.tar.gz"), "_NUL.tar.gz");

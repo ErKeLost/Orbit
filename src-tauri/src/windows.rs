@@ -158,8 +158,12 @@ pub(crate) fn send_ctrl_break(pid: u32) -> bool {
 
 /// Load Windows system + enterprise root CA certificates (`ROOT` store) into a
 /// vendored OpenSSL trust store so TLS handshakes (`remote.rs`, `rime.rs`) work.
+///
+/// `SslConnectorBuilder::cert_store_mut()` hands out the store *by reference*
+/// (`X509StoreBuilderRef`, borrowing the `SSL_CTX`'s store), not an owned
+/// `X509StoreBuilder`; the owned type never compiles against that call site.
 pub(crate) fn load_system_root_certs(
-    store: &mut openssl::x509::store::X509StoreBuilder,
+    store: &mut openssl::x509::store::X509StoreBuilderRef,
 ) -> usize {
     use windows_sys::Win32::Security::Cryptography::{
         CertCloseStore, CertEnumCertificatesInStore, CertOpenSystemStoreW, CERT_CONTEXT,

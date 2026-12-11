@@ -685,7 +685,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("orbit-pi-pathext-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         let shim = dir.join("pi");
-        let cmd = dir.join("pi.cmd");
+        // 查找按 PATHEXT 里的原样大小写拼候选名，不按磁盘上的大小写回读，
+        // 所以夹具文件名要和 `.CMD` 一致，断言才能在大小写敏感/不敏感的文件系统上都成立。
+        let cmd = dir.join("pi.CMD");
         fs::write(&shim, "#!/bin/sh\n").unwrap();
         fs::write(&cmd, "@ECHO off\r\n").unwrap();
 
@@ -714,7 +716,7 @@ mod tests {
             assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
             assert_eq!(
                 resolved.file_name().and_then(|n| n.to_str()),
-                Some("pi.cmd")
+                Some("pi.CMD")
             );
         }
 

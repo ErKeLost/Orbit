@@ -625,6 +625,31 @@ fn claim(core: &Arc<Core>, message: Incoming) -> Record {
     core.update_record(&record.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).unwrap()
 }
 
+/// 让对 `path` 的原子写盘失败一次：`write_json` 先写 `.<name>.<pid>.<seq>.tmp` 再 rename，
+/// 临时文件名不可预测，所以改为把目标换成空目录——rename 到已存在的目录在任何平台
+/// 都失败。守卫 drop 时恢复原文件（如果原来有的话）。
+struct BlockedWrite {
+    path: PathBuf,
+    kept: PathBuf,
+    had_file: bool,
+}
+
+fn block_next_write(path: &Path) -> BlockedWrite {
+    let kept = path.with_extension("blocked-keep");
+    let had_file = std::fs::rename(path, &kept).is_ok();
+    std::fs::create_dir(path).unwrap();
+    BlockedWrite { path: path.to_path_buf(), kept, had_file }
+}
+
+impl Drop for BlockedWrite {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.path);
+        if self.had_file {
+            let _ = std::fs::rename(&self.kept, &self.path);
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn quotes_reconnect_original_requests_and_sibling_updates_even_after_clearing_the_inbox() {
@@ -1139,9 +1164,10 @@ fn personal_semantic_setting_survives_restart_and_only_takes_effect_after_a_succ
     let reopened = Core::new(f.dir.clone(), f.sink.clone());
     assert_eq!(reopened.config(), enabled);
     assert!(!enabled.bindings[0].hindsight);
-    std::fs::create_dir(f.dir.join("dingtalk.json.tmp")).unwrap();
+    let blocked = block_next_write(&f.dir.join("dingtalk.json"));
     assert!(reopened.save_config(config).is_err());
     assert_eq!(reopened.config(), enabled);
+    drop(blocked);
     assert_eq!(read_json::<Config>(&f.dir.join("dingtalk.json")), enabled);
 }
 
@@ -1167,9 +1193,10 @@ fn changing_a_group_reply_mode_writes_only_that_group_and_keeps_state_on_write_e
 
     assert!(f.core.set_binding_mode("missing-group", model::MODE_AUTO).is_err());
     assert!(f.core.set_binding_mode("cidBound", "unknown").is_err());
-    std::fs::create_dir(f.dir.join("dingtalk.json.tmp")).unwrap();
+    let blocked = block_next_write(&f.dir.join("dingtalk.json"));
     assert!(f.core.set_binding_mode("cidBound", model::MODE_AUTO).is_err());
     assert_eq!(f.core.config(), expected);
+    drop(blocked);
 }
 
 #[cfg(unix)]

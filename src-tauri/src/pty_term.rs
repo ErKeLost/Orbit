@@ -608,7 +608,7 @@ fn working_dir(cwd: &str) -> std::path::PathBuf {
     dirs_home().unwrap_or(path)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn merge_windows_path(
     registry_path: Option<&std::ffi::OsStr>,
     process_path: Option<&std::ffi::OsStr>,
@@ -1040,7 +1040,6 @@ mod tests {
 #[cfg(test)]
 mod cross_platform_tests {
     use super::*;
-    use std::ffi::OsStr;
 
     #[test]
     fn expand_home_supports_forward_and_backslash_tilde() {
@@ -1052,8 +1051,13 @@ mod cross_platform_tests {
         assert_eq!(expand_home("relative/dir"), std::path::PathBuf::from("relative/dir"));
     }
 
+    // PATH 以 `;` 分隔、盘符带 `:`，这两点只有 Windows 的 `join_paths` / `split_paths`
+    // 认；在别的平台上连夹具都拼不出来，所以只在 Windows 上跑。
+    #[cfg(windows)]
     #[test]
     fn merge_windows_path_preserves_registry_and_process_entries_without_duplicates() {
+        use std::ffi::OsStr;
+
         let reg = std::env::join_paths([r"C:\Windows\System32", r"C:\Program Files\Git\cmd"]).unwrap();
         let proc_p = std::env::join_paths([
             r"c:\windows\system32\",

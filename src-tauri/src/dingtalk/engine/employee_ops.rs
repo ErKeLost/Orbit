@@ -113,6 +113,7 @@ impl Core {
         Ok((spec, flow))
     }
 
+    #[allow(clippy::too_many_arguments, reason = "one launch record: scope, revision, flow, input, dedupe key, source and send mode")]
     fn launch(&self, scope: &Scope, revision: u64, flow: &str, input: &str, key: &str, source: &str, auto_send: bool) -> Result<Record, String> {
         let record = {
             let mut inner = self.lock();

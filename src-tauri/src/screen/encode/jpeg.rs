@@ -87,9 +87,7 @@ impl Jpeg {
                 }
                 offset += bgra_row_bytes;
             });
-            if let Err(error) = checked {
-                return Err(error);
-            }
+            checked?;
             if !changed {
                 return Ok(Vec::new());
             }
