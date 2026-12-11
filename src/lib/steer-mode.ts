@@ -20,10 +20,13 @@ const CHANGE = "orbit:steer-mode-change";
 
 function read(): boolean {
   try {
-    return localStorage.getItem(KEY) === "true";
+    // 默认开：Enter 就是引导。以前默认关（排队到本轮结束），结果是「我发了 steering，
+    // 怎么等这么久」——那其实一条都没插进去，全都排在这一轮最后。显式存过 "false"
+    // 的用户仍然按他选的来。
+    return localStorage.getItem(KEY) !== "false";
   } catch {
-    // 私密模式：读不到就按默认（排队）算。
-    return false;
+    // 私密模式：读不到就按默认（引导）算。
+    return true;
   }
 }
 

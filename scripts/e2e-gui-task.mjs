@@ -21,7 +21,7 @@ const res = resolve(iso, "resources");
 mkdirSync(res, { recursive: true });
 for (const n of ["pi-runtime", "subagents", "computer-use", "browser-use", "voice", "node_modules", "node-runtime"])
   cpSync(resolve(root, "src-tauri/resources", n), resolve(res, n), { recursive: true });
-for (const n of ["gui-extension.ts", "search-tools.ts", "web-search.ts", "current-date.ts", "context-payload.ts", "request-budget.ts", "question.ts", "workspace.ts", "session-guard.ts", "git-archaeology.ts", "channel-context.ts", "team-extension.ts"])
+for (const n of ["gui-extension.ts", "search-tools.ts", "web-search.ts", "current-date.ts", "steering.ts", "context-payload.ts", "request-budget.ts", "question.ts", "workspace.ts", "session-guard.ts", "git-archaeology.ts", "channel-context.ts", "team-extension.ts"])
   cpSync(resolve(root, "src-tauri/resources", n), resolve(res, n));
 cpSync(resolve(root, "src-tauri/target/debug/ax_control"), resolve(iso, "ax_control"));
 

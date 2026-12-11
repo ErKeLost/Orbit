@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { applyGuiToolSelection, parseSessionMetadata, parseSuggestionText, readClassifierImages, suggestionConversation, suggestionFailure, suggestionUserText } from '../src-tauri/resources/gui-extension'
 import { enableFastSearchTools, FAST_SEARCH_TOOLS } from '../src-tauri/resources/search-tools'
 import { currentDateSection } from '../src-tauri/resources/current-date'
+import { STEERING_GUIDELINE } from '../src-tauri/resources/steering'
 import { enableWebSearchTool, formatWebSearchResult, resolveWebSearchSettings, webSearchRequest, WEB_SEARCH_TOOL } from '../src-tauri/resources/web-search'
 
 describe('agent-generated session metadata', () => {
@@ -297,5 +298,13 @@ describe('今天的日期', () => {
     // 2026-12-10 是周四；UTC 那边还是 12-09 周三
     expect(currentDateSection(new Date('2026-12-10T02:00:00Z'), 'Asia/Shanghai')).toContain('星期四')
     expect(currentDateSection(new Date('2026-12-10T02:00:00Z'), 'America/New_York')).toContain('星期三')
+  })
+})
+
+describe('steering 的提示词', () => {
+  test('要求先回应插话，再继续工作（否则用户会觉得说了没用）', () => {
+    expect(STEERING_GUIDELINE).toContain('先用一两句话直接回应')
+    expect(STEERING_GUIDELINE).toContain('再继续工作')
+    expect(STEERING_GUIDELINE).toContain('不要等这一轮全部做完')
   })
 })
