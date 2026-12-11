@@ -6,6 +6,14 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.120
+
+- **本轮改动挂在助手的回复下面**：以前它是会话末尾单独一块（看起来像系统弹出来的面板）。现在它是这条 assistant 消息的一部分，正文和脚注之后；这一轮还在跑就出现（「本轮仍在进行」，行数随每次编辑增长），结束后数字定格。没改动就整块不渲染；历史里每一轮只显示自己那一轮的改动。
+- **Enter 现在默认是引导（steer）**：以前「引导模式」默认关，回车其实是排到本轮结束（follow-up）——所以你发了 steering 要等很久，等到的还是「先把上个需求干完」。显式选过关的旧安装仍然按你选的来。
+- **收到 steering 先回应再继续**：system prompt 里加了一条规则，模型拿到插话时要先用一两句话说明因此继续、改变方向还是停下来，然后再干活，而不是闷头做完最后顺带提一句。
+- 排队条的措辞跟着真实语义走：steer 是「当前步骤结束后插入」，follow-up 是「本轮结束后送出」。
+- 只读守卫的围栏也做 realpath：macOS 的 `/var → /private/var` 会让合法的项目路径被判成「项目之外」（fail-closed，但会挡住正常读取）。
+
 ## v1.0.119
 
 - **修复 ⌘R 重载后终端面板一片空白**：重载后 `terminalOpen` 从 localStorage 立刻读回，而 cwd 要等 discovery 回来；这中间船坞开出的空 cwd shell 被「root 全被删了」的退休逻辑误杀，防重复开的标记又卡住不再开新的。现在 roots 未就绪不退休 shell、目录未知不开 shell，切项目退休最后一个 shell 后也会替新项目重开。
