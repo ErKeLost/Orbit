@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.119
+
+- **修复 ⌘R 重载后终端面板一片空白**：重载后 `terminalOpen` 从 localStorage 立刻读回，而 cwd 要等 discovery 回来；这中间船坞开出的空 cwd shell 被「root 全被删了」的退休逻辑误杀，防重复开的标记又卡住不再开新的。现在 roots 未就绪不退休 shell、目录未知不开 shell，切项目退休最后一个 shell 后也会替新项目重开。
+- **拖拽面板不再带着整页重渲**：落点变化只重画 `WorkbenchLayout` 的框架（透明度、落点提示、分割线）。拖拽 handler 工厂按面板缓存闭包、浏览器贴边对象按值缓存，`ChatPane` / `TitleBar` / `InspectorPanel` / `ArtifactPanel` / `BrowserDock` / `FileView` 加 memo；新增 `WorkbenchLayout` 用例钉住「内容不跟 `paneDrag` 重渲」。
+- **会话末尾「本轮改动」卡默认收起，diff 改在右侧标签页打开**：卡片只剩「N 个文件改动 +A −D」一行，点标题展开文件列表（路径相对项目目录，行有 hover 样式）；点文件行在右侧编辑面板开「本轮改动」标签页，画的是打开那一刻的快照（commit 之后、下一轮开始后仍正确），可一键切到工作区差异；换到新的一轮列表自动重新收起。
+
 ## v1.0.118
 
 - **全平台发版与构建链路提速**：放开 Release 并行代码生成（`codegen-units = 16`），桌面端发版构建跳过无用的移动端 `staticlib`/`cdylib` 双倍 ThinLTO 链接；修复 macOS `sync-worker.mjs` 环境变量名错误，将 `orbit` 与 `ax_control` 合并为单次 Cargo 构建。
