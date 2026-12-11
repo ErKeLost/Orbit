@@ -25,7 +25,7 @@ type TurnFileChange = {
 /** 工具卡里的合成名字，不是文件。 */
 const SYNTHETIC = new Set(["command-output.diff", "修改文件", "terminal-output.log", "command.sh"]);
 
-function stat(change: Change): { additions: number; deletions: number } {
+function changeCounts(change: Change): { additions: number; deletions: number } {
   if (change.kind === "patch") {
     const files = parsePrPatch(change.patch);
     if (files.length) return {
@@ -42,17 +42,10 @@ function stat(change: Change): { additions: number; deletions: number } {
   return { additions: 0, deletions: 0 };
 }
 
-/** 最后一条用户消息之后那些工具调用的 id——这一轮的边界。 */
-function turnToolIds(messages: readonly { message?: { content?: unknown; role?: string } }[]): Set<string> {
-  let start = 0;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (messages[index]?.message?.role === "user") {
-      start = index;
-      break;
-    }
-  }
+/** 这些消息里所有工具调用的 id。 */
+function toolIds(messages: readonly { message?: { content?: unknown; role?: string } }[]): Set<string> {
   const ids = new Set<string>();
-  for (const item of messages.slice(start)) {
+  for (const item of messages) {
     const content = item.message?.content;
     if (!Array.isArray(content)) continue;
     for (const part of content) {
@@ -64,11 +57,15 @@ function turnToolIds(messages: readonly { message?: { content?: unknown; role?: 
   return ids;
 }
 
+/**
+ * 一轮的改动。`messages` 就是这一轮自己的消息（assistant turn 的 items）：
+ * 历史里的每一轮都按自己的消息算，谁也不会显示成「最后一轮」的改动。
+ */
 export function turnFileChanges(
   messages: readonly { message?: { content?: unknown; role?: string } }[],
   tools: Record<string, { details?: unknown } | undefined>,
 ): TurnFileChange[] {
-  const ids = turnToolIds(messages);
+  const ids = toolIds(messages);
   if (!ids.size) return [];
   const byPath = new Map<string, TurnFileChange>();
   for (const { id, change } of collectChanges(messages as never, tools as never)) {
@@ -76,7 +73,7 @@ export function turnFileChanges(
     const path = change.name.trim();
     if (!path || SYNTHETIC.has(path) || change.kind === "file") continue;
     const row = byPath.get(path) ?? { path, additions: 0, deletions: 0, changes: [] };
-    const counts = stat(change);
+    const counts = changeCounts(change);
     // 空 diff 的写入（内容没变）不该在卡上占一行。
     if (counts.additions === 0 && counts.deletions === 0 && row.changes.length === 0) continue;
     row.additions += counts.additions;

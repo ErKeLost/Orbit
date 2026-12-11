@@ -40,7 +40,10 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-const show = async () => act(async () => root.render(<TurnChangesCard running={false} />));
+/** 卡片拿的是「这一轮自己的消息」，和 AssistantTurn 传进来的一样。 */
+const items = () => workspaceStore.getState().transcript.messages.filter((item) => item.message.role !== "user");
+const tools = () => workspaceStore.getState().transcript.tools;
+const show = async (running = false) => act(async () => root.render(<TurnChangesCard items={items()} tools={tools()} running={running} />));
 const header = () => host.querySelector<HTMLButtonElement>("[data-turn-changes] button[aria-expanded]");
 const rows = () => [...host.querySelectorAll<HTMLButtonElement>("[data-turn-changes] li button")];
 const openedTabs = () => {
@@ -86,36 +89,35 @@ describe("本轮改动卡", () => {
     expect(rows()[0]?.getAttribute("aria-expanded")).toBeNull();
   });
 
-  test("再点一次标题收起；换了一轮（新的用户消息）列表也重新收起", async () => {
+  test("再点一次标题收起", async () => {
     await show();
     await act(async () => header()?.click());
     expect(rows()).toHaveLength(1);
     await act(async () => header()?.click());
     expect(rows()).toHaveLength(0);
+  });
 
+  test("下一轮是另一个组件实例：不继承上一轮展开的文件列表", async () => {
+    await show();
     await act(async () => header()?.click());
     expect(rows()).toHaveLength(1);
-    // 新的一轮：又一条用户消息，后面跟着改了另一个文件的工具调用。
-    await act(async () =>
-      workspaceStore.setState({
-        ...workspaceStore.getState(),
-        transcript: {
-          ...workspaceStore.getState().transcript,
-          messages: [
-            ...workspaceStore.getState().transcript.messages,
-            { id: "u2", message: { role: "user", content: "再改一下" } },
-            {
-              id: "a2",
-              message: {
-                role: "assistant",
-                content: [{ type: "toolCall", id: "call-2", name: "edit", arguments: { path: "/work/app/src/b.ts", oldText: "x", newText: "y" } }],
-              },
-            },
-          ],
-          tools: { ...workspaceStore.getState().transcript.tools, "call-2": { name: "edit", details: undefined } },
-        },
-      } as never),
-    );
+    // AssistantTurn 每一轮各渲染一个卡片，传进来的 items 就是那一轮自己的消息。
+    const nextTurn = [{
+      id: "a2",
+      message: {
+        role: "assistant" as const,
+        content: [{ type: "toolCall" as const, id: "call-2", name: "edit", arguments: { path: "/work/app/src/b.ts", oldText: "x", newText: "y" } }],
+      },
+    }];
+    workspaceStore.setState({
+      ...workspaceStore.getState(),
+      transcript: {
+        ...workspaceStore.getState().transcript,
+        tools: { ...workspaceStore.getState().transcript.tools, "call-2": { name: "edit", details: undefined } },
+      },
+    } as never);
+    // 真实聊天里每一轮都是列表里一个带 key 的子节点，换轮 = 新实例。
+    await act(async () => root.render(<TurnChangesCard key="next-turn" items={nextTurn as never} tools={tools()} running={false} />));
     expect(header()?.getAttribute("aria-expanded")).toBe("false");
     expect(rows()).toHaveLength(0);
     await act(async () => header()?.click());

@@ -4,6 +4,7 @@ import { useWorkspace } from "../../lib/store";
 import { useShell } from "../shell/shellStore";
 import { ChevronRight, ExternalLink, Eye, FileDiff } from "../../shared/ui/icons";
 import { turnChangeTotals, turnFileChanges, turnFileKey } from "./turnChangeSummary";
+import type { PiMessage, Tool } from "../../lib/protocol";
 import { openTurnDiff } from "./turnDiffTab";
 
 /** 列表里显示相对项目目录的路径（`src/App.tsx`），不在项目下的照旧全路径。 */
@@ -14,23 +15,20 @@ function displayPath(path: string, cwd: string) {
 }
 
 /**
- * 一轮结束时，「改了什么」的汇总卡（Codex 那种：N files changed +X −Y）。
+ * 这一轮改了什么（Codex 那种：N files changed +X −Y）。
  *
- * 放在会话末尾而不是每个工具卡里：工具卡回答「这次调用做了什么」，这张卡回答
- * 「这一轮一共动了什么」。默认只有标题一行——十几个文件的列表在会话里太占地；
- * 点标题才列出文件，行有 hover 样式，点一行是在右边编辑面板里开这个文件的
- * 「本轮改动」标签页（`TurnDiffView`），不在卡片里展开 diff。
+ * 它是**这条 assistant 消息的一部分**，挂在正文和脚注下面——不是会话末尾另起一块，
+ * 也不是浮层。运行中就在，行数随改动实时增长（「本轮仍在进行」），结束后定格；
+ * 这一轮没碰文件就整块不渲染，不留空行。
+ *
+ * 默认只有标题一行：十几个文件的列表在会话里太占地。点标题列出文件（相对项目路径），
+ * 点一行在右边编辑面板里开这个文件的「本轮改动」标签页，不在卡片里展开 diff。
  */
-export const TurnChangesCard = memo(function TurnChangesCard({ running }: { running: boolean }) {
-  const messages = useWorkspace((state) => state.transcript.messages);
-  const tools = useWorkspace((state) => state.transcript.tools);
+export const TurnChangesCard = memo(function TurnChangesCard({ items, tools, running }: { items: readonly { message: PiMessage }[]; tools: Record<string, Tool>; running: boolean }) {
   const cwd = useWorkspace((state) => state.cwd);
-  const files = useMemo(() => turnFileChanges(messages, tools), [messages, tools]);
+  const files = useMemo(() => turnFileChanges(items, tools), [items, tools]);
   const totals = useMemo(() => turnChangeTotals(files), [files]);
-  // 展开状态跟着「哪一轮」走：下一轮开始后卡片换成新的内容，列表重新收起。
-  const turn = messages.findLastIndex((item) => item.message?.role === "user");
-  const [expanded, setExpanded] = useState({ turn: -1, open: false });
-  const open = expanded.turn === turn && expanded.open;
+  const [open, setOpen] = useState(false);
 
   if (!files.length) return null;
   const review = () => {
@@ -41,14 +39,14 @@ export const TurnChangesCard = memo(function TurnChangesCard({ running }: { runn
   };
 
   return (
-    <div className="transcript-turn-changes mx-auto w-full min-w-0 px-1 pb-1" data-turn-changes data-open={open ? "" : undefined}>
+    <div className="transcript-turn-changes w-full min-w-0 px-4 pb-1" data-turn-changes data-open={open ? "" : undefined}>
       <div className="overflow-hidden rounded-lg border border-line bg-fill-weak">
         <div className="flex min-h-9 items-center">
           <button
             type="button"
             aria-expanded={open}
             title={open ? "收起文件列表" : "展开文件列表"}
-            onClick={() => setExpanded({ turn, open: !open })}
+            onClick={() => setOpen((value) => !value)}
             className="group flex min-h-9 min-w-0 flex-1 items-center gap-2 px-2.5 text-left transition-colors duration-150 hover:bg-fill-strong"
           >
             <FileDiff className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} />

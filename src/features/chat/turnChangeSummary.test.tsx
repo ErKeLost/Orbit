@@ -20,14 +20,10 @@ describe("本轮改动汇总", () => {
     expect(files[0]?.deletions).toBe(2);
   });
 
-  test("只看最后一条用户消息之后的改动，之前那轮的变更不重复出现", () => {
-    const messages = [
-      user("第一轮"),
-      toolCall("old", "edit", { path: "src/old.ts", oldText: "a", newText: "b" }),
-      user("第二轮"),
-      toolCall("new", "edit", { path: "src/new.ts", oldText: "c", newText: "d" }),
-    ];
-    const files = turnFileChanges(messages, { old: {}, new: {} });
+  test("只算传进来的这一轮：卡片拿的是 AssistantTurn 自己的 items", () => {
+    // 历史里每一轮的卡片只传自己那几条消息，所以不会显示成「最后一轮」的改动。
+    const thisTurn = [toolCall("new", "edit", { path: "src/new.ts", oldText: "c", newText: "d" })];
+    const files = turnFileChanges(thisTurn, { new: {} });
     expect(files.map((file) => file.path)).toEqual(["src/new.ts"]);
   });
 
