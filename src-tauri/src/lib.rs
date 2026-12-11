@@ -20,7 +20,7 @@ pub mod disclaim;
 mod screen;
 pub mod browser;
 pub mod browser_view;
-#[cfg(desktop)]
+#[cfg(all(desktop, not(target_os = "linux")))]
 mod browser_cdp;
 mod browser_leases;
 mod cookie_import;

@@ -6,7 +6,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+#[cfg(all(desktop, not(target_os = "linux")))]
+use std::time::Duration;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::webview::PageLoadEvent;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Rect, Url, Webview, WebviewBuilder,
@@ -420,7 +422,7 @@ pub fn browser_view_set_audio_muted(
     tab: String,
     muted: bool,
 ) -> Result<(), String> {
-    #[cfg(desktop)]
+    #[cfg(all(desktop, not(target_os = "linux")))]
     {
         use cef::{ImplBrowser, ImplBrowserHost};
         use tauri_runtime_cef::WebviewCefExt;
@@ -442,10 +444,10 @@ pub fn browser_view_set_audio_muted(
         }
         Ok(())
     }
-    #[cfg(mobile)]
+    #[cfg(any(mobile, target_os = "linux"))]
     {
         let _ = (host, tab, muted);
-        Err("浏览器执行需要桌面 Host".into())
+        Err("页面静音控制需要原生 Chromium (CEF) 桌面运行时".into())
     }
 }
 
@@ -492,6 +494,7 @@ pub fn browser_view_close(
     let mut tabs = host.tabs.lock().map_err(|error| error.to_string())?;
     let mut scope = None;
     if let Some(state) = tabs.remove(&id) {
+        #[cfg(all(desktop, not(target_os = "linux")))]
         crate::browser_cdp::forget(&app, state.view.label());
         state.view.close().map_err(|error| error.to_string())?;
         scope = state.scope;
@@ -549,6 +552,7 @@ pub fn browser_view_reconcile(
         if let Some(view) = state.remove(tab) {
             // Best effort: a view that refuses to close must not abort the sweep,
             // because the ones after it are just as orphaned.
+            #[cfg(all(desktop, not(target_os = "linux")))]
             crate::browser_cdp::forget(&app, view.view.label());
             let _ = view.view.close();
         }
@@ -670,8 +674,10 @@ pub(crate) fn handle_request(
     let request: ViewRequest = serde_json::from_value(value).map_err(|e| e.to_string())?;
     let host = app.state::<BrowserViewHost>();
     match request.op.as_str() {
-        #[cfg(desktop)]
+        #[cfg(all(desktop, not(target_os = "linux")))]
         "cdp" => crate::browser_cdp::connect(app, &request.tab, &request.owner),
+        #[cfg(target_os = "linux")]
+        "cdp" => Err("Linux 桌面端使用系统 WebKitGTK，不支持原生 CEF CDP".into()),
         "tabs" => {
             let (ids, current) = {
                 let agent = host.agent.lock().map_err(|e| e.to_string())?;
@@ -940,7 +946,7 @@ fn eval_in(
     script: String,
     timeout_ms: u64,
 ) -> Result<String, String> {
-    #[cfg(desktop)]
+    #[cfg(all(desktop, not(target_os = "linux")))]
     {
         let result = crate::browser_cdp::command(
             app,
@@ -954,14 +960,14 @@ fn eval_in(
         }
         Ok(result["result"]["value"].to_string())
     }
-    #[cfg(mobile)]
+    #[cfg(any(mobile, target_os = "linux"))]
     {
         let _ = (app, view, script, timeout_ms);
-        Err("浏览器执行需要桌面 Host".into())
+        Err("浏览器执行需要原生 Chromium (CEF) 桌面运行时".into())
     }
 }
 
-#[cfg(desktop)]
+#[cfg(all(desktop, not(target_os = "linux")))]
 pub(crate) fn cdp_view(app: &AppHandle, tab: &str, owner: &str) -> Result<Webview, String> {
     let host = app.state::<BrowserViewHost>();
     if !host

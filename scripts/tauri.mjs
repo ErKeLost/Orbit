@@ -34,6 +34,47 @@ if(!isMobile&&['dev','build'].includes(args[0])){
   for(const name of ['browser-use','computer-use','node_modules','node-runtime','pi-computer-use','pi-runtime'])rmSync(resolve(root,'src-tauri/target',profile,'resources',name),{recursive:true,force:true})
   rmSync(resolve(root,'src-tauri/target',profile,'bundle'),{recursive:true,force:true})
 }
+// On macOS desktop builds, enable `ax-control` so Tauri's `cargo build --bins`
+// builds both `orbit` and `ax_control` in one pass, letting `scripts/sync-worker.mjs`
+// copy the freshly built worker instead of triggering a second full Cargo build.
+let spawnArgs=args
+if(!isMobile&&args[0]==='build'){
+  const sepIndex=args.indexOf('--')
+  const tauriArgs=sepIndex>=0?args.slice(0,sepIndex):[...args]
+  const cargoArgs=sepIndex>=0?args.slice(sepIndex+1):[]
+  let targetTriple=''
+  for(let i=0;i<tauriArgs.length;i+=1){
+    if((tauriArgs[i]==='--target'||tauriArgs[i]==='-t')&&tauriArgs[i+1]){
+      targetTriple=tauriArgs[i+1]
+      break
+    }
+    if(tauriArgs[i].startsWith('--target=')){
+      targetTriple=tauriArgs[i].slice('--target='.length)
+      break
+    }
+  }
+  if(targetTriple)env.ORBIT_TARGET_TRIPLE=targetTriple
+  if(process.platform==='darwin'){
+    let mergedFeatures=false
+    for(let i=0;i<tauriArgs.length;i+=1){
+      if((tauriArgs[i]==='--features'||tauriArgs[i]==='-f')&&tauriArgs[i+1]){
+        const list=tauriArgs[i+1].split(',').map(item=>item.trim()).filter(Boolean)
+        if(!list.includes('ax-control'))tauriArgs[i+1]=[...list,'ax-control'].join(',')
+        mergedFeatures=true
+        break
+      }
+      if(tauriArgs[i].startsWith('--features=')){
+        const list=tauriArgs[i].slice('--features='.length).split(',').map(item=>item.trim()).filter(Boolean)
+        if(!list.includes('ax-control'))tauriArgs[i]=`--features=${[...list,'ax-control'].join(',')}`
+        mergedFeatures=true
+        break
+      }
+    }
+    if(!mergedFeatures)tauriArgs.push('--features','ax-control')
+    env.ORBIT_AX_CONTROL_PREBUILT='1'
+  }
+  spawnArgs=cargoArgs.length>0?[...tauriArgs,'--', ...cargoArgs]:tauriArgs
+}
 // Keep macOS signing ad-hoc: self-signing the large Orbit executable can hang
 // securityd on CI runners, while ad-hoc signing is immediate and deterministic.
 if(process.platform==='darwin'&&!isMobile&&args[0]==='build'&&!env.APPLE_SIGNING_IDENTITY&&!env.APPLE_CERTIFICATE){
@@ -46,7 +87,9 @@ if(existsSync(resolve(local,rustupBin))){
   env.CARGO_HOME=resolve(local,'cargo')
   env.PATH=resolve(local,'cargo/bin')+delimiter+(env.PATH??'')
 }
-const child=spawn(process.execPath,[resolve(root,isMobile?'node_modules/@tauri-apps/cli/tauri.js':'node_modules/@tauri-apps/cli-cef/tauri.js'),...args],{cwd:root,env,stdio:'inherit'})
+// Linux desktop stays on WebKitGTK (wry), so only macOS and Windows desktop use cli-cef.
+const useStandardCli=isMobile||process.platform==='linux'
+const child=spawn(process.execPath,[resolve(root,useStandardCli?'node_modules/@tauri-apps/cli/tauri.js':'node_modules/@tauri-apps/cli-cef/tauri.js'),...spawnArgs],{cwd:root,env,stdio:'inherit'})
 for(const signal of ['SIGINT','SIGTERM'])process.on(signal,()=>child.kill(signal))
 child.on('exit',code=>{
   if(code===0&&androidAction==='init'&&syncAndroidIcons().status!==0){process.exitCode=1;return}

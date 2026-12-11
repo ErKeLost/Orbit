@@ -107,19 +107,45 @@ jobs:
           toolchain: 1.98.1
           components: clippy
 
+      - name: Setup sccache
+        if: ${{ vars.SCCACHE_BUCKET != '' }}
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Configure sccache
+        if: ${{ vars.SCCACHE_BUCKET != '' }}
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          echo "CMAKE_C_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_BUCKET=${{ vars.SCCACHE_BUCKET }}" >> "$GITHUB_ENV"
+          echo "SCCACHE_REGION=${{ vars.SCCACHE_REGION || 'auto' }}" >> "$GITHUB_ENV"
+          if [ -n "${{ vars.SCCACHE_ENDPOINT }}" ]; then
+            echo "SCCACHE_ENDPOINT=${{ vars.SCCACHE_ENDPOINT }}" >> "$GITHUB_ENV"
+          fi
+
       - uses: Swatinem/rust-cache@v2
+        if: ${{ vars.SCCACHE_BUCKET == '' }}
         with:
           workspaces: src-tauri
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The desktop target is the only one that can exercise the screen channel,
       # so this job runs where that code compiles.
       - name: Tests
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
         run: cargo test --locked --lib
         working-directory: src-tauri
 
       # Denied rather than warned: the baseline is clean, and a warning that is
       # allowed to accumulate is a warning nobody reads.
       - name: Clippy
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
         run: cargo clippy --locked --lib -- -D warnings
         working-directory: src-tauri
 
@@ -190,16 +216,21 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
+      # Only Windows compiles CEF in this matrix; Linux uses system WebKitGTK.
       - uses: actions/setup-python@v6
+        if: runner.os != 'Linux'
         with:
           python-version: '3.13'
       - name: Install CEF build tools
+        if: runner.os != 'Linux'
         run: python -m pip install cmake==4.4.4 ninja==1.13.2
       - name: Install Linux native dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-4-dev libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev libasound2-dev libnss3-dev libxss-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev libasound2-dev libnss3-dev libxss-dev clang lld
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
       - name: Prepare runtime resources
         run: |
           bun install --frozen-lockfile
@@ -207,10 +238,30 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.98.1
+      - name: Setup sccache
+        if: ${{ vars.SCCACHE_BUCKET != '' }}
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Configure sccache
+        if: ${{ vars.SCCACHE_BUCKET != '' }}
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_BUCKET=${{ vars.SCCACHE_BUCKET }}" >> "$GITHUB_ENV"
+          echo "SCCACHE_REGION=${{ vars.SCCACHE_REGION || 'auto' }}" >> "$GITHUB_ENV"
+          if [ -n "${{ vars.SCCACHE_ENDPOINT }}" ]; then
+            echo "SCCACHE_ENDPOINT=${{ vars.SCCACHE_ENDPOINT }}" >> "$GITHUB_ENV"
+          fi
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+          fi
       - uses: Swatinem/rust-cache@v2
+        if: ${{ vars.SCCACHE_BUCKET == '' }}
         with:
           workspaces: src-tauri
           key: native-${{ runner.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Reset cached Windows CMake tool paths
         if: runner.os == 'Windows'
         # CMake caches Python's patch-version-specific Ninja path. Hosted
@@ -230,11 +281,17 @@ jobs:
         run: bun run test:ui
 
       - name: Check native desktop runtime
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
         run: cargo check --locked --lib --bins
         working-directory: src-tauri
 
       - name: Rust unit tests (Windows)
         if: runner.os == 'Windows'
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
         run: cargo test --locked --lib
         working-directory: src-tauri
 
@@ -249,6 +306,20 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+
+      - name: Cache Android NDK (main)
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache@v5
+        with:
+          path: /usr/local/lib/android/sdk/ndk/29.0.13846066
+          key: android-ndk-29.0.13846066-${{ runner.os }}
+
+      - name: Restore Android NDK (non-main read-only)
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v5
+        with:
+          path: /usr/local/lib/android/sdk/ndk/29.0.13846066
+          key: android-ndk-29.0.13846066-${{ runner.os }}
 
       - name: Prepare Android SDK
         run: |
@@ -277,15 +348,36 @@ jobs:
           toolchain: 1.98.1
           targets: aarch64-linux-android
 
+      - name: Setup sccache
+        if: ${{ vars.SCCACHE_BUCKET != '' }}
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Configure sccache
+        if: ${{ vars.SCCACHE_BUCKET != '' }}
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_BUCKET=${{ vars.SCCACHE_BUCKET }}" >> "$GITHUB_ENV"
+          echo "SCCACHE_REGION=${{ vars.SCCACHE_REGION || 'auto' }}" >> "$GITHUB_ENV"
+          if [ -n "${{ vars.SCCACHE_ENDPOINT }}" ]; then
+            echo "SCCACHE_ENDPOINT=${{ vars.SCCACHE_ENDPOINT }}" >> "$GITHUB_ENV"
+          fi
+
       - uses: Swatinem/rust-cache@v2
+        if: ${{ vars.SCCACHE_BUCKET == '' }}
         with:
           workspaces: src-tauri
           key: android
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The mobile build compiles a different subset of the crate: several
       # dependencies are desktop-only, so code can compile here and not there.
       # A macOS-only module reaching a cross-platform one shipped once for
       # exactly that reason, and the Android APK failed to build.
       - name: Type check for aarch64-linux-android
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
         run: cargo check --locked --lib --target aarch64-linux-android
         working-directory: src-tauri

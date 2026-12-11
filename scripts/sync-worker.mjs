@@ -21,23 +21,39 @@ if (mobilePlatform) {
 
 const profile = process.env.TAURI_ENV_DEBUG ? "debug" : "release"
 const targetRoot = resolve(root, "src-tauri/target")
-const requestedTriple = process.env.TAURI_ENV_TARGET || process.env.TARGET || ""
-const candidates = [
-  requestedTriple && resolve(targetRoot, requestedTriple, profile, "ax_control"),
-  resolve(targetRoot, profile, "ax_control"),
-  ...readdirSync(targetRoot, { withFileTypes: true })
-    .filter(entry => entry.isDirectory() && entry.name !== "debug" && entry.name !== "release")
-    .map(entry => resolve(targetRoot, entry.name, profile, "ax_control")),
-].filter(Boolean)
+const requestedTriple =
+  process.env.ORBIT_TARGET_TRIPLE ||
+  process.env.TAURI_ENV_TARGET_TRIPLE ||
+  process.env.TAURI_ENV_TARGET ||
+  process.env.TARGET ||
+  ""
+const candidates = requestedTriple
+  ? [resolve(targetRoot, requestedTriple, profile, "ax_control")]
+  : [
+      resolve(targetRoot, profile, "ax_control"),
+      ...(existsSync(targetRoot)
+        ? readdirSync(targetRoot, { withFileTypes: true })
+            .filter(entry => entry.isDirectory() && entry.name !== "debug" && entry.name !== "release")
+            .map(entry => resolve(targetRoot, entry.name, profile, "ax_control"))
+        : []),
+    ]
 const target = resolve(root, "src-tauri/resources/computer-use/ax_control")
 
-const cargoArgs = ["build", "--manifest-path", resolve(root, "src-tauri/Cargo.toml"), "--bin", "ax_control", "--features", "ax-control"]
-if (requestedTriple) cargoArgs.push("--target", requestedTriple)
-if (profile === "release") cargoArgs.push("--release")
-console.log(`[sync-worker] building ax_control worker (${cargoArgs.join(" ")})`)
-const built = spawnSync("cargo", cargoArgs, { cwd: root, stdio: "inherit" })
-if (built.status !== 0) process.exit(built.status ?? 1)
-const source = candidates.find(path => existsSync(path))
+let source = process.env.ORBIT_AX_CONTROL_PREBUILT === "1"
+  ? candidates.find(path => existsSync(path))
+  : undefined
+
+if (source) {
+  console.log(`[sync-worker] reusing prebuilt ax_control (${source})`)
+} else {
+  const cargoArgs = ["build", "--manifest-path", resolve(root, "src-tauri/Cargo.toml"), "--bin", "ax_control", "--features", "ax-control"]
+  if (requestedTriple) cargoArgs.push("--target", requestedTriple)
+  if (profile === "release") cargoArgs.push("--release")
+  console.log(`[sync-worker] building ax_control worker (${cargoArgs.join(" ")})`)
+  const built = spawnSync("cargo", cargoArgs, { cwd: root, stdio: "inherit" })
+  if (built.status !== 0) process.exit(built.status ?? 1)
+  source = candidates.find(path => existsSync(path))
+}
 if (!source) {
   console.error(`[sync-worker] 未找到 ${profile}/ax_control；已检查 ${candidates.join(", ")}`)
   process.exit(1)

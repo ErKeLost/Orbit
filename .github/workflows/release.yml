@@ -1,16 +1,40 @@
 name: Release Orbit
 
+# Speed & caching guide:
+# 1. Recommended trigger (hits & warms `main`'s GitHub Actions caches across releases):
+#      gh workflow run release.yml --ref main -f tag=v1.0.118
+#    Direct `git push origin v1.0.118` still works automatically and reads `main`'s
+#    caches without writing dead tag-scoped caches that evict the 10 GB repo quota.
+# 2. Optional Cloudflare R2 / S3 sccache (shared across ALL tags, branches, and CI):
+#    Set Repository Variables: SCCACHE_BUCKET, SCCACHE_ENDPOINT, SCCACHE_REGION (default: auto)
+#    Set Repository Secrets:   SCCACHE_ACCESS_KEY_ID, SCCACHE_SECRET_ACCESS_KEY
+
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v1.0.118). Run on `main` to reuse & update release caches."
+        type: string
+        required: true
+      platforms:
+        description: "Platforms to build: all, or comma-separated subset (macos,linux,windows,android)"
+        type: string
+        required: false
+        default: "all"
+      publish:
+        description: "Publish the release after builds succeed (uncheck for single-platform rebuilds/tests)"
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -21,72 +45,153 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: write
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_desktop: ${{ steps.plan.outputs.has_desktop }}
+      run_android: ${{ steps.plan.outputs.run_android }}
+      should_publish: ${{ steps.plan.outputs.should_publish }}
     steps:
+      - name: Resolve release plan and platform matrix
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, os, re, sys
+
+          event = os.environ["EVENT_NAME"]
+          tag = (os.environ["INPUT_TAG"] if event == "workflow_dispatch" else os.environ["REF_NAME"]).strip()
+          if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$", tag):
+              sys.exit(f"Invalid release tag: {tag!r}")
+
+          raw_platforms = (os.environ.get("INPUT_PLATFORMS") or "all").strip().lower()
+          if event != "workflow_dispatch" or not raw_platforms or raw_platforms == "all":
+              selected = {"macos", "linux", "windows", "android"}
+          else:
+              selected = {p.strip() for p in raw_platforms.split(",") if p.strip()}
+              valid = {"macos", "linux", "windows", "android"}
+              unknown = selected - valid
+              if unknown:
+                  sys.exit(f"Unknown platforms: {sorted(unknown)} (valid: {sorted(valid)})")
+              if not selected:
+                  sys.exit("At least one platform must be selected")
+
+          all_desktop = [
+              {
+                  "id": "macos",
+                  "name": "macOS Apple Silicon",
+                  "os": "macos-15",
+                  "args": "--target aarch64-apple-darwin",
+                  "rust_targets": "aarch64-apple-darwin",
+                  "timeout": 60,
+              },
+              # Intel Mac packages are paused. Restore this block to ship x86_64 again.
+              # {
+              #     "id": "macos-intel",
+              #     "name": "macOS Intel",
+              #     "os": "macos-15-intel",
+              #     "args": "--target x86_64-apple-darwin",
+              #     "rust_targets": "x86_64-apple-darwin",
+              #     "timeout": 90,
+              # },
+              {
+                  "id": "linux",
+                  "name": "Linux x86_64",
+                  "os": "ubuntu-24.04",
+                  "args": "--bundles deb,rpm",
+                  "rust_targets": "",
+                  "timeout": 45,
+              },
+              {
+                  "id": "windows",
+                  "name": "Windows",
+                  "os": "windows-latest",
+                  "args": "",
+                  "rust_targets": "",
+                  "timeout": 60,
+              },
+          ]
+          desktop = [entry for entry in all_desktop if entry["id"] in selected]
+          has_desktop = len(desktop) > 0
+          matrix_payload = {"include": desktop if has_desktop else [{"id": "none", "name": "none", "os": "ubuntu-24.04", "args": "", "rust_targets": "", "timeout": 5}]}
+          run_android = "android" in selected
+          should_publish = True if event != "workflow_dispatch" else (os.environ.get("INPUT_PUBLISH", "true").lower() == "true")
+
+          print(f"tag={tag}")
+          print(f"matrix={json.dumps(matrix_payload, separators=(',', ':'))}")
+          print(f"has_desktop={'true' if has_desktop else 'false'}")
+          print(f"run_android={'true' if run_android else 'false'}")
+          print(f"should_publish={'true' if should_publish else 'false'}")
+          PY
+
       - name: Create one draft before platform jobs start
-        if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.plan.outputs.tag }}
         run: |
-          if gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft > "$RUNNER_TEMP/release-draft-state" 2>/dev/null; then
-            test "$(cat "$RUNNER_TEMP/release-draft-state")" = true || { echo "Release is already published" >&2; exit 1; }
+          gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" >/dev/null
+          if gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft > "$RUNNER_TEMP/release-draft-state" 2>/dev/null; then
+            test "$(cat "$RUNNER_TEMP/release-draft-state")" = true || { echo "Release $RELEASE_TAG is already published" >&2; exit 1; }
           else
-            gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
-              --title "Orbit $GITHUB_REF_NAME" --generate-notes \
+            gh release create "$RELEASE_TAG" --draft --verify-tag \
+              --title "Orbit $RELEASE_TAG" --generate-notes \
               --notes "Orbit installers for macOS 13+ (Apple Silicon), Linux, Windows, and Android. Desktop browser uses native Chromium (experimental CEF runtime) on macOS and Windows; Linux uses the system WebKitGTK runtime. macOS builds use fast ad-hoc signing and are not notarized; right-click the app on first install to approve it. Updating may require allowing Accessibility again. Intel Mac packages are paused."
           fi
 
   release:
     name: ${{ matrix.name }}
     needs: prepare
+    if: needs.prepare.outputs.has_desktop == 'true'
     runs-on: ${{ matrix.os }}
-    # Per-platform budget, not one number for all of them. The Intel job was
-    # suspended after two releases where the 43-minute compile finished and the
-    # DMG step then failed; the logs were never kept, so it is not known whether
-    # bundle_dmg.sh actually failed or the 45-minute job timeout arrived first.
-    # 75 minutes removes the second possibility. If it is the first, the next
-    # fallback is `args: --bundles app` plus a separate hdiutil step.
     timeout-minutes: ${{ matrix.timeout }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: macOS Apple Silicon
-            os: macos-15
-            args: --target aarch64-apple-darwin
-            rust_targets: aarch64-apple-darwin
-            timeout: 90
-          # Intel Mac packages are paused. Restore this block to ship x86_64 again.
-          # It has to stay a native Intel runner, not a cross-compile: sync-node-runtime
-          # bundles the Node for process.arch, so an arm64 host would ship an arm64 Node
-          # inside an Intel app.
-          # - name: macOS Intel
-          #   os: macos-15-intel
-          #   args: --target x86_64-apple-darwin
-          #   rust_targets: x86_64-apple-darwin
-          #   timeout: 120
-          - name: Linux x86_64
-            os: ubuntu-24.04
-            # deb/rpm here; the AppImage is a separate, bounded step below.
-            # Its bundler (quick-sharun) stalled for 77 minutes inside the job
-            # budget on three consecutive releases, which cancelled the whole
-            # job and left Publish skipped — so it can no longer take the
-            # release down with it.
-            args: "--bundles deb,rpm"
-            rust_targets: ""
-            timeout: 90
-          - name: Windows
-            os: windows-latest
-            args: ""
-            rust_targets: ""
-            timeout: 90
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
 
       - uses: actions/setup-node@v7
         with:
           node-version: 24.16.0
+
+      - name: Verify checked-out tag matches package version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          node <<'JS'
+          const v = 'v' + require('./package.json').version
+          if (v !== process.env.RELEASE_TAG) {
+            console.error(`Tag ${process.env.RELEASE_TAG} does not match package.json ${v}`)
+            process.exit(1)
+          }
+          JS
+
+      # Cargo compiles every `[lib] crate-type` even during `--bins` desktop builds.
+      # `staticlib` (~1 GB) and `cdylib` are mobile-only (iOS/Android) and forced a
+      # full extra ThinLTO + link pass on every desktop platform (13 min on Windows).
+      # Desktop binaries only link `rlib`; keeping this step before `rust-cache` keeps
+      # the manifest hash deterministic across desktop release runs.
+      - name: Restrict desktop app_lib crate-type to rlib
+        shell: bash
+        run: |
+          node <<'JS'
+          const fs = require('node:fs')
+          const p = 'src-tauri/Cargo.toml'
+          const s = fs.readFileSync(p, 'utf8')
+          const n = s.replace('crate-type = ["staticlib", "cdylib", "rlib"]', 'crate-type = ["rlib"]')
+          if (n === s) throw new Error('Expected [lib] crate-type in src-tauri/Cargo.toml')
+          fs.writeFileSync(p, n)
+          JS
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -101,37 +206,31 @@ jobs:
         if: runner.os != 'Windows'
         run: echo "ORBIT_BUN_PATH=$(command -v bun)" >> "$GITHUB_ENV"
 
-      # One step for every platform: Windows builds for the host (MSVC), macOS
-      # cross-builds to arm64, Linux for the host. `targets` is empty for the
-      # host-only jobs, which `rustup` accepts.
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.98.1
           targets: ${{ matrix.rust_targets }}
 
-      # 每个 macOS 目标都在 matrix 里声明，没有额外一步。
-
-      - name: Free disk space
-        if: matrix.name == 'Linux x86_64'
-        # Orbit bundles CEF, Node and the Pi runtime, so a .deb alone is ~200 MB
-        # and the release needs deb + rpm + the whole target tree at once. The
-        # hosted image ships an Android SDK, .NET, GHC and cached Docker images
-        # this job never touches; with the rust-cache restored, bundling rpm ran
-        # out of disk (os error 28) after the .deb had already been written.
+      - name: Free disk space on Linux
+        if: matrix.id == 'linux'
+        # Dropping Android SDK alone frees ~12 GB in ~2 seconds without the
+        # 60s `docker image prune` penalty; Linux no longer compiles or bundles CEF.
         run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
+          sudo rm -rf /usr/local/lib/android
           df -h /
 
       - name: Install Linux build dependencies
-        if: matrix.name == 'Linux x86_64'
+        if: matrix.id == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-4-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev libasound2-dev libnss3-dev libxss-dev patchelf xdg-utils rpm
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev libasound2-dev libnss3-dev libxss-dev patchelf xdg-utils rpm clang lld
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
 
-      - name: Cache Bun packages
+      # Skip Bun cache on Windows: tarring & uploading ~/.bun/install/cache on
+      # Windows NTFS took ~4 minutes per run, slower than a clean bun install.
+      - name: Cache Bun packages (main)
+        if: runner.os != 'Windows' && github.ref == 'refs/heads/main'
         uses: actions/cache@v5
         with:
           path: ~/.bun/install/cache
@@ -139,36 +238,60 @@ jobs:
           restore-keys: |
             bun-${{ runner.os }}-
 
-      # Rust dependency cache.
-      #
-      # This used to be `actions/cache` over the whole `src-tauri/target`, with
-      # one entry per platform *per Cargo.lock revision*. Four platforms times
-      # every dependency change pushed the repository past GitHub's 10 GB cache
-      # limit, so entries were evicted faster than they were written and each
-      # release paid for a cold build of the entire Tauri tree. Windows, the
-      # slowest platform, sat at ~24 minutes because of it.
-      #
-      # `rust-cache` keeps one entry per platform, stores dependency artifacts
-      # only (so editing our own sources does not invalidate it), and prunes the
-      # entries it replaces — which is what keeps the total inside the limit.
+      - name: Restore Bun packages (tag read-only)
+        if: runner.os != 'Windows' && github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v5
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+
+      # Optional shared remote compiler cache (Cloudflare R2 / S3).
+      # Activates automatically once Repository Variable `SCCACHE_BUCKET` is set.
+      - name: Setup sccache
+        if: ${{ vars.SCCACHE_BUCKET != '' }}
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Configure sccache
+        if: ${{ vars.SCCACHE_BUCKET != '' }}
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_BUCKET=${{ vars.SCCACHE_BUCKET }}" >> "$GITHUB_ENV"
+          echo "SCCACHE_REGION=${{ vars.SCCACHE_REGION || 'auto' }}" >> "$GITHUB_ENV"
+          if [ -n "${{ vars.SCCACHE_ENDPOINT }}" ]; then
+            echo "SCCACHE_ENDPOINT=${{ vars.SCCACHE_ENDPOINT }}" >> "$GITHUB_ENV"
+          fi
+          if [ "${{ runner.os }}" != "Windows" ]; then
+            echo "CMAKE_C_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+            echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+          fi
+
+      # Built-in GitHub Actions Rust dependency cache (used when R2 sccache is not
+      # configured). `save-if` restricts writes to `main` so tag pushes read `main`'s
+      # warm cache without uploading dead tag-scoped caches that evict the 10 GB limit.
       - uses: Swatinem/rust-cache@v2
+        if: ${{ vars.SCCACHE_BUCKET == '' }}
         with:
           workspaces: src-tauri
-          key: ${{ matrix.name }}
-          # A failed build still warms the dependency cache for the retry.
+          key: release-${{ matrix.id }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Reset cached Windows CMake tool paths
         if: runner.os == 'Windows'
-        # CMake caches Python's patch-version-specific Ninja path. Hosted
-        # runners may restore a cache produced by another Python patch.
         run: node --input-type=module -e "import {globSync,rmSync} from 'node:fs'; for(const file of globSync('src-tauri/target/**/CMakeCache.txt'))rmSync(file)"
 
+      # Only macOS and Windows compile CEF; Linux uses system WebKitGTK.
       - uses: actions/setup-python@v6
+        if: matrix.id != 'linux'
         with:
           python-version: '3.13'
 
       - name: Install CEF build tools
+        if: matrix.id != 'linux'
         run: python -m pip install cmake==4.4.4 ninja==1.13.2
 
       - name: Install frontend dependencies
@@ -179,6 +302,8 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
         with:
           tauriScript: bun run tauri
           tagName: v__VERSION__
@@ -194,48 +319,24 @@ jobs:
           updaterJsonPreferNsis: true
           args: ${{ matrix.args }}
 
+      - name: Show sccache stats
+        if: ${{ always() && vars.SCCACHE_BUCKET != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+        run: sccache --show-stats || true
+
       # The check lives in a script so the repair workflow runs the exact same
       # verification instead of a copy that drifts.
       - name: Verify packaged Linux build starts
-        if: matrix.name == 'Linux x86_64'
+        if: matrix.id == 'linux'
         run: |
           sudo apt-get install -y xvfb dbus-x11 xauth
           bash scripts/verify-linux-package.sh
 
-      # AppImage users get an update only from a release that carries the
-      # bundle, so this is best-effort rather than fatal: `quick-sharun` fetches
-      # its own tooling at build time and has hung on the runner, and a Linux
-      # packager must not decide whether the other four platforms ship.
-      - name: Bundle AppImage (optional, bounded)
-        if: matrix.name == 'Linux x86_64'
-        id: appimage
-        continue-on-error: true
-        timeout-minutes: 20
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-        run: bun run tauri build --bundles appimage
-
-      - name: Upload AppImage when it was produced
-        if: matrix.name == 'Linux x86_64' && steps.appimage.outcome == 'success'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          shopt -s nullglob
-          files=(src-tauri/target/release/bundle/appimage/*.AppImage src-tauri/target/release/bundle/appimage/*.AppImage.sig)
-          if [ ${#files[@]} -lt 2 ]; then
-            echo "AppImage or its signature missing" >&2
-            exit 1
-          fi
-          gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
-
       - name: Verify packaged macOS worker signature and startup
         if: startsWith(matrix.name, 'macOS')
         run: |
-          # Per-arch, not hardcoded: this step guards the ad-hoc-signed worker that
-          # the Accessibility grant is attached to, so it has to run for every
-          # macOS target rather than only the one it was written for.
           app="src-tauri/target/${{ matrix.rust_targets }}/release/bundle/macos/Orbit.app"
           worker="$app/Contents/Resources/resources/computer-use/ax_control"
           test -x "$worker"
@@ -247,17 +348,32 @@ jobs:
   android:
     name: Android ARM64
     needs: prepare
+    if: needs.prepare.outputs.run_android == 'true'
     runs-on: ubuntu-22.04
     timeout-minutes: 45
-    if: startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
 
       - uses: actions/setup-node@v7
         with:
           node-version: 24.16.0
+
+      - name: Verify checked-out tag matches package version
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          node <<'JS'
+          const v = 'v' + require('./package.json').version
+          if (v !== process.env.RELEASE_TAG) {
+            console.error(`Tag ${process.env.RELEASE_TAG} does not match package.json ${v}`)
+            process.exit(1)
+          }
+          JS
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -271,6 +387,21 @@ jobs:
 
       - name: Resolve Bun executable
         run: echo "ORBIT_BUN_PATH=$(command -v bun)" >> "$GITHUB_ENV"
+
+      # Restore NDK BEFORE running sdkmanager so pinned NDK 29 is already on disk.
+      - name: Cache Android NDK (main)
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache@v5
+        with:
+          path: /usr/local/lib/android/sdk/ndk/29.0.13846066
+          key: android-ndk-29.0.13846066-${{ runner.os }}
+
+      - name: Restore Android NDK (tag read-only)
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v5
+        with:
+          path: /usr/local/lib/android/sdk/ndk/29.0.13846066
+          key: android-ndk-29.0.13846066-${{ runner.os }}
 
       - name: Prepare Android SDK
         run: |
@@ -289,7 +420,8 @@ jobs:
           toolchain: 1.98.1
           targets: aarch64-linux-android
 
-      - name: Cache Bun packages
+      - name: Cache Bun packages (main)
+        if: github.ref == 'refs/heads/main'
         uses: actions/cache@v5
         with:
           path: ~/.bun/install/cache
@@ -297,19 +429,37 @@ jobs:
           restore-keys: |
             bun-${{ runner.os }}-
 
-      # The NDK is a ~1 GB download that `sdkmanager` repeats on every release
-      # for no reason: the version is pinned, so it either matches the cache or
-      # the cache is useless.
-      - name: Cache Android NDK
-        uses: actions/cache@v5
+      - name: Restore Bun packages (tag read-only)
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v5
         with:
-          path: /usr/local/lib/android/sdk/ndk/29.0.13846066
-          key: android-ndk-29.0.13846066-${{ runner.os }}
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
+
+      - name: Setup sccache
+        if: ${{ vars.SCCACHE_BUCKET != '' }}
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Configure sccache
+        if: ${{ vars.SCCACHE_BUCKET != '' }}
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          echo "SCCACHE_BUCKET=${{ vars.SCCACHE_BUCKET }}" >> "$GITHUB_ENV"
+          echo "SCCACHE_REGION=${{ vars.SCCACHE_REGION || 'auto' }}" >> "$GITHUB_ENV"
+          if [ -n "${{ vars.SCCACHE_ENDPOINT }}" ]; then
+            echo "SCCACHE_ENDPOINT=${{ vars.SCCACHE_ENDPOINT }}" >> "$GITHUB_ENV"
+          fi
 
       - uses: Swatinem/rust-cache@v2
+        if: ${{ vars.SCCACHE_BUCKET == '' }}
         with:
           workspaces: src-tauri
-          key: android
+          key: release-android
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
 
       - name: Install frontend dependencies
@@ -333,25 +483,36 @@ jobs:
           EOF
 
       - name: Build signed Android APK
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
         run: bun run tauri android build --target aarch64 --apk
 
+      - name: Show sccache stats
+        if: ${{ always() && vars.SCCACHE_BUCKET != '' }}
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
+        run: sccache --show-stats || true
+
       - name: Stage Android APK
-        run: cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk "orbit-android-arm64-${GITHUB_REF_NAME}.apk"
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: cp src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release.apk "orbit-android-arm64-${RELEASE_TAG}.apk"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: orbit-android-arm64-${{ github.ref_name }}
-          path: orbit-android-arm64-${{ github.ref_name }}.apk
+          name: orbit-android-arm64-${{ needs.prepare.outputs.tag }}
+          path: orbit-android-arm64-${{ needs.prepare.outputs.tag }}.apk
           if-no-files-found: error
 
       - name: Upload Android APK to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
-          tag="${GITHUB_REF_NAME}"
+          tag="$RELEASE_TAG"
           asset="orbit-android-arm64-${tag}.apk"
-          # `prepare` runs before this job, so the draft exists already; the
-          # retry is only for GitHub's eventual consistency on the API.
           for attempt in $(seq 1 30); do
             if gh release view "$tag" >/dev/null 2>&1; then break; fi
             sleep 5
@@ -361,30 +522,28 @@ jobs:
 
   publish:
     name: Publish release
-    needs: [release, android]
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, release, android]
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.should_publish == 'true' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
 
-      # tauri-action writes `latest.json` from each job, so the last macOS job to
-      # finish overwrites the other architecture's entry. Rebuild the manifest
-      # from the `.sig` assets before verifying, so publish never races the
-      # aarch64 / x86_64 jobs against each other.
       - name: Normalize updater manifest across platforms
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           dir="$RUNNER_TEMP/orbit-release-check"
           mkdir -p "$dir/sig"
-          release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"
+          release_id="$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId)"
           gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$dir/release.json"
-          gh release download "$GITHUB_REF_NAME" --pattern '*.sig' --dir "$dir/sig"
-          # The first run has no manifest yet; the rebuild below creates it.
-          gh release download "$GITHUB_REF_NAME" --pattern latest.json --dir "$dir" || true
+          gh release download "$RELEASE_TAG" --pattern '*.sig' --dir "$dir/sig"
+          gh release download "$RELEASE_TAG" --pattern latest.json --dir "$dir" || true
           python3 - "$dir/release.json" "$dir/latest.json" "$dir/sig" "$GITHUB_REPOSITORY" <<'PY'
           import json, os, sys
 
@@ -393,11 +552,9 @@ jobs:
           version = release['tag_name'].removeprefix('v')
           by_name = {asset['name']: asset for asset in release['assets']}
 
-          # Both the legacy alias and the suffixed key point at the same bundle.
           targets = {
               'darwin-aarch64': f'Orbit_{version}_aarch64.app.tar.gz',
               'darwin-aarch64-app': f'Orbit_{version}_aarch64.app.tar.gz',
-              # Intel Mac updater entries are paused with the macOS Intel job.
               # 'darwin-x86_64': f'Orbit_{version}_x64.app.tar.gz',
               # 'darwin-x86_64-app': f'Orbit_{version}_x64.app.tar.gz',
               'windows-x86_64': f'Orbit_{version}_x64-setup.exe',
@@ -416,9 +573,6 @@ jobs:
                           'pub_date': release['created_at']}
           manifest['version'] = version
 
-          # The AppImage is best-effort (see the bounded bundling step): when its
-          # step did not produce one, the manifest simply has no AppImage entry
-          # and deb/rpm AppImage-less Linux installs keep updating normally.
           optional = {
               'linux-x86_64': f'Orbit_{version}_amd64.AppImage',
               'linux-x86_64-appimage': f'Orbit_{version}_amd64.AppImage',
@@ -441,22 +595,19 @@ jobs:
           json.dump(manifest, open(manifest_path, 'w'), ensure_ascii=False, indent=2)
           print('Rebuilt manifest:', ', '.join(sorted(platforms)))
           PY
-          gh release upload "$GITHUB_REF_NAME" "$dir/latest.json" --clobber
+          gh release upload "$RELEASE_TAG" "$dir/latest.json" --clobber
 
       - name: Verify all platform assets and updater entries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           mkdir -p "$RUNNER_TEMP/orbit-release-check"
-          release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"
+          release_id="$(gh release view "$RELEASE_TAG" --json databaseId --jq .databaseId)"
           gh api "repos/$GITHUB_REPOSITORY/releases/$release_id" > "$RUNNER_TEMP/orbit-release-check/release.json"
-          # The normalization step above already wrote latest.json into
-          # orbit-release-check; downloading it again into the same directory
-          # makes `gh release download` exit 1 (file exists) and killed the
-          # publish job for v1.0.1. Verify from its own directory, clobbering.
           mkdir -p "$RUNNER_TEMP/orbit-release-check/verify"
-          gh release download "$GITHUB_REF_NAME" --pattern latest.json \
+          gh release download "$RELEASE_TAG" --pattern latest.json \
             --dir "$RUNNER_TEMP/orbit-release-check/verify" --clobber
           python3 - "$RUNNER_TEMP/orbit-release-check/release.json" "$RUNNER_TEMP/orbit-release-check/verify/latest.json" <<'PY'
           import json, sys
@@ -482,8 +633,6 @@ jobs:
               'windows-x86_64', 'windows-x86_64-nsis', 'windows-x86_64-msi',
               'linux-x86_64-deb', 'linux-x86_64-rpm',
           }
-          # An AppImage is optional: require its asset and updater entries only
-          # when the normalized manifest actually advertises them.
           if 'linux-x86_64' in update['platforms'] or 'linux-x86_64-appimage' in update['platforms']:
               required_assets |= {f'Orbit_{version}_amd64.AppImage', f'Orbit_{version}_amd64.AppImage.sig'}
               required_platforms |= {'linux-x86_64', 'linux-x86_64-appimage'}
@@ -503,4 +652,5 @@ jobs:
       - name: Publish complete release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release edit "${GITHUB_REF_NAME}" --draft=false --prerelease=false
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh release edit "$RELEASE_TAG" --draft=false --prerelease=false
