@@ -189,7 +189,11 @@ function ScheduleRow({ item, spec, onChange, onRemove }: { item: DingtalkSchedul
         <label className="flex items-center gap-1 text-ink-3">每 <input type="number" aria-label="间隔分钟" min={10} value={item.intervalMinutes} onChange={(event) => onChange({ ...item, intervalMinutes: Math.max(10, Number(event.target.value) || 10) })} className="w-20 rounded-md border border-stroke bg-transparent px-2 py-1 text-xs" /> 分钟</label>
         <label className="flex items-center gap-1 text-ink-3">最多 <input type="number" aria-label="最多运行次数" min={0} value={item.limit} onChange={(event) => onChange({ ...item, limit: Math.max(0, Number(event.target.value) || 0) })} className="w-20 rounded-md border border-stroke bg-transparent px-2 py-1 text-xs" /> 次</label>
         <label className="flex items-center gap-1 text-ink-3">截止 <input type="datetime-local" aria-label="截止时间" value={toLocalInput(item.until)} onChange={(event) => onChange({ ...item, until: fromLocalInput(event.target.value) })} className="h-7 rounded-md border border-stroke bg-transparent px-2 text-xs" /></label>
-        <span className="ml-auto flex items-center gap-1">
+        <span className="ml-auto flex items-center gap-2">
+          <label className="flex items-center gap-1 text-2xs text-ink-3" title="开启后定时任务跑完自动回群（仍受出站过滤和权限边界约束）">
+            自动发
+            <Toggle label={`${item.id || "计划"} 完成后自动发送`} on={Boolean(item.autoSend)} onChange={(autoSend) => onChange({ ...item, autoSend })} />
+          </label>
           <Toggle label={`启用 ${item.id || "计划"}`} on={item.enabled} onChange={(enabled) => onChange({ ...item, enabled })} />
           <button type="button" aria-label="删除计划" className={REMOVE} onClick={onRemove}>×</button>
         </span>

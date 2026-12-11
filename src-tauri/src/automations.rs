@@ -6,7 +6,11 @@
 //! in the app-data directory (same JSON shape, so the UI is a direct port).
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
@@ -187,15 +191,27 @@ fn runs_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(store_dir(app)?.join("automation-runs.json"))
 }
 
-/// Write through a temporary file so a crash cannot leave a half-written store.
-fn write_json<T: Serialize>(path: &PathBuf, value: &T) -> Result<(), String> {
+static AUTOMATIONS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static AUTOMATIONS_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Write through a unique temporary file under a mutex so concurrent writes on
+/// Windows never collide on `.tmp` (`os error 32`) or leave a half-written store.
+fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let body = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    let temp = path.with_extension("json.tmp");
+    let seq = AUTOMATIONS_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("json.{}.{}.tmp", std::process::id(), seq));
+    let _guard = AUTOMATIONS_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     std::fs::write(&temp, body).map_err(|e| e.to_string())?;
-    std::fs::rename(&temp, path).map_err(|e| e.to_string())
+    if let Err(err) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 
-fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &PathBuf) -> T {
+fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> T {
     std::fs::read_to_string(path)
         .ok()
         .and_then(|body| serde_json::from_str(&body).ok())
@@ -622,5 +638,28 @@ mod tests {
         assert_eq!(runs.len(), MAX_RUNS_PER_AUTOMATION);
         let oldest = runs.iter().map(|run| run.created_at).min().unwrap_or(-1);
         assert_eq!(oldest, 5, "kept {oldest} as the oldest run");
+    }
+
+    #[test]
+    fn concurrent_write_json_never_collides_on_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit-automations-write-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("automations.json");
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let target = &target;
+                scope.spawn(move || {
+                    let items = vec![sample(&format!("auto-{i}"))];
+                    write_json(target, &items).unwrap();
+                });
+            }
+        });
+        let loaded = read_json::<Vec<Automation>>(&target);
+        assert_eq!(loaded.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

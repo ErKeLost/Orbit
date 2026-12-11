@@ -4,7 +4,7 @@ import { Channel } from "@tauri-apps/api/core";
 import { invoke } from "./native";
 import type { RpcCommand } from "@earendil-works/pi-coding-agent";
 import { useWorkspace, type WorkspaceMode } from "./store";
-import { normalizeProjectPath } from "./projects";
+import { normalizeProjectPath, sessionPathKey } from "./projects";
 import { reconnectKeepsTranscript, sameModel, transcriptLoading, withPendingModel, type Event, type RpcSessionState } from "./protocol";
 import { findRemoteConnection, type RemoteConnection, type RemoteJson } from "./remote-protocol";
 import { persistDefaultModel } from "./rpc-projects";
@@ -90,7 +90,7 @@ function closeConnection(id:string,message='连接已关闭'){
 async function runCloseConnection(id:string,message='连接已关闭'){
  const cwd=connections.get(id)?.cwd,s=current(id)
  if(s.transcript.running){try{await request({type:'clear_queue'},30000,id);await request({type:'abort'},60000,id)}catch{/* process may already be gone */}}
- clearEvents(id);syncedModes.delete(id);connections.delete(id);transcriptOwners.delete(id);connectionHandoffs.delete(id);loadGenerations.delete(id);failPending(id,message);patch(id,{connection:'offline'});snapshots.delete(id);notifySnapshot(id)
+ clearEvents(id);syncedModes.delete(id);pendingModels.delete(id);deferredModels.delete(id);connections.delete(id);transcriptOwners.delete(id);connectionHandoffs.delete(id);loadGenerations.delete(id);failPending(id,message);patch(id,{connection:'offline'});snapshots.delete(id);notifySnapshot(id)
  if(cwd&&projectActive.get(cwd)===id)projectActive.delete(cwd)
  for(const [file,owner] of [...sessionOwners]) if(owner===id) sessionOwners.delete(file)
  if(mobileRuntime()){if(useWorkspace.getState().connectionId===id){useWorkspace.getState().set({connection:'offline',connectionId:''})};syncLiveSessions();return}
@@ -98,7 +98,9 @@ async function runCloseConnection(id:string,message='连接已关闭'){
 }
 function activateConnection(id:string,cwd:string){
  const previous=useWorkspace.getState()
- if(previous.connectionId&&previous.connectionId!==id&&connections.has(previous.connectionId))snapshots.set(previous.connectionId,snapshot())
+ // 已退出但仍留有快照的前台连接（如 Pi 异常退出后用户在输入框里写了恢复草稿）也必须回存，
+ // 否则切标签再切回来会把未发送草稿和已消掉的提示状态全部弄丢。
+ if(previous.connectionId&&previous.connectionId!==id&&(connections.has(previous.connectionId)||snapshots.has(previous.connectionId)))snapshots.set(previous.connectionId,snapshot())
  projectActive.set(cwd,id)
  const saved=snapshots.get(id)??fresh()
  // 空快照 + 正在拉历史：保持骨架屏。否则切回这条连接的第一帧会是一个空
@@ -130,11 +132,11 @@ async function startConnection(cwd:string,id:string,options?:{restoreLast?:boole
  const starting=startingConnections.get(id)
  if(starting&&starting.cwd===cwd){
   const wanted=options?.sessionPath
-  if(!wanted||wanted===starting.sessionPath)return starting.task
+  if(!wanted||sessionPathKey(wanted)===sessionPathKey(starting.sessionPath??''))return starting.task
   // 要的是另一个会话：等它连上，再在这条连接上切过去，而不是另起一个进程。
   await starting.task
   if(!connections.has(id))throw new Error('连接已关闭')
-  if(current(id).state?.sessionFile!==wanted){
+  if(sessionPathKey(current(id).state?.sessionFile??'')!==sessionPathKey(wanted)){
    try{await request({type:'switch_session',sessionPath:wanted},45000,id)}catch{patch(id,{notices:['会话无法读取，已打开新会话']})}
    await loadMessages(id,wanted)
   }
@@ -152,10 +154,12 @@ async function startConnection(cwd:string,id:string,options?:{restoreLast?:boole
  * （那条走的是在线路径），这里就退场，不再碰他的选择。
  */
 async function applyDeferredModel(id:string,live:RpcSessionState){
- const key=projectKey(id),wanted=deferredModels.get(key)
- if(!wanted)return
+ const projKey=projectKey(id)
+ const key=deferredModels.has(id)?id:deferredModels.has(projKey)?projKey:null
+ if(!key)return
+ const wanted=deferredModels.get(key)!
  deferredModels.delete(key)
- const ours=()=>sameModel(pendingModels.get(key),wanted)
+ const ours=()=>sameModel(pendingModels.get(key),wanted)||sameModel(pendingModels.get(id),wanted)
  if(!ours())return
  let confirmed=live
  if(!sameModel(wanted,live.model)){
@@ -165,11 +169,12 @@ async function applyDeferredModel(id:string,live:RpcSessionState){
    if(!sameModel(wanted,next.model))throw new Error('Pi 没有确认模型切换')
    confirmed=next
   }catch(error){
-   if(ours())settleModel(id,live)
+   if(ours()){pendingModels.delete(key);settleModel(id,live)}
    throw error
   }
  }
  if(!ours())return
+ pendingModels.delete(key)
  settleModel(id,confirmed)
  // 和在线时选模型一样：Pi 确认了才写 settings.json，下一次冷启动就是它。
  void persistDefaultModel(wanted.provider,wanted.id).catch(report)
@@ -194,7 +199,7 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
    // 手机点的是列表里那条会话：连上之后还要真的切过去，否则屏幕上是这条连接
    // 上次那个会话，点位却落在另一个标题上。
    let switchedTo:string|undefined
-   if(options?.sessionPath&&options.sessionPath!==state.sessionFile){
+   if(options?.sessionPath&&sessionPathKey(options.sessionPath)!==sessionPathKey(state.sessionFile??'')){
     try{await request({type:'switch_session',sessionPath:options.sessionPath},45000,id);switchedTo=options.sessionPath}
     catch{patch(id,{notices:['会话无法读取，已打开新会话']})}
    }
@@ -225,6 +230,8 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
    const {transcript} = current(id)
    clearEvents(id)
    syncedModes.delete(id)
+   pendingModels.delete(id)
+   deferredModels.delete(id)
    connections.delete(id)
    transcriptOwners.delete(id)
    connectionHandoffs.delete(id)
@@ -278,7 +285,7 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   // switch_session 成功才有资格把路径当作投影预告：否则先画的会是别人的历史。
   let switchedTo:string|undefined
   if(options?.sessionPath){try{await request({type:'switch_session',sessionPath:options.sessionPath},45000,id);switchedTo=options.sessionPath}catch{patch(id,{notices:['会话无法读取，已打开新会话']})}}
-  else if(options?.restoreLast){const previousFile=persistedSessionFile(cwd)||undefined;if(previousFile&&previousFile!==state.sessionFile){try{await request({type:'switch_session',sessionPath:previousFile},45000,id);switchedTo=previousFile}catch{patch(id,{notices:['上次会话无法读取，已打开新会话']})}}}
+  else if(options?.restoreLast){const previousFile=persistedSessionFile(cwd)||undefined;if(previousFile&&sessionPathKey(previousFile)!==sessionPathKey(state.sessionFile??'')){try{await request({type:'switch_session',sessionPath:previousFile},45000,id);switchedTo=previousFile}catch{patch(id,{notices:['上次会话无法读取，已打开新会话']})}}}
   await loadMessages(id,switchedTo)
   if(connections.get(id)?.token!==token)return
   patch(id,{connection:'online'})
@@ -382,8 +389,8 @@ export async function connect(cwd:string,workspaceMode:WorkspaceMode=useWorkspac
  // 就是没在跑的那一份。
  let id=projectActive.get(cwd)??cwd
  if(!connections.has(id)){
-  const live=connectionsFor(cwd),lastFile=restoreLast?persistedSessionFile(cwd):''
-  id=(lastFile?live.find(candidate=>current(candidate).state?.sessionFile===lastFile):undefined)??live[0]??cwd
+  const live=connectionsFor(cwd),lastFile=restoreLast?persistedSessionFile(cwd):'',lastKey=sessionPathKey(lastFile)
+  id=(lastKey?live.find(candidate=>sessionPathKey(current(candidate).state?.sessionFile??'')===lastKey):undefined)??live[0]??cwd
  }
  const saved=snapshots.get(id)??fresh();useWorkspace.getState().set({...saved,cwd,workspaceMode,connectionId:id})
  if(connections.has(id))projectActive.set(cwd,id)
@@ -477,7 +484,7 @@ export async function forgetProject(project:string){
 export function hasWorkspaceConnection(id: string) { return Boolean(id) && connections.has(id) }
 /** 某个会话文件当前挂在哪条活着的连接上（没有就返回空）。 */
 export function connectionOwningSession(sessionPath: string): string {
- const owner = sessionOwners.get(sessionPath)
+ const owner = sessionOwners.get(sessionPathKey(sessionPath))
  return owner && connections.has(owner) ? owner : ""
 }
 export function workspaceConnectionIds() { return [...connections.keys()] }

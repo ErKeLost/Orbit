@@ -34,6 +34,16 @@ pub(crate) struct Anchor {
     path: String,
     line: usize,
     digest: String,
+    /// 目标行及紧邻上下各 1 行非空代码的归一化指纹：仅当整块代码（≥3 行完整上下文）在文件他处改动后
+    /// 原样平移时才触发抗演进重定位；若紧邻行本身被改写，视为规则变化并安全失效。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    line_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    prev_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    next_hash: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    symbol_hint: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -59,12 +69,20 @@ pub(super) fn hash(text: &str) -> String {
 }
 
 fn safe_relative(path: &str) -> bool {
-    let name = Path::new(path);
-    if path.is_empty() || path.len() > 512 || path.contains(['\\', ':']) || path.chars().any(char::is_control)
-        || !name.components().all(|part| matches!(part, Component::Normal(_))) {
+    if path.is_empty()
+        || path.len() > 512
+        || path.contains(':')
+        || path.starts_with(['/', '\\'])
+        || path.chars().any(char::is_control)
+    {
         return false;
     }
-    if path.split('/').any(|part| {
+    let normalized = path.replace('\\', "/");
+    let name = Path::new(&normalized);
+    if !name.components().all(|part| matches!(part, Component::Normal(_))) {
+        return false;
+    }
+    if normalized.split('/').any(|part| {
         let lower = part.to_ascii_lowercase();
         part.is_empty() || part.starts_with('.') || matches!(lower.as_str(), "node_modules" | "target" | "credentials" | "secrets")
             || lower.starts_with("credentials.") || lower.starts_with("secrets.")
@@ -82,15 +100,53 @@ struct Sources {
     files: HashMap<PathBuf, Option<(String, String)>>,
 }
 
+fn normalize_snippet(line: &str) -> String {
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn nearest_symbol(lines: &[&str], zero_based: usize) -> String {
+    let start = zero_based.saturating_sub(40);
+    for idx in (start..=zero_based).rev() {
+        let trimmed = lines[idx].trim();
+        let is_decl = ["pub fn ", "fn ", "pub(crate) fn ", "pub(super) fn ", "async fn ", "export function ", "export async function ", "function ", "class ", "export class ", "struct ", "impl ", "def "]
+            .iter()
+            .any(|prefix| trimmed.starts_with(prefix));
+        if is_decl {
+            return trimmed.chars().take(80).collect();
+        }
+    }
+    String::new()
+}
+
+fn neighbor_hashes(lines: &[&str], zero_based: usize) -> (String, String, String, String) {
+    let line_hash = hash(&normalize_snippet(lines[zero_based]));
+    let prev_hash = (0..zero_based)
+        .rev()
+        .find_map(|i| {
+            let norm = normalize_snippet(lines[i]);
+            (!norm.is_empty()).then(|| hash(&norm))
+        })
+        .unwrap_or_default();
+    let next_hash = ((zero_based + 1)..lines.len())
+        .find_map(|i| {
+            let norm = normalize_snippet(lines[i]);
+            (!norm.is_empty()).then(|| hash(&norm))
+        })
+        .unwrap_or_default();
+    let symbol_hint = nearest_symbol(lines, zero_based);
+    (line_hash, prev_hash, next_hash, symbol_hint)
+}
+
 impl Sources {
     fn new() -> Self { Self { remaining: 4 * MAX_BYTES, files: HashMap::new() } }
 
-    fn line(&mut self, root: &Path, path: &str, line: usize) -> Option<(&str, &str)> {
-        if !safe_relative(path) || line == 0 { return None; }
-        let target = root.join(path).canonicalize().ok()?;
+    fn load(&mut self, root: &Path, path: &str) -> Option<&(String, String)> {
+        if !safe_relative(path) { return None; }
+        let normalized_path = path.replace('\\', "/");
+        let target = root.join(&normalized_path).canonicalize().ok()?;
         let relative = target.strip_prefix(root).ok()?.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
         if !safe_relative(&relative) { return None; }
-        let (digest, contents) = self.files.entry(target.clone()).or_insert_with(|| {
+        self.files.entry(target.clone()).or_insert_with(|| {
             let meta = target.metadata().ok()?;
             let limit = self.remaining.min(MAX_BYTES);
             if !meta.is_file() || meta.len() > limit { return None; }
@@ -100,10 +156,57 @@ impl Sources {
             if bytes.len() as u64 > limit || bytes.contains(&0) { return None; }
             let contents = String::from_utf8(bytes).ok()?;
             Some((hash(&contents), contents))
-        }).as_ref()?;
-        let excerpt = contents.lines().nth(line - 1)?.trim();
+        }).as_ref()
+    }
+
+    fn line_with_context(&mut self, root: &Path, path: &str, line: usize) -> Option<(String, String, String, String, String, String)> {
+        if line == 0 { return None; }
+        let (digest, contents) = self.load(root, path)?;
+        let lines: Vec<&str> = contents.lines().collect();
+        let raw = *lines.get(line - 1)?;
+        let excerpt = raw.trim();
         if excerpt.len() > MAX_LINE || excerpt.chars().filter(|c| c.is_alphanumeric()).count() < 4 { return None; }
-        Some((digest, excerpt))
+        let (line_hash, prev_hash, next_hash, symbol_hint) = neighbor_hashes(&lines, line - 1);
+        Some((digest.clone(), excerpt.to_owned(), line_hash, prev_hash, next_hash, symbol_hint))
+    }
+
+    /// 精确匹配文件 SHA-256；若文件其他位置改动导致 SHA-256 变化，但目标行及紧邻上下两行完整代码块原样平移，
+    /// 则返回重定位后的 `(new_line, excerpt, relocated)`。
+    fn resolve_anchor(&mut self, root: &Path, anchor: &Anchor) -> Option<(usize, String, bool)> {
+        if anchor.line == 0 { return None; }
+        let (digest, contents) = self.load(root, &anchor.path)?;
+        let lines: Vec<&str> = contents.lines().collect();
+        if digest == &anchor.digest {
+            let excerpt = lines.get(anchor.line - 1)?.trim();
+            if excerpt.len() > MAX_LINE || excerpt.chars().filter(|c| c.is_alphanumeric()).count() < 4 { return None; }
+            return Some((anchor.line, excerpt.to_owned(), false));
+        }
+        // 抗演进重定位要求目标行与紧邻上下两行完整块指纹都存在（避免 2 行小文件邻行被改写时误放行）。
+        if anchor.line_hash.is_empty() || anchor.prev_hash.is_empty() || anchor.next_hash.is_empty() {
+            return None;
+        }
+        let mut matches = Vec::new();
+        for idx in 0..lines.len() {
+            let excerpt = lines[idx].trim();
+            if excerpt.len() > MAX_LINE || excerpt.chars().filter(|c| c.is_alphanumeric()).count() < 4 {
+                continue;
+            }
+            if hash(&normalize_snippet(excerpt)) != anchor.line_hash {
+                continue;
+            }
+            let (_, prev_hash, next_hash, symbol_hint) = neighbor_hashes(&lines, idx);
+            if prev_hash == anchor.prev_hash && next_hash == anchor.next_hash {
+                let symbol_match = anchor.symbol_hint.is_empty() || symbol_hint == anchor.symbol_hint;
+                if symbol_match {
+                    matches.push((idx + 1, excerpt.to_owned()));
+                }
+            }
+        }
+        if matches.len() == 1 {
+            let (new_line, excerpt) = matches.pop()?;
+            return Some((new_line, excerpt, true));
+        }
+        None
     }
 }
 
@@ -127,9 +230,18 @@ impl Lesson {
             if source.text.len() > MAX_LINE { return None; }
             let root = Path::new(&source.root).canonicalize().ok()?;
             if !allowed.contains(&root) { return None; }
-            let (digest, line) = reader.line(&root, &source.path, source.line)?;
-            if line != source.text.trim() || hindsight::clean(line, cwd, MAX_LINE) != line { return None; }
-            let anchor = Anchor { repo: root.file_name()?.to_str()?.to_owned(), path: source.path, line: source.line, digest: digest.to_owned() };
+            let (digest, line, line_hash, prev_hash, next_hash, symbol_hint) = reader.line_with_context(&root, &source.path, source.line)?;
+            if line != source.text.trim() || hindsight::clean(&line, cwd, MAX_LINE) != line { return None; }
+            let anchor = Anchor {
+                repo: root.file_name()?.to_str()?.to_owned(),
+                path: source.path.replace('\\', "/"),
+                line: source.line,
+                digest,
+                line_hash,
+                prev_hash,
+                next_hash,
+                symbol_hint,
+            };
             if !anchors.contains(&anchor) { anchors.push(anchor); }
         }
         Some(Self { method: method.into(), anchors, draft_hash: hash(draft.trim()) })
@@ -154,7 +266,7 @@ impl Lesson {
             // A renamed checkout must have all paths cited for this repository. Multiple
             // plausible roots are ambiguous, even when one fits within the read budget.
             let mut candidates = allowed.iter().filter(|root| !has_named || named(root)).filter(|root| {
-                self.anchors.iter().filter(|a| a.repo == anchor.repo).all(|a| root.join(&a.path).is_file())
+                self.anchors.iter().filter(|a| a.repo == anchor.repo).all(|a| root.join(a.path.replace('\\', "/")).is_file())
             });
             let root = candidates.next()?;
             if candidates.next().is_some() { return None; }
@@ -162,10 +274,11 @@ impl Lesson {
         }
         let sources = self.anchors.iter().map(|anchor| {
             let root = resolved[&anchor.repo];
-            let (digest, line) = reader.line(root, &anchor.path, anchor.line)?;
-            if digest != anchor.digest || hindsight::clean(line, cwd, MAX_LINE) != line { return None; }
+            let (actual_line, line, relocated) = reader.resolve_anchor(root, anchor)?;
+            if hindsight::clean(&line, cwd, MAX_LINE) != line { return None; }
             let repo = root.file_name()?.to_str()?;
-            Some(format!("{repo}/{}:{} · {}", anchor.path, anchor.line, line.chars().take(220).collect::<String>()))
+            let suffix = if relocated { "（行号已重定位）" } else { "" };
+            Some(format!("{repo}/{}:{actual_line}{suffix} · {}", anchor.path, line.chars().take(220).collect::<String>()))
         }).collect::<Option<Vec<_>>>()?;
         Some(Hit { source_id: None, method: same_scope.then(|| self.method.clone()), sources })
     }
@@ -207,4 +320,92 @@ pub(super) fn resolve(candidates: Vec<Match>, cwd: &str, extras: &[String]) -> V
         let hit = candidate.lesson.resolve(cwd, &allowed, candidate.same_scope, &mut reader)?;
         seen.insert(hit.sources.clone()).then_some((candidate, hit))
     }).take(HITS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_project(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("orbit-learning-{tag}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn anchor_relocates_when_unrelated_lines_shift_but_invalidates_on_neighbor_edit() {
+        let dir = temp_project("relocate");
+        let file = dir.join("auth.ts");
+        fs::write(&file, "import a from './a';\n\nexport function verifyToken(raw: string) {\n  const normalized = raw.trim();\n  return normalized.startsWith('Bearer ');\n}\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let candidate = Candidate {
+            method: "核对 verifyToken 前缀校验逻辑".into(),
+            sources: vec![Witness {
+                root: cwd.clone(),
+                path: "auth.ts".into(),
+                line: 4,
+                text: "const normalized = raw.trim();".into(),
+            }],
+        };
+        let lesson = Lesson::capture(candidate, "核对完毕", &cwd, &[]).expect("valid lesson");
+        assert_eq!(lesson.anchors[0].line, 4);
+        assert!(lesson.anchors[0].symbol_hint.contains("verifyToken"));
+
+        // Shift unrelated imports above line 3 -> 3-line block intact -> relocates to line 6.
+        fs::write(&file, "import a from './a';\nimport b from './b';\nimport c from './c';\n\nexport function verifyToken(raw: string) {\n  const normalized = raw.trim();\n  return normalized.startsWith('Bearer ');\n}\n").unwrap();
+        let allowed = roots(&cwd, &[]);
+        let mut reader = Sources::new();
+        let relocated = lesson.resolve(&cwd, &allowed, true, &mut reader).expect("relocated hit");
+        assert!(relocated.sources[0].contains("auth.ts:6（行号已重定位）"), "got {:?}", relocated.sources);
+
+        // Edit the immediately following line -> 3-line neighborhood broken -> invalidated.
+        fs::write(&file, "import a from './a';\nimport b from './b';\nimport c from './c';\n\nexport function verifyToken(raw: string) {\n  const normalized = raw.trim();\n  return normalized.startsWith('Token ');\n}\n").unwrap();
+        let mut reader2 = Sources::new();
+        assert!(lesson.resolve(&cwd, &allowed, true, &mut reader2).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn safe_relative_accepts_windows_and_posix_relative_paths_while_rejecting_escapes() {
+        assert!(safe_relative("src/dingtalk/engine.rs"));
+        assert!(safe_relative(r"src\dingtalk\engine.rs"));
+        assert!(!safe_relative(""));
+        assert!(!safe_relative("/src/lib.rs"));
+        assert!(!safe_relative(r"\src\lib.rs"));
+        assert!(!safe_relative(r"\\server\share\lib.rs"));
+        assert!(!safe_relative(r"C:\src\lib.rs"));
+        assert!(!safe_relative("C:lib.rs"));
+        assert!(!safe_relative(r"src\..\Cargo.toml"));
+        assert!(!safe_relative("src/../Cargo.toml"));
+        assert!(!safe_relative(r"src\\lib.rs"));
+        assert!(!safe_relative(r"src\.env"));
+        assert!(!safe_relative(r"certs\private.pem"));
+        assert!(!safe_relative(r"keys\id_rsa"));
+
+        let dir = temp_project("win-path");
+        let sub = dir.join("src");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("check.ts"), "export function ok() {\n  return 42;\n}\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let lesson = Lesson::capture(
+            Candidate {
+                method: "检查 src/check.ts 返回值".into(),
+                sources: vec![Witness {
+                    root: cwd.clone(),
+                    path: r"src\check.ts".into(),
+                    line: 2,
+                    text: "return 42;".into(),
+                }],
+            },
+            "已确认返回 42",
+            &cwd,
+            &[],
+        )
+        .expect("windows relative witness captured");
+        assert_eq!(lesson.anchors[0].path, "src/check.ts");
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -45,7 +45,7 @@ function preferredRemoteConnection(snapshot: RemoteHostSnapshot, connectionId?: 
  * named after the account, and every scope was forced into project mode.
  */
 function adoptRemoteSnapshot(snapshot: RemoteHostSnapshot): string {
-  const home = snapshot.home ?? "";
+  const home = snapshot.home ? normalizeProjectPath(snapshot.home) : "";
   const adopt: Partial<ReturnType<typeof useWorkspace.getState>> = {
     ...(snapshot.theme ? { remoteTheme: snapshot.theme } : {}),
     ...(snapshot.machineName ? { remoteMachineName: snapshot.machineName } : {}),
@@ -260,14 +260,15 @@ export function useWorkspaceBootstrap() {
   useEffect(() => {
     if (runtimeTarget !== "desktop" || !discovery.data) return;
     const workspace = useWorkspace.getState();
+    const homeDir = discovery.data.home ? normalizeProjectPath(discovery.data.home) : "";
     rememberWorktreeProjects(discovery.data.worktreeProjects ?? []);
-    workspace.set({ homeDir: discovery.data.home, piVersion: discovery.data.piVersion });
+    workspace.set({ homeDir, piVersion: discovery.data.piVersion });
     // Discovery can refetch when the window regains focus. Only the first
     // result may supply a scope, and an explicit selection takes precedence.
     if (restoredScope.current || workspace.cwd) return;
     restoredScope.current = true;
-    if (readLocalState("pi-gui.workspaceMode") === "home") {
-      setDesktopScope(discovery.data.home, "home");
+    if (readLocalState("pi-gui.workspaceMode") === "home" && homeDir) {
+      setDesktopScope(homeDir, "home");
       return;
     }
     const storedPath = readLocalState("pi-gui.cwd");
@@ -275,8 +276,8 @@ export function useWorkspaceBootstrap() {
     if (!storedPath && savedProjects.length === 0) {
       // 全新启动：没有项目也没有历史时，直接落在主目录对话（home 模式），
       // 不把用户挡在「还没有项目」的空状态前。主目录找不到时才保持空态。
-      if (discovery.data.home) {
-        setDesktopScope(discovery.data.home, "home");
+      if (homeDir) {
+        setDesktopScope(homeDir, "home");
         return;
       }
       useWorkspace.getState().set({ cwd: "", workspaceMode: "project" });
@@ -368,16 +369,14 @@ export function useWorkspaceShortcuts(
         return;
       }
       if (pressed("Panel: Toggle Inspector", event)) {
-        // 右侧检视栏：文件 / 历史（monocode 新布局的右栏）。
+        // 统一工作台检视栏：文件 / 历史。
         event.preventDefault();
-        const shell = useShell.getState();
-        shell.setInspectorOpen(!shell.inspectorOpen);
+        useShell.getState().toggleWorkbenchPanel("inspector");
       }
       if (pressed("Terminal: Toggle", event)) {
-        // Toggle the built-in terminal dock (Orbit's ⌘J).
+        // Toggle the built-in terminal panel (Orbit's ⌘J).
         event.preventDefault();
-        const shell = useShell.getState();
-        shell.setTerminalOpen(!shell.terminalOpen);
+        useShell.getState().toggleWorkbenchPanel("terminal");
       }
       if (pressed("App: Settings", event)) {
         event.preventDefault();

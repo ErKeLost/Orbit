@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { workspaceExtraRootList } from '../src/lib/workspace-roots'
+import { shortenPath, workspaceExtraRootList } from '../src/lib/workspace-roots'
 import type { Project } from '../src/lib/projects'
 
 const project = (path: string, roots?: string[]): Project => ({ path, name: path.split('/').pop()!, ...(roots ? { roots } : {}) })
@@ -26,5 +26,11 @@ describe('workspace extra root list', () => {
 
   test('survives a corrupted status payload', () => {
     expect(workspaceExtraRootList('/work/pi-gui', { 'gui-workspace': '{not json' }, [project('/work/pi-gui')])).toEqual([])
+  })
+
+  test('shortenPath normalizes Windows slashes and drive-letter casing', () => {
+    expect(shortenPath('C:\\Users\\Alice\\proj', 'c:/Users/Alice')).toBe('~/proj')
+    expect(shortenPath('c:\\Users\\Alice', 'C:/Users/Alice')).toBe('~')
+    expect(shortenPath('D:\\work\\proj', 'C:/Users/Alice')).toBe('D:\\work\\proj')
   })
 })

@@ -16,13 +16,13 @@ import { flushForegroundEvents } from "./lib/rpc";
 import { useArtifactIntake } from "./features/artifacts/useArtifactIntake";
 import { useQuickSend } from "./features/quick-composer/useQuickSend";
 import { installQuickComposerShortcut } from "./lib/desktop-integration";
-import { InspectorPanel } from "./features/shell/inspector/InspectorPanel";
+import { ArtifactPanel, InspectorPanel } from "./features/shell/inspector/InspectorPanel";
 import { ProjectRail } from "./features/shell/project/ProjectRail";
 import { CompactRail } from "./features/shell/rail/CompactRail";
 import { QuickOpen } from "./features/search/QuickOpen";
 import { TitleBar } from "./features/shell/tabs/TitleBar";
 import { MobileShell } from "./features/shell/rail/MobileShell";
-import { useShell } from "./features/shell/shellStore";
+import { isWorkbenchPanelId, useShell } from "./features/shell/shellStore";
 import { WindowWallpaper } from "./features/shell/WindowWallpaper";
 import { WindowControls } from "./features/shell/WindowControls";
 import { TerminalDock } from "./features/terminal/TerminalDock";
@@ -34,10 +34,14 @@ import { useDingtalkBridge } from "./features/dingtalk/useDingtalkBridge";
 import { useDouyinChannel } from "./features/douyin/useDouyinChannel";
 import { useSessionTitles } from "./features/chat/sessionTitle";
 import { useBrowserViews } from "./features/browser/use-browser-views";
+import { WorkbenchLayout } from "./features/shell/WorkbenchLayout";
 import { WorkspaceSurface } from "./features/shell/WorkspaceSurface";
 import { paneDropFromPoint, setTitleTabDrop, titleTabDropFromPoint, useTabDrop, type PaneDrop } from "./features/shell/paneDrop";
 import { useWorkspaceTabs, useWorkspaceTabsEffects } from "./features/shell/use-workspace-tabs";
 import { setGrabbing, suppressTextSelection } from "./shared/lib/drag";
+import { useTeamLifecycle } from "./features/team/useActiveTeamRoom";
+import { TeamInspectModal } from "./features/team/ui/TeamInspectModal";
+import { TeamModals } from "./features/team/ui/TeamModals";
 
 /** Phone-sized windows and the Android app use the stacked MobileShell. */
 const MOBILE_QUERY = "(max-width: 760px)";
@@ -89,12 +93,11 @@ function WorkArea() {
 
   const cwd = useWorkspace((state) => state.cwd);
   const connectionId = useWorkspace((state) => state.connectionId);
+  const online = useWorkspace((state) => state.connection === "online");
   const projectRailOpen = useShell((state) => state.projectRailOpen);
   const activeWorkspaceId = useShell((state) => state.activeWorkspaceId);
   const movePane = useShell((state) => state.movePane);
   const terminalOpen = useShell((state) => state.terminalOpen);
-  const terminalPosition = useShell((state) => state.terminalPosition);
-  const terminalVertical = terminalPosition === "top" || terminalPosition === "bottom";
   const tabs = useWorkspaceTabs();
   const [paneDrag, setPaneDrag] = useState<PaneDrop | null>(null);
   const [detaching, setDetaching] = useState<string | null>(null);
@@ -104,10 +107,6 @@ function WorkArea() {
   // 永远在，更早的再切回去时像以前一样重新挂载。
   const recentIds = useShell((state) => state.recentWorkspaces);
   const mountedIds = [activeWorkspaceId, ...recentIds.filter(id => id !== activeWorkspaceId)].slice(0, KEEP_ALIVE_SURFACES);
-  // 终端是工作区级的 dock（Orbit 的 `ProjectTerminalDock`）：它和面板网格平级、
-  // 一直挂载，所以关掉最后一个会话面板、或者切到设置/收件箱，都不会把正在跑的
-  // shell 一起拆掉。其它整页面板不占终端的位置，只在聊天面上露出来。
-  const terminalDock = <TerminalDock cwd={cwd} open={panel === "chat" && terminalOpen} />;
   // A pane a split just created slides in from the edge it took. The store
   // records that edge, so `data-pane-enter` is on the pane's first paint and
   // the animation starts from the offscreen keyframe (never a final-position
@@ -135,7 +134,11 @@ function WorkArea() {
   // monocode 的 DRAG_THRESHOLD：移动超过 5px 才算拖拽，避免点击把手就闪提示。
   const paneDragStart = useCallback((fromId: string) => (event: ReactPointerEvent<HTMLElement>) => {
     if (event.button !== 0 || event.isPrimary === false) return;
-    const owner = useShell.getState().activeWorkspaceId;
+    const shellSnapshot = useShell.getState();
+    const owner = shellSnapshot.activeWorkspaceId;
+    const canDetachToTab =
+      !isWorkbenchPanelId(fromId) &&
+      Boolean(shellSnapshot.workspaces.find((item) => item.id === owner)?.panes[fromId]);
     event.preventDefault();
     const pointerId = event.pointerId;
     const handle = event.currentTarget;
@@ -156,7 +159,7 @@ function WorkArea() {
       lastX = ev.clientX;
       lastY = ev.clientY;
       const element = document.elementFromPoint(lastX, lastY);
-      if (element?.closest("[data-title-tab-strip]")) {
+      if (canDetachToTab && element?.closest("[data-title-tab-strip]")) {
         setDetaching(fromId);
         setPaneDrag(null);
         // monocode 的精细插入：面板拖到某个工作区标签页上时，提示会插到它的前/后。
@@ -166,7 +169,7 @@ function WorkArea() {
       }
       setTitleTabDrop(null);
       setDetaching(null);
-      const over = paneDropFromPoint(lastX, lastY);
+      const over = paneDropFromPoint(lastX, lastY, fromId);
       setPaneDrag(previous => {
         if (!over || over.id === fromId) return null;
         if (previous?.fromId === fromId && previous.overId === over.id && previous.edge === over.edge) return previous;
@@ -189,7 +192,7 @@ function WorkArea() {
       // Orbit 的 `onDetachPane`: a pane dropped on the title strip becomes a
       // workspace tab of its own; 指在某个标签页上时插到它的前/后。
       const element = document.elementFromPoint(lastX, lastY);
-      if (element?.closest("[data-title-tab-strip]")) {
+      if (canDetachToTab && element?.closest("[data-title-tab-strip]")) {
         const titleTab = titleTabDropFromPoint(lastX, lastY);
         const workspace = titleTab
           ? useShell.getState().detachPaneToWorkspace(fromId, titleTab.targetTabId, titleTab.position)
@@ -197,7 +200,7 @@ function WorkArea() {
         if (workspace) void tabs.show(workspace.id);
         return;
       }
-      const over = paneDropFromPoint(lastX, lastY);
+      const over = paneDropFromPoint(lastX, lastY, fromId);
       if (over && over.id !== fromId) movePane(fromId, over.id, over.edge);
     };
     const up = (ev: PointerEvent) => { if (ev.pointerId === pointerId) { move(ev); finish(true); } };
@@ -231,61 +234,94 @@ function WorkArea() {
           railsHidden={!projectRailOpen}
         />
         <MetricsSync />
-        {/* 终端属于工作区，不属于某一个会话面板：关掉聊天面板时 shell 必须继续跑，
-            所以 dock 挂在这一层，跟面板网格平级。它一直挂载（收起来只是 `hidden`），
-            切面板、关会话都不会重启 PTY。 */}
-        <div className={`relative flex min-h-0 min-w-0 flex-1 ${terminalVertical ? "flex-col" : "flex-row"}`}>
-          {terminalPosition === "top" || terminalPosition === "left" ? terminalDock : null}
-          <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-            {/* 面板网格同样是「收起不卸载」：切到命令/笔记这类侧面板时它只是 `hidden`，
-                里面的浏览器页、编辑器、会话（以及它们的滚动与草稿）都还在；浏览器页的
-                原生子视图由 `BrowserTab` 在量到 0 尺寸时 hide，回来仍是同一个页面。 */}
-            <div className={panel === "chat" ? "relative min-h-0 min-w-0 flex-1" : "hidden"}>
-              {/* 每个最近用过的标签页各有一层（`WorkspaceSurface`）：激活的可见，其余
-                  `visibility: hidden` 留着状态 —— 切标签不再重挂会话面，后台会话也不跟帧。 */}
-              {mountedIds.map((id) => (
-                <WorkspaceSurface
-                  key={id}
-                  id={id}
-                  active={id === activeWorkspaceId}
-                  visible={id === activeWorkspaceId && panel === "chat"}
-                  entering={id === activeWorkspaceId ? entering : EMPTY_ENTERING}
-                  paneDrag={id === activeWorkspaceId ? paneDrag : null}
-                  tabDrop={id === activeWorkspaceId ? tabDrop : null}
-                  detaching={id === activeWorkspaceId ? detaching : null}
-                  onClearEntering={clearEntering}
-                  onPaneDragStart={paneDragStart}
-                />
-              ))}
+        {/* 统一工作台画布：主会话/编辑器网格与文件树检视栏、终端、浏览器、产物预览
+            共享同一套扁平绝对定位层与 `<PaneSash>` / 拖拽停靠系统，收起和切页均原位保活。 */}
+        <WorkbenchLayout
+          visible={!fullPage}
+          paneDrag={paneDrag}
+          onPaneDragStart={paneDragStart}
+          renderStage={({ workbenchSplit }) => (
+            <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+              {/* 面板网格同样是「收起不卸载」：切到命令/笔记这类侧面板时它只是 `hidden`，
+                  里面的浏览器页、编辑器、会话（以及它们的滚动与草稿）都还在。 */}
+              <div className={panel === "chat" ? "relative min-h-0 min-w-0 flex-1" : "hidden"}>
+                {/* 每个最近用过的标签页各有一层（`WorkspaceSurface`）：激活的可见，其余
+                    `visibility: hidden` 留着状态 —— 切标签不再重挂会话面，后台会话也不跟帧。 */}
+                {mountedIds.map((id) => (
+                  <WorkspaceSurface
+                    key={id}
+                    id={id}
+                    active={id === activeWorkspaceId}
+                    visible={id === activeWorkspaceId && panel === "chat"}
+                    workbenchSplit={workbenchSplit}
+                    entering={id === activeWorkspaceId ? entering : EMPTY_ENTERING}
+                    paneDrag={id === activeWorkspaceId ? paneDrag : null}
+                    tabDrop={id === activeWorkspaceId ? tabDrop : null}
+                    detaching={id === activeWorkspaceId ? detaching : null}
+                    onClearEntering={clearEntering}
+                    onPaneDragStart={paneDragStart}
+                  />
+                ))}
+              </div>
+              {!fullPage && panel !== "chat" && panel !== "voice" && <Panel panel={panel} />}
+              {/*
+                语音页首次打开后常驻：它里面是 three.js 的 WebGL 画布，每次挂载都要重建 context、
+                重编译着色器、重传纹理——在 WKWebView 上这一步就是"进去闪一下、再重画一遍"。
+                所以它挂在会话面这一层，只靠 CSS 隐藏，切走切回都不重建。
+              */}
+              {/*
+                隐藏用 opacity + absolute，不用 `hidden`/`display:none`：display:none 会把
+                画布量成 0×0，切回来时 ResizeObserver 再触发一次 resize，画面就会"闪一下
+                再重画"。保持占位尺寸，切回去只是把透明度打开。
+              */}
+              <div
+                className={
+                  panel === "voice"
+                    ? "relative flex min-h-0 min-w-0 flex-1 flex-col"
+                    : "pointer-events-none absolute inset-0 -z-10 opacity-0"
+                }
+                aria-hidden={panel !== "voice"}
+              >
+                {(voiceVisible || voiceVisited) && (
+                  <Suspense fallback={<div className="min-h-0 flex-1" />}>
+                    <VoicePage visible={voiceVisible} />
+                  </Suspense>
+                )}
+              </div>
             </div>
-            {!fullPage && panel !== "chat" && panel !== "voice" && <Panel panel={panel} />}
-            {/*
-              语音页首次打开后常驻：它里面是 three.js 的 WebGL 画布，每次挂载都要重建 context、
-              重编译着色器、重传纹理——在 WKWebView 上这一步就是"进去闪一下、再重画一遍"。
-              所以它挂在会话面这一层，只靠 CSS 隐藏，切走切回都不重建。
-            */}
-            {/*
-              隐藏用 opacity + absolute，不用 `hidden`/`display:none`：display:none 会把
-              画布量成 0×0，切回来时 ResizeObserver 再触发一次 resize，画面就会"闪一下
-              再重画"。保持占位尺寸，切回去只是把透明度打开。
-            */}
-            <div
-              className={
-                panel === "voice"
-                  ? "relative flex min-h-0 min-w-0 flex-1 flex-col"
-                  : "pointer-events-none absolute inset-0 -z-10 opacity-0"
-              }
-              aria-hidden={panel !== "voice"}
-            >
-              {(voiceVisible || voiceVisited) && (
-                <Suspense fallback={<div className="min-h-0 flex-1" />}>
-                  <VoicePage visible={voiceVisible} />
-                </Suspense>
-              )}
-            </div>
-          </div>
-          {terminalPosition === "bottom" || terminalPosition === "right" ? terminalDock : null}
-        </div>
+          )}
+          renderInspector={({ showGrip, onPaneDragStart }) => (
+            <InspectorPanel
+              embedded
+              online={online}
+              showGrip={showGrip}
+              onPaneDragStart={onPaneDragStart}
+            />
+          )}
+          renderTerminal={({ showGrip, onPaneDragStart }) => (
+            <TerminalDock
+              embedded
+              cwd={cwd}
+              open={!fullPage && terminalOpen}
+              showGrip={showGrip}
+              onPaneDragStart={onPaneDragStart}
+            />
+          )}
+          renderArtifact={({ showGrip, onPaneDragStart }) => (
+            <ArtifactPanel
+              showGrip={showGrip}
+              onPaneDragStart={onPaneDragStart}
+            />
+          )}
+          renderBrowser={({ showGrip, onPaneDragStart, gutter }) => (
+            <BrowserDock
+              embedded
+              showGrip={showGrip}
+              onPaneDragStart={onPaneDragStart}
+              gutter={gutter}
+            />
+          )}
+        />
       </section>
       <Suspense fallback={<div className="min-h-0 min-w-0 flex-1" />}>
         {fullPage?.view}
@@ -300,14 +336,8 @@ export default function App() {
   // 壳层的连接/scope 同步只挂一次：所有组件共享同一个会话控制器。
   useWorkspaceTabsEffects();
   const projectRailOpen = useShell((state) => state.projectRailOpen);
-  const cwd = useWorkspace((state) => state.cwd);
-  const homeDir = useWorkspace((state) => state.homeDir);
-  const workspaceMode = useWorkspace((state) => state.workspaceMode);
-  // Without a project folder the session column has nothing to list (home mode
-  // and the empty state both render only "没有项目文件夹"), so the shell shows
-  // only the rail and the new-session surface.
-  const withSessions = workspaceMode === "project" && Boolean(cwd) && cwd !== homeDir;
   useAutomationScheduler();
+  useTeamLifecycle();
   // 钉钉桥接的网页端那一半：收下的 @ 消息在群绑定的项目里起会话起草，草稿写回收件箱。
   useDingtalkBridge();
   // 抖音频道同一套：评论在作品绑定的项目（或工作目录）里起草。
@@ -356,6 +386,8 @@ export default function App() {
         <div className="relative z-10 flex h-full min-h-0 flex-col">
           <MobileShell onSearch={openSearch} />
         </div>
+        <TeamInspectModal />
+        <TeamModals />
         <ScreenOverlay />
         <PerfHud />
       </>
@@ -374,16 +406,13 @@ export default function App() {
           <CompactRail />
         ) : null}
         <WorkArea />
-        {/* 检视栏是窗口的一列，和浏览器列同侧：文件与历史属于这个项目，不属于某次会话。 */}
-        <InspectorPanel visible={withSessions} online={online} />
-        {/* 浏览器列是窗口的一列，不是任何工作区/面板里的一格：切标签、切面板、
-            关面板都带着它的页面一起留下。手机端没有这一栏。 */}
-        <BrowserDock />
         {/* 画中画：浮在窗口上的那一页。它是同一个原生视图换了个矩形，所以画在
             页面之上（系统子视图永远在上面），而工具条在页面上面那条空地里。 */}
         <BrowserPip />
         <QuickOpen />
       </div>
+      <TeamInspectModal />
+      <TeamModals />
       <ScreenOverlay />
       {/* Windows 没有系统标题栏，窗口按钮浮在右上角；其他平台渲染为空。 */}
       <WindowControls />

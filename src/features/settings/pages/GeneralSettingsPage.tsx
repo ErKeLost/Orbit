@@ -8,6 +8,7 @@ import { Eye, X as EyeOff, Share as ScanLine } from "../../../shared/ui/icons";
 import { QrCode } from "../../../shared/ui/QrCode";
 import type { RpcCommand, RpcSessionState } from "@earendil-works/pi-coding-agent";
 import { useWorkspace, type Panel } from "../../../lib/store";
+import { IS_MAC } from "../../../lib/platform";
 import { normalizeProjectPath } from "../../../lib/projects";
 import { restoreSession, useArchivedSessionPaths } from "../../../lib/session-archive";
 import { sessionTitle } from "../../../lib/session-visual";
@@ -322,7 +323,7 @@ function ContextSettings({ cwd, desktop, status, running, state, onCompact }: { 
 function QueueSettings({ status, state }: { status: string; state: RpcSessionState | null }) {
   const steerMode = useSteerMode();
   return <>
-    <SettingRow title="引导模式" description="开启后，回合进行中回车插进当前回合（下一次模型调用前生效）；关闭则排到本轮结束之后。两种状态下 ⌥Enter 都走另一个行为。">
+    <SettingRow title="引导模式" description={`开启后，回合进行中回车插进当前回合（下一次模型调用前生效）；关闭则排到本轮结束之后。两种状态下 ${IS_MAC ? "⌥Enter" : "Alt+Enter"} 都走另一个行为。`}>
       <Toggle label="引导模式" on={steerMode} onChange={setSteerMode} />
     </SettingRow>
     {(["steering", "followUp"] as const).map(kind => <SettingRow key={kind} title={kind === "steering" ? "引导消息" : "跟进消息"} description={kind === "steering" ? "当前工具调用完成后交给模型。" : "本轮任务全部结束后交给模型。"}><Select label={kind === "steering" ? "引导消息模式" : "跟进消息模式"} disabled={status !== "online"} value={(kind === "steering" ? state?.steeringMode : state?.followUpMode) ?? ""} options={QUEUE_MODE_OPTIONS} onChange={value => void applySetting({ type: kind === "steering" ? "set_steering_mode" : "set_follow_up_mode", mode: value as "all" | "one-at-a-time" }).catch(report)} /></SettingRow>)}
@@ -375,7 +376,7 @@ function DesktopIntegrationSettings({ desktop }: { desktop: boolean }) {
     <SettingRow title="这个项目的通知" description={cwd ? `${cwd}\n只影响这个项目。静音会自己到期，回来自动恢复。` : "先打开一个项目。"}>
       <ProjectMuteSelect cwd={cwd} desktop={desktop} />
     </SettingRow>
-    <SettingRow title="全局快捷键" description={`${GLOBAL_SHORTCUT.replace("CommandOrControl", "⌘/Ctrl")} 显示或隐藏 Orbit 窗口，Orbit 不在前台也有效。`}>
+    <SettingRow title="全局快捷键" description={`${GLOBAL_SHORTCUT.replace("CommandOrControl", IS_MAC ? "⌘" : "Ctrl")} 显示或隐藏 Orbit 窗口，Orbit 不在前台也有效。`}>
       {desktop ? <Toggle label="全局快捷键" on={shortcut} disabled={busy} onChange={checked => void apply(async () => { await writeGlobalShortcut(checked); setShortcut(checked); }, "全局快捷键")} /> : <span className="remote-settings-note">电脑端设置</span>}
     </SettingRow>
     <SettingRow title="开机自启" description="登录时自动启动 Orbit。">

@@ -93,6 +93,8 @@ interface ChildHandle {
   closed: Promise<void>
   markClosed: () => void
   exited: boolean
+  wrappedInCmd?: boolean
+  stopTask?: Promise<void>
   detachAbort?: () => void
   failure?: { status: "failed" | "aborted"; message: string }
   usage?: Record<string, unknown>
@@ -221,6 +223,25 @@ function currentPiInvocation(args: string[]): { command: string; args: string[] 
   throw new Error("无法定位当前 Pi 执行入口，拒绝回退到其他 Pi 安装")
 }
 
+function resolveSpawnInvocation(command: string, args: string[]): {
+  command: string
+  args: string[]
+  windowsVerbatimArguments?: boolean
+  wrappedInCmd?: boolean
+} {
+  if (process.platform !== "win32" || !/\.(?:cmd|bat)$/i.test(command)) {
+    return { command, args }
+  }
+  const quote = (value: string) => `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`
+  const line = [quote(command), ...args.map(quote)].join(" ")
+  return {
+    command: process.env.COMSPEC || "cmd.exe",
+    args: ["/d", "/s", "/c", `"${line}"`],
+    windowsVerbatimArguments: true,
+    wrappedInCmd: true,
+  }
+}
+
 function makeTaskPrompt(task: TaskInput, node: AgentNode, selfPath: string, inherited: boolean): string {
   // Codex delivers the initial task in the same envelope a finished worker uses
   // for its answer, so one format covers both directions of the tree.
@@ -275,6 +296,7 @@ export class SubagentRuntime {
    * the first one's wake-up and report a false timeout.
    */
   private readonly waiters = new Set<() => void>()
+  private readonly stopping = new Set<Promise<void>>()
   private disposed = false
   private publishTimer?: ReturnType<typeof setTimeout>
   private lastPublishedAt = 0
@@ -633,7 +655,12 @@ export class SubagentRuntime {
     if (forkFrom) args.push("--fork", forkFrom)
     if (options.model) args.push("--provider", options.model.provider, "--model", options.model.id)
     if (options.thinking) args.push("--thinking", options.thinking)
-    const invocation = currentPiInvocation(args)
+    const invocation = resolveSpawnInvocation(
+      ...(() => {
+        const raw = currentPiInvocation(args)
+        return [raw.command, raw.args] as const
+      })(),
+    )
     const child = spawn(invocation.command, invocation.args, {
       cwd: options.cwd || process.cwd(),
       env: {
@@ -645,6 +672,8 @@ export class SubagentRuntime {
         ...(this.treeSlots ? { [TREE_DIR_ENV]: this.treeSlots.dir, [TREE_LIMIT_ENV]: String(this.treeSlots.budget) } : {}),
       },
       shell: false,
+      windowsHide: true,
+      ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       stdio: ["pipe", "pipe", "pipe"],
     })
     let settle!: () => void
@@ -680,6 +709,7 @@ export class SubagentRuntime {
       closed,
       markClosed,
       exited: false,
+      wrappedInCmd: invocation.wrappedInCmd,
     }
     const finish = () => {
       if (!handle.settledDone) {
@@ -769,24 +799,47 @@ export class SubagentRuntime {
     })
   }
 
-  private async stopProcess(nodeId: string, handle: ChildHandle, markAborted = true): Promise<void> {
+  private stopProcess(nodeId: string, handle: ChildHandle, markAborted = true): Promise<void> {
     this.clearIdleTimer(handle)
     this.releaseSlot(nodeId)
     const current = this.nodes.get(nodeId)
-    if (markAborted && current && !TERMINAL_STATUSES.has(current.status)) this.update(nodeId, { status: "aborted", summary: "已取消", endedAt: Date.now() })
-    try { await this.request(handle, { type: "clear_queue" }, 5_000) } catch { /* process may be exiting */ }
-    try { await this.request(handle, { type: "abort" }, 15_000) } catch { /* process may be exiting */ }
-    // `agent_settled` means the child is idle, not that its RPC process exited.
-    // Explicit interruption/disposal must still terminate that idle process.
-    if (!handle.exited) {
-      try { handle.process.kill("SIGTERM") } catch { /* ignore */ }
-      await Promise.race([handle.closed, new Promise<void>((resolve) => setTimeout(resolve, 5_000))])
+    if (markAborted && current && !TERMINAL_STATUSES.has(current.status)) {
+      this.update(nodeId, { status: "aborted", summary: "已取消", endedAt: Date.now() })
     }
-    if (!handle.exited) {
-      try { handle.process.kill("SIGKILL") } catch { /* ignore */ }
-      await Promise.race([handle.closed, new Promise<void>((resolve) => setTimeout(resolve, 1_000))])
-    }
-    this.children.delete(nodeId)
+    if (handle.stopTask) return handle.stopTask
+    const task = (async () => {
+      try { await this.request(handle, { type: "clear_queue" }, 5_000) } catch { /* process may be exiting */ }
+      try { await this.request(handle, { type: "abort" }, 15_000) } catch { /* process may be exiting */ }
+      // `agent_settled` means the child is idle, not that its RPC process exited.
+      // Explicit interruption/disposal must still terminate that idle process.
+      const killTree = (force: boolean) => {
+        if (process.platform === "win32" && handle.wrappedInCmd && handle.process.pid) {
+          try {
+            const killer = spawn("taskkill", ["/pid", String(handle.process.pid), "/T", ...(force ? ["/F"] : [])], {
+              windowsHide: true,
+              stdio: "ignore",
+            })
+            killer.on("error", () => {})
+          } catch { /* ignore */ }
+        }
+        try { handle.process.kill(force ? "SIGKILL" : "SIGTERM") } catch { /* ignore */ }
+      }
+      if (!handle.exited) {
+        try { handle.process.stdin.end() } catch { /* ignore */ }
+        killTree(false)
+        await Promise.race([handle.closed, new Promise<void>((resolve) => setTimeout(resolve, 5_000))])
+      }
+      if (!handle.exited) {
+        killTree(true)
+        await Promise.race([handle.closed, new Promise<void>((resolve) => setTimeout(resolve, 1_000))])
+      }
+      this.children.delete(nodeId)
+    })().finally(() => {
+      this.stopping.delete(task)
+    })
+    handle.stopTask = task
+    this.stopping.add(task)
+    return task
   }
 
   async spawn(options: SpawnOptions, signal?: AbortSignal, onUpdate?: AgentToolUpdateCallback<AgentSnapshot>): Promise<AgentResult> {
@@ -1068,7 +1121,13 @@ export class SubagentRuntime {
     this.waiters.clear()
     this.slots.clear()
     this.treeSlots?.dispose()
-    await Promise.all([...this.children.entries()].map(([id, handle]) => this.stopProcess(id, handle)))
+    await Promise.all([
+      ...[...this.children.entries()].map(([id, handle]) => this.stopProcess(id, handle)),
+      ...this.stopping,
+    ])
+    while (this.stopping.size > 0) {
+      await Promise.all([...this.stopping])
+    }
     this.children.clear()
     this.emit(true)
   }

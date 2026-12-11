@@ -217,8 +217,25 @@ jobs:
         # runners may restore a cache produced by another Python patch.
         run: node --input-type=module -e "import {globSync,rmSync} from 'node:fs'; for(const file of globSync('src-tauri/target/**/CMakeCache.txt'))rmSync(file)"
 
+      - name: Type check and lint (Windows)
+        if: runner.os == 'Windows'
+        run: bun run check
+
+      - name: Unit tests (Windows)
+        if: runner.os == 'Windows'
+        run: bun run test:unit
+
+      - name: UI tests (Windows)
+        if: runner.os == 'Windows'
+        run: bun run test:ui
+
       - name: Check native desktop runtime
         run: cargo check --locked --lib --bins
+        working-directory: src-tauri
+
+      - name: Rust unit tests (Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --locked --lib
         working-directory: src-tauri
 
   android:

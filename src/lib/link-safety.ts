@@ -14,9 +14,13 @@
  * `orbitartifact:` …）显式拦掉；不带 scheme 的相对地址交给上层按普通链接处理。
  */
 
+const INTERNAL_WEBVIEW_HOST = /^https?:\/\/(?:tauri|asset|orbitartifact)\.localhost(?:[:/?#]|$)/i;
+
 /** 允许按「打开外部程序」处理的协议。 */
 export function opensExternally(href: string): boolean {
-  return /^(?:https?:|mailto:)/i.test(href.trim());
+  const trimmed = href.trim();
+  if (INTERNAL_WEBVIEW_HOST.test(trimmed)) return false;
+  return /^(?:https?:|mailto:)/i.test(trimmed);
 }
 
 /**

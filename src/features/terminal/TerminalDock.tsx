@@ -20,6 +20,7 @@ import {
 } from "../../shared/ui/icons";
 import { useShell, type DockPosition } from "../shell/shellStore";
 import { useRootScope } from "../../lib/active-root";
+import { currentShortcut, shortcutLabel } from "../../lib/keybindings";
 import { workspaceRootName } from "../../lib/workspace-roots";
 
 /** Orbit's dock sizes (`projects/model/projectTerminal.ts`). */
@@ -28,10 +29,10 @@ const VERTICAL_MIN = 88;
 const HORIZONTAL_MIN = 180;
 
 const DOCK_SIDE_ITEMS: { id: DockPosition; label: string }[] = [
-  { id: "bottom", label: "Dock Bottom" },
-  { id: "top", label: "Dock Top" },
-  { id: "left", label: "Dock Left" },
-  { id: "right", label: "Dock Right" },
+  { id: "bottom", label: "停靠到底部" },
+  { id: "top", label: "停靠到顶部" },
+  { id: "left", label: "停靠到左侧" },
+  { id: "right", label: "停靠到右侧" },
 ];
 
 function isVerticalDock(side: DockPosition) {
@@ -101,8 +102,21 @@ type Tab = { id: string; label: string; cwd: string; pi?: { resumeArgs?: string[
  * 终端船坞挂在会话面上，而会话面在流式期间每帧重渲一次。它自己的状态（标签、
  * 尺寸、菜单）和 shell store 的订阅足以驱动它重渲，父组件的帧不该带着它一起跑。
  */
-export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: string; open: boolean }) {
+export const TerminalDock = memo(function TerminalDock({
+  cwd,
+  open,
+  embedded = false,
+  showGrip = false,
+  onPaneDragStart,
+}: {
+  cwd: string;
+  open: boolean;
+  embedded?: boolean;
+  showGrip?: boolean;
+  onPaneDragStart?: (event: ReactPointerEvent<HTMLElement>) => void;
+}) {
   const side = useShell((state) => state.terminalPosition);
+  const dockWorkbenchPanel = useShell((state) => state.dockWorkbenchPanel);
   const setSide = useShell((state) => state.setTerminalPosition);
   const size = useShell((state) => state.terminalSize);
   const setSize = useShell((state) => state.setTerminalSize);
@@ -251,33 +265,56 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
       // same gesture as killing its shells, and unmounting also threw away the tab
       // list, so ⌘J followed by ⌘J left a fresh shell behind.
       hidden={!open}
-      style={vertical ? { height: painted } : { width: painted }}
-      className={`relative flex h-full min-h-0 min-w-0 shrink-0 flex-col bg-transparent ${dockBorderClass(side)} border-stroke`}
+      style={embedded ? undefined : vertical ? { height: painted } : { width: painted }}
+      className={
+        embedded
+          ? "relative flex h-full w-full min-h-0 min-w-0 flex-1 flex-col bg-transparent"
+          : `relative flex h-full min-h-0 min-w-0 shrink-0 flex-col bg-transparent ${dockBorderClass(side)} border-stroke`
+      }
     >
-      <div
-        role="separator"
-        aria-orientation={vertical ? "horizontal" : "vertical"}
-        aria-label="调整终端大小"
-        aria-valuenow={painted}
-        aria-valuemin={vertical ? VERTICAL_MIN : HORIZONTAL_MIN}
-        tabIndex={0}
-        className={`${sash} group/sash grid place-items-center outline-none`}
-        onPointerDown={onResizePointerDown}
-        onPointerMove={onResizePointerMove}
-        onPointerUp={onResizePointerUp}
-        onPointerCancel={onResizePointerUp}
-        onKeyDown={onResizeKeyDown}
-        onDoubleClick={() => setSize(DOCK_SIZE_DEFAULT[side])}
-      >
-        {/* The grip is the affordance: a 6px hit strip with no ink reads as a
-            border, so the handle only shows itself on hover/drag. */}
-        <span
-          aria-hidden
-          className={`${vertical ? "h-0.5 w-10" : "h-10 w-0.5"} rounded-full transition-colors ${dragging ? "bg-ink-1/70" : "bg-transparent group-hover/sash:bg-fill-strong"}`}
-        />
-      </div>
+      {embedded ? null : (
+        <div
+          role="separator"
+          aria-orientation={vertical ? "horizontal" : "vertical"}
+          aria-label="调整终端大小"
+          aria-valuenow={painted}
+          aria-valuemin={vertical ? VERTICAL_MIN : HORIZONTAL_MIN}
+          tabIndex={0}
+          className={`${sash} group/sash grid place-items-center outline-none`}
+          onPointerDown={onResizePointerDown}
+          onPointerMove={onResizePointerMove}
+          onPointerUp={onResizePointerUp}
+          onPointerCancel={onResizePointerUp}
+          onKeyDown={onResizeKeyDown}
+          onDoubleClick={() => setSize(DOCK_SIZE_DEFAULT[side])}
+        >
+          {/* The grip is the affordance: a 6px hit strip with no ink reads as a
+              border, so the handle only shows itself on hover/drag. */}
+          <span
+            aria-hidden
+            className={`${vertical ? "h-0.5 w-10" : "h-10 w-0.5"} rounded-full transition-colors ${dragging ? "bg-ink-1/70" : "bg-transparent group-hover/sash:bg-fill-strong"}`}
+          />
+        </div>
+      )}
       <div className="flex h-9 min-w-0 shrink-0 border-b border-stroke">
         <div role="tablist" aria-label="终端标签" className="scrollbar-none flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto overscroll-none pl-1.5 pr-2.5">
+          {showGrip && onPaneDragStart ? (
+            <div
+              role="button"
+              tabIndex={-1}
+              title="拖动以调整终端位置"
+              aria-label="拖动以调整终端位置"
+              className="grid h-7 w-5 shrink-0 cursor-grab touch-none place-items-center rounded-control text-ink-3 hover:bg-fill hover:text-ink-2 active:cursor-grabbing"
+              onPointerDown={(event) => {
+                if (event.button !== 0) return;
+                event.preventDefault();
+                event.stopPropagation();
+                onPaneDragStart(event);
+              }}
+            >
+              <GripVertical className="size-3.5" strokeWidth={1.75} />
+            </div>
+          ) : null}
           {tabs.map((tab) => {
             const active = tab.id === activeId;
             const status = statusById[tab.id];
@@ -317,9 +354,20 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
               </div>
             );
           })}
-          <div className="min-w-4 flex-1" />
+          {showGrip && onPaneDragStart ? (
+            <div
+              className="h-full min-w-4 flex-1 cursor-grab touch-none active:cursor-grabbing"
+              onPointerDown={(event) => {
+                if (event.button !== 0) return;
+                event.preventDefault();
+                onPaneDragStart(event);
+              }}
+            />
+          ) : (
+            <div className="min-w-4 flex-1" />
+          )}
         </div>
-        <div className="flex shrink-0 items-center gap-0.5 pr-1.5">
+        <div className="flex shrink-0 items-center gap-0.5 pr-1.5" data-no-drag>
           {/* 多 root 时这里先选「新终端开在哪颗目录」，+ / Pi 都开在选中的那颗。 */}
           {multiRoot ? (
             <div ref={rootButton}>
@@ -369,12 +417,12 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
           </div>
           <button
             type="button"
-            title="收起终端 (⌘J)"
+            title={`收起终端 (${shortcutLabel(currentShortcut("Terminal: Toggle"))})`}
             aria-label="收起终端"
             onClick={() => setOpen(false)}
             className="grid size-6.5 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1"
           >
-            <HideIcon className="size-3.5" strokeWidth={1.75} />
+            {embedded ? <X className="size-3.5" strokeWidth={1.75} /> : <HideIcon className="size-3.5" strokeWidth={1.75} />}
           </button>
         </div>
       </div>
@@ -414,7 +462,8 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
             <MenuItem
               key={item.id}
               onClick={() => {
-                setSide(item.id);
+                if (embedded) dockWorkbenchPanel("terminal", item.id);
+                else setSide(item.id);
                 setSize(DOCK_SIZE_DEFAULT[item.id]);
                 setMenu(null);
               }}
@@ -427,10 +476,6 @@ export const TerminalDock = memo(function TerminalDock({ cwd, open }: { cwd: str
           ))}
         </PointMenu>
       ) : null}
-      {/* Keeps the grip glyph in the strip's visual vocabulary, like SurfaceTabs. */}
-      <span aria-hidden className="pointer-events-none absolute left-0 top-2.5 hidden">
-        <GripVertical className="size-3.5" />
-      </span>
     </section>
   );
 });

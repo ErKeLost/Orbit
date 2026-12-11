@@ -3,7 +3,7 @@ import { memo, useCallback, useMemo, useRef, useState, type MouseEvent as ReactM
 import type { Session } from "../../../lib/protocol";
 import { useWorkspace } from "../../../lib/store";
 import { useRootScope } from "../../../lib/active-root";
-import { useProjects } from "../../../lib/projects";
+import { normalizeProjectPath, useProjects } from "../../../lib/projects";
 import { prefetchSession, renameSession, report } from "../../../lib/rpc";
 import { mergeProjectSessions, useProjectSessions } from "../../../hooks/use-project-sessions";
 import { useGitCurrentBranch } from "../../../lib/git";
@@ -316,7 +316,7 @@ export function SessionSidebar({ visible, railVisible, onSearch }: { visible: bo
   const setWidth = useShell((state) => state.setSessionSidebarWidth);
   const setProjectRailOpen = useShell((state) => state.setProjectRailOpen);
   const [selected, setSelected] = useState<{ path: string; kind: "staged" | "unstaged" } | null>(null);
-  const project = workspaceMode === "project" && cwd && cwd !== homeDir ? cwd : "";
+  const project = workspaceMode === "project" && cwd && (!homeDir || normalizeProjectPath(cwd) !== normalizeProjectPath(homeDir)) ? cwd : "";
   // 侧栏的文件 / 变更也跟着工作区选中的那颗 root 走，和右栏检视栏保持一致。
   const { active: root } = useRootScope(project);
   const owner = useWorktreeProjects(owners => owningProject(project, owners));

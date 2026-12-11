@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, realpathSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
-import { join } from "node:path"
+import { join, resolve } from "node:path"
 import { describe, expect, test } from "bun:test"
 import {
   canonicalPath,
@@ -26,27 +26,42 @@ function project() {
   writeFileSync(join(root, ".git", "config"), "[remote]")
   const outside = realpathSync(mkdtempSync(join(tmpdir(), "orbit-outside-")))
   writeFileSync(join(outside, "passwd"), "root:x")
-  symlinkSync(outside, join(root, "link"))
-  return { root, outside, policy: { root, cwd: root } }
+  let hasLink = false
+  try {
+    symlinkSync(outside, join(root, "link"))
+    hasLink = true
+  } catch (error) {
+    if (process.platform === "win32") {
+      try {
+        symlinkSync(outside, join(root, "link"), "junction")
+        hasLink = true
+      } catch (junctionError) {
+        if ((junctionError as NodeJS.ErrnoException)?.code !== "EPERM") throw junctionError
+      }
+    } else {
+      throw error
+    }
+  }
+  return { root, outside, hasLink, policy: { root, cwd: root } }
 }
 
 describe("path resolution matches Pi's own tools", () => {
   test("strips @, expands ~ and file://, and resolves against the cwd", () => {
-    expect(resolveLikePi("@src/a.ts", "/work/app")).toBe("/work/app/src/a.ts")
-    expect(resolveLikePi("~/notes.md", "/work/app", "/Users/me")).toBe("/Users/me/notes.md")
-    expect(resolveLikePi("~", "/work/app", "/Users/me")).toBe("/Users/me")
-    expect(resolveLikePi("file:///etc/passwd", "/work/app")).toBe("/etc/passwd")
-    expect(resolveLikePi("../other", "/work/app")).toBe("/work/other")
-    expect(resolveLikePi("/abs/x", "/work/app")).toBe("/abs/x")
+    expect(resolveLikePi("@src/a.ts", "/work/app")).toBe(resolve("/work/app", "src/a.ts"))
+    expect(resolveLikePi("~/notes.md", "/work/app", "/Users/me")).toBe(resolve("/Users/me", "notes.md"))
+    expect(resolveLikePi("~", "/work/app", "/Users/me")).toBe(resolve("/Users/me"))
+    expect(resolveLikePi("file:///etc/passwd", "/work/app")).toBe(resolve("/etc/passwd"))
+    expect(resolveLikePi("../other", "/work/app")).toBe(resolve("/work/other"))
+    expect(resolveLikePi("/abs/x", "/work/app")).toBe(resolve("/abs/x"))
   })
 
   test("unicode spaces are normalised the way the tools do", () => {
-    expect(resolveLikePi("src/my\u00A0file.ts", "/work/app")).toBe("/work/app/src/my file.ts")
+    expect(resolveLikePi("src/my\u00A0file.ts", "/work/app")).toBe(resolve("/work/app", "src/my file.ts"))
   })
 
   test("canonicalPath follows symlinks and keeps a missing tail", () => {
-    const { root, outside } = project()
-    expect(canonicalPath(join(root, "link", "passwd"))).toBe(join(outside, "passwd"))
+    const { root, outside, hasLink } = project()
+    if (hasLink) expect(canonicalPath(join(root, "link", "passwd"))).toBe(join(outside, "passwd"))
     expect(canonicalPath(join(root, "src", "new", "file.ts"))).toBe(join(root, "src", "new", "file.ts"))
   })
 
@@ -109,7 +124,8 @@ describe("tool call verdicts", () => {
   })
 
   test("a symlink inside the project does not lead out of it", () => {
-    const { policy } = project()
+    const { policy, hasLink } = project()
+    if (!hasLink) return
     expect(evaluateToolCall("read", { path: "link/passwd" }, policy).block).toBe(true)
     expect(evaluateToolCall("ls", { path: "link" }, policy).block).toBe(true)
   })
@@ -166,10 +182,10 @@ describe("guard arguments", () => {
   })
 
   test("the fence can narrow but never widen", () => {
-    const { root, outside } = project()
+    const { root, outside, hasLink } = project()
     expect(() => parseGuardArgs(JSON.stringify({ level: "readonly", root: outside }), root)).toThrow()
     expect(() => parseGuardArgs(JSON.stringify({ level: "readonly", root: join(root, "..") }), root)).toThrow()
-    expect(() => parseGuardArgs(JSON.stringify({ level: "readonly", root: join(root, "link") }), root)).toThrow()
+    if (hasLink) expect(() => parseGuardArgs(JSON.stringify({ level: "readonly", root: join(root, "link") }), root)).toThrow()
   })
 
   test("rejects unknown levels and broken JSON", () => {

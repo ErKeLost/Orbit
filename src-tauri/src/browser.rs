@@ -30,11 +30,11 @@ pub fn browser_dir() -> Result<PathBuf, String> {
     }
     Ok(path)
 }
-#[cfg(unix)]
+#[cfg(all(unix, not(windows)))]
 fn process_alive(pid: i32) -> bool {
     pid > 0 && (unsafe { libc::kill(pid, 0) }) == 0
 }
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn process_alive(_pid: i32) -> bool {
     false
 }
@@ -107,6 +107,7 @@ pub struct ImportReport {
 }
 
 /// Whether the source browser currently holds this profile.
+#[cfg(not(windows))]
 fn profile_in_use(profile: &Path) -> bool {
     let lock = profile.parent().unwrap_or(profile).join("SingletonLock");
     let Ok(target) =
@@ -159,7 +160,8 @@ pub fn browser_import_sources() -> Result<Vec<ImportSource>, String> {
                 &source.path,
                 matches!(source.kind, crate::cookie_import::Kind::Firefox),
             ),
-            needs_keychain: matches!(source.kind, crate::cookie_import::Kind::Chromium { .. }),
+            needs_keychain: cfg!(any(target_os = "macos", target_os = "linux"))
+                && matches!(source.kind, crate::cookie_import::Kind::Chromium { .. }),
         })
         .collect())
 }
@@ -171,10 +173,46 @@ pub fn browser_import_sources() -> Result<Vec<ImportSource>, String> {
 /// read — both databases are opened read-only — but the picker is the place to
 /// warn that a copy taken now may miss what the running browser has not written.
 fn profile_locked(path: &Path, firefox: bool) -> bool {
-    if firefox {
-        return path.join("lock").exists();
+    #[cfg(windows)]
+    {
+        if firefox {
+            return path.join("parent.lock").exists() || path.join("lock").exists();
+        }
+        return windows_chromium_locked(path);
     }
-    profile_in_use(path)
+    #[cfg(not(windows))]
+    {
+        if firefox {
+            return path.join("lock").exists();
+        }
+        profile_in_use(path)
+    }
+}
+
+#[cfg(windows)]
+fn windows_chromium_locked(profile: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    let parent = profile.parent().unwrap_or(profile);
+    for candidate in [
+        parent.join("lockfile"),
+        profile.join("Network").join("Cookies"),
+        profile.join("Cookies"),
+    ] {
+        if !candidate.is_file() {
+            continue;
+        }
+        // Attempting an exclusive open (`share_mode(0)`) does not modify the file
+        // and immediately returns ERROR_SHARING_VIOLATION (32) when the browser holds it.
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&candidate)
+        {
+            Err(error) if error.raw_os_error() == Some(32) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 static IMPORT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

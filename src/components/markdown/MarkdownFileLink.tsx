@@ -47,7 +47,7 @@ export function filePathFromHref(href: string | undefined): string | null {
   const drive = /^[a-zA-Z]:[\\/]/.test(trimmed);
   if (!drive && SCHEME.test(trimmed) && !/^file:/i.test(trimmed)) return null;
 
-  const withoutScheme = trimmed.replace(/^file:\/\//i, "");
+  const withoutScheme = trimmed.replace(/^file:\/\/(?:localhost)?/i, "");
   const path = parseFileHref(withoutScheme)?.path ?? withoutScheme;
   const decoded = (() => {
     try {
@@ -56,10 +56,10 @@ export function filePathFromHref(href: string | undefined): string | null {
       return path;
     }
   })();
-  const clean = decoded.split("?")[0] ?? decoded;
+  const clean = (decoded.split("?")[0] ?? decoded).replace(/^\/(?=[a-zA-Z]:)/, "");
   if (!clean) return null;
-  // 有扩展名的文件名，或显式以 `/` 结尾的目录。
-  return /\.[A-Za-z0-9_-]+$/.test(clean) || /\/$/.test(clean) ? clean : null;
+  // 有扩展名的文件名，或显式以 `/` / `\` 结尾的目录。
+  return /\.[A-Za-z0-9_-]+$/.test(clean) || /[\\/]$/.test(clean) ? clean : null;
 }
 
 function lineFromHref(href: string | undefined) {
@@ -70,10 +70,10 @@ function lineFromHref(href: string | undefined) {
 
 /** 相对路径落到绝对路径上，点击才开得动。 */
 function absolute(path: string, cwd: string) {
-  if (path.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(path)) return path;
-  if (path.startsWith("~/")) return path;
+  if (path.startsWith("/") || path.startsWith("\\") || /^[a-zA-Z]:[\\/]/.test(path)) return path;
+  if (path.startsWith("~/") || path.startsWith("~\\")) return path;
   const separator = cwd.includes("\\") ? "\\" : "/";
-  return `${cwd.replace(/[\\/]+$/, "")}${separator}${path.replace(/^\.\//, "")}`;
+  return `${cwd.replace(/[\\/]+$/, "")}${separator}${path.replace(/^\.[\\/]/, "")}`;
 }
 
 export function MarkdownFileLink({ href, children }: { href: string | undefined; children: ReactNode }) {
@@ -85,7 +85,7 @@ export function MarkdownFileLink({ href, children }: { href: string | undefined;
 
   const target = useMemo(() => {
     if (!path) return null;
-    if (path.startsWith("~/")) return home ? `${home}${path.slice(1)}` : path;
+    if (path.startsWith("~/") || path.startsWith("~\\")) return home ? `${home}${path.slice(1)}` : path;
     if (!cwd) return path;
     return absolute(path, cwd);
   }, [path, cwd, home]);

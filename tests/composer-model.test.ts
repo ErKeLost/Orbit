@@ -415,6 +415,8 @@ describe("composer shortcuts", () => {
     expect(draftKeyIntent({ ...plain, key: "ArrowUp", shiftKey: true }, options)).toBe("composer");
     expect(draftKeyIntent({ ...plain, key: "ArrowDown", altKey: true }, options)).toBe("composer");
     expect(draftKeyIntent({ ...plain, key: "ArrowUp", metaKey: true }, options)).toBe("composer");
+    expect(draftKeyIntent({ ...plain, key: "ArrowUp", ctrlKey: true }, options)).toBe("composer");
+    expect(draftKeyIntent({ ...plain, key: "ArrowDown", ctrlKey: true }, options)).toBe("composer");
   });
 
   test("Tab and → take the ghost suggestion; Escape dismisses it", () => {
@@ -433,6 +435,7 @@ describe("composer shortcuts", () => {
 
   test("a modified → does not take the ghost", () => {
     expect(draftKeyIntent({ ...plain, key: "ArrowRight", metaKey: true }, { paletteOpen: false, hasGhost: true })).toBe("composer");
+    expect(draftKeyIntent({ ...plain, key: "ArrowRight", ctrlKey: true }, { paletteOpen: false, hasGhost: true })).toBe("composer");
   });
 });
 

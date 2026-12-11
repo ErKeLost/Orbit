@@ -204,10 +204,16 @@ describe("remote client reconnect", () => {
     })
     clients.push(client)
     const connection = client.connect(endpoint)
+    const outcome = connection.then(
+      () => null,
+      (error: unknown) => (error instanceof Error ? error : new Error(String(error))),
+    )
     await Bun.sleep(5)
     expect(client.connectionState).toBe("connecting")
     expect(states).not.toContain("online")
-    await expect(connection).rejects.toThrow(/握手|关闭/)
+    const failure = await outcome
+    expect(failure).toBeInstanceOf(Error)
+    expect(failure?.message).toMatch(/握手|关闭/)
   })
 
   test("replaces a stale socket immediately after a network change", async () => {

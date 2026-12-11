@@ -64,6 +64,7 @@ describe("durable state", () => {
       "orbit.browser.open": "cosmetic visibility, defaults to closed",
       "orbit.browser.size": "cosmetic browser column width, defaults to 520",
       "orbit.shell.artifactPreviewWidth": "cosmetic artifact preview width, defaults to 460",
+      "orbit.shell.workbenchLayout.v1": "cosmetic unified workbench panel layout tree, defaults to standard dock arrangement",
       "orbit.shell.collapsedRail": "cosmetic rail style, defaults to compact",
       "orbit.shell.railSessions": "cosmetic: whether the rail's session list is expanded, defaults to open",
       "orbit.quickScope": "跨窗口的一行提示：quick composer 显示主窗口在哪个目录，丢了就显示「没有项目」",
@@ -220,8 +221,8 @@ describe("browser column ownership", () => {
     expect(model).toContain("export type BrowserTabInfo")
 
     const app = readFileSync("src/App.tsx", "utf8")
-    expect(app).toContain("<BrowserDock />")
-    expect(app.indexOf("<BrowserDock />")).toBeGreaterThan(app.indexOf("<WorkArea withSessions"))
+    const workArea = app.slice(app.indexOf("function WorkArea("), app.indexOf("export default function App("))
+    expect(workArea).toContain("<BrowserDock")
 
     const dock = readFileSync("src/features/browser/BrowserDock.tsx", "utf8")
     // Collapsing keeps the pages: hiding is not unmounting. The column hides for

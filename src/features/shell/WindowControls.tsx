@@ -3,6 +3,19 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Copy, Minus, Square, X } from "../../shared/ui/icons";
 import { CAPTION_HEIGHT, captionControls } from "../../lib/platform";
 
+type ResizeDirection = Parameters<ReturnType<typeof getCurrentWindow>["startResizeDragging"]>[0];
+
+const RESIZE_DIRECTIONS: readonly ResizeDirection[] = [
+  "North",
+  "South",
+  "East",
+  "West",
+  "NorthWest",
+  "NorthEast",
+  "SouthWest",
+  "SouthEast",
+];
+
 /**
  * Windows 的窗口按钮：最小化 / 最大化 / 关闭。
  *
@@ -35,22 +48,40 @@ export function WindowControls() {
   const current = getCurrentWindow();
   const act = (run: () => Promise<unknown>) => () => void run().catch(() => undefined);
   return (
-    <div className="window-controls" role="group" aria-label="窗口" style={{ height: CAPTION_HEIGHT }}>
-      <button type="button" aria-label="最小化" title="最小化" onClick={act(() => current.minimize())}>
-        <Minus className="size-2.5" strokeWidth={1.5} />
-      </button>
-      <button
-        type="button"
-        aria-label={maximized ? "还原" : "最大化"}
-        title={maximized ? "还原" : "最大化"}
-        aria-pressed={maximized}
-        onClick={act(() => current.toggleMaximize())}
-      >
-        {maximized ? <Copy className="size-2.5" strokeWidth={1.5} /> : <Square className="size-2.5" strokeWidth={1.5} />}
-      </button>
-      <button type="button" className="window-controls-close" aria-label="关闭" title="关闭" onClick={act(() => current.close())}>
-        <X className="size-3" strokeWidth={1.5} />
-      </button>
-    </div>
+    <>
+      {!maximized
+        ? RESIZE_DIRECTIONS.map((direction) => (
+            <div
+              key={direction}
+              role="presentation"
+              aria-hidden="true"
+              data-window-resize={direction}
+              className={`window-resize-handle window-resize-${direction.toLowerCase()}`}
+              onMouseDown={(event) => {
+                if (event.button !== 0) return;
+                event.preventDefault();
+                void current.startResizeDragging(direction).catch(() => undefined);
+              }}
+            />
+          ))
+        : null}
+      <div className="window-controls" role="group" aria-label="窗口" style={{ height: CAPTION_HEIGHT }}>
+        <button type="button" aria-label="最小化" title="最小化" onClick={act(() => current.minimize())}>
+          <Minus className="size-2.5" strokeWidth={1.5} />
+        </button>
+        <button
+          type="button"
+          aria-label={maximized ? "还原" : "最大化"}
+          title={maximized ? "还原" : "最大化"}
+          aria-pressed={maximized}
+          onClick={act(() => current.toggleMaximize())}
+        >
+          {maximized ? <Copy className="size-2.5" strokeWidth={1.5} /> : <Square className="size-2.5" strokeWidth={1.5} />}
+        </button>
+        <button type="button" className="window-controls-close" aria-label="关闭" title="关闭" onClick={act(() => current.close())}>
+          <X className="size-3" strokeWidth={1.5} />
+        </button>
+      </div>
+    </>
   );
 }

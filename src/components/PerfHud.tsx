@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { toast } from "../shared/ui/toast";
+import { currentShortcut, shortcutLabel } from "../lib/keybindings";
 import { piProcessStats } from "../lib/rpc-connection";
 import { MAX_LIVE_CONNECTIONS } from "../features/shell/use-workspace-tabs";
 import {
@@ -234,7 +235,7 @@ export function PerfHud() {
         >
           重置
         </button>
-        <span className="ml-auto text-2xs text-ink-3">⌘⇧P</span>
+        <span className="ml-auto text-2xs text-ink-3">{shortcutLabel(currentShortcut("App: Perf HUD"))}</span>
       </div>
     </div>
   );

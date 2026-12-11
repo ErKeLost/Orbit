@@ -49,10 +49,14 @@ fn load_conpty() -> ConPtyFuncs {
         "this system does not support conpty.  Windows 10 October 2018 or newer is required",
     );
 
-    // We prefer to use a sideloaded conpty.dll and openconsole.exe host deployed
-    // alongside the application.  We check for this after checking for kernel
-    // support so that we don't try to proceed and do something crazy.
-    if let Ok(sideloaded) = ConPtyFuncs::open(Path::new("conpty.dll")) {
+    // Only load a sideloaded conpty.dll deployed right next to our own executable
+    // so workspace CWDs and user PATH directories cannot hijack ConPTY loading.
+    if let Some(sideloaded) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("conpty.dll")))
+        .filter(|dll| dll.is_file())
+        .and_then(|dll| ConPtyFuncs::open(&dll).ok())
+    {
         sideloaded
     } else {
         kernel

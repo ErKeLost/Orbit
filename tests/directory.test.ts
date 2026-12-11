@@ -139,4 +139,17 @@ describe("breadcrumbs", () => {
   test("a path outside the workspace keeps its own root", () => {
     expect(pathCrumbs("/System/Library", "/w/pi-gui")[0]).toEqual({ label: "System", path: "/System" })
   })
+
+  test("handles Windows slash/drive-case mismatches and never emits bare drive-relative D:", () => {
+    expect(pathCrumbs("d:\\adny\\orbit\\src\\lib", "D:/adny/orbit")).toEqual([
+      { label: "orbit", path: "D:/adny/orbit" },
+      { label: "src", path: "D:/adny/orbit/src" },
+      { label: "lib", path: "D:/adny/orbit/src/lib" },
+    ])
+    expect(pathCrumbs("D:\\other\\repo", "C:/work/app")).toEqual([
+      { label: "D:", path: "D:\\" },
+      { label: "other", path: "D:\\other" },
+      { label: "repo", path: "D:\\other\\repo" },
+    ])
+  })
 })

@@ -1,4 +1,9 @@
 import { create } from "zustand"
+import { normalizeProjectPath } from "./projects"
+
+function draftKey(path: string): string {
+  return /^(?:browser|changes|commit):/.test(path) ? path : normalizeProjectPath(path)
+}
 
 /**
  * Unsaved editor buffers, keyed by file path.
@@ -25,25 +30,35 @@ type DraftsState = {
 
 export const useDrafts = create<DraftsState>((set) => ({
   drafts: {},
-  setDraft: (path, text) => set((state) => (state.drafts[path] === text ? state : { drafts: { ...state.drafts, [path]: text } })),
-  dropDraft: (path) => set((state) => {
-    if (!(path in state.drafts)) return state
-    const drafts = { ...state.drafts }
-    delete drafts[path]
-    return { drafts }
-  }),
-  moveDraft: (from, to) => set((state) => {
-    if (!(from in state.drafts)) return state
-    const drafts = { ...state.drafts }
-    drafts[to] = drafts[from]!
-    delete drafts[from]
-    return { drafts }
-  }),
+  setDraft: (path, text) => {
+    const key = draftKey(path)
+    set((state) => (state.drafts[key] === text ? state : { drafts: { ...state.drafts, [key]: text } }))
+  },
+  dropDraft: (path) => {
+    const key = draftKey(path)
+    set((state) => {
+      if (!(key in state.drafts)) return state
+      const drafts = { ...state.drafts }
+      delete drafts[key]
+      return { drafts }
+    })
+  },
+  moveDraft: (from, to) => {
+    const fromKey = draftKey(from)
+    const toKey = draftKey(to)
+    set((state) => {
+      if (!(fromKey in state.drafts) || fromKey === toKey) return state
+      const drafts = { ...state.drafts }
+      drafts[toKey] = drafts[fromKey]!
+      delete drafts[fromKey]
+      return { drafts }
+    })
+  },
 }))
 
 /** The unsaved text for a path, if any. */
 export function draftFor(path: string | null | undefined): string | undefined {
-  return path ? useDrafts.getState().drafts[path] : undefined
+  return path ? useDrafts.getState().drafts[draftKey(path)] : undefined
 }
 
 export function setDraftFor(path: string, text: string): void {

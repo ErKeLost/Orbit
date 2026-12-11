@@ -153,3 +153,27 @@ API 以安装包的 [SDK 类型](../node_modules/@earendil-works/pi-coding-agent
 | 模型、权限或版本配置发生变化 | 重新核对绑定和允许的工具。测试只读目录边界、多根目录、所选开发技能及虚拟模型的真实调用；不支持的组合在收件箱给出原因。 |
 
 灰度时按群比较从收件到首个模型事件的耗时、每轮 token、后台并行数、会话恢复失败和重复投递次数。以现有实现的实测值作为基线。
+
+## 数字员工 2.0 架构（考古分诊、多 Worktree DAG 与四层活记忆）
+
+面向真实研发团队的跨组模糊排障、领导批量派单与长期沉淀，Orbit 在原有桥接基础上落地了三套联动能力：
+
+### 1. 运行时加固与任务 DAG（`1 Envelope → N WorkUnits`）
+- **租约自愈与持久化防撞**：`write_json` 改用进程 + 原子递增序列的唯一临时文件原子落盘；`context_as` 上限从 30 放宽至 200；`verified_owner` 对真实 `dws` 二进制引入 10s 租约缓存（配置变更/登出自动失效）；`send_now` 保留人工编辑前的 `original_draft` 并消除双写覆盖；`claim_frontend` 与 30s 后台线程对长期卡死的 `RUNNING` 孤儿记录执行租约回收。
+- **一拆多任务 DAG 与聚合总汇报**：`Record` 新增 `parent_id`、`sub_task_ids`、`depends_on_id`、`target_roots`、`requested_target_branch`、`awaiting_confirm`、`original_draft` 与租约字段。前端与 Rust 支持 `MAX_IN_FLIGHT = 3` / `MAX_PARALLEL_DEV_WORKTREES = 3` 有界并行，子任务完成后自动向父记录回写进展并唤醒依赖其结果的下游堆叠子任务（上游失败/受阻时自动级联暂停下游防死锁）；当全部子任务收口时幂等生成「【多任务总汇报】」草稿；收件箱（[ChannelInbox.tsx](../src/features/channels/ChannelInbox.tsx)、[taskTree.ts](../src/features/dingtalk/model/taskTree.ts)）按父子折叠树展示并行进度、分支与总汇报直达入口。
+- **岗位流程统一**：`Schedule` 与 `Assignment` 支持 `auto_send`，岗位阶段共享完整的四层记忆召回、`binding.skills`、`git_archaeology` 只读工具和统一工作台账（`work()`）。
+
+### 2. 只读 Git 考古、Branching 2.0 与受控确认
+- **沙箱只读考古工具 `git_archaeology`**：位于 [git-archaeology.ts](../src-tauri/resources/git-archaeology.ts)，并接入 [session-guard.ts](../src-tauri/resources/session-guard.ts) 的 `SAFE_INSPECT_TOOLS` 白名单与路径/敏感文件围栏。支持在不切换工作区 `HEAD` 的前提下执行 `branches`、`recent_merges`、`search_commits`、`branches_containing`、`diff_refs`、`blame`、`read_at_ref`，用于定位跨组模糊 Bug 究竟由哪次合并引入、污染了哪些分支以及是否属于本仓责任。
+- **Branching 2.0**：
+  - 解耦 `source_branch`（切出基线）与 `target_branch`（MR 目标分支），支持基于他人/发版分支切出并合入指定目标分支。
+  - 修复 `open_task_workspace` 优先落回旧本地 `HEAD` 的缺陷（先拉取远端基线并校验 `origin/HEAD`），支持 `stacked_from` 堆叠分支与 `target_roots` 多仓库按需懒检出。
+  - 允许开发会话原地 `git branch -m <合规分支名>` 遵守仓库 `uniapp.md` / `SKILL.md` 命名规范（拒绝覆盖 `dev/main/master/release/*` 保护分支），收工与 [mr_follow_up.rs](../src-tauri/src/dingtalk/engine/mr_follow_up.rs) 自动同步全部工作树的新分支名与目标分支。
+  - 结合真实分支清单与 L2 发版分支事实，将口语版本简称（如「4.35 分支」）唯一映射到真实分支。
+- **自然续接与受控澄清**：新增 `continue_task`（支持不点引用直接续做 `W1..W5` 原分支，并支持按群配置 `lead_senders` / `allow_collaborator_continue`）、`multi_dispatch`（`TASKS:` JSON 并行/堆叠派单）与 `propose_plan`（按群开启 `allow_group_clarify` 后先在群内给出排查结论方案 + 单点确认，收到拍板后再开 Worktree）。
+
+### 3. 四层活记忆与负反馈自进化 2.0
+- **L1 群聊窗口**：支持最多 200 条历史消息回溯与语义命中召回。
+- **L2 本群动态事实与跨组黑话表**：[facts.rs](../src-tauri/src/dingtalk/facts.rs) 结构化存储 `release_branch` / `glossary` / `ownership` / `convention` 事实卡（含版本修订、覆盖旧值、同项目跨群通用标记与 TTL），支持起草输出通过 `FACT_LEARN:` 自动沉淀并在群设置页 [TeamFactsPanel.tsx](../src/features/dingtalk/TeamFactsPanel.tsx) 中可视化增删改查。
+- **L3 抗代码演化锚点与开发经验捕获**：[learning.rs](../src-tauri/src/dingtalk/learning.rs) 在精确行匹配失效时，若 3 行上下文块与符号指纹未变则自动重定位新行号（邻行变动则安全失效）；[autoDevelopment.ts](../src/features/dingtalk/model/autoDevelopment.ts) 与 `dingtalk_task_finish` 同步捕获开发会话已验证的排查方法。
+- **L4 差异驱动负反馈自进化与一键落仓**：[evolution.rs](../src-tauri/src/dingtalk/engine/evolution.rs) 除成功交付外，还对人工改稿（`original_draft` vs `reply`）、返工续接与群更正自动触发复盘；证据包携带配对工具入参/回执、工作树 `git diff --stat` 与仓库已有 Skill 列表；产出的 `routingHint` 同步注入规划大脑，并支持在设置页一键导出为标准 `<cwd>/.agents/skills/<slug>/SKILL.md`。

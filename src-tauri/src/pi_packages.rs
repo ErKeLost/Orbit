@@ -142,6 +142,8 @@ fn validate_source(source: &str) -> Result<String, String> {
 }
 
 fn run_pi(app: &tauri::AppHandle, cwd: &Path, args: &[&str]) -> Result<Run, String> {
+    use std::io::Read;
+
     let runtime = crate::bridge::RuntimePaths::resolve(app, cwd)?;
     let mut command = runtime.command();
     command
@@ -154,44 +156,79 @@ fn run_pi(app: &tauri::AppHandle, cwd: &Path, args: &[&str]) -> Result<Run, Stri
     let mut child = command
         .spawn()
         .map_err(|error| format!("无法启动 Pi：{error}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = Instant::now() + PACKAGE_TIMEOUT;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
+                #[cfg(windows)]
+                crate::windows::kill_tree(child.id());
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return Err(format!("等待 Pi 失败：{error}"));
             }
         }
         if Instant::now() >= deadline {
+            #[cfg(windows)]
+            crate::windows::kill_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
+            let stdout_bytes = stdout_reader.join().unwrap_or_default();
+            let stderr_bytes = stderr_reader.join().unwrap_or_default();
+            let limit = 6000;
+            let partial_stdout =
+                crate::bridge::clip_output(&String::from_utf8_lossy(&stdout_bytes), limit);
+            let partial_stderr =
+                crate::bridge::clip_output(&String::from_utf8_lossy(&stderr_bytes), limit);
+            let timeout_msg = format!(
+                "命令在 {} 秒内没有结束（npm/git 可能卡住了）",
+                PACKAGE_TIMEOUT.as_secs()
+            );
+            let stderr = if partial_stderr.is_empty() {
+                timeout_msg
+            } else {
+                format!("{partial_stderr}\n{timeout_msg}")
+            };
             return Ok(Run {
                 ok: false,
                 timed_out: true,
                 exit_code: None,
-                stdout: String::new(),
-                stderr: format!(
-                    "命令在 {} 秒内没有结束（npm/git 可能卡住了）",
-                    PACKAGE_TIMEOUT.as_secs()
-                ),
+                stdout: partial_stdout,
+                stderr,
                 elapsed_ms: started.elapsed().as_millis() as u64,
             });
         }
         std::thread::sleep(Duration::from_millis(60));
-    }
+    };
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("读取 Pi 输出失败：{error}"))?;
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
     let limit = 6000;
     Ok(Run {
-        ok: output.status.success(),
+        ok: status.success(),
         timed_out: false,
-        exit_code: output.status.code(),
-        stdout: crate::bridge::clip_output(&String::from_utf8_lossy(&output.stdout), limit),
-        stderr: crate::bridge::clip_output(&String::from_utf8_lossy(&output.stderr), limit),
+        exit_code: status.code(),
+        stdout: crate::bridge::clip_output(&String::from_utf8_lossy(&stdout_bytes), limit),
+        stderr: crate::bridge::clip_output(&String::from_utf8_lossy(&stderr_bytes), limit),
         elapsed_ms,
     })
 }

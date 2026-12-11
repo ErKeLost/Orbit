@@ -54,8 +54,11 @@ pub struct PublicationDraft {
 pub struct TaskWorkspace {
     /// 群绑定的项目目录或附加 root 的原路径。
     pub root: String,
-    /// 群绑定为这个 root 配置的基线分支（没配就是 dev）；独立分支从这里切出，MR 也回到这里。
+    /// 切出独立工作树的起始基线分支（或堆叠任务的父分支）；未单独指定 `target_branch` 时也是 MR 目标。
     pub base_branch: String,
+    /// MR 合入的目标分支（当切出源分支与 MR 目标不同，如从他人特性分支切出、合回 dev，或 Stacked MR 时设置）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch: Option<String>,
     /// 独立工作树；None 表示这个 root 不是 Git 仓库，会话直接在 root 里工作。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<crate::session_worktrees::SessionWorktree>,

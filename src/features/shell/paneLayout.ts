@@ -34,6 +34,14 @@ export type LayoutSash = {
   sizes: number[];
 };
 
+export const LAYOUT_CHANGE_EVENT = "orbit:layout-change";
+
+export function notifyLayoutChange() {
+  if (typeof window !== "undefined") {
+    window.dispatchEvent(new Event(LAYOUT_CHANGE_EVENT));
+  }
+}
+
 /** Orbit `layout.ts` MIN_SIZE: no pane may be squeezed below 8% of its split. */
 const MIN_PANE_SHARE = 0.08;
 
@@ -140,7 +148,7 @@ function splitSizesAtBoundary(
   index: number,
   boundary: number,
 ): number[] {
-  if (index < 0 || index >= current.length - 1) return current;
+  if (!Number.isFinite(boundary) || index < 0 || index >= current.length - 1) return current;
   const sizes = [...current];
   const before = sizes.slice(0, index).reduce((sum, n) => sum + n, 0);
   const pair = sizes[index] + sizes[index + 1];
@@ -171,7 +179,7 @@ export function setSplitRatio(
   return { ...node, sizes: splitSizesAtBoundary(node.sizes, index, boundary) };
 }
 
-/** Drop a leaf. Parent splits collapse to the remaining child. */
+/**Drop a leaf. Parent splits collapse to the remaining child. */
 export function removePane(node: LayoutNode, id: string): LayoutNode | null {
   if (node.type === "leaf") return node.id === id ? null : node;
   const kept: { child: LayoutNode; size: number }[] = [];
@@ -186,6 +194,121 @@ export function removePane(node: LayoutNode, id: string): LayoutNode | null {
     children: kept.map((item) => item.child),
     sizes: normalize(kept.map((item) => item.size)),
   };
+}
+
+/**
+ * Project a persistent tree down to the currently visible leaves without mutating
+ * hidden slots' remembered positions or weights. Preserves `split.id` so sashes
+ * rendered from the pruned tree still address the persistent split node.
+ */
+export function pruneLeaves(
+  node: LayoutNode,
+  visibleIds: ReadonlySet<string>,
+): LayoutNode | null {
+  if (node.type === "leaf") return visibleIds.has(node.id) ? node : null;
+  const kept: { child: LayoutNode; size: number }[] = [];
+  for (let i = 0; i < node.children.length; i++) {
+    const child = pruneLeaves(node.children[i], visibleIds);
+    if (child) kept.push({ child, size: node.sizes[i] ?? 0 });
+  }
+  if (kept.length === 0) return null;
+  if (kept.length === 1) return kept[0].child;
+  return {
+    ...node,
+    children: kept.map((item) => item.child),
+    sizes: normalize(kept.map((item) => item.size)),
+  };
+}
+
+function hasVisibleLeaf(node: LayoutNode, visibleIds: ReadonlySet<string>): boolean {
+  if (node.type === "leaf") return visibleIds.has(node.id);
+  return node.children.some((child) => hasVisibleLeaf(child, visibleIds));
+}
+
+/**
+ * Move a sash rendered from `pruneLeaves(node, visibleIds)` (`visibleIndex` and
+ * `boundary` in 0..1 of the visible group) while preserving hidden children's
+ * weights in the persistent tree.
+ */
+export function setSplitRatioVisible(
+  node: LayoutNode,
+  visibleIds: ReadonlySet<string>,
+  splitId: string,
+  visibleIndex: number,
+  boundary: number,
+): LayoutNode {
+  if (node.type === "leaf") return node;
+  if (node.id !== splitId) {
+    return {
+      ...node,
+      children: node.children.map((child) =>
+        setSplitRatioVisible(child, visibleIds, splitId, visibleIndex, boundary),
+      ),
+    };
+  }
+  const activeIndices: number[] = [];
+  for (let i = 0; i < node.children.length; i++) {
+    if (hasVisibleLeaf(node.children[i], visibleIds)) activeIndices.push(i);
+  }
+  if (visibleIndex < 0 || visibleIndex >= activeIndices.length - 1) return node;
+  const activeRaw = activeIndices.map((idx) => node.sizes[idx] ?? 0);
+  const activeSum = activeRaw.reduce((sum, n) => sum + n, 0);
+  const normalizedActive = normalize(activeRaw);
+  const nextActive = splitSizesAtBoundary(normalizedActive, visibleIndex, boundary);
+  const sizes = [...node.sizes];
+  const scale = activeSum > 0 ? activeSum : 1;
+  for (let m = 0; m < activeIndices.length; m++) {
+    sizes[activeIndices[m]] = nextActive[m] * scale;
+  }
+  return { ...node, sizes: normalize(sizes) };
+}
+
+function subtreeWeight(
+  node: LayoutNode,
+  visibleIds: ReadonlySet<string>,
+  weights?: Record<string, number>,
+): number {
+  if (node.type === "leaf") return weights?.[node.id] ?? 1;
+  let max = 0;
+  for (const child of node.children) {
+    if (!hasVisibleLeaf(child, visibleIds)) continue;
+    max = Math.max(max, subtreeWeight(child, visibleIds, weights));
+  }
+  return max || 1;
+}
+
+/**
+ * Reset the adjacent visible pair `(visibleIndex, visibleIndex + 1)` to their
+ * preferred relative weights (or 50/50 when unweighted) on sash double-click.
+ */
+export function resetSplitRatioVisible(
+  node: LayoutNode,
+  visibleIds: ReadonlySet<string>,
+  splitId: string,
+  visibleIndex: number,
+  weights?: Record<string, number>,
+): LayoutNode {
+  if (node.type === "leaf") return node;
+  if (node.id !== splitId) {
+    return {
+      ...node,
+      children: node.children.map((child) =>
+        resetSplitRatioVisible(child, visibleIds, splitId, visibleIndex, weights),
+      ),
+    };
+  }
+  const activeIndices: number[] = [];
+  for (let i = 0; i < node.children.length; i++) {
+    if (hasVisibleLeaf(node.children[i], visibleIds)) activeIndices.push(i);
+  }
+  if (visibleIndex < 0 || visibleIndex >= activeIndices.length - 1) return node;
+  const normalizedActive = normalize(activeIndices.map((idx) => node.sizes[idx] ?? 0));
+  const before = normalizedActive.slice(0, visibleIndex).reduce((sum, n) => sum + n, 0);
+  const pair = normalizedActive[visibleIndex] + normalizedActive[visibleIndex + 1];
+  const leftWeight = subtreeWeight(node.children[activeIndices[visibleIndex]], visibleIds, weights);
+  const rightWeight = subtreeWeight(node.children[activeIndices[visibleIndex + 1]], visibleIds, weights);
+  const ratio = leftWeight / (leftWeight + rightWeight);
+  return setSplitRatioVisible(node, visibleIds, splitId, visibleIndex, before + pair * ratio);
 }
 
 function splitPaneRelative(
@@ -346,11 +469,36 @@ function extractLeaf(
   return { tree: { ...node, children, sizes: normalize(sizes) }, leaf: found };
 }
 
+function enforceMinShare(raw: number[]): number[] {
+  const sizes = normalize(raw);
+  const n = sizes.length;
+  if (n === 0) return sizes;
+  const min = Math.min(MIN_PANE_SHARE, 1 / n);
+  let deficit = 0;
+  let surplus = 0;
+  for (let i = 0; i < n; i++) {
+    if (sizes[i] < min) {
+      deficit += min - sizes[i];
+      sizes[i] = min;
+    } else {
+      surplus += sizes[i] - min;
+    }
+  }
+  if (deficit > 0 && surplus > 0) {
+    const scale = Math.max(0, surplus - deficit) / surplus;
+    for (let i = 0; i < n; i++) {
+      if (sizes[i] > min) sizes[i] = min + (sizes[i] - min) * scale;
+    }
+  }
+  return normalize(sizes);
+}
+
 function insertBeside(
   node: LayoutNode,
   targetId: string,
   incoming: LayoutNode,
   place: PanePlace,
+  incomingShare?: number,
 ): LayoutNode {
   if (node.type === "leaf") return node;
   const index = node.children.findIndex(
@@ -360,16 +508,20 @@ function insertBeside(
     const insertAt = place === "before" ? index : index + 1;
     const children = [...node.children];
     const sizes = [...node.sizes];
-    const share = (sizes[index] ?? 0) / 2;
-    sizes[index] = share;
+    const ratio = incomingShare != null && Number.isFinite(incomingShare) && incomingShare > MIN_PANE_SHARE && incomingShare < 1 - MIN_PANE_SHARE
+      ? incomingShare
+      : 0.5;
+    const total = sizes[index] ?? 0;
+    const incomingSize = total * ratio;
+    sizes[index] = total - incomingSize;
     children.splice(insertAt, 0, incoming);
-    sizes.splice(insertAt, 0, share);
-    return { ...node, children, sizes };
+    sizes.splice(insertAt, 0, incomingSize);
+    return { ...node, children, sizes: enforceMinShare(sizes) };
   }
   return {
     ...node,
     children: node.children.map((child) =>
-      insertBeside(child, targetId, incoming, place),
+      insertBeside(child, targetId, incoming, place, incomingShare),
     ),
   };
 }
@@ -380,15 +532,23 @@ function wrapBeside(
   incoming: LayoutNode,
   dir: SplitDir,
   place: PanePlace,
+  incomingShare?: number,
 ): LayoutNode {
   if (node.type === "leaf") {
     if (node.id !== targetId) return node;
-    return split(dir, place === "before" ? [incoming, node] : [node, incoming]);
+    const wrapped = split(dir, place === "before" ? [incoming, node] : [node, incoming]);
+    if (wrapped.type === "split" && incomingShare != null && incomingShare > MIN_PANE_SHARE && incomingShare < 1 - MIN_PANE_SHARE) {
+      return {
+        ...wrapped,
+        sizes: place === "before" ? [incomingShare, 1 - incomingShare] : [1 - incomingShare, incomingShare],
+      };
+    }
+    return wrapped;
   }
   return {
     ...node,
     children: node.children.map((child) =>
-      wrapBeside(child, targetId, incoming, dir, place),
+      wrapBeside(child, targetId, incoming, dir, place, incomingShare),
     ),
   };
 }
@@ -402,6 +562,7 @@ export function movePane(
   fromId: string,
   toId: string,
   edge: PaneEdge,
+  incomingShare?: number,
 ): LayoutNode {
   if (fromId === toId) return node;
   const fromAt = leafParent(node, fromId);
@@ -418,7 +579,7 @@ export function movePane(
   if (!leafIds(extracted.tree).includes(toId)) return node;
   const targetAt = leafParent(extracted.tree, toId);
   if (targetAt?.dir === dir) {
-    return insertBeside(extracted.tree, toId, extracted.leaf, place);
+    return insertBeside(extracted.tree, toId, extracted.leaf, place, incomingShare);
   }
-  return wrapBeside(extracted.tree, toId, extracted.leaf, dir, place);
+  return wrapBeside(extracted.tree, toId, extracted.leaf, dir, place, incomingShare);
 }

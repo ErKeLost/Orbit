@@ -287,20 +287,6 @@ html.has-user-accent.theme-light {
   white-space: nowrap;
 }
 
-.agent-markdown .code-block-copy {
-  display: grid;
-  width: 24px;
-  height: 24px;
-  place-items: center;
-  border-radius: 6px;
-  color: color-mix(in srgb, var(--color-content) 45%, transparent);
-}
-
-.agent-markdown .code-block-copy:hover {
-  background: color-mix(in srgb, var(--color-content) 10%, transparent);
-  color: var(--color-content);
-}
-
 .agent-markdown .code-block pre {
   margin: 0;
   overflow-x: auto;
@@ -334,23 +320,6 @@ html.has-user-accent.theme-light {
 
 .agent-reasoning.agent-markdown {
   color: color-mix(in srgb, var(--color-content) 55%, transparent);
-}
-
-/* ---- Composer attachments ------------------------------------------------ */
-
-.composer-attachment-photo {
-  position: relative;
-  width: 56px;
-  height: 56px;
-  overflow: hidden;
-  border-radius: 8px;
-  border: 1px solid color-mix(in srgb, var(--color-content) 10%, transparent);
-}
-
-.composer-attachment-photo :is(img, img-auto-parallax) {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
 }
 
 /* ---- Context meter（composer 右上角那颗环弹出的占用卡）------------------- */
@@ -1725,15 +1694,6 @@ html.has-window-wallpaper .mobile-shell {
    只挑 `.tab-strip` 里的标签，别碰设置页、检视栏那些小胶囊块。 */
 html.has-window-wallpaper .tab-strip [role="tab"][aria-selected="true"] {
   background: transparent;
-}
-
-/* 分栏 diff 里没有对应行的那一半：斜线纹理占位（Codex 同款）。 */
-.split-diff-void {
-  background-image: repeating-linear-gradient(
-    -45deg,
-    color-mix(in srgb, var(--color-content) 13%, transparent) 0 1px,
-    transparent 1px 7px
-  );
 }
 
 

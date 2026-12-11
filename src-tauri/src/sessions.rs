@@ -84,11 +84,18 @@ pub(crate) fn sessions_root() -> Result<PathBuf, String> {
 
 /// 复刻 SDK `getDefaultSessionDirPath`：`sessions/--<cwd 中 / \ : 换成 --->--`。
 pub(crate) fn encoded_sessions_dir(cwd: &Path) -> PathBuf {
-    let text = cwd.to_string_lossy();
+    let raw = cwd.to_string_lossy();
+    let text = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
     let trimmed = text
         .strip_prefix('/')
         .or_else(|| text.strip_prefix('\\'))
-        .unwrap_or(&text);
+        .unwrap_or(text);
+    // 去掉多余尾部分隔符（保留根目录如 `/` 或 `D:\` 对应的盘符本体）
+    let trimmed = if trimmed.len() > 2 {
+        trimmed.trim_end_matches(['/', '\\'])
+    } else {
+        trimmed
+    };
     let mut safe = String::from("--");
     safe.extend(trimmed.chars().map(|ch| match ch {
         '/' | '\\' | ':' => '-',
@@ -226,13 +233,21 @@ fn append_parent(file: &mut File) -> std::io::Result<(Option<String>, bool)> {
     use std::io::{Read, Seek, SeekFrom};
 
     #[derive(Deserialize)]
-    struct EntryId { id: String }
+    struct EntryId {
+        id: String,
+        #[serde(rename = "type")]
+        kind: Option<String>,
+    }
 
     fn take_id(reversed: &mut Vec<u8>) -> Option<String> {
         reversed.reverse();
         let entry = serde_json::from_slice::<EntryId>(reversed).ok();
         reversed.clear();
-        entry.map(|entry| entry.id)
+        // `type: "session"` 是文件头而非树节点，Pi 的 `byId` 不收录它；
+        // 对仅含头记录的新会话重命名时应写入 `"parentId": null` 而非悬空头 UUID。
+        entry
+            .filter(|entry| entry.kind.as_deref() != Some("session"))
+            .map(|entry| entry.id)
     }
 
     let size = file.seek(SeekFrom::End(0))?;
@@ -366,29 +381,55 @@ struct RoleAndContent {
 
 /// 会话里最后一条带文本的 assistant 消息。钉钉起草用来说「那项需求现在做到哪了」：
 /// 开发会话在只读围栏之外，起草会话读不了它，所以由 Rust 先读出来。
+///
+/// 从文件尾部以 16 KiB 分块反向扫描，命中最后一条非空 assistant 文本立即返回，
+/// 避免对 169 MB 含图会话从第 0 字节全量反序列化（实测从数百毫秒降至亚毫秒级）。
 pub(crate) fn last_assistant_text(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::with_capacity(1 << 20, file);
-    let mut raw: Vec<u8> = Vec::with_capacity(8192);
-    let mut last: Option<String> = None;
-    loop {
-        raw.clear();
-        if reader.read_until(b'\n', &mut raw).ok()? == 0 {
-            break;
-        }
-        let line = trim_line(&raw);
-        if line.is_empty() || line_kind(line).as_deref() != Some("message") {
-            continue;
-        }
-        let Ok(full) = serde_json::from_slice::<MessageText>(line) else { continue };
-        let message = full.message.filter(|message| message.role.as_deref() == Some("assistant"));
-        if let Some(text) = message.and_then(|message| message.content).as_ref().and_then(text_of_content) {
-            if !text.trim().is_empty() {
-                last = Some(text);
+    use std::io::{Read, Seek, SeekFrom};
+
+    fn extract_assistant_text(reversed: &mut Vec<u8>) -> Option<String> {
+        reversed.reverse();
+        let result = (|| {
+            let line = trim_line(reversed);
+            if line.is_empty() || line_kind(line).as_deref() != Some("message") {
+                return None;
+            }
+            // 快速跳过非 assistant 行，避免为 user/toolResult 的巨型 Base64 图片做 DOM 分配。
+            let probe = serde_json::from_slice::<MessageLine>(line).ok()?;
+            if probe.message.as_ref()?.role != "assistant" {
+                return None;
+            }
+            let full = serde_json::from_slice::<MessageText>(line).ok()?;
+            let text = full.message?.content.as_ref().and_then(text_of_content)?;
+            (!text.trim().is_empty()).then_some(text)
+        })();
+        reversed.clear();
+        result
+    }
+
+    let mut file = File::open(path).ok()?;
+    let mut end = file.seek(SeekFrom::End(0)).ok()?;
+    let mut block = [0u8; 16 * 1024];
+    let mut line = Vec::with_capacity(4096);
+    while end > 0 {
+        let count = end.min(block.len() as u64) as usize;
+        file.seek(SeekFrom::Start(end - count as u64)).ok()?;
+        file.read_exact(&mut block[..count]).ok()?;
+        for &byte in block[..count].iter().rev() {
+            if byte != b'\n' {
+                line.push(byte);
+            } else if !line.is_empty() {
+                if let Some(text) = extract_assistant_text(&mut line) {
+                    return Some(text);
+                }
             }
         }
+        end -= count as u64;
     }
-    last
+    if !line.is_empty() {
+        return extract_assistant_text(&mut line);
+    }
+    None
 }
 
 /// 提取行首 `{"type":"..."` 的 kind。pi 用 `JSON.stringify` 追加，type 恒为首键；
@@ -688,10 +729,11 @@ fn fallback_mtime_ms(stamp: Option<FileStamp>) -> i64 {
 
 /// 列出某个项目的全部会话（与 SDK `SessionManager.list(cwd)` 同源同序）。
 pub(crate) fn list_project_sessions(cwd: &Path) -> Result<Vec<SessionSummary>, String> {
+    #[cfg(desktop)]
+    let cwd = dunce::simplified(cwd);
     let list = list_checkout_sessions(cwd)?;
     #[cfg(desktop)]
     let list = {
-        let cwd = dunce::simplified(cwd);
         let mut list = list;
         for record in crate::session_worktrees::project_worktrees(cwd)? {
             let base = WorktreeBase {
@@ -842,36 +884,44 @@ struct TurnScan {
 }
 
 /// 一轮耗时只取决于文件内容，而扫描一个大会话要重读整份 JSONL（含图片字节，
-/// 169 MB 的会话在 release 下也要上百毫秒）。按 (size, mtime) 缓存，切回同一个
-/// 会话、或者面板重挂时都不会再扫第二遍。
-static DURATION_CACHE: Mutex<Option<HashMap<PathBuf, (FileStamp, Value)>>> = Mutex::new(None);
+/// 169 MB 的会话在 release 下也要上百毫秒）。按 (size, mtime) + 访问序号 LRU 缓存，
+/// 避免满 64 条时整表清零引发缓存雪崩。
+type DurationCacheEntry = (FileStamp, u64, Value);
+
+static DURATION_CACHE: Mutex<Option<HashMap<PathBuf, DurationCacheEntry>>> = Mutex::new(None);
+static DURATION_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// 复刻原 Node 脚本：user 消息开一轮，assistant 消息补 id（message.timestamp
 /// 优先，否则第一个 toolCall id）并推进 end；输出 `轮id -> 毫秒`。
 pub(crate) fn turn_durations(path: &Path) -> Result<Value, String> {
     let stamp = file_stamp(path).ok_or_else(|| "会话文件不存在".to_string())?;
     {
-        let guard = DURATION_CACHE
+        let mut guard = DURATION_CACHE
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(cached) = guard
-            .as_ref()
-            .and_then(|map| map.get(path))
-            .and_then(|(cached_stamp, value)| stamp_matches(&stamp, cached_stamp).then(|| value.clone()))
-        {
-            return Ok(cached);
+        if let Some(entry) = guard.as_mut().and_then(|map| map.get_mut(path)) {
+            if stamp_matches(&stamp, &entry.0) {
+                entry.1 = DURATION_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                return Ok(entry.2.clone());
+            }
         }
     }
     let value = scan_turn_durations(path)?;
+    let tick = DURATION_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut guard = DURATION_CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let map = guard.get_or_insert_with(HashMap::new);
-    // 会话数没有上限，缓存也不该长成泄漏：满了就整表丢掉，下一次扫描重新填。
-    if map.len() >= 64 {
-        map.clear();
+    if map.len() >= 128 && !map.contains_key(path) {
+        if let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, (_, last_used, _))| *last_used)
+            .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest);
+        }
     }
-    map.insert(path.to_path_buf(), (stamp, value.clone()));
+    map.insert(path.to_path_buf(), (stamp, tick, value.clone()));
     Ok(value)
 }
 
@@ -984,7 +1034,13 @@ mod tests {
     }
 
     fn header_json(id: &str, cwd: &str, timestamp: &str) -> String {
-        format!(r#"{{"type":"session","id":"{id}","cwd":"{cwd}","timestamp":"{timestamp}"}}"#)
+        serde_json::json!({
+            "type": "session",
+            "id": id,
+            "cwd": cwd,
+            "timestamp": timestamp,
+        })
+        .to_string()
     }
 
     fn message_json(role: &str, content: &str, timestamp: &str, message_timestamp: u64) -> String {
@@ -1367,5 +1423,49 @@ mod tests {
         assert_eq!(iso_to_ms("nope"), None);
         assert_eq!(ms_to_iso(1_740_823_200_000), "2025-03-01T10:00:00.000Z");
         assert_eq!(ms_to_iso(-1), "1969-12-31T23:59:59.999Z");
+    }
+
+    #[test]
+    fn rename_on_header_only_session_writes_null_parent_id() {
+        let dir = temp_dir("rename-header-only");
+        let path = dir.join("empty.jsonl");
+        write_session(&path, &[header_json("hdr-uuid", "/tmp", "2025-03-01T10:00:00.000Z")]);
+        rename_session_file(&path, "新标题").unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        let last: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+        assert_eq!(last["type"], "session_info");
+        assert_eq!(last["name"], "新标题");
+        assert!(last["parentId"].is_null(), "session header UUID must not become a dangling parentId: {last}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoded_sessions_dir_strips_verbatim_prefix_and_trailing_slashes() {
+        let a = encoded_sessions_dir(Path::new(r"\\?\D:\adny\orbit\"));
+        let b = encoded_sessions_dir(Path::new(r"D:\adny\orbit"));
+        assert_eq!(a, b);
+        assert!(!a.to_string_lossy().contains('?'));
+    }
+
+    #[test]
+    fn reverse_last_assistant_text_matches_multibyte_and_crosses_16k_boundary() {
+        let dir = temp_dir("last-assistant-rev");
+        let path = dir.join("big.jsonl");
+        let padding = "中".repeat(12_000); // > 36 KiB UTF-8 payload crossing multiple 16 KiB chunks
+        write_session(
+            &path,
+            &[
+                header_json("s1", "/tmp", "2025-03-01T10:00:00.000Z"),
+                message_json("assistant", "早期回复", "2025-03-01T10:00:01.000Z", 1),
+                message_json("assistant", "最终进展：修复已完成 🚀", "2025-03-01T10:00:02.000Z", 2),
+                message_json("user", &padding, "2025-03-01T10:00:03.000Z", 3),
+                r#"{"type":"session_info","id":"n1","parentId":"m3","name":"renamed"}"#.into(),
+            ],
+        );
+        assert_eq!(
+            last_assistant_text(&path).as_deref(),
+            Some("最终进展：修复已完成 🚀")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

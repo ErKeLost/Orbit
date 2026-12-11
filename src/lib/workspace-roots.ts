@@ -45,8 +45,12 @@ export function workspaceExtraRootList(
 }
 
 export function shortenPath(path: string, homeDir: string): string {
-  if (path === homeDir) return "~"
-  return homeDir && path.startsWith(`${homeDir}/`) ? `~${path.slice(homeDir.length)}` : path
+  if (!path || !homeDir) return path
+  const normPath = normalizeProjectPath(path)
+  const normHome = normalizeProjectPath(homeDir)
+  if (normPath === normHome) return "~"
+  const homePrefix = normHome.endsWith("/") ? normHome : `${normHome}/`
+  return normPath.startsWith(homePrefix) ? `~/${normPath.slice(homePrefix.length)}` : path
 }
 
 /** 路径最后一段，用作目录显示名（末端斜杠会被忽略）。 */

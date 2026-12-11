@@ -3,7 +3,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { invoke } from "./native";
 import type { RpcCommand, RpcResponse } from "@earendil-works/pi-coding-agent";
 import { useWorkspace, type LiveSession, type Workspace } from "./store";
-import { projectExtraRoots, useProjects } from "./projects";
+import { normalizeProjectPath, projectExtraRoots, sessionPathKey, useProjects } from "./projects";
 import { parseAgentSnapshot } from "./agents";
 import { projectDisconnected } from "./runtime-error";
 import { emptyTelemetry, observe } from "./telemetry";
@@ -64,7 +64,7 @@ const transcriptOwners=new Map<string,TranscriptOwner>()
 export function ownTranscript(id:string,sessionFile:string|undefined,options?:{pending?:boolean}){
  if(!sessionFile){transcriptOwners.delete(id);return}
  const existing=transcriptOwners.get(id)
- if(existing?.sessionFile===sessionFile&&existing.pending===(options?.pending??false))return
+ if(existing&&sessionPathKey(existing.sessionFile)===sessionPathKey(sessionFile)&&existing.pending===(options?.pending??false))return
  transcriptOwners.set(id,{sessionFile,pending:options?.pending??false})
 }
 export function transcriptOwner(id:string){return transcriptOwners.get(id)}
@@ -112,12 +112,21 @@ const pendingModels=new Map<string,PendingModel>()
  */
 function projectKey(target:string){return connections.get(target)?.cwd??target}
 /**
+ * 已连接时按连接 id 隔离，避免同项目两个并行会话标签的 pendingModel 互相篡改；
+ * 冷启动尚未登记连接（调用方手里只有裸项目路径）时落到项目路径作为初始种子。
+ */
+function modelIntentKey(target:string){return connections.has(target)?target:projectKey(target)}
+function lookupPendingModel(target:string){
+ const key=modelIntentKey(target)
+ return pendingModels.get(key)??(key!==projectKey(target)?pendingModels.get(projectKey(target)):undefined)
+}
+/**
  * 用户已经在界面上选定的模型：立刻贴到 store 和轮询缓存上，之后 Pi 的确认只是
  * 补齐细节。重连（停掉 Pi、重新起进程、恢复会话）要好几秒，不能让用户在这几秒里
  * 看着上一个 provider —— 也不能在切回会话时从轮询缓存里把旧模型翻出来。
  */
 export function expectModel(target:string,model:PendingModel){
- const key=projectKey(target),id=route(target)
+ const key=modelIntentKey(target),id=route(target)
  pendingModels.set(key,model)
  const state=current(id).state
  if(state)patch(id,{state})
@@ -130,23 +139,23 @@ export function expectModel(target:string,model:PendingModel){
  * 切换前的那份。不传状态就只撤意图，不动已写入的状态。
  */
 export function settleModel(target:string,state?:RpcSessionState){
- const key=projectKey(target),id=route(target)
+ const key=modelIntentKey(target),projKey=projectKey(target),id=route(target)
  pendingModels.delete(key)
+ if(key!==projKey&&!deferredModels.has(projKey))pendingModels.delete(projKey)
  const next=state??current(id).state
  if(!next)return
  patch(id,{state:next})
  queryClient.setQueryData(['pi','live-state',id],next)
 }
 /** 待确认的模型（轮询结果写进 store 前也要盖一次）。 */
-export function pendingModel(target:string){return pendingModels.get(projectKey(target))}
+export function pendingModel(target:string){return lookupPendingModel(target)}
 /**
- * Pi 还没起来时选的模型：按项目记，等那条连接在线后由 `applyDeferredModel` 推给 Pi
- * （rpc-connection）。和 `pendingModels` 一样按项目记，因为选的时候连接可能还没登记，
- * 调用方手里只有项目路径；intent 本身走 `expectModel`，store / chip 立刻就是用户要的那个。
+ * Pi 还没起来时选的模型：未登记连接时按项目记种子，已登记连接时按连接 id 隔离；
+ * 等那条连接在线后由 `applyDeferredModel` 推给 Pi（rpc-connection）。
  */
 const deferredModels=new Map<string,PendingModel>()
 export function deferModel(target:string,model:PendingModel){
- deferredModels.set(projectKey(target),model)
+ deferredModels.set(modelIntentKey(target),model)
  expectModel(target,model)
 }
 const REMOTE_CONNECTION_KEY='orbit.remote.connection.v1'
@@ -171,10 +180,10 @@ function route(target=activeTarget()){
  if(routed)return routed
  const live=connectionsFor(target)
  if(!live.length)return target
- const lastFile=persistedSessionFile(target)
- return (lastFile?live.find(id=>current(id).state?.sessionFile===lastFile):undefined)??live[0]
+ const lastFile=persistedSessionFile(target),lastKey=sessionPathKey(lastFile)
+ return (lastKey?live.find(id=>sessionPathKey(current(id).state?.sessionFile??'')===lastKey):undefined)??live[0]
 }
-function connectionsFor(cwd:string){return [...connections.entries()].flatMap(([id,meta])=>meta.cwd===cwd?[id]:[])}
+function connectionsFor(cwd:string){const key=normalizeProjectPath(cwd);return [...connections.entries()].flatMap(([id,meta])=>normalizeProjectPath(meta.cwd)===key?[id]:[])}
 /**
  * 项目 → 上次打开的会话文件。解析一次后留在内存里：`route()` 对裸项目路径的每次请求都会读它，
  * 原来每次都要 `JSON.parse` 一遍整张表。写走 `writeSessionFiles`，缓存和磁盘始终一致。
@@ -196,14 +205,17 @@ function writeSessionFiles(files: Record<string, string>) {
 }
 function persistSession(cwd: string, sessionFile?: string) {
  if (!sessionFile) return
+ const key = normalizeProjectPath(cwd)
  const files = readSessionFiles()
- if (files[cwd] === sessionFile) return
- files[cwd] = sessionFile
+ if (files[key] === sessionFile) return
+ files[key] = sessionFile
+ if (cwd !== key) delete files[cwd]
  writeSessionFiles(files)
 }
 export function forgetPersistedSession(sessionPath: string) {
+ const target = sessionPathKey(sessionPath)
  const files = readSessionFiles()
- const remaining = Object.fromEntries(Object.entries(files).filter(([, path]) => path !== sessionPath))
+ const remaining = Object.fromEntries(Object.entries(files).filter(([, path]) => sessionPathKey(path) !== target))
  if (Object.keys(remaining).length !== Object.keys(files).length) writeSessionFiles(remaining)
 }
 function current(id:string):Snapshot{return useWorkspace.getState().connectionId===id?snapshot():snapshots.get(id)??fresh()}
@@ -215,7 +227,7 @@ function current(id:string):Snapshot{return useWorkspace.getState().connectionId
  */
 function transcriptMatchesSession(id:string,sessionFile:string|undefined){
  const owner=transcriptOwners.get(id)
- return !owner||(sessionFile!==undefined&&owner.sessionFile===sessionFile)
+ return !owner||(sessionFile!==undefined&&sessionPathKey(owner.sessionFile)===sessionPathKey(sessionFile))
 }
 // 按 messages 数组引用缓存：流式里每个 patch 都会比较前后标题，原来每次都从头扫消息；
 // messages 引用没变（多数 patch 只改 phase/tools/telemetry）时直接复用上次结果。
@@ -242,14 +254,15 @@ function scanFirstUserTitle(transcript:Workspace['transcript']){
 function sameLiveSessions(a:LiveSession[],b:LiveSession[]){return a.length===b.length&&a.every((item,index)=>item.path===b[index]?.path&&item.cwd===b[index]?.cwd&&item.title===b[index]?.title&&item.running===b[index]?.running&&item.needsInput===b[index]?.needsInput&&item.connectionId===b[index]?.connectionId)}
 function syncLiveSessions(){
  const items:LiveSession[]=[],seen=new Set<string>()
- const previousByPath = new Map(useWorkspace.getState().liveSessions.map(item => [item.path, item]))
+ const previousByPath = new Map(useWorkspace.getState().liveSessions.map(item => [sessionPathKey(item.path), item]))
  for(const id of connections.keys()){
   const snap=current(id),path=snap.state?.sessionFile,cwd=connections.get(id)!.cwd
-  if(!path||seen.has(path))continue
+  const pathKey=path?sessionPathKey(path):''
+  if(!path||seen.has(pathKey))continue
   // 历史正在装：这一瞬 transcript 可能是空的（同一条连接换到了另一个会话、或重连后同一个会话
   // 还没装回来），但会话并没停。上一瞬就在列表里的，标题和「在跑」先沿用上一次的，否则每次切会话
   // 都会在列表里闪一下「新会话」或丢一轮转圈，还多触发一轮 liveSessions 变化 → 对账 effect。
-  const previous = previousByPath.get(path)
+  const previous = previousByPath.get(pathKey)
   const loading = snap.transcript.loading && snap.transcript.messages.length === 0
   const keep = loading && Boolean(previous)
   const running=snap.transcript.running||snap.transcript.compacting||(keep&&previous!.running===true),needsInput=snap.dialogs.length>0
@@ -260,9 +273,9 @@ function syncLiveSessions(){
   const firstUser = snap.transcript.messages.find(item => item.message.role === 'user')?.message
   const timestamp = firstUser?.timestamp
   const modified = previous?.modified ?? new Date(typeof timestamp === 'number' && Number.isFinite(timestamp) ? timestamp : Date.now()).toISOString()
-  const cachedTitle = loading ? firstUserTitle(transcriptCache.get(path)?.transcript ?? emptyTranscript()) : ''
+  const cachedTitle = loading ? firstUserTitle(transcriptCache.get(pathKey)?.transcript ?? emptyTranscript()) : ''
   const title=renamed||(loading?(previous?.title||cachedTitle):firstUserTitle(snap.transcript))||'新会话'
-  seen.add(path);items.push({path,cwd,connectionId:id,title,running,needsInput,modified})
+  seen.add(pathKey);items.push({path,cwd,connectionId:id,title,running,needsInput,modified})
  }
  if(!sameLiveSessions(useWorkspace.getState().liveSessions,items))useWorkspace.getState().set({liveSessions:items})
 }
@@ -309,7 +322,7 @@ function notifySnapshot(id:string){const set=snapshotListeners.get(id);if(!set)r
 function patch(id:string,value:Partial<Snapshot>){
  // 用户刚点了切换、Pi 还没确认的模型优先：重连期间回来的 `get_state` 是重启后的
  // 旧模型，直接写进 store 会把刚选好的那个顶回旧值（“等了十秒自己变”）。
- const pending=pendingModels.get(projectKey(id))
+ const pending=lookupPendingModel(id)
  const requested=pending&&value.state?{...value,state:withPendingModel(value.state,pending)}:value
  // 兜底：`/gui-*` 命令在会话替换后回来时，pi 抛的是一句给扩展作者看的英文。
  // 走到这里的错误已经不再是用户的故障，别让它变成会话级红条（transcript 里的
@@ -321,17 +334,21 @@ function patch(id:string,value:Partial<Snapshot>){
  // 留在屏幕上的旧消息是上一个会话的，既不能挂着冒充新会话，也不能写进新会话的缓存。
  // 换成骨架屏，等装载把新会话放上来；这份归属随之作废。
  const owner=transcriptOwners.get(id)
- const orphaned=Boolean(owner&&resolved.state?.sessionFile&&owner.sessionFile!==resolved.state.sessionFile&&!(owner.pending&&previous.state?.sessionFile===resolved.state.sessionFile))
+ const resolvedKey=resolved.state?.sessionFile?sessionPathKey(resolved.state.sessionFile):''
+ const previousKey=previous.state?.sessionFile?sessionPathKey(previous.state.sessionFile):''
+ const ownerKey=owner?sessionPathKey(owner.sessionFile):''
+ const orphaned=Boolean(owner&&resolvedKey&&ownerKey!==resolvedKey&&!(owner.pending&&previousKey===resolvedKey))
  if(orphaned){
   // 排在队列里还没提交的 message_update / tool_execution_* 是上一个会话的：换会话这一刻一起丢掉，
   // 别让它们落到新会话的空 transcript 上（tool_execution_update 会凭空建出一条工具记录）。
   clearEvents(id)
   resolved={...resolved,transcript:transcriptLoading(emptyTranscript(),true)}
   transcriptOwners.delete(id)
- }else if(owner&&owner.pending&&owner.sessionFile===resolved.state?.sessionFile)owner.pending=false
+ }else if(owner&&owner.pending&&ownerKey===resolvedKey)owner.pending=false
  const next={...previous,...resolved}
- if(previous.state?.sessionFile&&previous.state.sessionFile!==next.state?.sessionFile&&sessionOwners.get(previous.state.sessionFile)===id)sessionOwners.delete(previous.state.sessionFile)
- snapshots.set(id,next);if(next.state?.sessionFile)sessionOwners.set(next.state.sessionFile,id)
+ const nextKey=next.state?.sessionFile?sessionPathKey(next.state.sessionFile):''
+ if(previousKey&&previousKey!==nextKey&&sessionOwners.get(previousKey)===id)sessionOwners.delete(previousKey)
+ snapshots.set(id,next);if(nextKey)sessionOwners.set(nextKey,id)
  if(useWorkspace.getState().connectionId===id){
   useWorkspace.getState().set(resolved)
   // 前台这份 Pi 确认过的模型记下来（见 `last-model.ts`）：下一次冷启动 Pi 还没起来时，
@@ -340,19 +357,19 @@ function patch(id:string,value:Partial<Snapshot>){
  }
  notifySnapshot(id)
  // 缓存跟着实时 transcript 走；一旦有新事件，文件戳就不再代表它，标脏。
- const cachedPath=next.state?.sessionFile,cachedEntry=cachedPath?transcriptCache.get(cachedPath):undefined
+ const cachedPath=next.state?.sessionFile,cachedEntry=cachedPath?transcriptCache.get(sessionPathKey(cachedPath)):undefined
  // 只有这份 transcript 确实属于 cachedPath 这个会话时才跟着它走：切换前先画上的新会话
  // 缓存（状态还在旧会话上）、刚被作废的孤儿，都不能写进另一个会话的条目。
  if(cachedEntry&&!orphaned&&transcriptMatchesSession(id,cachedPath)&&resolved.transcript&&resolved.transcript!==cachedEntry.transcript&&resolved.transcript!==previous.transcript){cachedEntry.transcript=resolved.transcript;cachedEntry.dirty=true}
  // Live updates can be previewed, but only a fresh disk projection can certify them
  // for reuse across workers. A settle can finalize a different leaf of equal length.
- const activityChanged=previous.transcript.running!==next.transcript.running||previous.transcript.compacting!==next.transcript.compacting||previous.state?.sessionFile!==next.state?.sessionFile||previous.state?.sessionName!==next.state?.sessionName||previous.dialogs.length!==next.dialogs.length||firstUserTitle(previous.transcript)!==firstUserTitle(next.transcript)
+ const activityChanged=previous.transcript.running!==next.transcript.running||previous.transcript.compacting!==next.transcript.compacting||previousKey!==nextKey||previous.state?.sessionName!==next.state?.sessionName||previous.dialogs.length!==next.dialogs.length||firstUserTitle(previous.transcript)!==firstUserTitle(next.transcript)
  if(activityChanged)syncLiveSessions()
  // 会话级生命周期事件：每条连接各自发，后台会话和前台会话一视同仁（通知、自动化回写、检查点都挂在这上面）。
  const sessionFile=next.state?.sessionFile,cwd=connections.get(id)?.cwd
  if(previous.transcript.running&&!next.transcript.running&&sessionFile&&cwd)window.dispatchEvent(new CustomEvent('orbit-turn-settled',{detail:{cwd,sessionFile,connectionId:id,title:firstUserTitle(next.transcript),error:next.transcript.error??null,aborted:next.transcript.aborted}}))
  if(next.dialogs.length>previous.dialogs.length&&cwd)window.dispatchEvent(new CustomEvent('orbit-session-needs-input',{detail:{cwd,sessionFile:sessionFile??'',connectionId:id,title:firstUserTitle(next.transcript)}}))
- if(previous.state?.sessionFile!==next.state?.sessionFile&&next.state?.sessionFile)invalidateSessionList(id)
+ if(previousKey!==nextKey&&next.state?.sessionFile)invalidateSessionList(id)
 }
 /** A UI-side transcript event (optimistic preview, settle) for one connection, not the shell's projection. */
 export function applyLocalEvent(id:string,event:Event){const s=current(id);patch(id,{transcript:reduceEvent(s.transcript,event),telemetry:observe(s.telemetry,event)})}
@@ -482,7 +499,8 @@ export function request<T=unknown>(command:RpcCommand,timeoutMs=30000,target=act
  })
 }
 export function persistedSessionFile(project:string):string {
- const value=readSessionFiles()[project];return typeof value==='string'?value:''
+ const files=readSessionFiles(),key=normalizeProjectPath(project)
+ const value=files[key]??files[project];return typeof value==='string'?value:''
 }
 const multiAgentModeCommand=(enabled=useWorkspace.getState().multiAgentEnabled)=>({type:'prompt' as const,message:`/gui-agent-mode ${JSON.stringify({enabled})}`})
 const computerUseModeCommand=(enabled=useWorkspace.getState().computerUseEnabled)=>({type:'prompt' as const,message:`/gui-computer-use-mode ${JSON.stringify({enabled})}`})
@@ -502,7 +520,7 @@ const syncSessionModes=async(target:string)=>{
 }
 /** 让当前会话拿到项目的附加 root（`gui-workspace-set`，扩展写会话记录并注入 prompt）。 */
 export const setSessionRoots=(roots:string[],target=activeTarget())=>request({type:'prompt',message:`/gui-workspace-set ${JSON.stringify({roots})}`},30000,target)
-export async function syncConfiguredProjectRoots(cwd:string,target=cwd){const project=useProjects.getState().projects.find(item=>item.path===cwd);if(project)await setSessionRoots(projectExtraRoots(project),target)}
+export async function syncConfiguredProjectRoots(cwd:string,target=cwd){const wanted=normalizeProjectPath(cwd);const project=useProjects.getState().projects.find(item=>normalizeProjectPath(item.path)===wanted);if(project)await setSessionRoots(projectExtraRoots(project),target)}
 /** 发送前调用：模式已同步过就直接返回，不再产生 RPC 往返。 */
 const modeSyncs=new Map<string,Promise<void>>()
 export async function ensureSessionModes(target=activeTarget()):Promise<void>{
@@ -522,12 +540,15 @@ export async function refresh(target=activeTarget()){
  const id=route(target),state=await request<RpcSessionState>({type:'get_state'},30000,id)
  const previous=current(id).state
  // Pi 回的就是刚要求的那个模型 → 意图完成，之后全听 `get_state` 的。
- const key=projectKey(id),pending=pendingModels.get(key)
- if(pending&&sameModel(pending,state.model))pendingModels.delete(key)
+ // 若项目级种子由尚未就绪的另一条连接（deferredModels）持有，同目录其他标签的 refresh 不能误删它。
+ const connPending=pendingModels.get(id)
+ if(connPending&&sameModel(connPending,state.model))pendingModels.delete(id)
+ const projKey=projectKey(id),projPending=pendingModels.get(projKey)
+ if(projPending&&!deferredModels.has(projKey)&&sameModel(projPending,state.model))pendingModels.delete(projKey)
  patch(id,{state})
  // 轮询缓存同步成刚拿到的真实状态：从设置页切回会话时，MetricsSync 一挂载读到的
  // 就是它，而不是切换之前的旧快照。
- queryClient.setQueryData(['pi','live-state',id],withPendingModel(state,pendingModels.get(key)))
+ queryClient.setQueryData(['pi','live-state',id],withPendingModel(state,lookupPendingModel(id)))
  const cwd=connections.get(id)?.cwd??useWorkspace.getState().cwd;if(state.sessionFile&&projectActive.get(cwd)===id)persistSession(cwd,state.sessionFile)
  // 同一个会话才作废统计（一轮结束、改名、停止之后数字变了）。会话换了的话查询 key 本来就跟着
  // sessionId 变了，新查询自己会拉；再作废一次就是切个标签拉两遍 get_session_stats。
@@ -567,18 +588,20 @@ export type PrimedProjection = { transcript: Transcript; count: number }
 const projectionsInFlight = new Map<string, Promise<PrimedProjection | undefined>>()
 export function primeProjection(sessionPath: string): Promise<PrimedProjection | undefined> {
  if (!sessionPath || mobileRuntime()) return Promise.resolve(undefined)
- const running = projectionsInFlight.get(sessionPath)
+ const key = sessionPathKey(sessionPath)
+ const running = projectionsInFlight.get(key)
  if (running) return running
- const task: Promise<PrimedProjection | undefined> = readProjection(sessionPath, () => projectionsInFlight.get(sessionPath) !== task).finally(() => {
-  if (projectionsInFlight.get(sessionPath) === task) projectionsInFlight.delete(sessionPath)
+ const task: Promise<PrimedProjection | undefined> = readProjection(sessionPath, () => projectionsInFlight.get(key) !== task).finally(() => {
+  if (projectionsInFlight.get(key) === task) projectionsInFlight.delete(key)
  })
- projectionsInFlight.set(sessionPath, task)
+ projectionsInFlight.set(key, task)
  return task
 }
 async function readProjection(sessionPath: string, cancelled: () => boolean): Promise<PrimedProjection | undefined> {
- const existing = transcriptCache.get(sessionPath)
+ const key = sessionPathKey(sessionPath)
+ const existing = transcriptCache.get(key)
  if (existing?.dirty) return undefined
- const stale = () => cancelled() || transcriptCache.get(sessionPath) !== existing || existing?.dirty
+ const stale = () => cancelled() || transcriptCache.get(key) !== existing || existing?.dirty
  // Stamp before reading. A concurrent append must invalidate these bytes on the next load.
  const stamp = await sessionStamp(sessionPath).catch(() => undefined)
  if (stale()) return undefined
@@ -613,10 +636,11 @@ const prefetchQueue: string[] = []
 
 function enqueuePrefetch(sessionPath: string) {
   if (!sessionPath || mobileRuntime()) return
+  const key = sessionPathKey(sessionPath)
   // 已经有干净缓存（文件戳没变）就不用再走一次读盘 + hydrate。
-  const cached = transcriptCache.get(sessionPath)
+  const cached = transcriptCache.get(key)
   if (cached && !cached.dirty) return
-  if (prefetchQueue.includes(sessionPath)) return
+  if (prefetchQueue.some(item => sessionPathKey(item) === key)) return
   prefetchQueue.push(sessionPath)
   // 扫过一长串会话时只保留最近的两条，不排队几十个读盘任务。
   while (prefetchQueue.length > PREFETCH_QUEUE_LIMIT) prefetchQueue.shift()
@@ -643,17 +667,19 @@ async function drainPrefetch() {
   }
 }
 function rememberTranscript(sessionPath: string, transcript: Transcript, stamp: string | undefined, count: number) {
- transcriptCache.delete(sessionPath)
- transcriptCache.set(sessionPath, { transcript, stamp, count, dirty: false })
+ const key = sessionPathKey(sessionPath)
+ transcriptCache.delete(key)
+ transcriptCache.set(key, { transcript, stamp, count, dirty: false })
  if (transcriptCache.size > TRANSCRIPT_CACHE_LIMIT) {
   const oldest = transcriptCache.keys().next().value
   if (oldest !== undefined) transcriptCache.delete(oldest)
  }
 }
-export function cachedTranscript(sessionPath: string): Transcript | undefined { return transcriptCache.get(sessionPath)?.transcript }
+export function cachedTranscript(sessionPath: string): Transcript | undefined { return transcriptCache.get(sessionPathKey(sessionPath))?.transcript }
 export function forgetCachedTranscript(sessionPath: string) {
- transcriptCache.delete(sessionPath)
- projectionsInFlight.delete(sessionPath)
+ const key = sessionPathKey(sessionPath)
+ transcriptCache.delete(key)
+ projectionsInFlight.delete(key)
 }
 
 /**
@@ -754,7 +780,7 @@ async function runLoadMessages(id:string,hintSessionPath:string|undefined,genera
   // 一次装载只 stat 一次：缓存校验和随后的记录共用同一份文件戳。
   const stamp=sessionFile?await sessionStamp(sessionFile).catch(()=>undefined):undefined
   if(stale())return
-  const cached=sessionFile?transcriptCache.get(sessionFile):undefined
+  const cached=sessionFile?transcriptCache.get(sessionPathKey(sessionFile)):undefined
   if(cached&&!cached.dirty&&stamp&&fileStamp(stamp)===cached.stamp&&cached.count===state.messageCount){
    // 文件没动过、条数也对得上：这份 transcript 就是 pi 会返回的东西。
    ownTranscript(id,sessionFile)

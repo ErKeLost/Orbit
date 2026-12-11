@@ -1,11 +1,12 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { normalizeProjectPath } from "../../../lib/projects";
 import { useWorkspace } from "../../../lib/store";
 import { useTitleTabDrop } from "../paneDrop";
-import { Globe, Loader, PanelLeft, PanelRightToggle, Plus, Settings, Terminal, X } from "../../../shared/ui/icons";
+import { ChartBreakoutSquare, Globe, Loader, PanelLeft, PanelRightToggle, Plus, Settings, Terminal, X } from "../../../shared/ui/icons";
 import { IS_MAC, MOD, TitleIconButton } from "../chrome";
 import { useWorkspaceTabs } from "../use-workspace-tabs";
-import { HOME_WORKSPACE_ID, projectWorkspaceTabs, sessionBrowserTabs, useShell, type WorkspaceTab } from "../shellStore";
+import { HOME_WORKSPACE_ID, isWorkbenchPanelVisible, projectWorkspaceTabs, sessionBrowserTabs, useShell, type WorkspaceTab } from "../shellStore";
 import { currentShortcut, shortcutLabel } from "../../../lib/keybindings";
 import { useWorkspaceDiff } from "./useWorkspaceDiff";
 import { compactTitle, sessionTitle } from "../../../lib/session-visual";
@@ -15,11 +16,15 @@ import { useRailSessions, type RailSession } from "../sessions/use-rail-sessions
 import { connectionSnapshot, firstUserTitle, report, subscribeSnapshot } from "../../../lib/rpc";
 import type { Snapshot } from "../../../lib/rpc";
 import { MenuItem, MenuSeparator, PointMenu } from "../../../shared/ui/controls";
+import { Users } from "lucide-react";
+import { AgentAvatarStack } from "../../team/ui/AgentFace";
+import { useTeamStore } from "../../team/teamStore";
+import { useActiveTeamRoom } from "../../team/useActiveTeamRoom";
 
 /** Tab label: the project's folder name, like Orbit's workspace tabs. */
 function workspaceLabel(cwd: string, homeDir: string) {
   if (!cwd) return "工作区";
-  if (homeDir && cwd === homeDir) return "主目录";
+  if (homeDir && normalizeProjectPath(cwd) === normalizeProjectPath(homeDir)) return "主目录";
   return cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? cwd;
 }
 
@@ -141,20 +146,21 @@ function WorkspaceTabItem({
 
 /** Window actions and the selected project's conversation tabs. */
 export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
-  const terminalOpen = useShell((state) => state.terminalOpen);
-  const inspectorOpen = useShell((state) => state.inspectorOpen);
+  const terminalOpen = useShell((state) => isWorkbenchPanelVisible(state, "terminal"));
+  const inspectorOpen = useShell((state) => isWorkbenchPanelVisible(state, "inspector"));
+  const artifactOpen = useShell((state) => isWorkbenchPanelVisible(state, "artifact"));
   // The working tree has changes; dots the inspector toggle (monocode's
   // `rightPanelDot`, which reads the same number as the Changes panel).
   const changesDot = (useWorkspaceDiff()?.files.length ?? 0) > 0;
-  const browserOpen = useShell((state) => state.browserOpen);
-  // 浏览器列按会话分：按钮说的是**当前会话**的列。别的会话有页面不算，当前会话没有页面
-  // 就没有列可收。收起时当前会话还有页面，就点个点提醒——那不是「没有页面」。
+  // 浏览器面板按会话过滤标签页：收起时当前会话还有页面，就点个点提醒。
   const browserPages = useShell((state) => sessionBrowserTabs(state.browserTabs, state.activeWorkspaceId).length);
-  const browserShown = browserOpen && browserPages > 0;
+  const browserShown = useShell((state) => isWorkbenchPanelVisible(state, "browser"));
 
   const allWorkspaces = useShell((state) => state.workspaces);
   const closedTitleSessions = useShell((state) => state.closedTitleSessions);
   const activeWorkspaceId = useShell((state) => state.activeWorkspaceId);
+  const activeTeamRoom = useActiveTeamRoom();
+  const teamMembers = useTeamStore((state) => state.members);
   const { projectCwd, railSessions, liveSessions, openSession } = useRailSessions();
   const archived = useArchivedSessionPaths();
   const focusedPath = useWorkspace(state => state.state?.sessionFile);
@@ -271,18 +277,70 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
         </button>
       </div>
       <div className="flex shrink-0 items-center gap-0.5 self-center px-2" data-tauri-drag-region="false">
+        {activeTeamRoom ? (
+          <button
+            type="button"
+            data-no-drag
+            data-tauri-drag-region="false"
+            title="查看团队成员面板"
+            onClick={() => {
+              const shell = useShell.getState();
+              if (shell.inspectorOpen && shell.inspectorTab === "members") {
+                shell.closeWorkbenchPanel("inspector");
+              } else {
+                shell.openWorkbenchPanel("inspector", { inspectorTab: "members" });
+              }
+            }}
+            className="mr-1 inline-flex h-6.5 items-center gap-1.5 rounded-md border border-[var(--team-border)] bg-[var(--team-canvas)] px-2 text-xs font-medium text-[var(--team-ink)] transition-colors hover:border-[var(--team-border-strong)]"
+          >
+            <AgentAvatarStack
+              seeds={activeTeamRoom.participants
+                .map((p) => teamMembers.find((m) => m.id === p.memberId)?.avatarSeed)
+                .filter((s): s is string => Boolean(s))}
+              size={14}
+              max={3}
+            />
+            <span>团队</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            data-no-drag
+            data-tauri-drag-region="false"
+            title="为当前会话开启多成员团队协同模式（当前会话原地担任群主理人）"
+            onClick={() =>
+              useTeamStore.getState().setInviteModal({
+                open: true,
+                upgradeWorkspaceId: activeWorkspaceId,
+              })
+            }
+            className="mr-1 inline-flex h-6.5 items-center gap-1 rounded-md px-2 text-xs text-ink-3 transition-colors hover:bg-fill-strong hover:text-ink-1"
+          >
+            <Users className="size-3.5" strokeWidth={1.75} />
+            <span>开启团队</span>
+          </button>
+        )}
+        {artifactOpen ? (
+          <TitleIconButton
+            label="关闭产物面板"
+            active
+            onClick={() => useShell.getState().toggleWorkbenchPanel("artifact")}
+          >
+            <ChartBreakoutSquare className="size-3.5" strokeWidth={1.75} />
+          </TitleIconButton>
+        ) : null}
         <TitleIconButton
           label={
             inspectorOpen
               ? changesDot
-                ? "收起检视栏 (⌘⇧E，有未提交变更)"
-                : "收起检视栏 (⌘⇧E)"
+                ? `收起检视栏 (${shortcutLabel(currentShortcut("Panel: Toggle Inspector"))}，有未提交变更)`
+                : `收起检视栏 (${shortcutLabel(currentShortcut("Panel: Toggle Inspector"))})`
               : changesDot
-                ? "打开文件 / 历史检视栏 (⌘⇧E，有未提交变更)"
-                : "打开文件 / 历史检视栏 (⌘⇧E)"
+                ? `打开文件 / 历史检视栏 (${shortcutLabel(currentShortcut("Panel: Toggle Inspector"))}，有未提交变更)`
+                : `打开文件 / 历史检视栏 (${shortcutLabel(currentShortcut("Panel: Toggle Inspector"))})`
           }
           active={inspectorOpen}
-          onClick={() => useShell.getState().setInspectorOpen(!inspectorOpen)}
+          onClick={() => useShell.getState().toggleWorkbenchPanel("inspector")}
         >
           <span className="relative grid">
             <PanelRightToggle className="size-3.5" strokeWidth={1.75} />
@@ -292,33 +350,20 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
           </span>
         </TitleIconButton>
         <TitleIconButton
-          label={terminalOpen ? "收起终端 (⌘J)" : "打开终端 (⌘J)"}
+          label={
+            terminalOpen
+              ? `收起终端 (${shortcutLabel(currentShortcut("Terminal: Toggle"))})`
+              : `打开终端 (${shortcutLabel(currentShortcut("Terminal: Toggle"))})`
+          }
           active={terminalOpen}
-          onClick={() => useShell.getState().setTerminalOpen(!terminalOpen)}
+          onClick={() => useShell.getState().toggleWorkbenchPanel("terminal")}
         >
           <Terminal className="size-3.5" strokeWidth={1.75} />
         </TitleIconButton>
         <TitleIconButton
           label={browserShown ? "收起浏览器" : "打开浏览器"}
           active={browserShown}
-          onClick={() => {
-            // The browser is its own column (third column), not a pane: a page
-            // needs width, and it must outlive the panes it was opened from.
-            const shell = useShell.getState();
-            // This button toggles the column for the session in front. Collapsing
-            // it keeps the pages alive so reopening restores them.
-            if (browserShown) {
-              shell.setBrowserOpen(false);
-              return;
-            }
-            // Collapsed with this session's pages still in it: bring the column
-            // back rather than opening a new, empty tab in front of them.
-            if (browserPages > 0) {
-              shell.setBrowserOpen(true);
-              return;
-            }
-            shell.openBrowser("");
-          }}
+          onClick={() => useShell.getState().toggleWorkbenchPanel("browser")}
         >
           <span className="relative grid">
             <Globe className="size-3.5" strokeWidth={1.75} />
@@ -339,6 +384,15 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
       {menu && menuTab ? (
         <PointMenu x={menu.x} y={menu.y} label="标签页操作" onClose={() => setMenu(null)}>
           <MenuItem onClick={() => { setMenu(null); void tabs.create(menuTab.cwd).catch(report); }}>新建会话</MenuItem>
+          <MenuItem
+            onClick={() => {
+              const wsId = menuTab.workspace?.id ?? activeWorkspaceId;
+              setMenu(null);
+              useTeamStore.getState().setInviteModal({ open: true, upgradeWorkspaceId: wsId });
+            }}
+          >
+            开启团队模式…
+          </MenuItem>
           <MenuSeparator />
           <MenuItem disabled={titleTabs.length < 2} onClick={() => void closeOtherTabs(menuTab, false).catch(report)}>关闭其他标签页</MenuItem>
           <MenuItem disabled={menuIndex >= titleTabs.length - 1} onClick={() => void closeOtherTabs(menuTab, true).catch(report)}>关闭右侧标签页</MenuItem>

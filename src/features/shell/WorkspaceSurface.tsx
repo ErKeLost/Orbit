@@ -1,11 +1,13 @@
 import { memo, Suspense, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useWorkspace } from "../../lib/store";
 import { CHAT_PANE_ID, isHomeWorkspace, useShell, type WorkspaceTab } from "./shellStore";
-import { layoutLeaves, layoutSashes, leafIds, removePane, setSplitRatio, type LayoutNode, type PaneEdge } from "./paneLayout";
+import { layoutLeaves, layoutSashes, leafIds, removePane, resetSplitRatioVisible, setSplitRatio, type LayoutNode, type PaneEdge } from "./paneLayout";
 import { PaneDropHint, PaneSash, SessionPaneHeader } from "./PaneChrome";
 import type { PaneDrop } from "./paneDrop";
 import { SessionScope } from "./session-scope";
 import { ChatPane } from "../chat/ChatPane";
+import { TeamChatPane } from "../team/ui/TeamChatPane";
+import { useWorkspaceTeamRoom } from "../team/useActiveTeamRoom";
 import { ScopedLinkedWorkItemNotice } from "../inbox/ui/LinkedWorkItemUpdateNotice";
 import { FileView } from "./lazySurfaces";
 import { ErrorBoundary } from "../../shared/ui/ErrorBoundary";
@@ -14,6 +16,7 @@ import { useWorkspaceTabs } from "./use-workspace-tabs";
 type WorkspaceSurfaceProps = {
   active: boolean;
   visible: boolean;
+  workbenchSplit?: boolean;
   entering: Record<string, PaneEdge>;
   paneDrag: PaneDrop | null;
   tabDrop: { toPane: string; edge: PaneEdge | null } | null;
@@ -47,6 +50,7 @@ function SurfaceInner({
   workspace,
   active,
   visible,
+  workbenchSplit = false,
   entering,
   paneDrag,
   tabDrop,
@@ -59,6 +63,7 @@ function SurfaceInner({
   const globalCwd = useWorkspace((state) => state.cwd);
   const tabs = useWorkspaceTabs();
   const { layout, panes, sessions, connectionId: workspaceConnectionId, activePane: focusedPane, cwd } = workspace;
+  const teamRoom = useWorkspaceTeamRoom(workspace);
   const homeWorkspace = isHomeWorkspace(workspace);
   const [preview, setPreview] = useState<LayoutNode | null>(null);
   if (!visible && preview) setPreview(null);
@@ -79,6 +84,7 @@ function SurfaceInner({
   const leaves = useMemo(() => layoutLeaves(renderTree), [renderTree]);
   const sashes = useMemo(() => layoutSashes(renderTree), [renderTree]);
   const split = leaves.length > 1;
+  const showChrome = split || workbenchSplit;
   // 没有任何会话面板、也没有带文件的文件面板时，回落到首页/新会话面，
   // 而不是留一块黑。
   const hasSessionPanes = Object.keys(sessions).length > 0;
@@ -100,12 +106,29 @@ function SurfaceInner({
       className={`absolute inset-0 flex min-h-0 min-w-0 flex-col ${active ? "" : "invisible pointer-events-none"}`}
     >
       {emptyWorkspace ? (
-        <div className="absolute inset-0 flex min-h-0 min-w-0 flex-col">
+        <div
+          data-pane-id={CHAT_PANE_ID}
+          data-stage-pane={CHAT_PANE_ID}
+          className="absolute inset-0 flex min-h-0 min-w-0 flex-col"
+        >
           <ErrorBoundary label="会话面">
             <SessionScope connectionId={workspaceConnectionId}>
               <div className="chat-pane-background relative isolate flex h-full min-h-0 min-w-0 flex-1 flex-col">
-                <ChatPane visible={visible} onSubmitted={homeWorkspace ? tabs.promoteHome : undefined} paneId={CHAT_PANE_ID} />
-                <ScopedLinkedWorkItemNotice visible={visible} />
+                {showChrome ? (
+                  <SessionPaneHeader
+                    showGrip
+                    focused
+                    onPaneDragStart={active ? onPaneDragStart(CHAT_PANE_ID) : undefined}
+                  />
+                ) : null}
+                {teamRoom ? (
+                  <TeamChatPane roomId={teamRoom.id} visible={visible} />
+                ) : (
+                  <>
+                    <ChatPane visible={visible} onSubmitted={homeWorkspace ? tabs.promoteHome : undefined} paneId={CHAT_PANE_ID} />
+                    <ScopedLinkedWorkItemNotice visible={visible} />
+                  </>
+                )}
               </div>
             </SessionScope>
           </ErrorBoundary>
@@ -121,6 +144,7 @@ function SurfaceInner({
               <div
                 key={entry.id}
                 data-pane-id={entry.id}
+                data-stage-pane={entry.id}
                 onMouseDown={() => focusPane(entry.id)}
                 data-pane-enter={entering[entry.id]}
                 onAnimationEnd={(event) => {
@@ -141,22 +165,28 @@ function SurfaceInner({
                   <ErrorBoundary label="会话面">
                     <SessionScope connectionId={entry.id === CHAT_PANE_ID ? workspaceConnectionId : session.connectionId || workspaceConnectionId}>
                       <div className="chat-pane-background relative isolate flex h-full min-h-0 min-w-0 flex-1 flex-col">
-                        {split ? (
+                        {showChrome ? (
                           <SessionPaneHeader
                             showGrip
-                            focused={focusedPane === entry.id}
-                            onClosePane={() => void tabs.closeSessionPane(entry.id)}
+                            focused={!split || focusedPane === entry.id}
+                            onClosePane={split ? () => void tabs.closeSessionPane(entry.id) : undefined}
                             onPaneDragStart={active ? onPaneDragStart(entry.id) : undefined}
                           />
                         ) : null}
-                        <ChatPane
-                          key={session.connectionId || workspaceConnectionId || cwd}
-                          visible={visible}
-                          onSubmitted={homeWorkspace ? tabs.promoteHome : undefined}
-                          paneId={entry.id}
-                        />
-                        {/* "The item this conversation is about moved" — only on the pane being read. */}
-                        <ScopedLinkedWorkItemNotice visible={visible && (!split || focusedPane === entry.id)} />
+                        {teamRoom && entry.id === CHAT_PANE_ID ? (
+                          <TeamChatPane roomId={teamRoom.id} visible={visible} />
+                        ) : (
+                          <>
+                            <ChatPane
+                              key={session.connectionId || workspaceConnectionId || cwd}
+                              visible={visible}
+                              onSubmitted={homeWorkspace ? tabs.promoteHome : undefined}
+                              paneId={entry.id}
+                            />
+                            {/* "The item this conversation is about moved" — only on the pane being read. */}
+                            <ScopedLinkedWorkItemNotice visible={visible && (!split || focusedPane === entry.id)} />
+                          </>
+                        )}
                       </div>
                     </SessionScope>
                   </ErrorBoundary>
@@ -167,7 +197,7 @@ function SurfaceInner({
                       <FileView
                         paneId={entry.id}
                         cwd={cwd || globalCwd}
-                        showGrip={split}
+                        showGrip={showChrome}
                         onPaneDragStart={onPaneDragStart(entry.id)}
                       />
                     </Suspense>
@@ -194,6 +224,16 @@ function SurfaceInner({
                     if (shell.activeWorkspaceId === workspace.id) shell.setSplitRatio(sash.splitId, sash.index, boundary);
                   }}
                   onCancel={() => setPreview(null)}
+                  onDoubleClick={() => {
+                    const shell = useShell.getState();
+                    if (shell.activeWorkspaceId !== workspace.id) return;
+                    const visible = new Set(leaves.map((item) => item.id));
+                    const next = resetSplitRatioVisible(layout, visible, sash.splitId, sash.index);
+                    const target = layoutSashes(next).find((item) => item.splitId === sash.splitId && item.index === sash.index);
+                    if (!target) return;
+                    const boundary = target.sizes.slice(0, target.index + 1).reduce((sum, n) => sum + n, 0);
+                    shell.setSplitRatio(sash.splitId, sash.index, boundary);
+                  }}
                 />
               ))
             : null}

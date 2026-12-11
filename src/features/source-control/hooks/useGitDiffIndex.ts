@@ -9,6 +9,8 @@ import { invalidateWatchedFiles } from "../../files/model/fileWatch";
 import { changedFilePaths, sameDiffIndex } from "../model/gitChanges";
 
 const GIT_POLL_MS = 2000;
+const GIT_IDLE_POLL_MS = 10_000;
+const IDLE_STREAK_THRESHOLD = 2;
 
 /** Last index per checkout, so reopening the panel paints before git answers. */
 const indexByCwd = new Map<string, GitDiffIndex>();
@@ -49,6 +51,19 @@ export function useDiffIndex(
     let cancelled = false;
     let inFlight = false;
     let pending = false;
+    let idleStreak = 0;
+    let timer: number | null = null;
+
+    const schedule = () => {
+      if (cancelled) return;
+      if (timer !== null) window.clearTimeout(timer);
+      const delay = idleStreak >= IDLE_STREAK_THRESHOLD ? GIT_IDLE_POLL_MS : GIT_POLL_MS;
+      timer = window.setTimeout(() => {
+        timer = null;
+        if (!document.hidden) void load();
+        else schedule();
+      }, delay);
+    };
 
     const load = async () => {
       if (inFlight) {
@@ -61,7 +76,11 @@ export function useDiffIndex(
         const next = await gitDiffIndex(cwd);
         if (cancelled) return;
         const prev = indexRef.current;
-        if (sameDiffIndex(prev, next)) return;
+        if (sameDiffIndex(prev, next)) {
+          idleStreak += 1;
+          return;
+        }
+        idleStreak = 0;
         indexByCwd.set(cwd, next);
         indexRef.current = next;
         setIndex(next);
@@ -80,21 +99,23 @@ export function useDiffIndex(
         if (pending && !cancelled) {
           pending = false;
           void load();
+        } else {
+          schedule();
         }
       }
     };
 
     void load();
     const onResume = () => {
+      idleStreak = 0;
       if (!document.hidden) void load();
     };
-    const timer = window.setInterval(onResume, GIT_POLL_MS);
     window.addEventListener("focus", onResume);
     document.addEventListener("visibilitychange", onResume);
     const unsubGit = subscribeGitChanged(onResume);
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      if (timer !== null) window.clearTimeout(timer);
       window.removeEventListener("focus", onResume);
       document.removeEventListener("visibilitychange", onResume);
       unsubGit();

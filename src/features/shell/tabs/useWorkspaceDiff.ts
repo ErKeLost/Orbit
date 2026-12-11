@@ -1,3 +1,4 @@
+import { normalizeProjectPath } from "../../../lib/projects";
 import { useWorkspace } from "../../../lib/store";
 import { useRootScope } from "../../../lib/active-root";
 import { useGitHead } from "../../source-control/hooks/useGitHead";
@@ -11,7 +12,7 @@ export function useWorkspaceDiff() {
   const cwd = useWorkspace((state) => state.cwd);
   const homeDir = useWorkspace((state) => state.homeDir);
   const online = useWorkspace((state) => state.connection === "online");
-  const project = cwd && cwd !== homeDir ? cwd : "";
+  const project = cwd && (!homeDir || normalizeProjectPath(cwd) !== normalizeProjectPath(homeDir)) ? cwd : "";
   const { active: root } = useRootScope(project);
   return useGitHead(root, Boolean(root) && online);
 }

@@ -3,7 +3,8 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { readTextFile } from "../../../lib/git";
 import { onFilesInvalidated, watchFilePath } from "../../files/model/fileWatch";
-import { setDraftFor, useDrafts } from "../../../lib/drafts";
+import { draftFor, setDraftFor, useDrafts } from "../../../lib/drafts";
+import { normalizeProjectPath } from "../../../lib/projects";
 import { saveFileDraft } from "../../../lib/file-save";
 import { useWorkspace } from "../../../lib/store";
 import { rootForPath, useRootScope } from "../../../lib/active-root";
@@ -241,7 +242,7 @@ export function FileView({
   // Files open editable: typing *is* how a draft begins, and the draft — not the
   // editor component — holds the unsaved text until it is saved, which is what
   // makes closing a tab (or switching panes) safe.
-  const draft = useDrafts((state) => (file ? state.drafts[file.path] : undefined));
+  const draft = useDrafts((state) => (file ? (state.drafts[file.path] ?? state.drafts[normalizeProjectPath(file.path)]) : undefined));
   const dirty = draft !== undefined;
   const openFile = useShell((state) => state.openFile);
   const contents = useQuery({
@@ -257,10 +258,11 @@ export function FileView({
   const watchPath = textEnabled ? file?.path ?? null : null;
   useEffect(() => {
     if (!watchPath) return;
+    const watchKey = normalizeProjectPath(watchPath);
     const stopWatching = watchFilePath(watchPath);
     const offInvalidated = onFilesInvalidated((paths) => {
-      if (paths && !paths.includes(watchPath)) return;
-      if (useDrafts.getState().drafts[watchPath] !== undefined) return;
+      if (paths && !paths.some((item) => normalizeProjectPath(item) === watchKey)) return;
+      if (draftFor(watchPath) !== undefined) return;
       void queryClient.invalidateQueries({ queryKey: ["file", watchPath] });
     });
     return () => {
@@ -269,7 +271,9 @@ export function FileView({
     };
   }, [watchPath, queryClient]);
   if (!file) return null;
-  const relative = repoCwd && file.path.startsWith(repoCwd) ? file.path.slice(repoCwd.length).replace(/^\//, "") : file.path;
+  const rootPrefix = repoCwd ? `${normalizeProjectPath(repoCwd).replace(/\/+$/, "")}/` : "";
+  const normalizedFilePath = normalizeProjectPath(file.path);
+  const relative = rootPrefix && normalizedFilePath.startsWith(rootPrefix) ? normalizedFilePath.slice(rootPrefix.length) : file.path;
   // Saving is silent: the tab dot disappearing and the text being on disk are
   // the answer. Only a failure is announced.
   async function save() {

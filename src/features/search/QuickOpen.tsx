@@ -3,7 +3,7 @@ import { useWorkspace } from "../../lib/store";
 import { useRootScope } from "../../lib/active-root";
 import { report } from "../../lib/rpc";
 import { useWorkspaceTabs } from "../shell/use-workspace-tabs";
-import { useProjects } from "../../lib/projects";
+import { normalizeProjectPath, useProjects } from "../../lib/projects";
 import { MIN_QUERY, useFileSearch } from "../../lib/search";
 import { useShell } from "../shell/shellStore";
 import { FileTypeIcon } from "../shell/FileTypeIcon";
@@ -42,9 +42,9 @@ function useCommands(newSession: () => void): Command[] {
       { id: "cmd:mobile", label: "打开移动端", icon: SmartPhone, run: () => setPanel("mobile-access") },
       { id: "cmd:settings", label: "打开设置", icon: Settings, run: () => useWorkspace.getState().set({ panel: "settings", settingsPage: "general" }) },
       { id: "cmd:project-rail", label: "切换项目栏", icon: PanelLeft, run: () => useShell.getState().setProjectRailOpen(!useShell.getState().projectRailOpen) },
-      { id: "cmd:files", label: "打开代码", icon: FolderTree, run: () => { useShell.getState().setInspectorOpen(true); useShell.getState().setInspectorTab("explorer"); } },
-      { id: "cmd:changes", label: "打开历史", icon: MessageSquare, run: () => { useShell.getState().setInspectorOpen(true); useShell.getState().setInspectorTab("history"); } },
-      { id: "cmd:terminal", label: "切换终端", icon: Terminal, run: () => useShell.getState().setTerminalOpen(!useShell.getState().terminalOpen) },
+      { id: "cmd:files", label: "打开代码", icon: FolderTree, run: () => useShell.getState().openWorkbenchPanel("inspector", { inspectorTab: "explorer" }) },
+      { id: "cmd:changes", label: "打开历史", icon: MessageSquare, run: () => useShell.getState().openWorkbenchPanel("inspector", { inspectorTab: "history" }) },
+      { id: "cmd:terminal", label: "切换终端", icon: Terminal, run: () => useShell.getState().toggleWorkbenchPanel("terminal") },
     ],
     [newSession],
   );
@@ -78,7 +78,7 @@ function QuickOpenOverlay({ onClose }: { onClose: () => void }) {
   }, [raw]);
 
   const commandMode = raw.startsWith(">");
-  const project = workspaceMode === "project" && cwd && cwd !== homeDir ? cwd : "";
+  const project = workspaceMode === "project" && cwd && (!homeDir || normalizeProjectPath(cwd) !== normalizeProjectPath(homeDir)) ? cwd : "";
   const { active: root } = useRootScope(project);
   const files = useFileSearch(root, commandMode ? "" : query, Boolean(root));
   const fileHits = useMemo(() => (files.data ?? []).slice(0, 12), [files.data]);
@@ -135,7 +135,9 @@ function QuickOpenOverlay({ onClose }: { onClose: () => void }) {
   return (
     <div
       role="dialog"
+      aria-modal="true"
       aria-label="转到文件"
+      data-native-view-occluded=""
       className="fixed inset-0 z-[80]"
       onPointerDown={(event) => {
         if (event.target === event.currentTarget) onClose();

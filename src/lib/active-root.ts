@@ -1,5 +1,6 @@
 import { useCallback } from "react";
 import { create } from "zustand";
+import { normalizeProjectPath } from "./projects";
 import { useWorkspaceRoots } from "./workspace-roots";
 
 /**
@@ -48,22 +49,15 @@ export function useRootScope(project: string | null | undefined) {
   return { roots, active, select };
 }
 
-const trimEnd = (path: string) => path.replace(/[\\/]+$/, "");
-
-/**
- * 这个文件属于哪颗 root：取最长前缀匹配。
- *
- * 一个 pane 里可以同时开主目录和附加 root 的文件。diff / 提交视图要拿「文件所在
- * 的那个仓库」跑 git，用会话 cwd 去 diff 另一颗 root 的文件只会得到一条报错。
- */
 export function rootForPath(path: string, roots: string[], fallback: string): string {
-  const normalized = path.replace(/\\/g, "/");
+  const normalized = normalizeProjectPath(path);
   let match: string | null = null;
   let matchLength = -1;
   for (const root of roots) {
-    const base = trimEnd(root).replace(/\\/g, "/");
-    if (!base) continue;
-    if (normalized !== base && !normalized.startsWith(`${base}/`)) continue;
+    if (!root) continue;
+    const base = normalizeProjectPath(root);
+    const prefix = base.endsWith("/") ? base : `${base}/`;
+    if (normalized !== base && !normalized.startsWith(prefix)) continue;
     if (base.length > matchLength) {
       match = root;
       matchLength = base.length;

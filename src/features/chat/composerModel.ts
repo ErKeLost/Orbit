@@ -379,6 +379,7 @@ type DraftKeyInput = {
   shiftKey: boolean;
   altKey: boolean;
   metaKey: boolean;
+  ctrlKey?: boolean;
   composing: boolean;
 };
 
@@ -399,7 +400,7 @@ export function draftKeyIntent(
   options: { paletteOpen: boolean; hasGhost: boolean },
 ): DraftKeyIntent {
   if (options.paletteOpen && PALETTE_KEYS.has(event.key)) return "palette";
-  const plain = !event.shiftKey && !event.altKey && !event.metaKey;
+  const plain = !event.shiftKey && !event.altKey && !event.metaKey && !event.ctrlKey;
   if (plain && (event.key === "ArrowUp" || event.key === "ArrowDown")) return "history";
   if (options.hasGhost && !event.composing) {
     if (event.key === "Tab" || (event.key === "ArrowRight" && plain)) return "ghost";

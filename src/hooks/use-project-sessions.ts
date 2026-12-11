@@ -1,7 +1,7 @@
 import { owningProject } from "../lib/worktree-projects";
 import { useQueries, useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { useMemo } from "react";
-import { normalizeProjectPath } from "../lib/projects";
+import { normalizeProjectPath, sessionPathKey } from "../lib/projects";
 import type { Session } from "../lib/protocol";
 import type { LiveSession } from "../lib/store";
 import { listSessions } from "../lib/rpc";
@@ -46,14 +46,7 @@ function listedLiveSession(cwd: string, session: LiveSession): Session {
   };
 }
 
-/**
- * 会话文件路径的比较键。列表里的 path 来自 Rust（`read_dir` 原样拼出来），live 的 path 来自 Pi 的
- * `state.sessionFile`（`path.resolve`），两边写的分隔符不一定一样——Windows 上曾经差一个
- * `.pi/agent` 里的 `/`，按字符串精确比较就把同一条会话当成两条。统一分隔符后再比。
- */
-export function sessionPathKey(path: string) {
-  return normalizeProjectPath(path);
-}
+export { sessionPathKey };
 
 /** Headers only need one row, including when a live session hasn't reached disk yet. */
 export function findProjectSession(cwd: string, path: string | undefined, listed: Session[] | undefined, live: LiveSession[]) {

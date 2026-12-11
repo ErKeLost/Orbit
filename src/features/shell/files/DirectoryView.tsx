@@ -15,6 +15,7 @@ import {
   type DirectoryGroups,
 } from "../../../lib/directory";
 import { listDir, type DirEntry } from "../../../lib/git";
+import { normalizeProjectPath } from "../../../lib/projects";
 import { onFilesInvalidated, watchDirPath } from "../../files/model/fileWatch";
 import "../../../styles/directory-view.css";
 
@@ -196,9 +197,17 @@ export function DirectoryView({
   // should follow a write the same way an open file does. The folder also
   // registers itself for polling: 子项增删会改变目录 mtime，列表自己就能跟上。
   useEffect(() => {
+    const targetKey = normalizeProjectPath(path);
+    const targetPrefix = `${targetKey.replace(/\/+$/, "")}/`;
     const stopWatching = watchDirPath(path);
     const offInvalidated = onFilesInvalidated((paths) => {
-      if (paths && !paths.includes(path) && !paths.some((item) => item.startsWith(`${path}/`))) return;
+      if (
+        paths &&
+        !paths.some((item) => {
+          const key = normalizeProjectPath(item);
+          return key === targetKey || key.startsWith(targetPrefix);
+        })
+      ) return;
       void queryClient.invalidateQueries({ queryKey: ["dir", path] });
     });
     return () => {

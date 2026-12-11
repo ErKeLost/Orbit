@@ -13,6 +13,7 @@ import { CHAT_PANE_ID, useActiveWorkspace, useShell } from "../shell/shellStore"
 import { base64ToBlob } from "../../lib/image-bytes";
 import { encodeBlobToBase64, encodeClipboardImage } from "../../lib/image-encode";
 import { shouldFocusComposer, shouldSubmitComposer } from "../../lib/composer";
+import { IS_MAC } from "../../lib/platform";
 import { normalizeProjectPath } from "../../lib/projects";
 import { useSteerMode } from "../../lib/steer-mode";
 import { withInboxAsk } from "../../lib/inbox-ask";
@@ -312,6 +313,8 @@ function editingSomewhereElse(field: HTMLElement | null) {
 
 /** Orbit `AccessPicker`-shaped pills for Pi's session modes. */
 /** Orbit `ComposerAction`: white square send / stop. */
+const ALT_ENTER = IS_MAC ? "⌥Enter" : "Alt+Enter";
+
 function ComposerAction({ busy, steerMode, disabled, hasValue, onSend, onStop }: { busy: boolean; steerMode: boolean; disabled: boolean; hasValue: boolean; onSend: () => void; onStop: () => void }) {
   if (disabled) {
     return (
@@ -324,7 +327,7 @@ function ComposerAction({ busy, steerMode, disabled, hasValue, onSend, onStop }:
     return hasValue ? (
       <button
         type="button"
-        title={steerMode ? "引导当前回复 (Enter) · 排队 (⌥Enter)" : "排到本轮结束 (Enter) · 引导 (⌥Enter)"}
+        title={steerMode ? `引导当前回复 (Enter) · 排队 (${ALT_ENTER})` : `排到本轮结束 (Enter) · 引导 (${ALT_ENTER})`}
         aria-label={steerMode ? "发送引导" : "发送排队"}
         onClick={onSend}
         className="composer-send primary-action grid size-6.5 place-items-center rounded-md"
@@ -873,7 +876,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
             turnKey={turnKey}
             nextStepSeq={settleSeq}
             onSuggest={requestSuggestion}
-            placeholder={running ? (steerMode ? "引导当前回复，⌥Enter 排队…" : "排到本轮结束，⌥Enter 引导…") : "Ask, build, / for commands, @ for references..."}
+            placeholder={running ? (steerMode ? `引导当前回复，${ALT_ENTER} 排队…` : `排到本轮结束，${ALT_ENTER} 引导…`) : "Ask, build, / for commands, @ for references..."}
             onKeyDown={onKeyDown}
             onPalette={setPalette}
             onHistory={navigateHistory}

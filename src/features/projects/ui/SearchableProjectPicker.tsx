@@ -152,5 +152,3 @@ export function SearchableProjectPicker({
     </>
   );
 }
-
-export default SearchableProjectPicker;

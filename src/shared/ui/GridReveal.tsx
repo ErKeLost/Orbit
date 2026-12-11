@@ -679,5 +679,3 @@ export function GridReveal({
     </div>
   );
 }
-
-export default GridReveal;

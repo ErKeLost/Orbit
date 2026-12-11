@@ -8,14 +8,26 @@ const CONTEXT_FILES = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"]
 
 type WorkspaceEntry = { type: string; customType?: string; data?: { roots?: string[] } }
 
+function rootKey(value: string): string {
+  const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "") || "/"
+  if (/^[A-Za-z]:$/.test(normalized)) return `${normalized.toLowerCase()}/`
+  return normalized.replace(/^[A-Za-z]:(?=\/)/, (drive) => drive.toLowerCase())
+}
+
+function trimRoot(value: string): string {
+  if (/^[A-Za-z]:[\\/]+$/.test(value)) {
+    return `${value.slice(0, 2)}${value.includes("\\") ? "\\" : "/"}`
+  }
+  return value.replace(/[\\/]+$/, "") || "/"
+}
+
 export function extraRoots(cwd: string, roots: string[]): string[] {
-  const home = cwd.replace(/\/+$/, "") || "/"
-  const seen = new Set([home])
+  const seen = new Set([rootKey(cwd)])
   return roots.flatMap((root) => {
-    const path = root.replace(/\/+$/, "") || "/"
-    if (seen.has(path)) return []
-    seen.add(path)
-    return [path]
+    const key = rootKey(root)
+    if (seen.has(key)) return []
+    seen.add(key)
+    return [trimRoot(root)]
   })
 }
 

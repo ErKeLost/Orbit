@@ -32,7 +32,11 @@ import { ConfirmDialog } from "../ConfirmDialog";
 import { FileTypeIcon } from "../FileTypeIcon";
 import { useShell } from "../shellStore";
 import { useAppearance } from "../../../lib/appearance";
+import { IS_MAC } from "../../../lib/platform";
+import { normalizeProjectPath } from "../../../lib/projects";
 import { useWorkspace } from "../../../lib/store";
+
+const REVEAL_IN_FILE_MANAGER = IS_MAC ? "在访达中显示" : "在文件管理器中显示";
 
 const GIT_STATUS_COLOR: Record<string, string> = {
   M: "text-warning",
@@ -60,24 +64,29 @@ function saveExpanded(root: string, expanded: Set<string>) {
   } catch { /* storage unavailable */ }
 }
 
-/** Trim trailing slashes so `a/b/` and `a/b` produce the same path. */
+/** Trim trailing slashes and normalize separators/drive-letter casing so paths compare cleanly. */
 function trimSlash(path: string) {
-  return path.replace(/\/+$/, "");
+  const normalized = normalizeProjectPath(path);
+  return normalized === "/" ? "/" : normalized.replace(/\/+$/, "");
 }
 
 /** Parent directory of a path, falling back to the workspace root. */
 function parentDir(path: string, root: string) {
-  const slash = path.lastIndexOf("/");
-  const parent = slash > 0 ? path.slice(0, slash) : "";
-  return parent.length >= root.length ? parent : root;
+  const cleanPath = trimSlash(path);
+  const cleanRoot = trimSlash(root);
+  const slash = cleanPath.lastIndexOf("/");
+  const parent = slash > 0 ? cleanPath.slice(0, slash) : "";
+  return parent.length >= cleanRoot.length ? parent : root;
 }
 
 /** Where "new file/folder" should land for a given selection. */
 function createTargetFor(cache: QueryClient, path: string | null, root: string) {
-  if (!path || path === root) return root;
+  const cleanRoot = trimSlash(root);
+  if (!path || trimSlash(path) === cleanRoot) return root;
   const parent = parentDir(path, root);
   const entries = cache.getQueryData<DirEntry[]>(["dir", parent]);
-  return entries?.some(entry => entry.path === path && entry.isDir) ? path : parent;
+  const cleanPath = trimSlash(path);
+  return entries?.some(entry => trimSlash(entry.path) === cleanPath && entry.isDir) ? path : parent;
 }
 
 function joinPath(parent: string, name: string) {
@@ -190,8 +199,8 @@ function EditRow({ depth, isDir, initial, onCommit, onCancel }: { depth: number;
 
 function TreeChildren({ parent, depth, ctx }: { parent: string; depth: number; ctx: TreeContext }) {
   const { entries, error } = useDir(parent, ctx.visible);
-  const shownEntries = ctx.showIgnored ? entries : entries?.filter((entry) => !entry.ignored || ctx.activeTrail.has(entry.path));
-  const creating = ctx.editing?.mode === "create" && ctx.editing.parent === parent ? ctx.editing : null;
+  const shownEntries = ctx.showIgnored ? entries : entries?.filter((entry) => !entry.ignored || ctx.activeTrail.has(trimSlash(entry.path)));
+  const creating = ctx.editing?.mode === "create" && trimSlash(ctx.editing.parent) === trimSlash(parent) ? ctx.editing : null;
   const pad = { paddingLeft: 28 + depth * 12 };
   if (error && !entries) return <p className="truncate pr-2 text-xs text-negative" style={pad}>{String(error)}</p>;
   return (
@@ -208,14 +217,15 @@ function TreeChildren({ parent, depth, ctx }: { parent: string; depth: number; c
 }
 
 const TreeNode = memo(function TreeNode({ entry, depth, ctx }: { entry: DirEntry; depth: number; ctx: TreeContext }) {
-  const open = entry.isDir && ctx.expanded.has(entry.path);
-  const selected = ctx.selected === entry.path;
-  const active = ctx.activeFile === entry.path;
+  const key = trimSlash(entry.path);
+  const open = entry.isDir && (ctx.expanded.has(entry.path) || ctx.expanded.has(key));
+  const selected = ctx.selected != null && trimSlash(ctx.selected) === key;
+  const active = ctx.activeFile != null && trimSlash(ctx.activeFile) === key;
   const { revealRow } = ctx;
   const row = useRef<HTMLButtonElement>(null);
-  const status = entry.isDir ? ctx.dirtyDirs.get(entry.path) : ctx.statuses.get(entry.path);
+  const status = entry.isDir ? ctx.dirtyDirs.get(key) : ctx.statuses.get(key);
   const gitColor = status ? GIT_STATUS_COLOR[status] : undefined;
-  const renaming = ctx.editing?.mode === "rename" && ctx.editing.path === entry.path;
+  const renaming = ctx.editing?.mode === "rename" && trimSlash(ctx.editing.path) === key;
 
   // A nested row may mount several async directory reads after activation.
   useEffect(() => {
@@ -276,9 +286,9 @@ const TreeNode = memo(function TreeNode({ entry, depth, ctx }: { entry: DirEntry
 function statusMaps(root: string, files: GitChangedFile[] | undefined) {
   const statuses = new Map<string, string>();
   const dirtyDirs = new Map<string, string>();
-  const base = root.replace(/\/+$/, "");
+  const base = trimSlash(root);
   for (const file of files ?? []) {
-    const absolute = `${base}/${file.path}`;
+    const absolute = `${base}/${file.path.replace(/\\/g, "/")}`;
     statuses.set(absolute, file.status);
     // Folders take the color of what changed inside, like Orbit/VS Code.
     let dir = absolute.slice(0, absolute.lastIndexOf("/"));
@@ -321,7 +331,7 @@ export function FileTree({ cwd, rootLabel, activeFile, visible = true }: {
     else if (bottom > bounds.bottom) viewport.scrollTop += bottom - bounds.bottom;
   }, [visible]);
   const root = trimSlash(cwd);
-  const path = activeFile ? trimSlash(activeFile.replaceAll("\\", "/")) : "";
+  const path = activeFile ? trimSlash(activeFile) : "";
   const activePath = path.startsWith(`${root}/`) ? path : null;
   const activeTrail = useMemo(() => {
     const trail = new Set<string>();
@@ -359,7 +369,11 @@ export function FileTree({ cwd, rootLabel, activeFile, visible = true }: {
     const scope = trimSlash(cwd);
     void queryClient.invalidateQueries({
       queryKey: ["dir"],
-      predicate: ({ queryKey: [, path] }) => typeof path === "string" && (trimSlash(path) === scope || path.startsWith(`${scope}/`)),
+      predicate: ({ queryKey: [, path] }) => {
+        if (typeof path !== "string") return false;
+        const clean = trimSlash(path);
+        return clean === scope || clean.startsWith(`${scope}/`);
+      },
     });
   }, [cwd, queryClient]);
 
@@ -410,21 +424,32 @@ export function FileTree({ cwd, rootLabel, activeFile, visible = true }: {
       }
       const dirs = new Set<string>();
       for (const path of paths) {
-        if (path !== scope && !path.startsWith(`${scope}/`)) continue;
-        dirs.add(path);
-        dirs.add(parentDir(path, scope));
+        const clean = trimSlash(path);
+        if (clean !== scope && !clean.startsWith(`${scope}/`)) continue;
+        dirs.add(clean);
+        dirs.add(trimSlash(parentDir(clean, scope)));
       }
-      for (const dir of dirs) void queryClient.invalidateQueries({ queryKey: ["dir", dir] });
-      if (dirs.size > 0) void queryClient.invalidateQueries({ queryKey: ["git", "changed-files", cwd] });
+      if (dirs.size > 0) {
+        void queryClient.invalidateQueries({
+          queryKey: ["dir"],
+          predicate: ({ queryKey: [, qPath] }) => typeof qPath === "string" && dirs.has(trimSlash(qPath)),
+        });
+        void queryClient.invalidateQueries({ queryKey: ["git", "changed-files", cwd] });
+      }
     });
   }, [visible, cwd, queryClient, refreshTree]);
 
   const toggle = useCallback(
     (path: string) =>
       setExpanded((current) => {
+        const key = trimSlash(path);
         const next = new Set(current);
-        if (next.has(path)) next.delete(path);
-        else next.add(path);
+        if (next.has(path) || next.has(key)) {
+          next.delete(path);
+          next.delete(key);
+        } else {
+          next.add(path);
+        }
         saveExpanded(cwd, next);
         return next;
       }),
@@ -564,7 +589,7 @@ export function FileTree({ cwd, rootLabel, activeFile, visible = true }: {
         >
           <FoldVertical className="size-3.5" strokeWidth={1.75} />
         </HeaderIcon>
-        <HeaderIcon label="在访达中显示" onClick={() => void revealItemInDir(selected ?? cwd).catch(() => undefined)}>
+        <HeaderIcon label={REVEAL_IN_FILE_MANAGER} onClick={() => void revealItemInDir(selected ?? cwd).catch(() => undefined)}>
           <FolderOpen className="size-3.5" strokeWidth={1.75} />
         </HeaderIcon>
       </div>
@@ -618,14 +643,16 @@ export function FileTree({ cwd, rootLabel, activeFile, visible = true }: {
             <MenuItem icon={<Trash strokeWidth={1.75} />} danger onClick={() => { setPendingDelete(menu.target); setMenu(null); }}>删除</MenuItem>
           ) : null}
           <MenuItem icon={<FolderOpen strokeWidth={1.75} />} onClick={() => { void revealItemInDir(menu.target?.path ?? cwd).catch(() => undefined); setMenu(null); }}>
-            在 Finder 中显示
+            {REVEAL_IN_FILE_MANAGER}
           </MenuItem>
           <MenuSeparator />
           <MenuItem icon={<Copy strokeWidth={1.75} />} onClick={() => { void navigator.clipboard.writeText(menu.target?.path ?? cwd); setMenu(null); }}>复制路径</MenuItem>
           <MenuItem
             onClick={() => {
-              const path = menu.target?.path ?? cwd;
-              void navigator.clipboard.writeText(path.startsWith(cwd) ? path.slice(cwd.length).replace(/^\//, "") : path);
+              const raw = menu.target?.path ?? cwd;
+              const base = `${trimSlash(cwd)}/`;
+              const clean = trimSlash(raw);
+              void navigator.clipboard.writeText(clean.startsWith(base) ? clean.slice(base.length) : raw);
               setMenu(null);
             }}
           >

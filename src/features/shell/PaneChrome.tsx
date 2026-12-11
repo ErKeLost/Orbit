@@ -1,16 +1,14 @@
 import { useState } from "react";
 import type { PointerEvent as ReactPointerEvent, RefObject } from "react";
 import { renameSession, report } from "../../lib/rpc";
-import { workspaceTabs } from "./use-workspace-tabs";
 import { compactTitle } from "../../lib/session-visual";
 import { useWorkspace } from "../../lib/store";
 import { useProjectSession } from "../../hooks/use-project-sessions";
 import { setGrabbing, suppressTextSelection } from "../../shared/lib/drag";
-import { toast } from "../../shared/ui/toast";
 import { GripVertical, X } from "../../shared/ui/icons";
 import { TerminalSpinner } from "./TerminalSpinner";
 import { SessionTitleField } from "./sessions/SessionTitleField";
-import type { LayoutRect, LayoutSash, PaneEdge } from "./paneLayout";
+import { notifyLayoutChange, type LayoutRect, type LayoutSash, type PaneEdge } from "./paneLayout";
 
 /**
  * Orbit's pane chrome, ported from `features/workspace/ui/PaneTree.tsx`:
@@ -45,13 +43,16 @@ export function PaneSash({
   onPreview,
   onCommit,
   onCancel,
+  onDoubleClick,
 }: {
   sash: LayoutSash;
   containerRef: RefObject<HTMLDivElement | null>;
   onPreview: (boundary: number) => void;
   onCommit: (boundary: number) => void;
   onCancel: () => void;
+  onDoubleClick?: () => void;
 }) {
+  const [dragging, setDragging] = useState(false);
   const row = sash.dir === "right";
   const boundary = sash.sizes
     .slice(0, sash.index + 1)
@@ -64,7 +65,9 @@ export function PaneSash({
       aria-valuemin={0}
       aria-valuemax={100}
       aria-valuenow={Math.round(boundary * 100)}
-      className={row ? "absolute z-10 w-px bg-stroke" : "absolute z-10 h-px bg-stroke"}
+      className={`group/sash absolute z-10 transition-colors ${row ? "w-px" : "h-px"} ${
+        dragging ? "bg-accent" : "bg-stroke hover:bg-accent/60"
+      }`}
       style={sashStyle(sash, boundary)}
     >
       <div
@@ -73,6 +76,7 @@ export function PaneSash({
             ? "absolute inset-y-0 -left-1.5 -right-1.5 cursor-col-resize touch-none"
             : "absolute inset-x-0 -top-1.5 -bottom-1.5 cursor-row-resize touch-none"
         }
+        onDoubleClick={onDoubleClick}
         onPointerDown={(event) => {
           if (event.button !== 0) return;
           event.preventDefault();
@@ -84,6 +88,7 @@ export function PaneSash({
           handle.setPointerCapture(pointerId);
           const restoreSelection = suppressTextSelection();
           setGrabbing(true);
+          setDragging(true);
           const previousCursor = document.body.style.cursor;
           document.body.style.cursor = row ? "col-resize" : "row-resize";
 
@@ -105,6 +110,7 @@ export function PaneSash({
             frame = requestAnimationFrame(() => {
               frame = null;
               onPreview(nextBoundary);
+              notifyLayoutChange();
             });
           };
           const finish = (commit: boolean) => {
@@ -119,9 +125,11 @@ export function PaneSash({
             if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
             restoreSelection();
             setGrabbing(false);
+            setDragging(false);
             document.body.style.cursor = previousCursor;
             if (commit) onCommit(nextBoundary);
             else onCancel();
+            notifyLayoutChange();
           };
           const up = (ev: globalThis.PointerEvent) => {
             if (ev.pointerId !== pointerId) return;
@@ -201,16 +209,6 @@ export function SessionPaneHeader({
     void renameSession(session.path, name, useWorkspace.getState().liveSessions.find((item) => item.path === session.path)?.connectionId).catch(report);
   };
 
-  const closeSession = async () => {
-    if (!session) return;
-    try {
-      await workspaceTabs.deleteSession(session.path);
-      toast.success("会话已关闭");
-    } catch (error) {
-      report(error);
-    }
-  };
-
   return (
     <div
       className={`flex h-9 shrink-0 select-none items-center gap-1.5 border-b border-stroke px-2 ${onPaneDragStart ? "cursor-grab touch-none active:cursor-grabbing" : ""}`}
@@ -237,17 +235,18 @@ export function SessionPaneHeader({
         </span>
       )}
       {running ? <TerminalSpinner className="text-accent" /> : null}
-      <button
-        type="button"
-        data-no-drag
-        title={onClosePane ? "关闭面板" : "关闭会话"}
-        aria-label={onClosePane ? "关闭面板" : "关闭会话"}
-        disabled={!onClosePane && !session}
-        onClick={() => (onClosePane ? onClosePane() : void closeSession())}
-        className="grid size-5 shrink-0 place-items-center rounded text-ink-3 hover:bg-fill-strong hover:text-ink-1 disabled:opacity-40"
-      >
-        <X className="size-3" strokeWidth={1.75} />
-      </button>
+      {onClosePane ? (
+        <button
+          type="button"
+          data-no-drag
+          title="关闭面板"
+          aria-label="关闭面板"
+          onClick={onClosePane}
+          className="grid size-5 shrink-0 place-items-center rounded text-ink-3 hover:bg-fill-strong hover:text-ink-1"
+        >
+          <X className="size-3" strokeWidth={1.75} />
+        </button>
+      ) : null}
     </div>
   );
 }

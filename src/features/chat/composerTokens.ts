@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
+import { normalizeProjectPath } from "../../lib/projects";
 import { useWorkspace } from "../../lib/store";
 import { listProjectFiles, request } from "../../lib/rpc";
 import { buildMentionIndex, projectMentionFiles, type MentionIndex, type MentionFile } from "./fileMentions";
@@ -36,7 +37,7 @@ export function useComposerTokens(cwd: string, options: { commands?: boolean } =
   const homeDir = useWorkspace((state) => state.homeDir);
   const wantCommands = options.commands ?? true;
   // Mentions are project-relative; the home directory is not a project.
-  const inProject = Boolean(cwd) && cwd !== homeDir;
+  const inProject = Boolean(cwd) && (!homeDir || normalizeProjectPath(cwd) !== normalizeProjectPath(homeDir));
 
   const files = useQuery({
     queryKey: ["pi", "files", cwd],

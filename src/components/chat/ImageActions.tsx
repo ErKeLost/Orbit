@@ -8,7 +8,7 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { base64ToBlob } from "../../lib/image-bytes";
 import { copyAttachmentTo, otherComposerTargets } from "../../features/chat/composerModel";
 import { readMediaFile } from "../../lib/media";
-import { desktopRuntime, ensureSessionModes, report, sendPrompt } from "../../lib/rpc";
+import { applyLocalEvent, desktopRuntime, ensureSessionModes, patch, report, sendPrompt } from "../../lib/rpc";
 import { useWorkspace } from "../../lib/store";
 import { Modal } from "../../shared/ui/Modal";
 import { ImageLightbox } from "../../shared/ui/ImageLightbox";
@@ -19,7 +19,10 @@ import { Copy, FolderOpen, ArrowDownCircle, Sparkles, Loader } from "../../share
 const EXTENSIONS: Record<string, string> = { jpeg: "jpg", jpg: "jpg", png: "png", webp: "webp", gif: "gif" };
 
 function notify(message: string) {
-  useWorkspace.getState().set({ notices: [...useWorkspace.getState().notices, message].slice(-5) });
+  const store = useWorkspace.getState();
+  const next = [...store.notices, message].slice(-5);
+  if (store.connectionId) patch(store.connectionId, { notices: next });
+  else store.set({ notices: next });
 }
 
 /** `data:image/jpeg;base64,…` → `{ mimeType, base64 }`, or null for anything else. */
@@ -54,18 +57,21 @@ async function copyPixels(base64: string, mimeType: string) {
 async function sendEditPrompt(path: string, description: string) {
   const store = useWorkspace.getState();
   const project = store.cwd;
+  const target = store.connectionId || project;
   const running = store.transcript.running;
-  store.event({ type: "prompt_submitted" });
+  if (store.connectionId) applyLocalEvent(store.connectionId, { type: "prompt_submitted" });
+  else store.event({ type: "prompt_submitted" });
   try {
-    if (!running) await ensureSessionModes(project);
+    if (!running) await ensureSessionModes(target);
     await sendPrompt(
       { type: "prompt", message: `以 ${path} 为参考图重新生成：${description}`, images: [], ...(running ? { streamingBehavior: "steer" as const } : {}) },
-      project,
+      target,
       running,
     );
   } catch (error) {
     // 模式同步这一步失败也会走到这里，等待位同样要撤下（未置位时是空操作）。
-    store.event({ type: "prompt_settled" });
+    if (store.connectionId) applyLocalEvent(store.connectionId, { type: "prompt_settled" });
+    else store.event({ type: "prompt_settled" });
     throw error;
   }
 }

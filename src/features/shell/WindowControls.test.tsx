@@ -9,6 +9,7 @@ const fake = vi.hoisted(() => ({
   close: vi.fn(async () => undefined),
   isMaximized: vi.fn(async () => false),
   onResized: vi.fn(async () => () => undefined),
+  startResizeDragging: vi.fn(async (_direction: string) => undefined),
 }));
 vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => fake.isTauri() }));
 vi.mock("@tauri-apps/api/window", () => ({ getCurrentWindow: () => fake }));
@@ -45,6 +46,21 @@ test("Windows desktop draws minimize / maximize / close and marks the document s
   expect(fake.minimize).toHaveBeenCalledTimes(1);
   expect(fake.toggleMaximize).toHaveBeenCalledTimes(1);
   expect(fake.close).toHaveBeenCalledTimes(1);
+  const resizeHandles = [...host.querySelectorAll("[data-window-resize]")];
+  expect(resizeHandles.map((el) => el.getAttribute("data-window-resize"))).toEqual([
+    "North",
+    "South",
+    "East",
+    "West",
+    "NorthWest",
+    "NorthEast",
+    "SouthWest",
+    "SouthEast",
+  ]);
+  await act(async () => {
+    resizeHandles[7]!.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
+  });
+  expect(fake.startResizeDragging).toHaveBeenCalledWith("SouthEast");
   await unmount();
 });
 
@@ -56,6 +72,7 @@ test("the maximize button follows the window state", async () => {
   await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   expect(host.querySelector('button[aria-label="还原"]')).not.toBeNull();
   expect(host.querySelector('button[aria-label="最大化"]')).toBeNull();
+  expect(host.querySelectorAll("[data-window-resize]")).toHaveLength(0);
   await unmount();
 });
 

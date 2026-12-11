@@ -1,5 +1,5 @@
 import { closeWorkspaceConnection, connectionCwd, connectionOwningSession, connectionSnapshot, openWorkspaceConnection, report, sendPrompt, subscribeSnapshot } from "../../../lib/rpc";
-import { normalizeProjectPath } from "../../../lib/projects";
+import { normalizeProjectPath, sessionPathKey } from "../../../lib/projects";
 import { inboxAskFor } from "../../../lib/inbox-ask";
 import { useWorkspace } from "../../../lib/store";
 import { toast } from "../../../shared/ui/toast";
@@ -49,7 +49,7 @@ export async function startCiRepair({ cwd, request, sessionId, link }: {
     : await workspaceTabs.openBackground(cwd));
   const snapshot = connectionSnapshot(connectionId);
   const actualCwd = connectionCwd(connectionId);
-  if (!snapshot || snapshot.connection !== "online" || (sessionId && snapshot.state?.sessionFile !== sessionId) ||
+  if (!snapshot || snapshot.connection !== "online" || (sessionId && sessionPathKey(snapshot.state?.sessionFile ?? "") !== sessionPathKey(sessionId)) ||
       !actualCwd || normalizeProjectPath(actualCwd) !== normalizeProjectPath(cwd) || inboxAskFor(connectionId)) {
     if (sessionId && !owner) void closeWorkspaceConnection(connectionId).catch(report);
     throw new Error("无法连接到这个项目的修复会话。");

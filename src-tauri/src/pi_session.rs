@@ -281,7 +281,7 @@ struct ReviewLease(PathBuf);
 impl Drop for ReviewLease {
     fn drop(&mut self) {
         if let Ok(mut worktrees) = REVIEW_WORKTREES.lock() {
-            worktrees.retain(|path| *path != self.0);
+            worktrees.retain(|path| !crate::bridge::same_native_path(path, &self.0));
         }
     }
 }
@@ -300,7 +300,12 @@ pub(crate) fn review_from_session(app: &AppHandle, cwd: &str, original: &Path, s
         let mut worktrees = REVIEW_WORKTREES.lock().map_err(|error| error.to_string())?;
         let bridge = app.state::<Bridge>();
         let workers = bridge.0.lock().map_err(|error| error.to_string())?;
-        let in_use = worktrees.contains(&worktree) || workers.values().any(|worker| worker.cwd == worktree);
+        let in_use = worktrees
+            .iter()
+            .any(|path| crate::bridge::same_native_path(path, &worktree))
+            || workers
+                .values()
+                .any(|worker| crate::bridge::same_native_path(&worker.cwd, &worktree));
         if in_use {
             None
         } else {
@@ -319,18 +324,23 @@ pub(crate) fn review_from_session(app: &AppHandle, cwd: &str, original: &Path, s
     let end = content.iter().rposition(|&byte| byte == b'\n').ok_or("原 Pi 会话没有完整的记录")?;
     let header: Value = serde_json::from_slice(content.split(|&byte| byte == b'\n').next().unwrap_or_default())
         .map_err(|_| "原 Pi 会话头无效")?;
-    if header["type"] != "session" || header["cwd"].as_str().and_then(|path| project(path).ok()).as_ref() != Some(&worktree) {
+    if header["type"] != "session"
+        || !header["cwd"]
+            .as_str()
+            .and_then(|path| project(path).ok())
+            .is_some_and(|session_cwd| crate::bridge::same_native_path(&session_cwd, &worktree))
+    {
         return Err("原 Pi 会话与任务工作树不一致".into());
     }
     if let Some(_lease) = lease {
         if end + 1 == content.len() {
-            return channel_text_turn(app, cwd, system_prompt, evidence, Some(original), Duration::from_secs(60));
+            return channel_text_turn(app, cwd, system_prompt, evidence, Some(original), Duration::from_secs(240));
         }
     }
     let mut copy = tempfile::Builder::new().suffix(".jsonl").tempfile().map_err(|error| error.to_string())?;
     copy.write_all(&content[..=end]).map_err(|error| error.to_string())?;
     copy.flush().map_err(|error| error.to_string())?;
-    channel_text_turn(app, cwd, system_prompt, evidence, Some(copy.path()), Duration::from_secs(60))
+    channel_text_turn(app, cwd, system_prompt, evidence, Some(copy.path()), Duration::from_secs(240))
 }
 
 pub(crate) fn channel_text_turn(app: &AppHandle, cwd: &str, system_prompt: &str, evidence: &str, session: Option<&Path>, timeout: Duration) -> Result<String, String> {
@@ -424,12 +434,20 @@ fn run_channel_text(
     Ok(output.stdout)
 }
 
-/// 一行 JSON 里是否可能有内联图片。字节串扫描比先解析再递归找便宜得多，所以
-/// 大多数流式事件（没有图片）只付一次扫描的代价。
+/// 一行 JSON 里是否可能有内联图片块。匹配 `"type":"image"` 而非宽泛的 `"image"`，
+/// 避免回答代码或正文中出现单词 `"image"` 时对整棵 JSON 树做无谓的递归遍历。
 #[cfg(desktop)]
 fn contains_image_marker(line: &[u8]) -> bool {
-    const NEEDLE: &[u8] = b"\"image\"";
-    line.windows(NEEDLE.len()).any(|window| window == NEEDLE)
+    // 借助 `str::contains` 的标准库双向/SIMD 子串搜索做单遍初筛；仅当命中 `"image"` 时
+    // 再精确校验 `"type":"image"` / `"type": "image"`，既比 `.windows()` 快数倍又消除误报。
+    if let Ok(text) = std::str::from_utf8(line) {
+        return text.contains("\"image\"")
+            && (text.contains("\"type\":\"image\"") || text.contains("\"type\": \"image\""));
+    }
+    const COMPACT: &[u8] = b"\"type\":\"image\"";
+    const SPACED: &[u8] = b"\"type\": \"image\"";
+    line.windows(COMPACT.len()).any(|window| window == COMPACT)
+        || line.windows(SPACED.len()).any(|window| window == SPACED)
 }
 
 /// Pi's stdout pump: JSONL in, one Channel message per batch out.
@@ -646,15 +664,21 @@ pub async fn pi_connect(
         let checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
         crate::session_worktrees::verify_worker_cwd(Path::new(&cwd), &path)?;
         let review_worktrees = REVIEW_WORKTREES.lock().map_err(|error| error.to_string())?;
-        if review_worktrees.contains(&path) {
+        if review_worktrees
+            .iter()
+            .any(|p| crate::bridge::same_native_path(p, &path))
+        {
             return Err("原会话正在复核 GitLab MR，请稍后打开".into());
         }
-        let mut child = command
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        let spawn_result = crate::windows::spawn_managed(&mut command);
+        #[cfg(not(windows))]
+        let spawn_result = command.spawn();
+        let mut child = spawn_result.map_err(|e| e.to_string())?;
         let pid = child.id();
         let stdin = child.stdin.take().ok_or("Pi stdin unavailable")?;
         let stdout = child.stdout.take().ok_or("Pi stdout unavailable")?;
@@ -810,14 +834,25 @@ pub async fn open_pi_terminal(
             if runtime.pi_executable { pi.clone() } else { node.clone() }.to_string_lossy().into_owned(),
         ];
         if !runtime.pi_executable { arguments.push(pi.to_string_lossy().into_owned()); }
+        let extra_args = pi_args.unwrap_or_default();
+        if !extra_args.iter().any(|arg| arg == "--agent-dir")
+            && !runtime.launch_args.iter().any(|arg| arg == "--agent-dir")
+        {
+            arguments.extend([
+                "--agent-dir".to_string(),
+                runtime.agent_dir.to_string_lossy().into_owned(),
+            ]);
+        }
         arguments.extend(runtime.launch_args.clone());
         if let Some(session) = session {
             arguments.extend(["--session".to_string(), session]);
         }
-        arguments.extend(pi_args.unwrap_or_default());
+        arguments.extend(extra_args);
 
         #[cfg(windows)]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
             fn powershell_quote(value: &str) -> String {
                 format!("'{}'", value.replace('\'', "''"))
             }
@@ -832,16 +867,16 @@ pub async fn open_pi_terminal(
                 powershell_quote(&node.to_string_lossy()),
                 suffix
             );
-            Command::new("cmd.exe")
-                .args([
-                    "/C",
-                    "start",
-                    "",
-                    "powershell.exe",
-                    "-NoExit",
-                    "-Command",
-                    &script,
-                ])
+            let utf16le: Vec<u8> = script
+                .encode_utf16()
+                .flat_map(|unit| unit.to_le_bytes())
+                .collect();
+            let encoded =
+                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &utf16le);
+            Command::new("powershell.exe")
+                .args(["-NoLogo", "-NoExit", "-EncodedCommand", &encoded])
+                .current_dir(&path)
+                .creation_flags(CREATE_NEW_CONSOLE)
                 .spawn()
                 .map_err(|e| e.to_string())?;
             return Ok(());

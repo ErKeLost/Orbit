@@ -19,21 +19,27 @@ import { parseSync } from "oxc-parser";
 import { readFileSync, statSync, existsSync, readdirSync } from "node:fs";
 import { join, dirname, resolve, relative } from "node:path";
 
-const root = resolve(import.meta.dirname, "..");
-const SRC = join(root, "src") + "/";
+const norm = (p) => p.replace(/\\/g, "/").replace(/^[a-z]:(?=\/|$)/, (d) => d.toUpperCase());
+const root = norm(resolve(import.meta.dirname, ".."));
+const SRC = `${norm(join(root, "src"))}/`;
 // `src-tauri/resources` (the extension scripts Pi loads) counts as a *consumer* so a
 // name they import is kept, but its own exports are not audited: those files are
 // entry points loaded by path, not modules in a graph. `pi-runtime/` is bundled
 // output (gitignored) and `examples/` is vendored Pi sample code.
-const ROOTS = ["src", "tests", "scripts", "src-tauri/resources"].map((p) => join(root, p));
-const SKIP_DIRS = [join(root, "src-tauri/resources/pi-runtime"), join(root, "src-tauri/resources/examples"), join(root, "src-tauri/resources/node-runtime"), join(root, "src-tauri/resources/pi-computer-use")];
+const ROOTS = ["src", "tests", "scripts", "src-tauri/resources"].map((p) => norm(join(root, p)));
+const SKIP_DIRS = [
+  norm(join(root, "src-tauri/resources/pi-runtime")),
+  norm(join(root, "src-tauri/resources/examples")),
+  norm(join(root, "src-tauri/resources/node-runtime")),
+  norm(join(root, "src-tauri/resources/pi-computer-use")),
+];
 const listOnly = process.argv.includes("--list");
 
 const walk = (dir, out = []) => {
   if (!existsSync(dir)) return out;
   for (const name of readdirSync(dir)) {
     if (name === "node_modules" || name === "dist" || name === "target") continue;
-    const full = join(dir, name);
+    const full = norm(join(dir, name));
     if (SKIP_DIRS.some((skipped) => full === skipped)) continue;
     if (statSync(full).isDirectory()) walk(full, out);
     else if (/\.(ts|tsx|mts|mjs|js|rs)$/.test(name) && !/\.d\.ts$/.test(full)) out.push(full);
@@ -48,10 +54,10 @@ const isTest = (f) => /\.test\.(ts|tsx)$/.test(f) || f.includes("/tests/") || f.
 
 const resolveSpecifier = (specifier, fromFile) => {
   let base;
-  if (specifier.startsWith("@/")) base = join(SRC, specifier.slice(2));
-  else if (specifier.startsWith(".")) base = resolve(dirname(fromFile), specifier);
+  if (specifier.startsWith("@/")) base = norm(join(SRC, specifier.slice(2)));
+  else if (specifier.startsWith(".")) base = norm(resolve(dirname(fromFile), specifier));
   else return null;
-  for (const candidate of [base, `${base}.ts`, `${base}.tsx`, `${base}.mts`, `${base}.js`, join(base, "index.ts"), join(base, "index.tsx")]) {
+  for (const candidate of [base, `${base}.ts`, `${base}.tsx`, `${base}.mts`, `${base}.js`, norm(join(base, "index.ts")), norm(join(base, "index.tsx"))]) {
     if (existsSync(candidate) && statSync(candidate).isFile()) return candidate;
   }
   return null;
@@ -154,7 +160,7 @@ const reachable = (entries) => {
   while (queue.length) { const f = queue.pop(); if (seen.has(f)) continue; seen.add(f); for (const dep of fileImports.get(f) ?? []) queue.push(dep); }
   return seen;
 };
-const appEntries = [join(SRC, "main.tsx"), join(SRC, "quick-composer/main.tsx")];
+const appEntries = [norm(join(SRC, "main.tsx")), norm(join(SRC, "quick-composer/main.tsx"))];
 const appReachable = reachable(appEntries);
 const testReachable = reachable([...appEntries, ...tsFiles.filter(isTest)]);
 
@@ -170,10 +176,13 @@ for (const [file, exports] of fileExports) {
       continue;
     }
     if (used?.has("*")) continue; // a namespace import may use it
-    // Mentioned somewhere outside its own declaration? Then keep it (string wiring).
-    const own = readFileSync(file, "utf8");
-    const declared = (own.match(new RegExp(`(?<![\\w$])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w$])`, "g")) ?? []).length;
-    if (countWords(name) > declared) continue;
+    // `default` 在全仓作为 JS/Rust 关键字高频出现，不能走词频豁免，否则任何死默认导出都永不检出。
+    if (name !== "default") {
+      // Mentioned somewhere outside its own declaration? Then keep it (string wiring).
+      const own = readFileSync(file, "utf8");
+      const declared = (own.match(new RegExp(`(?<![\\w$])${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![\\w$])`, "g")) ?? []).length;
+      if (countWords(name) > declared) continue;
+    }
     dead.push(`${relative(root, file)}:${line} ${name}`);
   }
 }

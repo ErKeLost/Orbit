@@ -1,4 +1,5 @@
 import { dingtalkInbox, dingtalkStatus, dingtalkTaskContext, dingtalkTaskFinish, dingtalkTaskPrepare, dingtalkTaskRetryMr, type DingtalkPublicationIntent, type DingtalkRecord } from "../../../lib/dingtalk";
+import { normalizeProjectPath, sessionPathKey } from "../../../lib/projects";
 import { messagePlainText, type PiMessage, type RpcSessionState } from "../../../lib/protocol";
 import { connectionCwd, connectionOwningSession, connectionSnapshot, request, subscribeSessionEvents, subscribeSnapshot } from "../../../lib/rpc";
 import { sendPrompt } from "../../../lib/rpc-session";
@@ -6,6 +7,7 @@ import { workspaceTabs } from "../../shell/use-workspace-tabs";
 import { rememberWorktreeProjects } from "../../../lib/worktree-projects";
 import { taskInScope } from "./development";
 import { parseDraft } from "./draft";
+import { DraftReads } from "./learning";
 import { attachTaskRoots, rootsAttached, taskParts, taskRoots, workspaceBelongsTo, workspaceRoots } from "./taskWorkspace";
 import { armContext } from "../../channels/channelContext";
 import { applySessionProvider } from "../../channels/sessionProvider";
@@ -13,14 +15,37 @@ import { applySessionProvider } from "../../channels/sessionProvider";
 /**
  * 开发轮不设时限：做多久由会话决定，这里只看它的状态。等 `agent_settled`；Pi 进程退出或连接被关，
  * 这一轮就不会再有 `agent_settled`，按失败收尾。会话本身留着，产物都在里面。
+ *
+ * 同一台机器同时并行开发的独立 Worktree 上限设为 3 个，既支持领导一次派多件事并行开工，
+ * 又避免过多并发开发进程与测试任务打爆本机内存。
  */
+const MAX_PARALLEL_DEV_WORKTREES = 3;
+let activeDevSlots = 0;
+const devWaiters: Array<() => void> = [];
+
+async function withDevSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (activeDevSlots >= MAX_PARALLEL_DEV_WORKTREES) {
+    await new Promise<void>((resolve) => devWaiters.push(resolve));
+  }
+  activeDevSlots++;
+  try {
+    return await task();
+  } finally {
+    activeDevSlots--;
+    const next = devWaiters.shift();
+    if (next) next();
+  }
+}
+
 const developing = new Map<string, Promise<DingtalkRecord>>();
 
 export function developRequest(record: DingtalkRecord, publication?: DingtalkPublicationIntent, baseBranch?: string): Promise<DingtalkRecord> {
   if (publication) return runDevelopment(record, publication);
   const taskId = record.taskOriginId ?? record.id;
   const last = developing.get(taskId);
-  const next = (last ? last.catch(() => undefined) : Promise.resolve()).then(() => runDevelopment(record, undefined, baseBranch));
+  const next = (last ? last.catch(() => undefined) : Promise.resolve()).then(() =>
+    withDevSlot(() => runDevelopment(record, undefined, baseBranch))
+  );
   developing.set(taskId, next);
   const release = () => { if (developing.get(taskId) === next) developing.delete(taskId); };
   void next.then(release, release);
@@ -42,10 +67,12 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
   const roots = workspaceRoots(task.workspaces);
   // 侧栏、标签页和分支标签按原项目归集这个会话。
   rememberWorktreeProjects(task.workspaces.flatMap((workspace) => workspace.worktree ? [{ cwd: workspace.worktree.cwd, project: workspace.root }] : []));
+  const fileKey = sessionPathKey(file);
+  const cwdKey = normalizeProjectPath(cwd);
   const id = connectionOwningSession(file) || await workspaceTabs.openBackground(cwd, { sessionPath: file });
-  const ownsSession = () => connectionCwd(id) === cwd && connectionOwningSession(file) === id && connectionSnapshot(id)?.state?.sessionFile === file;
+  const ownsSession = () => normalizeProjectPath(connectionCwd(id) ?? "") === cwdKey && connectionOwningSession(file) === id && sessionPathKey(connectionSnapshot(id)?.state?.sessionFile ?? "") === fileKey;
   const state = await request<RpcSessionState>({ type: "get_state" }, 15_000, id);
-  if (!ownsSession() || state.sessionFile !== file || state.isStreaming || state.isCompacting || (!record.taskOriginId && state.messageCount !== 0)) {
+  if (!ownsSession() || sessionPathKey(state.sessionFile ?? "") !== fileKey || state.isStreaming || state.isCompacting || (!record.taskOriginId && state.messageCount !== 0)) {
     throw new Error("这条需求的开发会话已有活动或已切换，请在 Orbit 中查看");
   }
   await attachTaskRoots(id, roots);
@@ -54,8 +81,8 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
     const [rows, status] = await Promise.all([dingtalkInbox(), dingtalkStatus()]);
     const live = rows.find(row => row.id === record.id);
     const binding = status.config.bindings.find(item => item.id === record.bindingId);
-    if (!ready() || !status.config.enabled || !live || !binding || live.status !== "running" || !live.orbitOnly || live.draftRun !== run || live.taskSession?.sessionPath !== file ||
-        live.taskOriginId !== record.taskOriginId || live.ownerProfile !== record.ownerProfile || live.bindingId !== record.bindingId || live.cwd !== record.cwd || !taskInScope(live, status) ||
+    if (!ready() || !status.config.enabled || !live || !binding || live.status !== "running" || !live.orbitOnly || live.draftRun !== run || sessionPathKey(live.taskSession?.sessionPath ?? "") !== fileKey ||
+        live.taskOriginId !== record.taskOriginId || live.ownerProfile !== record.ownerProfile || live.bindingId !== record.bindingId || normalizeProjectPath(live.cwd) !== normalizeProjectPath(record.cwd) || !taskInScope(live, status) ||
         (binding.allowedSenders?.length && !binding.allowedSenders.includes(live.senderId))) throw new Error("开发会话或群绑定已变更");
     if (!binding.allowAutoDevelop) throw new Error("本群需要手动开始开发。请在桌面收件箱打开开发会话。");
     return { binding, config: status.config };
@@ -72,20 +99,22 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
   await liveBinding();
   if (record.taskOriginId) {
     const current = await request<RpcSessionState>({ type: "get_state" }, 15_000, id);
-    if (!ready() || current.sessionFile !== file || current.isStreaming || current.isCompacting) {
+    if (!ready() || sessionPathKey(current.sessionFile ?? "") !== fileKey || current.isStreaming || current.isCompacting) {
       throw new Error("开发会话正在使用或已切换，请在 Orbit 中查看");
     }
   }
   let unsubscribe = () => {};
   let unsubscribeSnapshot = () => {};
   const reads = new Set<string>();
+  const devReads = config.memory && config.learnFromDrafts !== false ? new DraftReads(cwd, roots) : undefined;
   try {
     const output = await new Promise<string>((resolve, reject) => {
       let last: PiMessage | undefined;
       unsubscribe = subscribeSessionEvents(id, ({ sessionFile, event }) => {
-        if (sessionFile !== file) return;
+        if (sessionPathKey(sessionFile) !== fileKey) return;
+        devReads?.observe(event);
         // 开工前读没读群勾选的技能：看它实际 read 了哪些文件，不看提示词里写了什么。
-        if (event.type === "tool_execution_start" && event.toolName === "read" && typeof event.args?.path === "string") reads.add(event.args.path.replace(/^@/, "").replace(/^\.\//, ""));
+        if (event.type === "tool_execution_start" && event.toolName === "read" && typeof event.args?.path === "string") reads.add(event.args.path.replace(/^@/, "").replace(/\\/g, "/").replace(/^\.\//, ""));
         if (event.type === "message_end" && event.message?.role === "assistant") last = event.message;
         if (event.type === "agent_settled") {
           if (event.aborted || last?.stopReason !== "stop") reject(new Error(last?.errorMessage || "本轮开发未完成，请查看开发会话"));
@@ -117,7 +146,10 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
     const skillNotes = skillPaths.length
       ? [unread.length ? `开发会话没有读取技能：${unread.map((path) => path.split("/").at(-2) ?? path).join("、")}` : `开发会话读取了全部 ${skillPaths.length} 个技能`]
       : [];
-    return await dingtalkTaskFinish(record.id, run, file, result.body, result.confidence, result.basis, skillNotes);
+    const candidate = devReads?.candidate(result.basis) ?? null;
+    return candidate
+      ? await dingtalkTaskFinish(record.id, run, file, result.body, result.confidence, result.basis, skillNotes, candidate, roots)
+      : await dingtalkTaskFinish(record.id, run, file, result.body, result.confidence, result.basis, skillNotes);
   } finally {
     unsubscribe();
     unsubscribeSnapshot();

@@ -20,6 +20,14 @@ for (const variable of settings.environment ?? []) {
   env[variable.name] = value;
 }
 if (resumeToken) env.OSC7577_TOKEN = resumeToken;
-const child = spawn(program, args, { cwd, env, stdio: "inherit", shell: false });
+const isWinBatch = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(program);
+const quoteWinArg = (value: string) => `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+const child = isWinBatch
+  ? spawn(
+      process.env.COMSPEC || "cmd.exe",
+      ["/d", "/s", "/c", `"${[quoteWinArg(program), ...args.map(quoteWinArg)].join(" ")}"`],
+      { cwd, env, stdio: "inherit", shell: false, windowsHide: false, windowsVerbatimArguments: true },
+    )
+  : spawn(program, args, { cwd, env, stdio: "inherit", shell: false, windowsHide: false });
 child.on("error", () => { console.error("无法启动配置的 Pi 可执行文件"); process.exitCode = 1; });
 child.on("exit", code => { process.exitCode = code ?? 1; });

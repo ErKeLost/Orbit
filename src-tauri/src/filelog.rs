@@ -137,7 +137,9 @@ fn local_stamp(now: SystemTime) -> (String, String) {
             ))
         }
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let local = crate::windows::local_time_from_unix_seconds(seconds);
+    #[cfg(not(any(unix, windows)))]
     let local: Option<(i64, u32, u32, u32, u32, u32, i64)> = None;
     let (year, month, day, hour, minute, second, offset) = local.unwrap_or_else(|| {
         let days = seconds.div_euclid(86_400);

@@ -1045,6 +1045,11 @@ fn dirs_home() -> Option<String> {
     std::env::var("HOME")
         .ok()
         .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
 }
 
 fn expand_home(input: &str) -> PathBuf {
@@ -1053,7 +1058,10 @@ fn expand_home(input: &str) -> PathBuf {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(input));
     }
-    if let Some(rest) = input.strip_prefix("~/") {
+    if let Some(rest) = input
+        .strip_prefix("~/")
+        .or_else(|| input.strip_prefix("~\\"))
+    {
         return dirs_home()
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("~"))

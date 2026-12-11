@@ -2,12 +2,14 @@ import {execFileSync} from 'node:child_process'
 import {dirname,extname,join,resolve} from 'node:path'
 import {chmodSync,mkdirSync,readFileSync,realpathSync,writeFileSync} from 'node:fs'
 import {homedir} from 'node:os'
-import {pathToFileURL} from 'node:url'
+import {fileURLToPath,pathToFileURL} from 'node:url'
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, McpServerConfig, ModelRouteRequest, ToolInfo } from '@earendil-works/pi-coding-agent'
 import {registerSubagentTools,SUBAGENT_TOOL_NAMES} from './subagents/index.ts'
 import {registerWorkspace} from './workspace.ts'
 import {registerSessionGuard} from './session-guard.ts'
+import {registerGitArchaeology} from './git-archaeology.ts'
 import {registerChannelContext} from './channel-context.ts'
+import {registerTeamExtension,TEAM_TOOL_NAMES} from './team-extension.ts'
 import {COMPUTER_USE_TOOL_NAMES,registerComputerUseMode} from './computer-use/mode.ts'
 import {BROWSER_USE_TOOL_NAMES,registerBrowserUseMode} from './browser-use/mode.ts'
 import {providerToolChars} from './context-payload.ts'
@@ -21,8 +23,8 @@ import {QUESTION_DESCRIPTION,QUESTION_DISMISSED,QUESTION_TITLE,answersFromValue,
 // ExtensionCommandContext.navigateTree and setLabel. Loaded only by this GUI.
 export const SESSION_META_TYPE='pi-gui-session-meta'
 export const SESSION_ICONS=['file-script','bug','palette','search','file','terminal','globe','image-plus','film-strip','music-note','database','internet','list-checks','calendar','rocket','bulb','message-multiple','message-square'] as const
-// Both modes own their own gating command, so neither belongs in the generic tool list.
-const COMPUTER_USE_TOOLS=new Set<string>([...COMPUTER_USE_TOOL_NAMES,...BROWSER_USE_TOOL_NAMES])
+// Both modes and team lanes own their own gating commands, so none belongs in the generic tool list.
+const COMPUTER_USE_TOOLS=new Set<string>([...COMPUTER_USE_TOOL_NAMES,...BROWSER_USE_TOOL_NAMES,...TEAM_TOOL_NAMES])
 type SessionIcon=(typeof SESSION_ICONS)[number]
 export function parseSessionMetadata(raw:string):{title:string;icon:SessionIcon}|null{
   const match=raw.match(/\{[\s\S]*\}/)
@@ -386,7 +388,7 @@ export function readClassifierImages(entries:readonly string[]):{type:'image';da
   return entries.map(entry=>{
     const inline=entry.match(/^data:(image\/[a-z0-9.+-]+);base64,([\s\S]*)$/i)
     if(inline)return {type:'image' as const,data:inline[2],mimeType:inline[1]}
-    const path=entry.startsWith('file://')?new URL(entry).pathname:entry
+    const path=entry.startsWith('file://')?fileURLToPath(entry):entry
     const mimeType=CLASSIFIER_IMAGE_MIME[extname(path).toLowerCase()]
     if(!mimeType)throw new Error(`分类器不支持这种图片：${path}（支持 png/jpg/webp/gif）`)
     const bytes=readFileSync(path)
@@ -1150,7 +1152,9 @@ export default async function (pi: ExtensionAPI) {
   registerSubagentTools(pi)
   registerWorkspace(pi)
   registerSessionGuard(pi)
+  registerGitArchaeology(pi)
   registerChannelContext(pi)
+  registerTeamExtension(pi)
   registerImages(pi)
   registerWebSearch(pi,{readConfig:readWebSearchSettings,authPath:AUTH_CONFIG_PATH})
   pi.on('before_provider_request',event=>{latestProviderToolChars=providerToolChars(event.payload)})
@@ -1386,7 +1390,7 @@ export default async function (pi: ExtensionAPI) {
       let value=given
       if(value.startsWith('op://')){
         if(/\s/.test(value))throw new Error('1Password 引用不能包含空格')
-        value=execFileSync('op',['read',value],{encoding:'utf8',timeout:20000}).trim()
+        value=execFileSync('op',['read',value],{encoding:'utf8',timeout:20000,windowsHide:true}).trim()
         if(!value)throw new Error('1Password 返回了空值')
       }
       const dir=join(homedir(),'.pi','agent','orbit-secrets')

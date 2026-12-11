@@ -11,6 +11,7 @@
 
 pub(crate) mod development;
 pub(crate) mod employee;
+pub(crate) mod facts;
 mod draft_context;
 mod dws;
 mod engine;
@@ -264,6 +265,53 @@ pub(crate) async fn dingtalk_task_route(host: State<'_, DingtalkHost>, id: Strin
     core.route_task(id, expected_draft_run).await
 }
 
+/// 由起草规划层直接把无引用补充消息挂接到已有开发任务分支（无需依赖 Jev Key）。
+#[tauri::command(async)]
+pub(crate) fn dingtalk_task_continue(host: State<'_, DingtalkHost>, id: String, expected_draft_run: String, task_id: String) -> Result<engine::task_route::TaskRoute, String> {
+    host.core()?.link_continuation_by_triage(&id, &expected_draft_run, &task_id)
+}
+
+/// 将独立工作树的当前分支按仓库规范（如 `uniapp.md`）重命名并同步工作树元数据与台账。
+#[tauri::command(async)]
+pub fn dingtalk_task_relabel_branch(host: State<'_, DingtalkHost>, id: String, expected_draft_run: Option<String>, root: String, branch: String) -> Result<Vec<development::TaskWorkspace>, String> {
+    host.core()?.relabel_task_branch(&id, expected_draft_run.as_deref(), &root, &branch)
+}
+
+/// 一拆多派单（`1 Envelope -> N WorkUnits`）：将一条复合消息拆成多个带独立 Worktree / 分支 / 堆叠依赖的子任务。
+#[tauri::command(async)]
+pub fn dingtalk_dispatch_tasks(
+    host: State<'_, DingtalkHost>,
+    id: String,
+    expected_draft_run: String,
+    tasks: Vec<engine::tasks::SubTaskSpec>,
+    summary: String,
+    confidence: f64,
+) -> Result<Vec<Record>, String> {
+    host.core()?.dispatch_multi_tasks(&id, &expected_draft_run, tasks, &summary, confidence)
+        .map(|list| list.into_iter().map(reply_record).collect())
+}
+
+/// L2 结构化动态事实与跨组黑话词典操作（列出 / 写入 / 删除 / 从起草输出自动学习）。
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum TeamFactsAction {
+    List { binding_id: String },
+    Upsert { binding_id: String, fact: facts::FactUpsert, source_id: Option<String> },
+    Remove { id: String },
+    Learn { record_id: String, lines: Vec<String> },
+}
+
+#[tauri::command(async)]
+pub fn dingtalk_team_facts(host: State<'_, DingtalkHost>, action: TeamFactsAction) -> Result<Value, String> {
+    let core = host.core()?;
+    match action {
+        TeamFactsAction::List { binding_id } => serde_json::to_value(core.list_team_facts(&binding_id)?).map_err(|e| e.to_string()),
+        TeamFactsAction::Upsert { binding_id, fact, source_id } => serde_json::to_value(core.upsert_team_fact(&binding_id, fact, source_id.as_deref())?).map_err(|e| e.to_string()),
+        TeamFactsAction::Remove { id } => Ok(serde_json::json!({ "removed": core.remove_team_fact(&id)? })),
+        TeamFactsAction::Learn { record_id, lines } => Ok(serde_json::json!({ "learned": core.learn_facts_from_record(&record_id, &lines)? })),
+    }
+}
+
 /// Reserve one Pi session per attributed task. Every Git root of the bound project
 /// gets its own checkout and branch so concurrent tasks never share a working tree.
 #[tauri::command(async)]
@@ -282,9 +330,32 @@ pub fn dingtalk_task_retry_mr(app: AppHandle, host: State<'_, DingtalkHost>, id:
 }
 
 #[tauri::command(async)]
-#[allow(clippy::too_many_arguments, reason = "the Tauri command mirrors the finish_draft arguments")]
-pub fn dingtalk_task_finish(host: State<'_, DingtalkHost>, id: String, expected_draft_run: String, session_path: String, reply: String, confidence: f64, basis: Option<String>, notes: Option<Vec<String>>) -> Result<Record, String> {
-    host.core()?.finish_automatic_task(&id, &expected_draft_run, &session_path, &reply, confidence, basis.as_deref(), notes.unwrap_or_default()).map(reply_record)
+#[allow(clippy::too_many_arguments, reason = "the Tauri command mirrors the finish_draft arguments plus optional dev lesson")]
+pub fn dingtalk_task_finish(
+    host: State<'_, DingtalkHost>,
+    id: String,
+    expected_draft_run: String,
+    session_path: String,
+    reply: String,
+    confidence: f64,
+    basis: Option<String>,
+    notes: Option<Vec<String>>,
+    candidate: Option<learning::Candidate>,
+    roots: Option<Vec<String>>,
+) -> Result<Record, String> {
+    host.core()?
+        .finish_automatic_task_with_lesson(
+            &id,
+            &expected_draft_run,
+            &session_path,
+            &reply,
+            confidence,
+            basis.as_deref(),
+            notes.unwrap_or_default(),
+            candidate,
+            roots.as_deref().unwrap_or(&[]),
+        )
+        .map(reply_record)
 }
 
 #[tauri::command(async)]

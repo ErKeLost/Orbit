@@ -133,6 +133,196 @@ fn resume_child(pid: u32) -> io::Result<()> {
     }
 }
 
+/// Kill an entire Windows process subtree (`taskkill /PID <pid> /T /F`) silently.
+pub(crate) fn kill_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    let mut cmd = std::process::Command::new("taskkill.exe");
+    cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    crate::hide_window_console(&mut cmd);
+    let _ = cmd.status();
+}
+
+/// Deliver `CTRL_BREAK_EVENT` to a child spawned with `CREATE_NEW_PROCESS_GROUP`.
+pub(crate) fn send_ctrl_break(pid: u32) -> bool {
+    use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
+    if pid == 0 {
+        return false;
+    }
+    unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != 0 }
+}
+
+/// Load Windows system + enterprise root CA certificates (`ROOT` store) into a
+/// vendored OpenSSL trust store so TLS handshakes (`remote.rs`, `rime.rs`) work.
+pub(crate) fn load_system_root_certs(
+    store: &mut openssl::x509::store::X509StoreBuilder,
+) -> usize {
+    use windows_sys::Win32::Security::Cryptography::{
+        CertCloseStore, CertEnumCertificatesInStore, CertOpenSystemStoreW, CERT_CONTEXT,
+    };
+    const ROOT: [u16; 5] = [b'R' as u16, b'O' as u16, b'O' as u16, b'T' as u16, 0];
+    let mut added = 0usize;
+    unsafe {
+        let handle = CertOpenSystemStoreW(0, ROOT.as_ptr());
+        if handle.is_null() {
+            return 0;
+        }
+        let mut ctx: *const CERT_CONTEXT = std::ptr::null();
+        loop {
+            let next = CertEnumCertificatesInStore(handle, ctx);
+            if next.is_null() {
+                break;
+            }
+            ctx = next;
+            let ptr = (*ctx).pbCertEncoded;
+            let len = (*ctx).cbCertEncoded as usize;
+            if !ptr.is_null() && len > 0 {
+                let der = std::slice::from_raw_parts(ptr, len);
+                if let Ok(cert) = openssl::x509::X509::from_der(der) {
+                    if store.add_cert(cert).is_ok() {
+                        added += 1;
+                    }
+                }
+            }
+        }
+        let _ = CertCloseStore(handle, 0);
+    }
+    added
+}
+
+/// Decrypt a Windows DPAPI blob (e.g. Chromium `Local State` `os_crypt.encrypted_key`).
+pub(crate) fn dpapi_unprotect(encrypted: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{CryptUnprotectData, CRYPT_INTEGER_BLOB};
+    if encrypted.is_empty() {
+        return Err("DPAPI 输入为空".into());
+    }
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(encrypted.len()).map_err(|_| "DPAPI 数据过大")?,
+        pbData: encrypted.as_ptr() as *mut u8,
+    };
+    let mut output = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    unsafe {
+        if CryptUnprotectData(
+            &input,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut output,
+        ) == 0
+        {
+            return Err(format!("DPAPI 解密失败：{}", io::Error::last_os_error()));
+        }
+        let result = if output.pbData.is_null() || output.cbData == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec()
+        };
+        if !output.pbData.is_null() {
+            let _ = LocalFree(output.pbData as _);
+        }
+        Ok(result)
+    }
+}
+
+/// Read `CF_HDROP` file paths directly from the Win32 clipboard in UTF-16 (0ms,
+/// supports Chinese/non-ASCII paths and `\\server\share` UNC paths).
+pub(crate) fn clipboard_file_drop_list() -> Option<Vec<String>> {
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, OpenClipboard,
+    };
+    use windows_sys::Win32::UI::Shell::DragQueryFileW;
+    const CF_HDROP: u32 = 15;
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = CloseClipboard();
+                }
+            }
+        }
+        let _guard = Guard;
+        let handle = GetClipboardData(CF_HDROP);
+        if handle.is_null() {
+            return Some(Vec::new());
+        }
+        let count = DragQueryFileW(handle, u32::MAX, std::ptr::null_mut(), 0);
+        let mut paths = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let len = DragQueryFileW(handle, index, std::ptr::null_mut(), 0);
+            if len == 0 {
+                continue;
+            }
+            let mut buffer = vec![0u16; (len + 1) as usize];
+            let copied = DragQueryFileW(handle, index, buffer.as_mut_ptr(), buffer.len() as u32);
+            if copied > 0 {
+                paths.push(String::from_utf16_lossy(&buffer[..copied as usize]));
+            }
+        }
+        Some(paths)
+    }
+}
+
+/// Convert Unix epoch seconds to local `(year, month, day, hour, minute, second, utc_offset_secs)`.
+pub(crate) fn local_time_from_unix_seconds(
+    unix_seconds: i64,
+) -> Option<(i64, u32, u32, u32, u32, u32, i64)> {
+    use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows_sys::Win32::System::Time::{
+        FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
+    };
+    const EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+    let ticks = unix_seconds.checked_add(EPOCH_DIFF_SECS)?.checked_mul(10_000_000)?;
+    if ticks < 0 {
+        return None;
+    }
+    let ticks_u64 = ticks as u64;
+    let utc_ft = FILETIME {
+        dwLowDateTime: ticks_u64 as u32,
+        dwHighDateTime: (ticks_u64 >> 32) as u32,
+    };
+    unsafe {
+        let mut utc_st: SYSTEMTIME = std::mem::zeroed();
+        if FileTimeToSystemTime(&utc_ft, &mut utc_st) == 0 {
+            return None;
+        }
+        let mut local_st: SYSTEMTIME = std::mem::zeroed();
+        if SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc_st, &mut local_st) == 0 {
+            return None;
+        }
+        let mut local_ft: FILETIME = std::mem::zeroed();
+        if SystemTimeToFileTime(&local_st, &mut local_ft) == 0 {
+            return None;
+        }
+        let local_ticks =
+            ((u64::from(local_ft.dwHighDateTime) << 32) | u64::from(local_ft.dwLowDateTime)) as i64;
+        let offset = (local_ticks - ticks) / 10_000_000;
+        Some((
+            i64::from(local_st.wYear),
+            u32::from(local_st.wMonth),
+            u32::from(local_st.wDay),
+            u32::from(local_st.wHour),
+            u32::from(local_st.wMinute),
+            u32::from(local_st.wSecond),
+            offset,
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -22,6 +22,7 @@ const PENDING: PathMeta = { mtimeMs: -1, size: -1, isDir: false };
 const GONE: PathMeta = { mtimeMs: 0, size: 0, isDir: false };
 
 let timer: ReturnType<typeof setInterval> | null = null;
+let polling = false;
 
 function emit(paths?: string[]) {
   for (const listener of listeners) listener(paths);
@@ -88,21 +89,37 @@ export function watchFilePath(path: string): () => void {
 export const watchDirPath = watchFilePath;
 
 async function poll() {
-  for (const [path, prev] of [...watched]) {
-    const meta = await statFile(path);
-    if (!meta) {
-      // 文件从磁盘上消失（被删/被 git 操作移走）也是一种要反映的变更。
-      // 还有订阅者就重置基线：git 分支切换会删了再建回来，回来后继续盯。
-      if (prev !== PENDING) {
-        if (refs.has(path)) watched.set(path, PENDING);
-        else watched.delete(path);
-        emit([path]);
+  // 防止手机配对高 RTT 或大量展开目录时上一轮未结束又叠加新一轮并发轮询；
+  // 页面不可见时跳过空闲 stat，回到前台后下一次周期自动恢复。
+  if (polling) return;
+  if (typeof document !== "undefined" && document.hidden) return;
+  polling = true;
+  try {
+    const entries = [...watched];
+    const CONCURRENCY = 8;
+    const changedPaths: string[] = [];
+    for (let i = 0; i < entries.length; i += CONCURRENCY) {
+      const slice = entries.slice(i, i + CONCURRENCY);
+      const results = await Promise.all(slice.map(([path]) => statFile(path)));
+      for (let j = 0; j < slice.length; j += 1) {
+        const [path, prev] = slice[j]!;
+        const meta = results[j];
+        if (!meta) {
+          if (prev !== PENDING) {
+            if (refs.has(path)) watched.set(path, PENDING);
+            else watched.delete(path);
+            changedPaths.push(path);
+          }
+          continue;
+        }
+        const changed =
+          prev !== PENDING && (prev.mtimeMs !== meta.mtimeMs || prev.size !== meta.size);
+        if (refs.has(path)) watched.set(path, meta);
+        if (changed) changedPaths.push(path);
       }
-      continue;
     }
-    const changed =
-      prev !== PENDING && (prev.mtimeMs !== meta.mtimeMs || prev.size !== meta.size);
-    watched.set(path, meta);
-    if (changed) emit([path]);
+    if (changedPaths.length > 0) emit(changedPaths);
+  } finally {
+    polling = false;
   }
 }

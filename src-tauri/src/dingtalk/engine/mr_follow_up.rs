@@ -43,41 +43,61 @@ fn target(record: &Record, config: &GitlabConfig) -> Option<(Target, Repository)
             repo,
         ));
     }
-    let workspace = record.task_workspaces.as_ref()?.first()?;
-    let checkout = workspace.worktree.as_ref()?;
+    let workspaces = record.task_workspaces.as_ref()?;
     let session = record.task_session.as_ref()?;
-    crate::session_worktree_remove::verify_checkout(checkout).ok()?;
-    let cwd = checkout.cwd.to_str()?;
-    if session.cwd != cwd || Path::new(&session.session_path) != checkout.session_path {
-        return None;
-    }
-    let repo = Repository::for_checkout(config, cwd).ok()?;
-    let prefix = format!("{}/-/merge_requests/", repo.url);
-    let mut numbers = mr_numbers(&record.reply, &prefix);
-    if numbers.is_empty() {
-        numbers = mr_numbers(&record.draft, &prefix);
-    }
-    if numbers.len() != 1 {
-        return None;
-    }
-    let number = numbers.pop()?;
-    Some((
-        Target {
-            mr: MergeRequest {
-                repo: repo.path().into(),
-                number,
-                url: format!("{prefix}{number}"),
+    // 遍历所有工作树（不仅限于第一个主仓），支持多仓库项目里附加仓库提的 MR 同样享有 CI / Review 自动跟进。
+    for (index, workspace) in workspaces.iter().enumerate() {
+        let Some(checkout) = workspace.worktree.as_ref() else {
+            continue;
+        };
+        let effective = crate::session_worktrees::sync_branch_from_checkout(checkout)
+            .unwrap_or_else(|| checkout.clone());
+        if crate::session_worktree_remove::verify_checkout(&effective).is_err() {
+            continue;
+        }
+        let Some(cwd) = effective.cwd.to_str() else {
+            continue;
+        };
+        if index == 0 && (session.cwd != cwd || Path::new(&session.session_path) != effective.session_path) {
+            continue;
+        }
+        let Ok(repo) = Repository::for_checkout(config, cwd) else {
+            continue;
+        };
+        let prefix = format!("{}/-/merge_requests/", repo.url);
+        let mut numbers = mr_numbers(&record.reply, &prefix);
+        if numbers.is_empty() {
+            numbers = mr_numbers(&record.draft, &prefix);
+        }
+        if numbers.len() != 1 {
+            continue;
+        }
+        let Some(number) = numbers.pop() else {
+            continue;
+        };
+        let target_branch = workspace
+            .target_branch
+            .as_deref()
+            .unwrap_or(workspace.base_branch.as_str());
+        return Some((
+            Target {
+                mr: MergeRequest {
+                    repo: repo.path().into(),
+                    number,
+                    url: format!("{prefix}{number}"),
+                },
+                source: effective.branch,
+                base: model::valid_branch_name(target_branch)
+                    .then_some(target_branch)
+                    .filter(|base| *base != "HEAD")
+                    .map(str::to_owned),
+                cwd: cwd.into(),
+                session: session.session_path.clone(),
             },
-            source: checkout.branch.clone(),
-            base: model::valid_branch_name(&workspace.base_branch)
-                .then_some(&workspace.base_branch)
-                .filter(|base| base.as_str() != "HEAD")
-                .cloned(),
-            cwd: cwd.into(),
-            session: session.session_path.clone(),
-        },
-        repo,
-    ))
+            repo,
+        ));
+    }
+    None
 }
 
 fn mr_numbers(text: &str, prefix: &str) -> Vec<i64> {

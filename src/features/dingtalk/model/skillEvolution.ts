@@ -18,7 +18,22 @@ export function withEvolvedSkills(systemPrompt: string, skills?: DingtalkEvolved
     ...skills.map(({ version, content }) => [
       `### ${content.name}（版本 ${version}）`,
       content.description,
+      ...(content.routingHint ? [`路由提示：${content.routingHint}`] : []),
       content.instructions,
     ].join("\n")),
+  ].join("\n\n");
+}
+
+/** 面向起草规划层的精简自进化路由提示：既让第一道大脑同步进化，又不拖慢首轮提示词体积。 */
+export function withEvolvedRoutingHints(systemPrompt: string, skills?: DingtalkEvolvedSkill[]): string {
+  if (!skills?.length) return systemPrompt;
+  const lines = skills.map(({ version, content }) =>
+    `- ${content.name}（v${version}）：${content.routingHint || content.description}`
+  );
+  return [
+    systemPrompt,
+    "## 本群自进化路由与判断经验",
+    "遇到对应场景时优先参考以下已验证的群内经验（完整步骤由开发会话加载）：",
+    ...lines,
   ].join("\n\n");
 }

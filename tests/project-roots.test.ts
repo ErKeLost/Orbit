@@ -9,6 +9,7 @@ import {
   projectExtraRoots,
   projectFromSelection,
   projectRoots,
+  sessionPathKey,
   type Project,
 } from "../src/lib/projects"
 
@@ -81,10 +82,15 @@ describe("multi-root projects", () => {
 })
 
 describe("windows paths", () => {
-  test("比较键统一分隔符：D:\\adny\\orbit 与 D:/adny/orbit 是同一个项目", () => {
+  test("比较键统一分隔符与盘符大小写：d:\\adny\\orbit 与 D:/adny/orbit 是同一个项目", () => {
     expect(normalizeProjectPath("D:\\adny\\orbit")).toBe(normalizeProjectPath("D:/adny/orbit"))
+    expect(normalizeProjectPath("d:\\adny\\orbit")).toBe("D:/adny/orbit")
     expect(normalizeProjectPath("D:\\adny\\orbit\\")).toBe("D:/adny/orbit")
+    expect(normalizeProjectPath("d:\\")).toBe("D:/")
     expect(normalizeProjectPath("/")).toBe("/")
+    expect(sessionPathKey("d:\\Users\\Alice\\.pi\\sessions\\a.jsonl")).toBe(
+      sessionPathKey("D:/Users/Alice/.pi/sessions/a.jsonl"),
+    )
   })
 
   test("项目名是目录名而不是整条路径（反斜杠 cwd）", () => {

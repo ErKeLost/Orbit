@@ -1,8 +1,9 @@
-import { useCallback, useMemo } from "react";
+import { useCallback, useMemo, type PointerEvent as ReactPointerEvent } from "react";
 import { useDragResize } from "../../shared/hooks/useDragResize";
 import { useAnimatedReorder } from "../../shared/hooks/useAnimatedReorder";
-import { Globe, Plus, X } from "../../shared/ui/icons";
+import { Globe, GripVertical, Plus, X } from "../../shared/ui/icons";
 import { sessionBrowserTabs, useShell } from "../shell/shellStore";
+import type { BrowserSashGutter } from "../shell/WorkbenchLayout";
 import { BrowserTab } from "./BrowserTab";
 import { reportMenuFailure, showBrowserTabMenu } from "./browser-tab-menu";
 
@@ -43,7 +44,17 @@ function tabName(url: string, title?: string) {
   }
 }
 
-export function BrowserDock() {
+export function BrowserDock({
+  embedded = false,
+  showGrip = false,
+  onPaneDragStart,
+  gutter,
+}: {
+  embedded?: boolean;
+  showGrip?: boolean;
+  onPaneDragStart?: (event: ReactPointerEvent<HTMLElement>) => void;
+  gutter?: BrowserSashGutter;
+} = {}) {
   const open = useShell((state) => state.browserOpen);
   const session = useShell((state) => state.activeWorkspaceId);
   // The strip is the session in front's pages; filtering here (not in the
@@ -80,32 +91,58 @@ export function BrowserDock() {
 
   return (
     <section
-      ref={resize.setPaneRef}
+      ref={embedded ? undefined : resize.setPaneRef}
       data-browser-dock=""
       aria-label="浏览器"
       hidden={!visible}
-      // Reserve a real gutter: z-index cannot put a DOM handle above a native
-      // sibling WebView. Its stage must begin beyond the whole grab area.
-      style={{ width: resize.width, paddingLeft: 8 }}
-      className="relative flex h-full min-h-0 min-w-0 shrink-0 flex-col border-l border-stroke bg-background-base"
+      // Standalone mode reserves a left gutter; embedded mode insets `BrowserTab`'s
+      // native WebView stage on whichever edges border a `<PaneSash>`.
+      style={embedded ? undefined : { width: resize.width, paddingLeft: 8 }}
+      className={
+        embedded
+          ? "relative flex h-full w-full min-h-0 min-w-0 flex-1 flex-col bg-background-base"
+          : "relative flex h-full min-h-0 min-w-0 shrink-0 flex-col border-l border-stroke bg-background-base"
+      }
     >
+      {embedded ? null : (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整浏览器宽度"
+          aria-valuenow={resize.width}
+          aria-valuemin={WIDTH_MIN}
+          aria-valuemax={maxWidth()}
+          data-tauri-drag-region="false"
+          tabIndex={0}
+          onPointerDown={resize.onPointerDown}
+          onDoubleClick={resize.onDoubleClick}
+          className={`absolute inset-y-0 left-0 z-10 w-2 cursor-col-resize touch-none select-none hover:bg-accent/15 ${resize.dragging ? "bg-accent/15" : ""}`}
+        >
+          <span aria-hidden className="pointer-events-none absolute inset-y-0 left-0 w-px bg-stroke" />
+        </div>
+      )}
       <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="调整浏览器宽度"
-        aria-valuenow={resize.width}
-        aria-valuemin={WIDTH_MIN}
-        aria-valuemax={maxWidth()}
-        data-tauri-drag-region="false"
-        tabIndex={0}
-        onPointerDown={resize.onPointerDown}
-        onDoubleClick={resize.onDoubleClick}
-        className={`absolute inset-y-0 left-0 z-10 w-2 cursor-col-resize touch-none select-none hover:bg-accent/15 ${resize.dragging ? "bg-accent/15" : ""}`}
+        className="tab-strip relative flex h-9 min-w-0 shrink-0 items-end bg-surface-sunken"
+        data-window-controls-pad={!embedded ? "" : undefined}
       >
-        <span aria-hidden className="pointer-events-none absolute inset-y-0 left-0 w-px bg-stroke" />
-      </div>
-      <div className="tab-strip relative flex h-9 min-w-0 shrink-0 items-end bg-surface-sunken">
-        <div role="tablist" aria-label="浏览器标签" className="scrollbar-none flex min-w-0 flex-1 items-end gap-0.5 overflow-x-auto overscroll-none pl-1.5 pr-1">
+        <div role="tablist" aria-label="浏览器标签" className="scrollbar-none flex h-full min-w-0 flex-1 items-end gap-0.5 overflow-x-auto overscroll-none pl-1.5 pr-1">
+          {showGrip && onPaneDragStart ? (
+            <div
+              role="button"
+              tabIndex={-1}
+              title="拖动以调整浏览器位置"
+              aria-label="拖动以调整浏览器位置"
+              className="mb-0.5 grid h-7 w-5 shrink-0 cursor-grab touch-none place-items-center rounded-control text-ink-3 hover:bg-fill hover:text-ink-2 active:cursor-grabbing"
+              onPointerDown={(event) => {
+                if (event.button !== 0) return;
+                event.preventDefault();
+                event.stopPropagation();
+                onPaneDragStart(event);
+              }}
+            >
+              <GripVertical className="size-3.5" strokeWidth={1.75} />
+            </div>
+          ) : null}
           {tabs.map((tab) => {
             const selected = shown?.path === tab.path;
             return (
@@ -171,19 +208,30 @@ export function BrowserDock() {
               </div>
             );
           })}
-          <div className="flex min-w-6 flex-1 items-center">
+          <div className="flex h-full min-w-6 flex-1 items-center">
             <button
               type="button"
+              data-no-drag
               title="新建标签页"
               aria-label="新建标签页"
               onClick={() => openBrowser("")}
-              className="grid size-7 place-items-center rounded-control text-ink-3 hover:bg-fill-strong hover:text-ink-1"
+              className="grid size-7 shrink-0 place-items-center rounded-control text-ink-3 hover:bg-fill-strong hover:text-ink-1"
             >
               <Plus className="size-3.5" strokeWidth={1.75} />
             </button>
+            {showGrip && onPaneDragStart ? (
+              <div
+                className="h-full min-w-4 flex-1 cursor-grab touch-none active:cursor-grabbing"
+                onPointerDown={(event) => {
+                  if (event.button !== 0) return;
+                  event.preventDefault();
+                  onPaneDragStart(event);
+                }}
+              />
+            ) : null}
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-0.5 pr-1.5">
+        <div className="flex shrink-0 items-center gap-0.5 self-center pr-1.5" data-no-drag>
           <button
             type="button"
             title="收起浏览器"
@@ -207,7 +255,7 @@ export function BrowserDock() {
           // the view it had not created yet. The column then showed an empty
           // pane (and the app held no view at all).
           <div key={tab.path} hidden={tab.path !== shown?.path} className="absolute inset-0 flex min-h-0 min-w-0">
-            <BrowserTab path={tab.path} url={tab.url} title={tab.title} active={tab.path === shown?.path} agent={tab.agent} scope={tab.scope} />
+            <BrowserTab path={tab.path} url={tab.url} title={tab.title} active={tab.path === shown?.path} agent={tab.agent} scope={tab.scope} gutter={embedded ? gutter : undefined} />
           </div>
         ))}
       </div>

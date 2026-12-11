@@ -14,8 +14,16 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SESSIONS_SCANNED: usize = 400;
 
 fn expand_home(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
+    let home = || std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if path == "~" {
+        if let Some(home) = home() {
+            return PathBuf::from(home);
+        }
+    } else if let Some(rest) = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\"))
+    {
+        if let Some(home) = home() {
             return PathBuf::from(home).join(rest);
         }
     }
@@ -44,6 +52,10 @@ pub struct FileHit {
     pub kind: String,
 }
 
+fn path_to_js(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
 fn relative_to(root: &Path, path: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)
@@ -53,13 +65,10 @@ fn relative_to(root: &Path, path: &Path) -> String {
 
 fn git(root: &Path, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new("git");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
+    crate::hide_window_console(&mut cmd);
     let output = cmd
         .arg("--no-pager")
+        .args(["-c", "core.quotePath=false"])
         .arg("-C")
         .arg(root)
         .args(args)
@@ -79,12 +88,12 @@ fn name_hits(root: &Path, query: &str) -> Vec<FileHit> {
         .unwrap_or_default();
     let mut hits = Vec::new();
     for line in listed.lines().filter(|line| !line.trim().is_empty()) {
-        let relative = line.trim().to_string();
+        let relative = line.trim().replace('\\', "/");
         if !relative.to_lowercase().contains(&needle) {
             continue;
         }
         hits.push(FileHit {
-            path: root.join(&relative).to_string_lossy().into_owned(),
+            path: path_to_js(&root.join(&relative)),
             relative,
             line: None,
             snippet: None,
@@ -109,13 +118,14 @@ fn content_hits(root: &Path, query: &str, skip: &[String]) -> Vec<FileHit> {
     let mut hits = Vec::new();
     for line in text.lines() {
         let Some((relative, rest)) = line.split_once(':') else { continue };
-        if skip.iter().any(|item| item == relative) {
+        let relative = relative.replace('\\', "/");
+        if skip.iter().any(|item| item == &relative) {
             continue;
         }
         let (line_number, snippet) = rest.split_once(':').unwrap_or(("0", rest));
         hits.push(FileHit {
-            path: root.join(relative).to_string_lossy().into_owned(),
-            relative: relative.to_string(),
+            path: path_to_js(&root.join(&relative)),
+            relative,
             line: line_number.parse().ok(),
             snippet: Some(snippet.trim().chars().take(240).collect()),
             kind: "content".into(),
@@ -144,7 +154,7 @@ fn walk_names(root: &Path, query: &str, hits: &mut Vec<FileHit>) {
             let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
             if name.to_lowercase().contains(&needle) {
                 hits.push(FileHit {
-                    path: path.to_string_lossy().into_owned(),
+                    path: path_to_js(&path),
                     relative: relative_to(root, &path),
                     line: None,
                     snippet: None,
@@ -234,22 +244,87 @@ fn matching_snippet(text: &str, query: &str) -> Option<String> {
     Some(text[start..end].replace('\n', " "))
 }
 
+#[derive(serde::Deserialize)]
+struct SearchTextPart {
+    text: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum SearchContent {
+    Text(String),
+    Parts(Vec<SearchTextPart>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(serde::Deserialize, Default)]
+struct SearchMessageBody {
+    role: Option<String>,
+    content: Option<SearchContent>,
+}
+
+/// 零 Base64 分配的搜索行视图：`serde` 在解析 `Parts` 时直接跳过 `image.data`，
+/// 使 169 MB 截图会话也可在数毫秒内完成全文检索而不爆内存。
+#[derive(serde::Deserialize, Default)]
+struct SearchLine {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    cwd: Option<String>,
+    role: Option<String>,
+    content: Option<SearchContent>,
+    message: Option<SearchMessageBody>,
+}
+
+fn extract_search_text(content: Option<SearchContent>) -> String {
+    match content {
+        Some(SearchContent::Text(text)) => text,
+        Some(SearchContent::Parts(parts)) => {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(text) = part.text {
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(&text);
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+fn ascii_contains_ignore_case(haystack: &[u8], lower_needle: &[u8]) -> bool {
+    if lower_needle.is_empty() {
+        return true;
+    }
+    haystack.windows(lower_needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(lower_needle.iter())
+            .all(|(&h, &n)| h.to_ascii_lowercase() == n)
+    })
+}
+
 /// Search one JSONL file incrementally. Real Pi records nest role/content under
 /// `message`; accepting the root as a fallback also keeps older fixtures valid.
 /// A hit returns as soon as its title and snippet are known, instead of building
 /// a second lowercase copy of the entire conversation first.
 fn session_hit(path: &Path, query: &str) -> Option<SessionHit> {
     let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > MAX_FILE_BYTES * 8 {
+    // 跳过图片 Base64 分配后可安全检索 256 MB 级长会话，不再静默漏掉 16 MB 以上的重度多模态会话。
+    if meta.len() > MAX_FILE_BYTES * 128 {
         return None;
     }
     let file = std::fs::File::open(path).ok()?;
-    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut raw = Vec::with_capacity(8192);
     let mut title = String::new();
     let mut cwd = None;
     let mut title_match = false;
     let mut snippet = None;
+    let ascii_query = query.is_ascii().then_some(query.as_bytes());
+    let mut saw_header = false;
     loop {
         raw.clear();
         match reader.read_until(b'\n', &mut raw) {
@@ -257,24 +332,27 @@ fn session_hit(path: &Path, query: &str) -> Option<SessionHit> {
             Ok(_) => {}
             Err(_) => return None,
         }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else { continue };
-        if value.get("type").and_then(|kind| kind.as_str()) == Some("session") {
-            cwd = value.get("cwd").and_then(|value| value.as_str()).map(str::to_owned);
+        // 一旦拿到 cwd 与首条用户标题，对纯 ASCII 查询先做裸字节不区分大小写预筛，
+        // 命不中直接跳过整行 JSON 解析。
+        if saw_header && !title.is_empty() {
+            if let Some(needle) = ascii_query {
+                if !ascii_contains_ignore_case(&raw, needle) {
+                    continue;
+                }
+            }
         }
-        let message = value.get("message").unwrap_or(&value);
-        let role = message.get("role").and_then(|v| v.as_str()).unwrap_or("");
-        let text = message
-            .get("content")
-            .map(|content| match content {
-                serde_json::Value::String(text) => text.clone(),
-                serde_json::Value::Array(parts) => parts
-                    .iter()
-                    .filter_map(|part| part.get("text").and_then(|v| v.as_str()))
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                _ => String::new(),
-            })
-            .unwrap_or_default();
+        let Ok(value) = serde_json::from_slice::<SearchLine>(&raw) else { continue };
+        if value.kind.as_deref() == Some("session") {
+            cwd = value.cwd;
+            saw_header = true;
+            continue;
+        }
+        saw_header = true;
+        let (role, content) = match value.message {
+            Some(msg) => (msg.role.unwrap_or_default(), msg.content),
+            None => (value.role.unwrap_or_default(), value.content),
+        };
+        let text = extract_search_text(content);
         if text.trim().is_empty() {
             continue;
         }
@@ -341,12 +419,46 @@ pub async fn search_sessions(query: String) -> Result<Vec<SessionHit>, String> {
             }
         }
         files.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let candidates: Vec<PathBuf> = files
+            .into_iter()
+            .take(MAX_SESSIONS_SCANNED)
+            .map(|(path, _)| path)
+            .collect();
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .clamp(1, 8);
         let mut hits = Vec::new();
-        for (path, _) in files.into_iter().take(MAX_SESSIONS_SCANNED) {
-            if let Some(hit) = session_hit(&path, &query) {
+        // 按最近修改顺序分批并行扫描，凑满 MAX_SESSION_HITS 立刻早停并严格保留时间倒序。
+        let wave_size = (threads * 4).max(16);
+        for wave in candidates.chunks(wave_size) {
+            let chunk = wave.len().div_ceil(threads);
+            let found = std::sync::Mutex::new(Vec::<(usize, SessionHit)>::new());
+            std::thread::scope(|scope| {
+                for (block_idx, slice) in wave.chunks(chunk.max(1)).enumerate() {
+                    let base = block_idx * chunk.max(1);
+                    let query = &query;
+                    let found = &found;
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        for (offset, path) in slice.iter().enumerate() {
+                            if let Some(hit) = session_hit(path, query) {
+                                local.push((base + offset, hit));
+                            }
+                        }
+                        if !local.is_empty() {
+                            if let Ok(mut guard) = found.lock() {
+                                guard.extend(local);
+                            }
+                        }
+                    });
+                }
+            });
+            let mut batch = found.into_inner().unwrap_or_default();
+            batch.sort_by_key(|(idx, _)| *idx);
+            for (_, hit) in batch {
                 hits.push(hit);
                 if hits.len() >= MAX_SESSION_HITS {
-                    break;
+                    return Ok(hits);
                 }
             }
         }
@@ -400,5 +512,33 @@ mod tests {
         assert_eq!(snippet, "这是中文前缀，需要检索 Rust 性能");
         let expanded = matching_snippet("xİy", "y").unwrap();
         assert_eq!(expanded, "xİy");
+    }
+
+    #[test]
+    fn git_search_preserves_unicode_filenames_and_forward_slashes() {
+        let dir = std::env::temp_dir().join(format!("orbit-search-utf8-{}", uuid::Uuid::new_v4()));
+        let docs = dir.join("文档");
+        std::fs::create_dir_all(&docs).unwrap();
+        let file = docs.join("说明.md");
+        std::fs::write(&file, "Orbit 中文全文检索\n").unwrap();
+
+        let mut init = Command::new("git");
+        crate::hide_window_console(&mut init);
+        assert!(init.arg("-C").arg(&dir).arg("init").status().unwrap().success());
+        let mut add = Command::new("git");
+        crate::hide_window_console(&mut add);
+        assert!(add.arg("-C").arg(&dir).args(["add", "."]).status().unwrap().success());
+
+        let names = name_hits(&dir, "说明");
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].relative, "文档/说明.md");
+        assert!(!names[0].path.contains('\\'), "{}", names[0].path);
+
+        let contents = content_hits(&dir, "全文检索", &[]);
+        assert_eq!(contents.len(), 1);
+        assert_eq!(contents[0].relative, "文档/说明.md");
+        assert!(!contents[0].path.contains('\\'), "{}", contents[0].path);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

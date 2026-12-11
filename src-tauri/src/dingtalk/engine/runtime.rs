@@ -97,6 +97,7 @@ impl Core {
                     && (binding.allowed_senders.is_empty()
                         || binding.allowed_senders.contains(&record.sender_id))
             })
+            && record.parent_id.is_empty()
             && matches!(self.workflow_candidates(record), Ok(None))
             && self.evolved_skills(record).is_empty()
     }
@@ -119,6 +120,13 @@ impl Core {
         thread::spawn(move || {
             while let Some(core) = weak.upgrade() {
                 if core.config().enabled {
+                    {
+                        let mut inner = core.lock();
+                        if core.recover_expired_leases(&mut inner, now_ms()) {
+                            drop(inner);
+                            core.sink.changed();
+                        }
+                    }
                     if let Err(error) = core.employee_tick() {
                         log::debug!("dingtalk: scheduled workflows: {error}");
                     }

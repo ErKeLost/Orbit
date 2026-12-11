@@ -70,13 +70,13 @@ const TOOLS = [
     command: "Terminal: Toggle",
     label: "终端",
     icon: Terminal,
-    run: () => useShell.getState().setTerminalOpen(true),
+    run: () => useShell.getState().openWorkbenchPanel("terminal"),
   },
   {
     command: "Panel: Toggle Inspector",
     label: "检视栏",
     icon: PanelRightToggle,
-    run: () => useShell.getState().setInspectorOpen(true),
+    run: () => useShell.getState().openWorkbenchPanel("inspector"),
   },
 ] as const;
 

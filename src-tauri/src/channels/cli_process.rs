@@ -48,8 +48,8 @@ pub(crate) fn run_command_with_stdin(command: &mut Command, stdin: Stdio, timeou
         .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    own_process_group(command);
     crate::hide_window_console(command);
+    own_process_group(command);
     let mut child = command.spawn().map_err(|error| format!("无法启动 {}：{error}", Path::new(command.get_program()).display()))?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let (out_fd, err_fd) = (fd_of(&stdout), fd_of(&stderr));
@@ -72,8 +72,8 @@ pub(crate) fn run_command_with_stdin(command: &mut Command, stdin: Stdio, timeou
         thread::sleep(Duration::from_millis(25));
     };
     // 进程已经退出：正常情况下管道立刻 EOF。等一小会儿是为了读线程把最后一块读完。
-    let grace = Duration::from_secs(2);
-    let (out, err) = (stdout.finish(grace), stderr.finish(grace));
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    let (out, err) = (stdout.finish_until(drain_deadline), stderr.finish_until(drain_deadline));
     Ok(Output {
         code: status.and_then(|status| status.code()),
         stdout: String::from_utf8_lossy(&out).into_owned(),
@@ -84,13 +84,21 @@ pub(crate) fn run_command_with_stdin(command: &mut Command, stdin: Stdio, timeou
 
 /// 子进程单独一个进程组，超时时可以整组杀。
 #[cfg(unix)]
-fn own_process_group(command: &mut Command) {
+pub(crate) fn own_process_group(command: &mut Command) {
     use std::os::unix::process::CommandExt;
     command.process_group(0);
 }
 
-#[cfg(not(unix))]
-fn own_process_group(_command: &mut Command) {}
+#[cfg(windows)]
+pub(crate) fn own_process_group(command: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(crate) fn own_process_group(_command: &mut Command) {}
 
 /// 杀掉整个进程组（负 pid）：dws 和它拉起来的子进程一起。
 #[cfg(unix)]
@@ -102,7 +110,12 @@ fn kill_group(pid: u32) {
     let _ = pid;
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn kill_group(pid: u32) {
+    crate::windows::kill_tree(pid);
+}
+
+#[cfg(not(any(unix, windows)))]
 fn kill_group(_pid: u32) {}
 
 #[cfg(unix)]
@@ -115,7 +128,7 @@ fn fd_of<T>(_stream: &Option<T>) -> i32 {
     -1
 }
 
-/// 一路输出（stdout 或 stderr）的收集器：线程在后台读，`finish` 最多等一会儿。
+/// 一路输出（stdout 或 stderr）的收集器：线程在后台读，`finish_until` 最多等一会儿。
 struct Collector {
     buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -132,8 +145,7 @@ impl Collector {
         let (buffer, done, abandoned) = (collector.buffer.clone(), collector.done.clone(), collector.abandoned.clone());
         if let Some(stream) = stream {
             thread::spawn(move || {
-                let chunk = read_until_closed(stream, fd, &abandoned);
-                *buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = chunk;
+                read_until_closed(stream, fd, &buffer, &abandoned);
                 done.store(true, std::sync::atomic::Ordering::SeqCst);
             });
         } else {
@@ -142,57 +154,89 @@ impl Collector {
         collector
     }
 
-    /// 等线程读完（最多 `grace`），然后交出读到的东西；没读完的线程被叫去自己退出。
-    fn finish(self, grace: Duration) -> Vec<u8> {
-        let deadline = Instant::now() + grace;
+    /// 等线程读完（最多到 `deadline`），然后交出已经读到的字节；没读完的线程下次唤醒时自行退出。
+    fn finish_until(self, deadline: Instant) -> Vec<u8> {
         while !self.done.load(std::sync::atomic::Ordering::SeqCst) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(10));
         }
-        self.abandoned.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.abandoned.store(true, std::sync::atomic::Ordering::Relaxed);
         std::mem::take(&mut *self.buffer.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 }
 
-/// 一直读到 EOF；`abandoned` 置位后不再等（进程已经死了，管道被谁攥着也不关）。
+/// 一直读到 EOF，边读边写入共享缓冲区；`abandoned` 置位后不再等（进程已经死了，管道被孙进程攥着也不丢已读输出）。
 #[cfg(unix)]
-fn read_until_closed(mut stream: impl Read, fd: i32, abandoned: &std::sync::atomic::AtomicBool) -> Vec<u8> {
+fn read_until_closed(
+    mut stream: impl Read,
+    fd: i32,
+    buffer: &std::sync::Mutex<Vec<u8>>,
+    abandoned: &std::sync::atomic::AtomicBool,
+) {
     use std::sync::atomic::Ordering;
-    let mut buffer = Vec::new();
-    let mut chunk = [0u8; 16 * 1024];
+    let mut scratch = [0u8; 16 * 1024];
     loop {
-        let mut poller = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: `poll` only reads the struct we just filled in.
-        let ready = unsafe { libc::poll(&mut poller, 1, 200) };
-        if ready < 0 {
-            let errno = std::io::Error::last_os_error().raw_os_error();
-            if errno == Some(libc::EINTR) {
-                continue;
-            }
-            break;
-        }
-        if ready == 0 {
-            if abandoned.load(Ordering::SeqCst) {
+        if fd >= 0 {
+            let mut poller = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // SAFETY: `poll` only reads the struct we just filled in.
+            let ready = unsafe { libc::poll(&mut poller, 1, 200) };
+            if ready < 0 {
+                let errno = std::io::Error::last_os_error().raw_os_error();
+                if errno == Some(libc::EINTR) {
+                    continue;
+                }
                 break;
             }
-            continue;
-        }
-        if poller.revents & libc::POLLIN == 0 {
+            if ready == 0 {
+                if abandoned.load(Ordering::Relaxed) {
+                    break;
+                }
+                continue;
+            }
+            if poller.revents & libc::POLLIN == 0 {
+                break;
+            }
+        } else if abandoned.load(Ordering::Relaxed) {
             break;
         }
-        match stream.read(&mut chunk) {
+        match stream.read(&mut scratch) {
             Ok(0) => break,
-            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Ok(n) => {
+                buffer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend_from_slice(&scratch[..n]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
+        if abandoned.load(Ordering::Relaxed) {
+            break;
+        }
     }
-    buffer
 }
 
 #[cfg(not(unix))]
-fn read_until_closed(mut stream: impl Read, _fd: i32, _abandoned: &std::sync::atomic::AtomicBool) -> Vec<u8> {
-    let mut buffer = Vec::new();
-    let _ = stream.read_to_end(&mut buffer);
-    buffer
+fn read_until_closed(
+    mut stream: impl Read,
+    _fd: i32,
+    buffer: &std::sync::Mutex<Vec<u8>>,
+    abandoned: &std::sync::atomic::AtomicBool,
+) {
+    use std::sync::atomic::Ordering;
+    let mut scratch = [0u8; 16 * 1024];
+    while !abandoned.load(Ordering::Relaxed) {
+        match stream.read(&mut scratch) {
+            Ok(0) => break,
+            Ok(n) => {
+                buffer
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .extend_from_slice(&scratch[..n]);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
 }
 
 /// 把一次失败的输出变成一句人能照着做的话：JSON 里的 error.message 最准，其次 stderr
@@ -256,23 +300,36 @@ pub(crate) fn loose_object(text: &str) -> Option<Value> {
 
 
 #[cfg(unix)]
-fn signal_terminate(pid: u32) {
+fn signal_terminate(pid: u32) -> bool {
     // SAFETY: `kill` takes plain integers and has no memory-safety preconditions.
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGTERM);
-    }
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 }
 }
 
-#[cfg(not(unix))]
-fn signal_terminate(_pid: u32) {}
+#[cfg(windows)]
+fn signal_terminate(pid: u32) -> bool {
+    crate::windows::send_ctrl_break(pid)
+}
 
-/// 优雅停一个 dws 进程：先关 stdin、发 SIGTERM，让它自己退订；超过宽限期才强杀。
+#[cfg(not(any(unix, windows)))]
+fn signal_terminate(_pid: u32) -> bool {
+    false
+}
+
+/// 优雅停一个 dws 进程：先关 stdin、发终止信号，让它自己退订；超过宽限期才整组强杀。
 pub(crate) fn terminate(child: &mut Child, grace: Duration) {
     drop(child.stdin.take());
     if child.try_wait().ok().flatten().is_some() {
         return;
     }
-    signal_terminate(child.id());
+    let signaled = signal_terminate(child.id());
+    #[cfg(windows)]
+    let grace = if signaled {
+        grace
+    } else {
+        grace.min(Duration::from_millis(600))
+    };
+    #[cfg(not(windows))]
+    let _ = signaled;
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
         if child.try_wait().ok().flatten().is_some() {
@@ -280,6 +337,8 @@ pub(crate) fn terminate(child: &mut Child, grace: Duration) {
         }
         thread::sleep(Duration::from_millis(30));
     }
+    #[cfg(windows)]
+    crate::windows::kill_tree(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -288,6 +347,7 @@ pub(crate) fn terminate(child: &mut Child, grace: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::path::PathBuf;
     #[test]
     fn failures_surface_the_sentence_a_person_can_act_on() {
@@ -300,6 +360,33 @@ mod tests {
         let silent = Output { code: Some(7), stdout: String::new(), stderr: String::new(), timed_out: false };
         assert!(describe_failure(&silent).contains('7'));
     }
+
+    #[test]
+    fn collector_preserves_bytes_already_read_when_a_grandchild_holds_the_pipe_open() {
+        struct HangingPipe {
+            sent: bool,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl Read for HangingPipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if !self.sent {
+                    self.sent = true;
+                    let data = b"{\"ok\":true}\n";
+                    buf[..data.len()].copy_from_slice(data);
+                    return Ok(data.len());
+                }
+                let _ = self.release.recv();
+                Ok(0)
+            }
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let collector = Collector::spawn(Some(HangingPipe { sent: false, release: rx }), -1);
+        thread::sleep(Duration::from_millis(40));
+        let collected = collector.finish_until(Instant::now() + Duration::from_millis(60));
+        assert_eq!(collected, b"{\"ok\":true}\n");
+        drop(tx);
+    }
+
     #[cfg(unix)]
     fn script(name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -341,6 +428,7 @@ mod tests {
     }
 
     /// 等脚本写出「已启动」标记：刚编译完时机器很忙，固定 sleep 不能保证 bash 已经跑到了 trap 那行。
+    #[cfg(unix)]
     fn wait_started(started: &Path) {
         let deadline = Instant::now() + Duration::from_secs(15);
         while !started.exists() {

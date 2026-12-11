@@ -1,3 +1,4 @@
+import { sessionPathKey } from "../../../lib/projects";
 import { firstLeafId, removePane, siblingLeafId } from "../paneLayout";
 import { CHAT_PANE_ID, HOME_WORKSPACE_ID, isHomeWorkspace, newHomeWorkspace, projectWorkspaceTabs, type WorkspaceTab } from "../shellModel";
 
@@ -7,8 +8,9 @@ type SessionViews = { workspaces: WorkspaceTab[]; activeWorkspaceId: string; act
 export function removeSessionViews(state: SessionViews, path: string, owners: ReadonlySet<string>): SessionViews {
   const removedIds = new Set<string>();
   let changed = false;
+  const targetKey = sessionPathKey(path);
   const workspaces = state.workspaces.flatMap(workspace => {
-    const ownsPrimary = owners.has(workspace.connectionId) || workspace.sessionPath === path;
+    const ownsPrimary = owners.has(workspace.connectionId) || (workspace.sessionPath !== undefined && sessionPathKey(workspace.sessionPath) === targetKey);
     const primaryPane = Object.keys(workspace.sessions).find(id => workspace.sessions[id].connectionId === workspace.connectionId);
     const removedPanes = Object.keys(workspace.sessions).filter(id =>
       owners.has(workspace.sessions[id].connectionId) || (ownsPrimary && id === (primaryPane ?? CHAT_PANE_ID)));

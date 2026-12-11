@@ -62,34 +62,58 @@ impl Jpeg {
 
     /// Convert, compare, and encode. An empty result means the frame was
     /// visually identical to the previous one.
+    ///
+    /// 先在原始 BGRA 行上忽略 Alpha 通道做逐像素比较，静止画面零 RGB 转换直接返回，
+    /// 仅在像素真正变化时再做 BGRA→RGB 转换与 JPEG 编码（静态 60fps 下省去 ~660 MB/s 无效写入）。
     pub fn encode(&mut self, frame: &RawFrame) -> Result<Vec<Encoded>, String> {
         let width = frame.width;
         let height = frame.height;
         let width_usize = width as usize;
         let height_usize = height as usize;
-        let row_bytes = width_usize * 3;
+        let bgra_row_bytes = width_usize * 4;
+        let total_bgra = bgra_row_bytes * height_usize;
 
-        // Moved out and back so the row visitor can borrow it mutably while
-        // `self` still holds the rest of the state.
+        let mut changed = self.previous.len() != total_bgra;
+        if !changed {
+            let previous = &self.previous;
+            let mut offset = 0usize;
+            let mut diff_bits = 0usize;
+            let checked = frame.pixels.for_each_row(width_usize, height_usize, &mut |row| {
+                if !changed {
+                    let prev_row = &previous[offset..offset + bgra_row_bytes];
+                    if bgra_row_differs(row, prev_row, &mut diff_bits) {
+                        changed = true;
+                    }
+                }
+                offset += bgra_row_bytes;
+            });
+            if let Err(error) = checked {
+                return Err(error);
+            }
+            if !changed {
+                return Ok(Vec::new());
+            }
+        }
+
+        let row_bytes = width_usize * 3;
         let mut rgb = std::mem::take(&mut self.rgb);
+        let mut previous = std::mem::take(&mut self.previous);
         rgb.resize(row_bytes * height_usize, 0);
-        let mut offset = 0usize;
+        previous.resize(total_bgra, 0);
+        let mut rgb_offset = 0usize;
+        let mut bgra_offset = 0usize;
         let converted = frame.pixels.for_each_row(width_usize, height_usize, &mut |row| {
-            let target = &mut rgb[offset..offset + row_bytes];
-            bgra_to_rgb_row(row, target);
-            offset += row_bytes;
+            previous[bgra_offset..bgra_offset + bgra_row_bytes].copy_from_slice(row);
+            bgra_to_rgb_row(row, &mut rgb[rgb_offset..rgb_offset + row_bytes]);
+            bgra_offset += bgra_row_bytes;
+            rgb_offset += row_bytes;
         });
         if let Err(error) = converted {
             self.rgb = rgb;
+            self.previous = previous;
             return Err(error);
         }
-
-        if self.previous.len() == rgb.len() && !differs(&rgb, &self.previous) {
-            self.rgb = rgb;
-            return Ok(Vec::new());
-        }
-        self.previous.clear();
-        self.previous.extend_from_slice(&rgb);
+        self.previous = previous;
 
         self.output.clear();
         let mut encoder = JpegEncoder::new_with_quality(&mut self.output, self.quality);
@@ -107,27 +131,35 @@ impl Jpeg {
     }
 }
 
-fn differs(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return true;
-    }
-    // Eight bytes at a time, then the remainder: rounding down and stopping
-    // there would leave the last few pixels of the buffer uncompared, which is
-    // exactly the kind of hole that turns into "the preview froze".
+/// 比较两行紧密打包的 BGRA 像素（每 4 字节 `[B, G, R, A]`），忽略不参与 JPEG 编码的 Alpha 通道。
+fn bgra_row_differs(left: &[u8], right: &[u8], changed: &mut usize) -> bool {
+    // 小端序下两个像素共 8 字节：`[B0, G0, R0, A0, B1, G1, R1, A1]`，掩码屏蔽 A0(byte 3) 与 A1(byte 7)。
+    const BGR_MASK_LE: u64 = 0x00FF_FFFF_00FF_FFFF;
     let aligned = left.len() & !7;
-    let mut changed = 0usize;
     for offset in (0..aligned).step_by(8) {
-        let a = u64::from_ne_bytes(left[offset..offset + 8].try_into().expect("8 bytes"));
-        let b = u64::from_ne_bytes(right[offset..offset + 8].try_into().expect("8 bytes"));
-        if a == b {
+        let a = u64::from_le_bytes(left[offset..offset + 8].try_into().expect("8 bytes"));
+        let b = u64::from_le_bytes(right[offset..offset + 8].try_into().expect("8 bytes"));
+        let diff = (a ^ b) & BGR_MASK_LE;
+        if diff == 0 {
             continue;
         }
-        changed += (a ^ b).count_ones() as usize;
-        if changed > CHANGE_THRESHOLD {
+        *changed += diff.count_ones() as usize;
+        if *changed > CHANGE_THRESHOLD {
             return true;
         }
     }
-    left[aligned..] != right[aligned..] || changed > CHANGE_THRESHOLD
+    for offset in (aligned..left.len()).step_by(4) {
+        let diff = ((left[offset] ^ right[offset]) as u32)
+            | (((left[offset + 1] ^ right[offset + 1]) as u32) << 8)
+            | (((left[offset + 2] ^ right[offset + 2]) as u32) << 16);
+        if diff != 0 {
+            *changed += diff.count_ones() as usize;
+            if *changed > CHANGE_THRESHOLD {
+                return true;
+            }
+        }
+    }
+    *changed > CHANGE_THRESHOLD
 }
 
 /// One BGRA row (already packed to `width * 4`) → one packed RGB row.

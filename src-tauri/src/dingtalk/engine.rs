@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,7 +22,7 @@ use super::dws::{self, ContextMessage, SendRequest};
 use crate::channels::cli_process::{describe_failure, run, terminate};
 use super::rates;
 use super::event::{self, Incoming, Line};
-use super::{draft_context, hindsight, learning, memory};
+use super::{draft_context, facts, hindsight, learning, memory};
 use crate::channels::guard::{self, GuardOptions};
 use super::model::{self, status, Config, Record, RecordPatch, MODE_AUTO};
 
@@ -35,7 +36,7 @@ mod command_receipt;
 mod owner_watch;
 pub(super) mod owner_command;
 mod owner_history;
-mod tasks;
+pub(crate) mod tasks;
 pub(super) mod task_context;
 pub(super) mod task_route;
 
@@ -45,8 +46,16 @@ const STABLE_AFTER: Duration = Duration::from_secs(30);
 const SEEN_TTL: Duration = Duration::from_secs(10 * 60);
 const SEEN_MAX: usize = 4000;
 const AUTH_TTL: Duration = Duration::from_secs(60);
+/// 写入路径核验租约：对真实 dws 二进制复用 10 秒，避免单条消息生命周期冷启动 5~8 次 `dws auth status`。
+const AUTH_VERIFY_TTL: Duration = Duration::from_secs(10);
+/// 超过该大小视为真实二进制而非测试脚本，启用 `verified_owner` 租约缓存。
+const REAL_BINARY_MIN_BYTES: u64 = 65_536;
 /// 没拿到登录态（超时、dws 出错）时也缓存一小会儿：别让每次刷新都再起一个卡住的 dws。
 const AUTH_FAIL_TTL: Duration = Duration::from_secs(30);
+/// 僵尸 `RUNNING` 起草记录最多自动恢复重跑次数。
+const MAX_LEASE_RECOVERIES: u32 = 2;
+/// 原子写盘临时文件递增序号，避免多线程在锁外写同一文件时撞上固定 `.json.tmp`。
+static NEXT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 /// dws 第一次跑会往 ~/.dws 铺一遍 skills，慢；之后就是一两秒的事。
 const AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(25);
 const RATES_FILE: &str = "dingtalk-rates.json";
@@ -135,9 +144,12 @@ struct Inner {
     login: Progress,
     install: Progress,
     auth: Option<(Instant, AuthSnapshot)>,
+    verified_auth: Option<(Instant, PathBuf, Option<SystemTime>, String, String)>,
     version: Option<(PathBuf, String)>,
     /// 发出去的问答，起草前按相似度取回（见 `memory.rs`）。单独落盘：收件箱会被清。
     memory: Vec<memory::Entry>,
+    /// L2 结构化动态事实与跨组黑话词典（`dingtalk-facts.json`）。
+    facts: Vec<facts::TeamFact>,
     hindsight_index: hindsight::Index,
     hindsight_error: Option<String>,
     hindsight_pending: HashSet<String>,
@@ -191,7 +203,7 @@ fn validate_uploads(paths: &[String]) -> Result<Vec<Upload>, String> {
     }
     let mut uploads = Vec::new();
     for path in paths {
-        let canonical = std::fs::canonicalize(path).map_err(|_| format!("附件不可读：{path}"))?;
+        let canonical = dunce::canonicalize(path).map_err(|_| format!("附件不可读：{path}"))?;
         let meta = std::fs::symlink_metadata(&canonical).map_err(|_| format!("附件不可读：{path}"))?;
         if !meta.is_file() || meta.len() == 0 {
             return Err(format!("不是可以发送的文件：{path}"));
@@ -222,9 +234,15 @@ pub(crate) struct Core {
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let body = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    let temp = path.with_extension("json.tmp");
+    let seq = NEXT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state.json");
+    let temp = path.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     std::fs::write(&temp, body).map_err(|e| e.to_string())?;
-    std::fs::rename(&temp, path).map_err(|e| e.to_string())
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 fn read_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
@@ -286,6 +304,7 @@ impl Core {
             }
         }
         let memory = read_json(&dir.join(MEMORY_FILE));
+        let facts: Vec<facts::TeamFact> = read_json(&facts::path(&dir));
         let hindsight_index = read_json(&dir.join(HINDSIGHT_INDEX_FILE));
         let now = now_ms();
         let max_age = config.max_message_age_secs as i64 * 1000;
@@ -317,7 +336,7 @@ impl Core {
         let mut rates: rates::Window = read_json(&dir.join(RATES_FILE));
         rates.expire(now);
         for record in &inbox { rates.observe(record, now); }
-        let mut inner = Inner { config, inbox, memory, hindsight_index, rates, ..Inner::default() };
+        let mut inner = Inner { config, inbox, memory, facts, hindsight_index, rates, ..Inner::default() };
         // A successful platform delivery can precede the ledger rename. Recover only
         // receipts explicitly marked at send time. Never re-import cleared or legacy chat.
         let recoverable: Vec<_> = inner.inbox.iter().filter(|r| r.status == status::SENT && r.learned_method
@@ -372,7 +391,17 @@ impl Core {
         }
     }
 
+    fn persist_facts(&self, inner: &Inner) {
+        if let Err(error) = write_json(&facts::path(&self.dir), &inner.facts) {
+            log::warn!("dingtalk: could not save team facts: {error}");
+        }
+    }
+
     fn persist_memory(&self, inner: &mut Inner) {
+        self.persist_memory_with_inbox(inner, true);
+    }
+
+    fn persist_memory_with_inbox(&self, inner: &mut Inner, flush_inbox: bool) {
         if let Err(error) = write_json(&self.dir.join(MEMORY_FILE), &inner.memory) {
             log::warn!("dingtalk: could not save memory: {error}");
             return;
@@ -391,7 +420,9 @@ impl Core {
             }
             acknowledged |= record.pending_lesson.take().is_some();
         }
-        if acknowledged { self.persist_inbox(inner); }
+        if flush_inbox && acknowledged {
+            self.persist_inbox(inner);
+        }
     }
 
     pub(crate) fn config(&self) -> Config {
@@ -435,6 +466,7 @@ impl Core {
             write_json(&self.dir.join("dingtalk.json"), &saved)?;
             if restart {
                 inner.auth = None;
+                inner.verified_auth = None;
             }
             inner.refresh_owner_grants(&saved, restart);
             inner.config = saved.clone();
@@ -497,24 +529,77 @@ impl Core {
 
     /* -------------------------------------------------------- 收件箱 */
 
+    /// 回收因前端 WebView 刷新或异常中断滞留在 `RUNNING` 超过租约时限的普通起草记录。
+    /// 正在跑长耗时开发会话（`has_development()`）或本地电脑指令的记录不在此回收。
+    fn recover_expired_leases(&self, inner: &mut Inner, now: i64) -> bool {
+        let lease_ms = (inner.config.turn_timeout_secs.max(120) as i64 + 120) * 1000;
+        let mut recovered = false;
+        for row in &mut inner.inbox {
+            if row.status != status::RUNNING
+                || row.host_run
+                || row.owner_command
+                || row.has_development()
+                || inner.task_busy.contains(&row.id)
+                || inner.sending.contains_key(&row.id)
+            {
+                continue;
+            }
+            let Some(claimed_at) = row.claimed_at else { continue };
+            if now.saturating_sub(claimed_at) < lease_ms {
+                continue;
+            }
+            row.draft_run.clear();
+            row.claimed_at = None;
+            if row.claim_attempts < MAX_LEASE_RECOVERIES {
+                row.claim_attempts += 1;
+                row.status = status::QUEUED.into();
+                row.notes.push(format!("起草租约超时（第 {} 次），已自动重新排队", row.claim_attempts));
+            } else {
+                row.status = status::NEEDS_YOU.into();
+                row.needs_human = true;
+                row.orbit_only = true;
+                row.error = "起草租约连续超时中断，请检查会话或手动重试".into();
+            }
+            recovered = true;
+        }
+        if recovered {
+            self.persist_inbox(inner);
+        }
+        recovered
+    }
+
     pub(crate) fn claim_frontend(self: &Arc<Self>, busy: &[String], attempted: &[String]) -> Result<Option<Record>, String> {
         let report = self.status(false);
         let owner = report["auth"]["ownerProfile"].as_str().unwrap_or_default();
         if report["auth"]["authenticated"].as_bool() != Some(true) || owner.is_empty() {
             return Ok(None);
         }
-        let id = {
-            let inner = self.lock();
-            inner.inbox.iter().filter(|row| {
+        let now = now_ms();
+        let (id, recovered) = {
+            let mut inner = self.lock();
+            let recovered = self.recover_expired_leases(&mut inner, now);
+            let done_ids: HashSet<&str> = inner.inbox.iter()
+                .filter(|r| matches!(r.status.as_str(), status::SENT | status::DRAFTED) || r.development_completed)
+                .map(|r| r.id.as_str())
+                .collect();
+            let id = inner.inbox.iter().filter(|row| {
                 row.status == status::QUEUED && row.owner_profile == owner
                     && inner.config.binding(&row.binding_id).is_some_and(|binding| binding.enabled
                         && binding.cwd == row.cwd && binding.conversation_id == row.conversation_id)
-                    && !busy.contains(&row.binding_id) && !attempted.contains(&row.id)
+                    // 堆叠子任务等待上游依赖子任务完成开发后再认领。
+                    && (row.depends_on_id.is_empty() || done_ids.contains(row.depends_on_id.as_str()))
+                    // 一拆多子任务彼此使用独立 Worktree，不被同一群普通起草的 busy 阻塞。
+                    && (!row.parent_id.is_empty() || !busy.contains(&row.binding_id))
+                    && !attempted.contains(&row.id)
                     && !self.host_draft_eligible(&inner, row)
                     && !inner.inbox.iter().any(|running| running.status == status::RUNNING && running.host_run
                         && running.owner_profile == owner && running.binding_id == row.binding_id)
-            }).min_by_key(|row| row.received_at).map(|row| row.id.clone())
+            }).min_by_key(|row| row.received_at).map(|row| row.id.clone());
+            (id, recovered)
         };
+        if recovered && id.is_none() {
+            self.sink.changed();
+        }
         id.map(|id| self.update_record(&id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() })).transpose()
     }
 
@@ -598,12 +683,23 @@ impl Core {
             };
             let mut record = inner.inbox[index].clone();
             if let Some(branch) = &patch.requested_base_branch {
-                if patch.expected_draft_run.is_none() || patch.orbit_only != Some(true)
+                let release_branches = facts::active_release_branches(&inner.facts, memory::Scope::from(&record), now_ms());
+                let allowed_stage = patch.orbit_only == Some(true) || patch.awaiting_confirm == Some(true);
+                if patch.expected_draft_run.is_none() || !allowed_stage
                     || record.assignment.is_some() || record.owner_command || record.has_development()
-                    || !tasks::is_requested_base(&record, branch) {
+                    || !tasks::is_requested_base_with_context(&record, branch, &release_branches, &[]) {
                     return Err("无法从本条需求核实指定的基线分支，请在 Orbit 中确认。".into());
                 }
                 record.requested_base_branch = Some(branch.clone());
+            }
+            if let Some(target) = &patch.requested_target_branch {
+                if !model::valid_branch_name(target) || target == "HEAD" {
+                    return Err(format!("目标分支名无效：{target}"));
+                }
+                record.requested_target_branch = Some(target.clone());
+            }
+            if let Some(roots) = &patch.target_roots {
+                record.target_roots = roots.iter().map(|r| r.trim().to_owned()).filter(|r| !r.is_empty()).collect();
             }
             if let Some((origin, lesson)) = completed {
                 if inner.draft_scope(id).is_none() || origin.session_path != record.session_path || origin.owner_profile != record.owner_profile
@@ -631,15 +727,18 @@ impl Core {
             if starting {
                 record.host_run = host;
                 record.draft_run = uuid::Uuid::new_v4().to_string();
+                record.claimed_at = Some(now_ms());
                 record.development_completed = false;
-                if !record.has_development() {
+                if !record.has_development() && record.parent_id.is_empty() {
                     record.requested_base_branch = None;
+                    record.requested_target_branch = None;
                 }
                 record.session_path.clear();
                 record.memory_receipt = None;
             } else if record.status != status::RUNNING {
                 record.host_run = false;
                 record.draft_run.clear();
+                record.claimed_at = None;
             }
             if attaching && !host && record.assignment.is_none() {
                 inner.check_session_owner(&record.session_path, &record.binding_id, &record.owner_profile)?;
@@ -661,6 +760,14 @@ impl Core {
                 record.thread_id = draft_context::linked_root(&record, &inner.inbox, inner.ledger_for_thread(&record));
             }
             let previous = std::mem::replace(&mut inner.inbox[index], record.clone());
+            if !host
+                && !record.parent_id.is_empty()
+                && matches!(record.status.as_str(), status::FAILED | status::NEEDS_YOU | status::IGNORED)
+            {
+                let parent_id = record.parent_id.clone();
+                let child_id = record.id.clone();
+                let _ = self.sync_multi_task_parent(&mut inner, &parent_id, Some(&child_id), None);
+            }
             if host {
                 if let Err(error) = write_json(&self.dir.join("dingtalk-inbox.json"), &inner.inbox) {
                     inner.inbox[index] = previous;
@@ -748,6 +855,22 @@ impl Core {
             (record.clone(), query, project_bank, personal_bank, recall_project, recall_personal)
         };
         let mut work = self.work_ledger(&record);
+        // 扫描各绑定仓库真实存在的活跃分支（锁外只读 git for-each-ref，不碰工作区）。
+        let repo_branches = {
+            let binding = self.lock().config.binding(&record.binding_id).cloned();
+            let mut dirs = vec![record.cwd.clone()];
+            for extra in roots {
+                if !extra.trim().is_empty() && !dirs.iter().any(|d| d == extra) {
+                    dirs.push(extra.clone());
+                }
+            }
+            dirs.iter()
+                .filter_map(|dir| {
+                    let configured = binding.as_ref().and_then(|b| b.base_branch_for(dir));
+                    draft_context::discover_repo_branches(dir, configured)
+                })
+                .collect::<Vec<_>>()
+        };
         // 群聊上下文（最近几条 + 这条 @ 的前后 + 更早的相关片段）：每轮都拉，不管有没有引用。
         // 拉不到就记一笔，不静默成「没有片段」。
         let chat_window = {
@@ -809,7 +932,22 @@ impl Core {
         let context = draft_context::chat_window(recent, Some(current.created_at), &query, chat_window);
         let history_reviews = if binding.session_path.is_empty() { Vec::new() } else { reviews.history_notices(&query) };
         let publications = task_context::publication_candidates(&inner, current);
-        let mut result = memory::Recall { thread, context, work, quoted, history_reviews, publications, notes: context_notes, ..memory::Recall::default() };
+        let now = now_ms();
+        let team_facts = facts::recall(&inner.facts, scope, &query, now);
+        let awaiting_plans = draft_context::awaiting_plans(current, &inner.inbox, now);
+        let mut result = memory::Recall {
+            thread,
+            context,
+            work,
+            quoted,
+            history_reviews,
+            publications,
+            team_facts,
+            repo_branches,
+            awaiting_plans,
+            notes: context_notes,
+            ..memory::Recall::default()
+        };
         result.evolved_skills = self.evolved_skills(current);
         match self.workflow_candidates(current) {
             Ok(workflows) => result.workflows = workflows,
@@ -1132,15 +1270,119 @@ impl Core {
     fn verified_owner(&self) -> Result<(MutexGuard<'_, Inner>, String), String> {
         let config = self.config();
         let dws = dws::resolve(&config.dws_path, &self.dir)?;
+        let binary_meta = std::fs::metadata(&dws.path).ok();
+        let mtime = binary_meta.as_ref().and_then(|m| m.modified().ok());
+        let cacheable = binary_meta.as_ref().is_some_and(|m| m.len() >= REAL_BINARY_MIN_BYTES);
+        if cacheable {
+            let inner = self.lock();
+            if inner.config.profile == config.profile && inner.config.dws_path == config.dws_path {
+                if let Some((at, cached_path, cached_mtime, cached_profile, cached_owner)) = &inner.verified_auth {
+                    if at.elapsed() < AUTH_VERIFY_TTL
+                        && cached_path == &dws.path
+                        && *cached_mtime == mtime
+                        && cached_profile == &config.profile
+                        && !cached_owner.is_empty()
+                    {
+                        let owner = cached_owner.clone();
+                        return Ok((inner, owner));
+                    }
+                }
+            }
+        }
         let owner = authenticated_owner(&dws.path, &config.profile);
         if owner.is_empty() {
             return Err("请先登录钉钉，确认当前账号".into());
         }
-        let inner = self.lock();
+        let mut inner = self.lock();
         if inner.config.profile != config.profile || inner.config.dws_path != config.dws_path {
             return Err("钉钉账号设置已变更".into());
         }
+        if cacheable {
+            inner.verified_auth = Some((Instant::now(), dws.path, mtime, config.profile, owner.clone()));
+        }
         Ok((inner, owner))
+    }
+
+    pub(crate) fn list_team_facts(&self, binding_id: &str) -> Result<Vec<facts::TeamFact>, String> {
+        let (inner, owner) = self.verified_owner()?;
+        let binding = inner.config.binding(binding_id).ok_or("找不到群绑定")?;
+        let scope = memory::Scope { owner: &owner, cwd: &binding.cwd, group: &binding.conversation_id };
+        let now = now_ms();
+        let mut list: Vec<_> = inner
+            .facts
+            .iter()
+            .filter(|f| f.is_active(now) && f.owner_profile == scope.owner && f.cwd == scope.cwd && (f.conversation_id == scope.group || f.conversation_id == "*"))
+            .cloned()
+            .collect();
+        list.sort_by_key(|f| std::cmp::Reverse(f.updated_at));
+        Ok(list)
+    }
+
+    pub(crate) fn upsert_team_fact(&self, binding_id: &str, input: facts::FactUpsert, source_id: Option<&str>) -> Result<facts::TeamFact, String> {
+        let saved = {
+            let (mut inner, owner) = self.verified_owner()?;
+            let binding = inner.config.binding(binding_id).ok_or("找不到群绑定")?.clone();
+            let scope = memory::Scope { owner: &owner, cwd: &binding.cwd, group: &binding.conversation_id };
+            let saved = facts::upsert(&mut inner.facts, scope, input, "owner", source_id.unwrap_or(""), now_ms())?;
+            self.persist_facts(&inner);
+            saved
+        };
+        self.sink.changed();
+        Ok(saved)
+    }
+
+    pub(crate) fn remove_team_fact(&self, id: &str) -> Result<bool, String> {
+        let removed = {
+            let (mut inner, owner) = self.verified_owner()?;
+            let removed = facts::remove(&mut inner.facts, &owner, id);
+            if removed {
+                self.persist_facts(&inner);
+            }
+            removed
+        };
+        if removed {
+            self.sink.changed();
+        }
+        Ok(removed)
+    }
+
+    /// 起草/群聊过程中提取的结构化动态事实（`FACT_LEARN:`），仅对主人或群授权 `lead_senders` 发言自动落盘。
+    pub(crate) fn learn_facts_from_record(&self, id: &str, lines: &[String]) -> Result<usize, String> {
+        if lines.is_empty() {
+            return Ok(0);
+        }
+        let saved = {
+            let (mut inner, owner) = self.verified_owner()?;
+            let Some(record) = inner.inbox.iter().find(|r| r.id == id && r.owner_profile == owner).cloned() else {
+                return Ok(0);
+            };
+            let Some(binding) = inner.config.binding(&record.binding_id).filter(|b| b.enabled).cloned() else {
+                return Ok(0);
+            };
+            let is_lead = binding.lead_senders.contains(&record.sender_id);
+            let authority = if is_lead { "lead" } else { "verified" };
+            let scope = memory::Scope::from(&record);
+            let now = now_ms();
+            let mut count = 0usize;
+            for raw in lines.iter().take(4) {
+                let Some(input) = facts::parse_learned_line(raw) else { continue };
+                // 仅授权负责人或本人触发的消息允许自动更新发版基线分支，普通群友只能沉淀术语/排查事实。
+                if input.category == facts::FactCategory::ReleaseBranch && !is_lead && !binding.lead_senders.is_empty() {
+                    continue;
+                }
+                if facts::upsert(&mut inner.facts, scope, input, authority, &record.id, now).is_ok() {
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                self.persist_facts(&inner);
+            }
+            count
+        };
+        if saved > 0 {
+            self.sink.changed();
+        }
+        Ok(saved)
     }
 
     pub(crate) fn persona(&self, expected_owner: &str, update: Option<super::persona::Persona>) -> Result<super::persona::Persona, String> {
@@ -1446,8 +1688,8 @@ impl Core {
                 return Err("这条回复已经发出".into());
             }
             if let Some(work) = &record.assignment {
-                // 流程的最终交付只由人确认发送：没走完、或群 / 项目变了，都发不出去。
-                if !work.finished || auto || record.status != status::DRAFTED && record.status != status::FAILED {
+                // 流程的最终交付默认由人确认发送；显式启用自动发送的定时计划走完后允许经出站过滤与限流闸自动发。
+                if !work.finished || (auto && !work.auto_send) || record.status != status::DRAFTED && record.status != status::FAILED {
                     return Err("流程结果需要走完并由你确认后发送".into());
                 }
                 if !inner.config.binding(&record.binding_id).is_some_and(|b| b.enabled && b.cwd == record.cwd && b.conversation_id == record.conversation_id) {
@@ -1594,6 +1836,9 @@ impl Core {
                 // 记进项目记忆：问的是 @ 我的那条，答的是真正发出去的这条。`record` 是发送前的
                 // 快照，它的 draft 还是 agent 的原稿——和你发出去的不一样，就是你改过它。
                 let edited = !auto && !record.draft.trim().is_empty() && text.trim() != record.draft.trim();
+                if edited && stored.original_draft.is_empty() {
+                    stored.original_draft = record.draft.clone();
+                }
                 let lesson = stored.pending_lesson.take().filter(|lesson| learn && !edited
                     && record.pending_lesson.as_ref() == Some(lesson) && lesson.matches_reply(&stored.reply));
                 stored.learned_method = lesson.is_some();
@@ -1620,14 +1865,15 @@ impl Core {
                 self.persist_rates(&inner);
             }
         }
-        self.persist_inbox(&mut inner);
         if let Some(id) = sent_id {
             inner.self_sent.insert(format!("{}\0{}\0{id}", record.owner_profile, record.conversation_id), Instant::now());
         }
         if let Some(entry) = remembered {
             memory::record(entry, &mut inner.memory);
-            self.persist_memory(&mut inner);
+            // 先写记忆并回填 memory_receipt.writes，再统一写一次收件箱，避免单次发送双重写盘。
+            self.persist_memory_with_inbox(&mut inner, false);
         }
+        self.persist_inbox(&mut inner);
         result.map(|sent| inner.inbox.iter().find(|row| row.id == sent.id).cloned().unwrap_or(sent))
     }
 
@@ -1742,7 +1988,7 @@ impl Core {
     fn context_as(&self, conversation_id: &str, limit: u32, exclude_message_id: &str, owner: &str) -> Result<Vec<ContextMessage>, String> {
         let config = self.config();
         let profile = if owner.is_empty() { &config.profile } else { owner };
-        let limit = limit.min(30);
+        let limit = limit.min(200);
         if limit == 0 || conversation_id.is_empty() {
             return Ok(Vec::new());
         }
@@ -1995,6 +2241,7 @@ impl Core {
                 let mut inner = core.lock();
                 inner.login = Progress { state: state.into(), message };
                 inner.auth = None;
+                inner.verified_auth = None;
             }
             core.sink.changed();
             if state == "ok" {
@@ -2015,7 +2262,11 @@ impl Core {
         }
         self.stop();
         let output = run(&resolved.path, &dws::logout_args(&owner), None, Duration::from_secs(30));
-        self.lock().auth = None;
+        {
+            let mut inner = self.lock();
+            inner.auth = None;
+            inner.verified_auth = None;
+        }
         self.sink.changed();
         match output {
             Ok(out) if out.success() && !stdout_reports_failure(&out.stdout) => Ok(()),
@@ -2142,6 +2393,8 @@ fn listener_loop(core: Arc<Core>, generation: u64) {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         crate::hide_window_console(&mut command);
+        #[cfg(windows)]
+        crate::channels::cli_process::own_process_group(&mut command);
         let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => {

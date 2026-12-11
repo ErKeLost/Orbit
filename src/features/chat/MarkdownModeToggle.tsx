@@ -30,7 +30,7 @@ type ToggleProps = {
   onChange: (mode: MarkdownViewMode) => void;
 };
 
-export function MarkdownModeToggle({ mode, onChange }: ToggleProps) {
+function MarkdownModeToggle({ mode, onChange }: ToggleProps) {
   return (
     <div
       role="tablist"

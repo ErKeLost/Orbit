@@ -1049,41 +1049,96 @@ const AssistantTurn = memo(
   },
 );
 
-export const TranscriptGroupView = memo(function TranscriptGroupView({
-  group,
-  tools,
-  streaming,
-  activity,
-}: {
-  group: TranscriptGroup;
-  tools: Record<string, Tool>;
-  streaming: boolean;
-  activity?: ReactNode;
-}) {
-  const first = group.items[0];
-  if (first?.message.role === "user") {
-    // The turn that owns the newest prompt reserves a pane of height, so the
-    // prompt sits at the top with room for the answer below it (Orbit keeps
-    // prompt and answer in one turn; our groups are per message).
-    return (
-      <div className="transcript-turn flex min-w-0 flex-col">
-        {group.items.map((item) => (
-          <UserMessage key={item.id} item={item} />
-        ))}
-      </div>
-    );
+const EMPTY_TOOL_IDS: readonly string[] = [];
+const messageToolIdsCache = new WeakMap<DisplayMessage, readonly string[]>();
+
+function toolIdsOfMessage(item: DisplayMessage): readonly string[] {
+  const cached = messageToolIdsCache.get(item);
+  if (cached) return cached;
+  const content = item.message.content;
+  if (!Array.isArray(content)) {
+    messageToolIdsCache.set(item, EMPTY_TOOL_IDS);
+    return EMPTY_TOOL_IDS;
   }
-  return (
-    <AssistantTurn
-      items={group.items}
-      tools={tools}
-      streaming={streaming}
-      startedAt={group.startedAt}
-      elapsedMs={group.elapsedMs}
-      activity={activity}
-    />
-  );
-});
+  let ids: string[] | null = null;
+  for (const part of content) {
+    if (part.type === "toolCall") {
+      if (!ids) ids = [];
+      ids.push(part.id ?? "");
+    }
+  }
+  const result = ids ?? EMPTY_TOOL_IDS;
+  messageToolIdsCache.set(item, result);
+  return result;
+}
+
+function sameGroupTools(items: readonly DisplayMessage[], previous: Record<string, Tool>, next: Record<string, Tool>): boolean {
+  if (previous === next) return true;
+  for (const item of items) {
+    const ids = toolIdsOfMessage(item);
+    for (let i = 0; i < ids.length; i += 1) {
+      const id = ids[i]!;
+      if (previous[id] !== next[id]) return false;
+    }
+  }
+  return true;
+}
+
+export const TranscriptGroupView = memo(
+  function TranscriptGroupView({
+    group,
+    tools,
+    streaming,
+    activity,
+  }: {
+    group: TranscriptGroup;
+    tools: Record<string, Tool>;
+    streaming: boolean;
+    activity?: ReactNode;
+  }) {
+    const first = group.items[0];
+    if (first?.message.role === "user") {
+      // The turn that owns the newest prompt reserves a pane of height, so the
+      // prompt sits at the top with room for the answer below it (Orbit keeps
+      // prompt and answer in one turn; our groups are per message).
+      return (
+        <div className="transcript-turn flex min-w-0 flex-col">
+          {group.items.map((item) => (
+            <UserMessage key={item.id} item={item} />
+          ))}
+        </div>
+      );
+    }
+    return (
+      <AssistantTurn
+        items={group.items}
+        tools={tools}
+        streaming={streaming}
+        startedAt={group.startedAt}
+        elapsedMs={group.elapsedMs}
+        activity={activity}
+      />
+    );
+  },
+  (previous, next) => {
+    if (previous.streaming !== next.streaming || previous.activity !== next.activity) return false;
+    const prevGroup = previous.group;
+    const nextGroup = next.group;
+    if (
+      prevGroup !== nextGroup &&
+      (prevGroup.id !== nextGroup.id ||
+        prevGroup.startedAt !== nextGroup.startedAt ||
+        prevGroup.elapsedMs !== nextGroup.elapsedMs ||
+        prevGroup.items.length !== nextGroup.items.length ||
+        prevGroup.items.some((item, index) => item !== nextGroup.items[index]))
+    ) {
+      return false;
+    }
+    // 用户消息不依赖 transcript.tools，工具流式更新绝不应触发任何历史用户消息重绘。
+    if (nextGroup.items[0]?.message.role === "user") return true;
+    return sameGroupTools(nextGroup.items, previous.tools, next.tools);
+  },
+);
 
 /** "Working…" before the first token arrives (Orbit `InitialThinking`). */
 export function InitialWorking({ label, startedAt, compacting }: {

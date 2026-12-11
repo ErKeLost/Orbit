@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { queryClient } from "../../../lib/rpc-core";
+import { sessionPathKey } from "../../../lib/projects";
 import { githubWorkItemThread, gitlabWorkItemThread, type WorkItem, type WorkItemKind } from "../../../lib/inbox";
 import { useWorkspace } from "../../../lib/store";
 import type { Session } from "../../../lib/protocol";
@@ -87,24 +88,26 @@ export function rebuildLinkedSessions(sessions?: readonly (readonly Session[])[]
   const listed = new Map<string, { cwd: string; modified?: string }>();
   const lists = sessions ?? queryClient.getQueriesData<Session[]>({ queryKey: ["pi", "sessions"] }).map(([, rows]) => rows ?? []);
   for (const rows of lists) {
-    for (const session of rows) listed.set(session.path, { cwd: session.cwd, modified: session.modified });
+    for (const session of rows) listed.set(sessionPathKey(session.path), { cwd: session.cwd, modified: session.modified });
   }
   for (const live of useWorkspace.getState().liveSessions) {
-    if (!listed.has(live.path)) listed.set(live.path, { cwd: live.cwd, modified: live.modified });
+    const key = sessionPathKey(live.path);
+    if (!listed.has(key)) listed.set(key, { cwd: live.cwd, modified: live.modified });
   }
   const seen = new Set<string>();
   const next: LinkedSession[] = [];
   for (const link of [...allInboxLinks()].sort((a, b) => b.createdAt - a.createdAt)) {
     if (link.purpose === "ask" || (link.kind !== "pr" && link.kind !== "issue")) continue;
     const provider = link.provider ?? (link.itemKey.startsWith("gitlab:") ? "gitlab" : "github");
-    const meta = listed.get(link.sessionFile);
+    const sessionId = sessionPathKey(link.sessionFile);
+    const meta = listed.get(sessionId);
     const updatedAt = Date.parse(meta?.modified ?? "");
     if (!meta || !Number.isFinite(updatedAt)) continue;
-    const linkKey = JSON.stringify([link.sessionFile, provider, link.repo.toLowerCase(), link.kind, link.number]);
+    const linkKey = JSON.stringify([sessionId, provider, link.repo.toLowerCase(), link.kind, link.number]);
     if (seen.has(linkKey)) continue;
     seen.add(linkKey);
     next.push({
-      id: link.sessionFile,
+      id: sessionId,
       cwd: meta.cwd,
       updatedAt,
       linkedWorkItem: { provider, kind: link.kind as WorkItemKind, repo: link.repo, number: link.number, url: link.url ?? "" },
@@ -169,23 +172,25 @@ export function applyInboxListCache(): void {
  * errored card for the same update is replaced while the fresh details load,
  * and a result for an update that was acknowledged meanwhile is dropped.
  */
-export function revealLinkedSessionUpdate(sessionId: string, update: LinkedSessionUpdate | undefined = state.updates.get(sessionId)) {
-  if (!update) return;
+export function revealLinkedSessionUpdate(rawSessionId: string, update?: LinkedSessionUpdate) {
+  const sessionId = sessionPathKey(rawSessionId);
+  const resolvedUpdate = update ?? state.updates.get(sessionId);
+  if (!resolvedUpdate) return;
   const existing = state.cards.get(sessionId);
-  const itemKey = linkedWorkItemUpdateKey(update.item);
-  const revision = JSON.stringify([itemKey, update.updatedAt, update.since]);
-  if (existing && linkedWorkItemUpdateKey(existing) === itemKey && existing.updatedAt === update.updatedAt && existing.since === update.since && existing.status !== "error") return;
+  const itemKey = linkedWorkItemUpdateKey(resolvedUpdate.item);
+  const revision = JSON.stringify([itemKey, resolvedUpdate.updatedAt, resolvedUpdate.since]);
+  if (existing && linkedWorkItemUpdateKey(existing) === itemKey && existing.updatedAt === resolvedUpdate.updatedAt && existing.since === resolvedUpdate.since && existing.status !== "error") return;
   if (fetches.get(sessionId) === revision) return;
-  const pending = pendingLinkedWorkItemUpdateCard(update);
+  const pending = pendingLinkedWorkItemUpdateCard(resolvedUpdate);
   fetches.set(sessionId, revision);
   const cards = new Map(state.cards);
-  if (!(existing?.updatedAt === update.updatedAt && existing.status === "ready")) cards.delete(sessionId);
+  if (!(existing?.updatedAt === resolvedUpdate.updatedAt && existing.status === "ready")) cards.delete(sessionId);
   set({ ...state, cards });
   const cwd = state.sessions.find((session) => session.id === sessionId)?.cwd ?? useWorkspace.getState().cwd;
   const thread =
-    update.item.provider === "github"
-      ? githubWorkItemThread(cwd, update.item.repo, update.item.kind, update.item.number, { force: true })
-      : gitlabWorkItemThread(update.item.repo, update.item.kind, update.item.number, { force: true, includeCommits: true });
+    resolvedUpdate.item.provider === "github"
+      ? githubWorkItemThread(cwd, resolvedUpdate.item.repo, resolvedUpdate.item.kind, resolvedUpdate.item.number, { force: true })
+      : gitlabWorkItemThread(resolvedUpdate.item.repo, resolvedUpdate.item.kind, resolvedUpdate.item.number, { force: true, includeCommits: true });
   const publish = (card: LinkedWorkItemUpdateCard) => {
     if (fetches.get(sessionId) !== revision) return;
     fetches.delete(sessionId);
@@ -199,13 +204,16 @@ export function revealLinkedSessionUpdate(sessionId: string, update: LinkedSessi
 }
 
 /** Acknowledge the shown snapshot: the next baseline, and the card goes away. */
-export function acknowledgeLinkedSessionUpdate(sessionId: string, updatedAt = state.cards.get(sessionId)?.updatedAt ?? state.updates.get(sessionId)?.updatedAt) {
+export function acknowledgeLinkedSessionUpdate(rawSessionId: string, updatedAt?: number) {
+  const sessionId = sessionPathKey(rawSessionId);
+  const resolvedUpdatedAt = updatedAt ?? state.cards.get(sessionId)?.updatedAt ?? state.updates.get(sessionId)?.updatedAt;
   const item = state.cards.get(sessionId) ?? state.updates.get(sessionId)?.item;
-  if (item && updatedAt != null) markLinkedSessionUpdateSeen(linkedSessionSnapshotKey(sessionId, item), updatedAt);
+  if (item && resolvedUpdatedAt != null) markLinkedSessionUpdateSeen(linkedSessionSnapshotKey(sessionId, item), resolvedUpdatedAt);
   dismissLinkedSessionUpdate(sessionId);
 }
 
-function dismissLinkedSessionUpdate(sessionId: string) {
+function dismissLinkedSessionUpdate(rawSessionId: string) {
+  const sessionId = sessionPathKey(rawSessionId);
   if (!state.cards.has(sessionId)) return;
   const cards = new Map(state.cards);
   cards.delete(sessionId);
@@ -216,7 +224,8 @@ function dismissLinkedSessionUpdate(sessionId: string) {
  * A continued conversation has seen its notice: monocode's
  * `dismissNoticesForContinuedSession`. Called on `orbit-turn-settled`.
  */
-export function noteSessionContinued(sessionId: string) {
+export function noteSessionContinued(rawSessionId: string) {
+  const sessionId = sessionPathKey(rawSessionId);
   const snapshot = state.cards.get(sessionId);
   if (snapshot) acknowledgeLinkedSessionUpdate(sessionId, snapshot.updatedAt);
 }

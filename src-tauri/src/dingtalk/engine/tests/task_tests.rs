@@ -391,7 +391,7 @@ fn non_git_project_accepts_only_its_agent_result_and_retains_its_confidence() {
     let task = f.core.prepare_project_session_in(&storage, &id, Some(run), &[]).unwrap();
     let _session = ReservedSession(PathBuf::from(&task.session.session_path));
     assert_eq!(Path::new(&task.session.cwd), f.project);
-    assert_eq!(task.workspaces, [TaskWorkspace { root: f.project.to_string_lossy().into_owned(), base_branch: String::new(), worktree: None }]);
+    assert_eq!(task.workspaces, [TaskWorkspace { root: f.project.to_string_lossy().into_owned(), base_branch: String::new(), target_branch: None, worktree: None }]);
     assert!(f.core.inbox()[0].notes.iter().any(|note| note.contains("不是 Git 仓库")));
     assert!(f.core.inbox()[0].dev_task.is_none());
     assert!(!storage.exists());
@@ -659,4 +659,105 @@ fn real_push_and_lost_gitlab_response_recover_one_draft_mr_after_restart() {
     assert!(fields["description"].starts_with(notes));
     assert_eq!(publish(&core).unwrap(), recovered, "saved receipt needs no HTTP");
     assert_eq!(fs::read_to_string(f.project.join("app.txt")).unwrap(), "colleague's uncommitted change");
+}
+
+#[test]
+fn multi_task_dispatch_creates_parallel_and_stacked_children_and_rolls_up_progress() {
+    let f = Fixture::new("multi-dispatch");
+    let mut config = f.config();
+    config.bindings[0].allow_auto_develop = Some(true);
+    f.core.save_config(config).unwrap();
+    f.core.intake(incoming("multi-req", "cidBound"));
+    let parent = f.core.inbox()[0].clone();
+    let claimed = f.core.update_record(&parent.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).unwrap();
+
+    let children = f.core.dispatch_multi_tasks(
+        &parent.id,
+        &claimed.draft_run,
+        vec![
+            tasks::SubTaskSpec {
+                title: "修复登录接口".into(),
+                prompt: "修复 token 过期判断".into(),
+                source_branch: None,
+                target_branch: Some("dev".into()),
+                roots: vec![],
+                depends_on: None,
+            },
+            tasks::SubTaskSpec {
+                title: "前端错误提示".into(),
+                prompt: "基于登录接口修复更新文案".into(),
+                source_branch: None,
+                target_branch: Some("dev".into()),
+                roots: vec![],
+                depends_on: Some(0),
+            },
+        ],
+        "收到，已拆分为 2 个子任务。",
+        0.9,
+    ).unwrap();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].parent_id.as_deref(), Some(parent.id.as_str()));
+    assert_eq!(children[1].depends_on_id.as_deref(), Some(children[0].id.as_str()));
+
+    // Stacked child 1 must NOT be claimed before upstream child 0 finishes.
+    let first_claim = f.core.claim_frontend().unwrap().expect("child 0 claimed");
+    assert_eq!(first_claim.id, children[0].id);
+    assert!(f.core.claim_frontend().unwrap().is_none(), "dependent child waits for upstream");
+
+    // Finish child 0 -> child 1 becomes claimable and parent notes record progress rollup.
+    let storage = f.dir.join("worktrees");
+    let prepared = f.core.prepare_project_session_in(&storage, &first_claim.id, Some(&first_claim.draft_run), &[]).unwrap();
+    let _session = ReservedSession(PathBuf::from(&prepared.session.session_path));
+    f.core.finish_automatic_task(
+        &first_claim.id,
+        &first_claim.draft_run,
+        &prepared.session.session_path,
+        "登录接口已修完并通过单测。",
+        0.9,
+        Some("单测通过"),
+        vec![],
+    ).unwrap();
+
+    let second_claim = f.core.claim_frontend().unwrap().expect("dependent child unblocked");
+    assert_eq!(second_claim.id, children[1].id);
+    let updated_parent = f.core.inbox().into_iter().find(|r| r.id == parent.id).unwrap();
+    assert_eq!(updated_parent.sub_task_ids.len(), 2);
+    assert!(updated_parent.notes.iter().any(|n| n.contains("子任务进展")));
+}
+
+#[test]
+fn colloquial_release_alias_resolves_against_real_repo_branches_and_relabel_syncs_compliant_branch() {
+    let f = Fixture::new("branching-2");
+    let storage = f.dir.join("worktrees");
+    git_checked(&f.project, &["init", "-b", "dev"]).unwrap();
+    git_checked(&f.project, &["config", "user.name", "Orbit"]).unwrap();
+    git_checked(&f.project, &["config", "user.email", "orbit@example.com"]).unwrap();
+    fs::write(f.project.join("app.txt"), "v1").unwrap();
+    git_checked(&f.project, &["add", "."]).unwrap();
+    git_checked(&f.project, &["commit", "-m", "init"]).unwrap();
+    git_checked(&f.project, &["branch", "release/4.35"]).unwrap();
+
+    let repo_branches = vec!["dev".to_string(), "release/4.35".to_string()];
+    let mut rec = Record::default();
+    rec.text = "按 4.35 那个分支修一下".into();
+    assert!(tasks::is_requested_base_with_context(&rec, "release/4.35", &[], &repo_branches));
+    rec.text = "以 release/qa 分支为基线".into();
+    assert!(!tasks::is_requested_base_with_context(&rec, "qa", &[], &repo_branches));
+
+    let mut config = f.config();
+    config.bindings[0].allow_auto_develop = Some(true);
+    f.core.save_config(config).unwrap();
+    f.core.intake(incoming("relabel-req", "cidBound"));
+    let row = f.core.inbox()[0].clone();
+    let claimed = f.core.update_record(&row.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).unwrap();
+    let prepared = f.core.prepare_project_session_in(&storage, &row.id, Some(&claimed.draft_run), &[]).unwrap();
+    let _session = ReservedSession(PathBuf::from(&prepared.session.session_path));
+
+    // Reject protected branch rename, accept compliant team branch rename.
+    let root = f.project.to_string_lossy().into_owned();
+    assert!(f.core.relabel_task_branch(&row.id, Some(&claimed.draft_run), &root, "dev").is_err());
+    let updated = f.core.relabel_task_branch(&row.id, Some(&claimed.draft_run), &root, "fix/login-timeout").unwrap();
+    assert_eq!(updated[0].worktree.as_ref().unwrap().branch, "fix/login-timeout");
+    let latest = f.core.inbox().into_iter().find(|r| r.id == row.id).unwrap();
+    assert_eq!(latest.task_branch, "fix/login-timeout");
 }

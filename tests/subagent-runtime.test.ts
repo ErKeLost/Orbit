@@ -597,25 +597,29 @@ describe("agent addressing and lifecycle", () => {
       ui: { setStatus: (key: string) => statuses.push(key) },
     }
 
-    const result = (await registered.get("spawn_agent")!.execute("call-1", { task_name: "worker", message: "do it" }, undefined, undefined, ctx)) as {
-      content: Array<{ text: string }>
-    }
-    // The tool result is an acknowledgement, not the answer.
-    expect(result.content[0].text).toContain("will arrive as a separate FINAL_ANSWER message")
-    expect(result.content[0].text).not.toContain("result-1")
-    expect(sent).toHaveLength(0)
+    try {
+      const result = (await registered.get("spawn_agent")!.execute("call-1", { task_name: "worker", message: "do it" }, undefined, undefined, ctx)) as {
+        content: Array<{ text: string }>
+      }
+      // The tool result is an acknowledgement, not the answer.
+      expect(result.content[0].text).toContain("will arrive as a separate FINAL_ANSWER message")
+      expect(result.content[0].text).not.toContain("result-1")
+      expect(sent).toHaveLength(0)
 
-    expect(await until(() => sent.length > 0)).toBe(true)
-    const delivered = sent[0]
-    expect(delivered.message.customType).toBe("subagent_result")
-    expect(delivered.message.content).toEqual([{ type: "text", text: expect.stringContaining("Message Type: FINAL_ANSWER") }])
-    expect((delivered.message.content as Array<{ text: string }>)[0].text).toContain("result-1")
-    // Codex's delivery contract: inject into context and start a turn if idle.
-    expect(delivered.options).toEqual({ triggerTurn: true })
-    // The payload stays visible so the work fold can show it; it must not be
-    // hidden, or the report would be unreachable outside the child session.
-    expect(delivered.message.display).toBe(true)
-    expect(statuses).toContain("gui-agents")
+      expect(await until(() => sent.length > 0)).toBe(true)
+      const delivered = sent[0]
+      expect(delivered.message.customType).toBe("subagent_result")
+      expect(delivered.message.content).toEqual([{ type: "text", text: expect.stringContaining("Message Type: FINAL_ANSWER") }])
+      expect((delivered.message.content as Array<{ text: string }>)[0].text).toContain("result-1")
+      // Codex's delivery contract: inject into context and start a turn if idle.
+      expect(delivered.options).toEqual({ triggerTurn: true })
+      // The payload stays visible so the work fold can show it; it must not be
+      // hidden, or the report would be unreachable outside the child session.
+      expect(delivered.message.display).toBe(true)
+      expect(statuses).toContain("gui-agents")
+    } finally {
+      await handlers.get("session_shutdown")?.({}, ctx)
+    }
   })
 
   test("a new top-level user turn resets the tree, but an injected result does not", async () => {
@@ -685,6 +689,6 @@ describe("agent addressing and lifecycle", () => {
     const started = await runtime.spawn({ name: "worker", task: "inspect", cwd: paths.cwd })
     // Snapshot publication is throttled to 64 ms, so poll rather than assume.
     expect(await until(() => snapshots.some((snapshot) => snapshot.active.some((agent) => agent.status === "running")))).toBe(true)
-    expect(started.agent.sessionPath).toContain("/subagents/")
+    expect(started.agent.sessionPath).toMatch(/[\\/]subagents[\\/]/)
   })
 })

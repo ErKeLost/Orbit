@@ -72,7 +72,7 @@ fn project_pi_resolution_prefers_the_bundled_cli_for_nested_workspaces() {
     fs::write(&bundle, "#!/usr/bin/env node\n").unwrap();
 
     let (resolved, source) = pi_path_for_project(None, &nested).unwrap();
-    assert_eq!(resolved, bundle.canonicalize().unwrap());
+    assert_eq!(resolved, native_path(&bundle.canonicalize().unwrap()));
     assert_eq!(source, "project");
 
     fs::remove_dir_all(root).unwrap();
@@ -91,7 +91,7 @@ fn project_pi_resolution_uses_bundle_entrypoint_when_both_builds_exist() {
 
     assert_eq!(
         bundled_pi_path(&nested).unwrap(),
-        bundle.canonicalize().unwrap()
+        native_path(&bundle.canonicalize().unwrap())
     );
     fs::remove_dir_all(root).unwrap();
 }
@@ -209,9 +209,18 @@ fn pi_diagnostics_fall_back_to_keywords_without_a_header() {
 }
 
 fn worker() -> Worker {
-    let mut child = Command::new("/bin/cat")
+    #[cfg(unix)]
+    let mut command = Command::new("/bin/cat");
+    #[cfg(windows)]
+    let mut command = {
+        let mut cmd = Command::new("sort.exe");
+        crate::hide_window_console(&mut cmd);
+        cmd
+    };
+    let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .unwrap();
     let stdin = child.stdin.take().unwrap();
@@ -236,7 +245,7 @@ fn resolve_answers_with_the_worker_that_owns_a_path_spelling() {
     #[cfg(not(unix))]
     let alias = real.clone();
 
-    let canonical = real.canonicalize().unwrap();
+    let canonical = native_path(&real.canonicalize().unwrap());
     let id = alias.to_string_lossy().into_owned();
     let mut owned = worker();
     owned.cwd = canonical.clone();
@@ -314,7 +323,7 @@ fn send_accepts_a_canonical_alias_for_an_existing_project_worker() {
     bridge.0.lock().unwrap().insert(
         alias,
         Worker {
-            cwd: root.canonicalize().unwrap(),
+            cwd: project(&root.to_string_lossy()).unwrap(),
             ..worker
         },
     );
@@ -324,6 +333,62 @@ fn send_accepts_a_canonical_alias_for_an_existing_project_worker() {
         .unwrap();
     bridge.stop();
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn worker_key_matches_project_native_path_and_windows_path_variants() {
+    let root = temporary_root("worker-key-native");
+    let repo = root.join("RepoDir");
+    fs::create_dir_all(&repo).unwrap();
+
+    let project_cwd = project(&repo.to_string_lossy()).unwrap();
+    let mut workers = HashMap::new();
+    let mut owned = worker();
+    owned.cwd = project_cwd.clone();
+    workers.insert("conn-1".to_string(), owned);
+
+    assert_eq!(
+        worker_key(&workers, &repo.to_string_lossy()),
+        Some("conn-1".to_string())
+    );
+    let verbatim = repo.canonicalize().unwrap().to_string_lossy().into_owned();
+    assert_eq!(worker_key(&workers, &verbatim), Some("conn-1".to_string()));
+
+    #[cfg(windows)]
+    {
+        let upper = project_cwd.to_string_lossy().to_uppercase();
+        let lower = project_cwd.to_string_lossy().to_lowercase();
+        let forward = project_cwd.to_string_lossy().replace('\\', "/");
+        assert_eq!(worker_key(&workers, &upper), Some("conn-1".to_string()));
+        assert_eq!(worker_key(&workers, &lower), Some("conn-1".to_string()));
+        assert_eq!(worker_key(&workers, &forward), Some("conn-1".to_string()));
+    }
+
+    for (_, w) in workers {
+        if let Ok(mut child) = w.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn pi_is_executable_rejects_shebang_shims_on_windows() {
+    let root = temporary_root("shebang-shim");
+    fs::create_dir_all(&root).unwrap();
+    let sh_shim = root.join("pi");
+    fs::write(&sh_shim, "#!/bin/sh\nbasedir=$(dirname \"$0\")\n").unwrap();
+    let node_shim = root.join("pi-node");
+    fs::write(&node_shim, "#!/usr/bin/env node\nconsole.log(1)\n").unwrap();
+
+    assert!(!pi_is_executable(&node_shim));
+    if cfg!(windows) {
+        assert!(!pi_is_executable(&sh_shim));
+    } else {
+        assert!(pi_is_executable(&sh_shim));
+    }
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]

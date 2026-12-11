@@ -1,15 +1,27 @@
-import { useEffect, useRef, useState } from "react";
-import { Copy, Trash, X } from "../../../shared/ui/icons";
+import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { Copy, GripVertical, Trash, X } from "../../../shared/ui/icons";
 import { artifactLabel, deleteArtifact } from "../artifacts";
 import { ArtifactContent, useArtifact } from "./ArtifactContent";
 
 /**
  * 一份产物的读者页：标题栏、正文、两个动作。
  *
- * 标题栏走 app 自己的 `PageHeader` 形状（关掉 + 名字 + 动作），所以它既能当整页
- * 也能当面板里的一层，不需要为容器再写一套。
+ * 标题栏走 app 自己的 `PageHeader` 形状（关掉 + 名字 + 动作），既能当整页
+ * 也能作为统一工作台里的可拖拽面板（`embedded`）。
  */
-export function ArtifactReader({ id, onClose }: { id: string; onClose: () => void }) {
+export function ArtifactReader({
+  id,
+  onClose,
+  embedded = false,
+  showGrip = false,
+  onPaneDragStart,
+}: {
+  id: string;
+  onClose: () => void;
+  embedded?: boolean;
+  showGrip?: boolean;
+  onPaneDragStart?: (event: ReactPointerEvent<HTMLElement>) => void;
+}) {
   const { artifact, loaded, error, setError } = useArtifact(id);
   const [copied, setCopied] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -50,17 +62,32 @@ export function ArtifactReader({ id, onClose }: { id: string; onClose: () => voi
   }
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
-      <header className="flex h-10 shrink-0 select-none items-center gap-2 border-b border-stroke px-2">
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="关闭"
-          title="关闭"
-          className="grid size-6.5 shrink-0 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1"
-        >
-          <X className="size-3.5" strokeWidth={2} />
-        </button>
+    <div className="flex h-full min-h-0 flex-1 flex-col">
+      <header
+        data-window-controls-pad={!embedded ? "" : undefined}
+        className={`flex ${embedded ? "h-9" : "h-10"} shrink-0 select-none items-center gap-1.5 border-b border-stroke px-2 ${
+          onPaneDragStart ? "cursor-grab touch-none active:cursor-grabbing" : ""
+        }`}
+        onPointerDown={(event) => {
+          if (event.button !== 0 || !onPaneDragStart) return;
+          if ((event.target as HTMLElement | null)?.closest("[data-no-drag]")) return;
+          onPaneDragStart(event);
+        }}
+      >
+        {embedded ? (
+          showGrip ? <GripVertical className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} /> : null
+        ) : (
+          <button
+            type="button"
+            data-no-drag
+            onClick={onClose}
+            aria-label="关闭"
+            title="关闭"
+            className="grid size-6.5 shrink-0 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1"
+          >
+            <X className="size-3.5" strokeWidth={2} />
+          </button>
+        )}
         <span className="min-w-0 flex-1 truncate text-ui font-medium text-ink-1">
           {artifact?.title ?? label}
         </span>
@@ -68,6 +95,7 @@ export function ArtifactReader({ id, onClose }: { id: string; onClose: () => voi
           <>
             <button
               type="button"
+              data-no-drag
               disabled={deleting}
               onClick={() => void onDelete()}
               aria-label={`删除${label}`}
@@ -78,6 +106,7 @@ export function ArtifactReader({ id, onClose }: { id: string; onClose: () => voi
             </button>
             <button
               type="button"
+              data-no-drag
               onClick={() =>
                 void navigator.clipboard?.writeText(artifact.body).then(
                   () => setCopied(true),
@@ -91,6 +120,18 @@ export function ArtifactReader({ id, onClose }: { id: string; onClose: () => voi
               <Copy className="size-3.5" strokeWidth={1.75} />
             </button>
           </>
+        ) : null}
+        {embedded ? (
+          <button
+            type="button"
+            data-no-drag
+            onClick={onClose}
+            aria-label="关闭"
+            title="关闭"
+            className="grid size-6.5 shrink-0 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1"
+          >
+            <X className="size-3.5" strokeWidth={1.75} />
+          </button>
         ) : null}
       </header>
       <div className={`min-h-0 flex-1 px-4 py-3 ${artifact?.kind === "html" ? "flex flex-col overflow-hidden" : "overflow-y-auto overscroll-none"}`}>

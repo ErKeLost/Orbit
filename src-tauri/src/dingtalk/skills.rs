@@ -65,7 +65,7 @@ pub(crate) fn discover(cwd: Option<&str>, roots: &[String]) -> Vec<Skill> {
     if let Ok(dir) = crate::sessions::agent_dir() {
         scan_skills_dir(&dir.join("skills"), true, 0, SCOPE_USER, &mut found);
     }
-    if let Some(home) = std::env::var_os("HOME") {
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
         scan_skills_dir(&PathBuf::from(home).join(".agents").join("skills"), false, 0, SCOPE_USER, &mut found);
     }
     // 同名只留第一个：项目里的优先于用户目录的（`~/.pi/agent/skills` 里常是指向

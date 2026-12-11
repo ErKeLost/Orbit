@@ -1,16 +1,7 @@
 import { invoke } from "../../lib/native";
+import { normalizeProjectPath } from "../../lib/projects";
 
 /** Git data layer for the source-control surface (Orbit's platform git API). */
-
-export type GitDiffStats = {
-  files: number;
-  additions: number;
-  deletions: number;
-};
-
-export function gitDiffStats(cwd: string): Promise<GitDiffStats> {
-  return invoke<GitDiffStats>("git_diff_stats", { cwd });
-}
 
 export type GitChangedFile = {
   path: string;
@@ -201,22 +192,6 @@ export function gitPrCreate(
   return invoke<string>("git_pr_create", { cwd, title, body, base, head });
 }
 
-type GitBranchInfo = {
-  name: string;
-  current: boolean;
-  remote: string | null;
-};
-
-export type GitBranches = {
-  current: string | null;
-  detached: boolean;
-  branches: GitBranchInfo[];
-};
-
-export function gitBranches(cwd: string): Promise<GitBranches> {
-  return invoke<GitBranches>("git_branches", { cwd });
-}
-
 export function gitCheckout(
   cwd: string,
   name: string,
@@ -239,9 +214,10 @@ export function notifyGitChanged(cwd?: string) {
 }
 
 export function subscribeGitChanged(listener: () => void, cwd?: string): () => void {
+  const wanted = cwd ? normalizeProjectPath(cwd) : "";
   const onChanged = (event: Event) => {
     const changedCwd = (event as CustomEvent<{ cwd?: string }>).detail?.cwd;
-    if (!cwd || !changedCwd || cwd === changedCwd) listener();
+    if (!wanted || !changedCwd || wanted === normalizeProjectPath(changedCwd)) listener();
   };
   window.addEventListener(GIT_CHANGED, onChanged);
   return () => window.removeEventListener(GIT_CHANGED, onChanged);

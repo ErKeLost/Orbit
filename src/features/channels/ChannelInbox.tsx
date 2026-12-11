@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, CircleAlert, CircleX, Clock, FolderOpen, FolderPlus, Loader, Minus, Paperclip, PenLine, Settings, Trash, type IconComponent } from "../../shared/ui/icons";
+import { ArrowLeft, Check, ChevronDown, ChevronRight, CircleAlert, CircleX, Clock, CornerDownRight, FolderOpen, FolderPlus, GitBranch, Loader, Minus, Paperclip, PenLine, Settings, Trash, type IconComponent } from "../../shared/ui/icons";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useWorkspace, type SettingsPage } from "../../lib/store";
 import { ProjectPicker } from "./ProjectPicker";
@@ -15,6 +15,7 @@ import { useWorkspaceTabs } from "../shell/use-workspace-tabs";
 import { toast } from "../../shared/ui/toast";
 import { relativeFromNow } from "../../lib/automations";
 import { STATUS_LABEL, confidencePercent, draftSummary, isOpen } from "../dingtalk/model/draft";
+import { describeTaskLinks, groupInboxRecords, type TaskGroup } from "../dingtalk/model/taskTree";
 
 /**
  * 频道收件箱：钉钉的 @ 和抖音的评论共用的一张界面——左边列表，右边来龙去脉和「发送」。
@@ -138,7 +139,7 @@ function matches(record: DingtalkRecord, filter: Filter): boolean {
   return record.status === "drafted" || record.status === "needs_you";
 }
 
-function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel: ChannelStatusLike; adapter: InboxAdapter }) {
+function Detail({ record, records, onSelect, adapter, channel }: { record: DingtalkRecord; records: readonly DingtalkRecord[]; onSelect: (id: string) => void; channel: ChannelStatusLike; adapter: InboxAdapter }) {
   const { config } = channel;
   // 用户改过的回复；没改过就显示 agent 的草稿。组件按记录 id 重建，切换记录时自然清掉。
   const [edited, setEdited] = useState<string | null>(null);
@@ -191,6 +192,7 @@ function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel:
   const status = STATUS[record.status];
   const project = record.cwd.split("/").filter(Boolean).at(-1) || record.cwd;
   const confidenceTone = confidenceBadge(record.confidence, adapter.source, config);
+  const links = describeTaskLinks(record, records);
 
   if (adapter.source === "dingtalk" && !record.ownerProfile) {
     return <section className="mx-auto grid w-full max-w-3xl gap-3 px-8 py-5">
@@ -247,6 +249,70 @@ function Detail({ record, adapter, channel }: { record: DingtalkRecord; channel:
         </header>
 
         {adapter.replySettings?.(record, channel)}
+
+        {links.parent ? (
+          <div className="flex flex-wrap items-center gap-2 rounded-md border border-line bg-fill-weak px-3 py-2 text-xs">
+            <button
+              type="button"
+              onClick={() => onSelect(links.parent!.id)}
+              className="inline-flex min-w-0 items-center gap-1 font-medium text-accent hover:underline"
+            >
+              <ArrowLeft className="size-3 shrink-0" strokeWidth={1.75} />
+              <span className="truncate">{links.isRollup ? "返回原派单消息" : "返回父任务"}：{links.parent.text.split("\n")[0]}</span>
+            </button>
+            {links.dependsOn ? (
+              <button
+                type="button"
+                onClick={() => onSelect(links.dependsOn!.id)}
+                className="ml-auto inline-flex min-w-0 items-center gap-1 text-2xs text-ink-3 hover:text-ink-1"
+              >
+                <GitBranch className="size-3 shrink-0" strokeWidth={1.75} />
+                <span className="truncate">堆叠依赖：{links.dependsOn.text.split("\n")[0]}（{STATUS_LABEL[links.dependsOn.status]}）</span>
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
+        {links.children.length > 0 ? (
+          <section aria-label="多任务并行看板" className="flex flex-col gap-2 rounded-lg border border-line bg-fill/20 p-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-medium text-ink-1">子任务协同（已完成 {links.done}/{links.total}）</span>
+              {links.done === links.total ? <Pill tone="positive">全部收口</Pill> : <Pill tone="accent">并行推进中</Pill>}
+              {links.rollup ? (
+                <button
+                  type="button"
+                  onClick={() => onSelect(links.rollup!.id)}
+                  className="ml-auto inline-flex h-6 items-center gap-1 rounded-md bg-accent/10 px-2 text-2xs font-medium text-accent hover:bg-accent/20"
+                >
+                  查看总汇报草稿（{STATUS_LABEL[links.rollup.status]}）
+                </button>
+              ) : null}
+            </div>
+            <ul className="flex flex-col gap-1">
+              {links.children.map((child, idx) => {
+                const childStatus = STATUS[child.status];
+                const branch = child.taskWorkspaces?.[0]?.worktree?.branch || child.taskBranch;
+                const dep = child.dependsOnId ? links.children.findIndex((item) => item.id === child.dependsOnId) : -1;
+                return (
+                  <li key={child.id}>
+                    <button
+                      type="button"
+                      onClick={() => onSelect(child.id)}
+                      className="flex w-full items-center gap-2 rounded-md border border-transparent px-2 py-1.5 text-left text-xs hover:border-line hover:bg-fill"
+                    >
+                      <childStatus.Icon className={`size-3.5 shrink-0 ${childStatus.className} ${child.status === "running" ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                      <span className="shrink-0 tabular-nums text-ink-3">#{idx + 1}</span>
+                      <span className="min-w-0 flex-1 truncate font-medium text-ink-1">{child.text.split("\n")[0]}</span>
+                      {dep >= 0 ? <Pill>依赖 #{dep + 1}</Pill> : null}
+                      {branch ? <Pill title={`目标：${child.requestedTargetBranch || "默认"}`}><GitBranch className="size-2.5" strokeWidth={1.75} />{branch}</Pill> : null}
+                      <span className="shrink-0 text-2xs text-ink-3">{STATUS_LABEL[child.status]}</span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        ) : null}
 
         {record.quoted ? (
           <div className="rounded-md bg-fill-weak px-3 py-2 text-xs leading-relaxed">
@@ -422,6 +488,7 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
   const queryClient = useQueryClient();
   const [filter, setFilter] = useState<Filter>("waiting");
   const [selectedId, setSelectedId] = useState<string>("");
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
   const lockOverscroll = useLockOverscroll<HTMLDivElement>();
   const status = useQuery({ queryKey: adapter.statusKey, queryFn: () => adapter.status(true), enabled: onComputer, refetchInterval: target === "mobile" ? 15_000 : false });
@@ -433,6 +500,7 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
   const visible = useMemo(() => records.filter((record) => matches(record, filter) ||
     // Completed project sessions remain accessible from their message in the full inbox.
     (filter === "open" && record.devTask && !record.devTask.mr && status.data && adapter.taskLabel?.(record, status.data))), [records, filter, status.data, adapter]);
+  const entries = useMemo(() => groupInboxRecords(records, visible), [records, visible]);
   const selected = records.find((record) => record.id === selectedId) ?? visible[0];
   const openSettings = () => useWorkspace.getState().set({ panel: "settings", settingsPage: adapter.settingsPage });
   const refresh = () => void queryClient.invalidateQueries({ queryKey: adapter.statusKey });
@@ -513,44 +581,106 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
             </button>
           </div>
           <div ref={lockOverscroll} className="min-h-0 flex-1 overflow-y-auto overscroll-none p-1.5">
-            {visible.length === 0 ? <p className="px-3 py-6 text-center text-xs text-ink-3">{adapter.emptyList(filter)}</p> : null}
+            {entries.length === 0 ? <p className="px-3 py-6 text-center text-xs text-ink-3">{adapter.emptyList(filter)}</p> : null}
             <div className="flex flex-col gap-0.5">
-              {visible.map((record) => {
-                const taskLabel = status.data && adapter.taskLabel?.(record, status.data);
-                const active = selected?.id === record.id;
-                const rowStatus = STATUS[record.status];
-                const summary = record.status === "drafted" || record.status === "needs_you" || record.status === "sent" ? draftSummary(record) : record.text;
-                const confidenceTone = confidenceBadge(record.confidence, adapter.source, status.data?.config);
-                return (
-                  <button
-                    key={record.id}
-                    type="button"
-                    title={record.text}
-                    aria-current={active ? "true" : undefined}
-                    onClick={() => setSelectedId(record.id)}
-                    className={`flex w-full flex-col rounded-md border border-transparent px-2.5 py-2 text-left ${active ? "bg-selection text-ink-1" : "text-ink-1 hover:bg-fill"}`}
-                  >
-                    <span className="flex min-w-0 items-center gap-2">
-                      <Initials name={record.sender} size={16} />
-                      <span className="flex min-w-0 flex-1 items-center gap-1.5 text-2xs text-ink-3">
-                        <rowStatus.Icon className={`size-3 shrink-0 ${rowStatus.className} ${record.status === "running" ? "animate-spin" : ""}`} strokeWidth={1.75} />
-                        <span className="min-w-0 truncate">
-                          {record.title || adapter.title} · {record.ownerCommand && record.status === "running" ? "正在执行电脑指令" : record.orbitOnly && record.status === "running" ? "正在开发" : STATUS_LABEL[record.status]}
-                        </span>
-                      </span>
-                      <span className={`shrink-0 tabular-nums${adapter.source === "dingtalk" ? " text-2xs text-ink-3" : ""}`}>{relativeFromNow(record.createdAt)}</span>
-                    </span>
-                    <span className="mt-1 line-clamp-1 pl-6 text-ui font-semibold leading-snug">
-                      {record.sender}：{record.text}
-                    </span>
-                    <span className="mt-1 flex min-w-0 items-center gap-2 pl-6">
-                      <span className="min-w-0 flex-1 truncate text-2xs text-ink-3">{summary}</span>
-                      {record.confidence != null && record.status !== "sent" ? <Pill tone={confidenceTone}>{confidencePercent(record.confidence)}</Pill> : null}
-                      {taskLabel ? <span className="shrink-0 text-2xs text-ink-2">{taskLabel}</span> : null}
-                      {record.status === "running" && !record.orbitOnly ? <Pill tone="accent">起草中</Pill> : null}
-                    </span>
-                  </button>
-                );
+              {entries.map((entry) => {
+                const renderRow = (record: DingtalkRecord, group?: TaskGroup) => {
+                  const taskLabel = status.data && adapter.taskLabel?.(record, status.data);
+                  const active = selected?.id === record.id;
+                  const rowStatus = STATUS[record.status];
+                  const summary = record.status === "drafted" || record.status === "needs_you" || record.status === "sent" ? draftSummary(record) : record.text;
+                  const confidenceTone = confidenceBadge(record.confidence, adapter.source, status.data?.config);
+                  const isExpanded = group ? !(collapsed[group.parent.id] ?? !group.hasActiveChild) : false;
+                  return (
+                    <div key={record.id} className="flex flex-col">
+                      <div className="relative flex items-stretch">
+                        {group ? (
+                          <button
+                            type="button"
+                            aria-label={`${isExpanded ? "折叠" : "展开"}子任务（${group.done}/${group.total}）`}
+                            aria-expanded={isExpanded}
+                            onClick={() => setCollapsed((prev) => ({ ...prev, [group.parent.id]: isExpanded }))}
+                            className="grid w-5 shrink-0 place-items-center rounded-l-md text-ink-3 hover:bg-fill hover:text-ink-1"
+                          >
+                            {isExpanded ? <ChevronDown className="size-3" strokeWidth={1.75} /> : <ChevronRight className="size-3" strokeWidth={1.75} />}
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          title={record.text}
+                          aria-current={active ? "true" : undefined}
+                          onClick={() => setSelectedId(record.id)}
+                          className={`flex min-w-0 flex-1 flex-col rounded-md border border-transparent px-2.5 py-2 text-left ${active ? "bg-selection text-ink-1" : "text-ink-1 hover:bg-fill"}`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2">
+                            <Initials name={record.sender} size={16} />
+                            <span className="flex min-w-0 flex-1 items-center gap-1.5 text-2xs text-ink-3">
+                              <rowStatus.Icon className={`size-3 shrink-0 ${rowStatus.className} ${record.status === "running" ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                              <span className="min-w-0 truncate">
+                                {record.title || adapter.title} · {record.ownerCommand && record.status === "running" ? "正在执行电脑指令" : record.orbitOnly && record.status === "running" ? "正在开发" : STATUS_LABEL[record.status]}
+                              </span>
+                            </span>
+                            <span className={`shrink-0 tabular-nums${adapter.source === "dingtalk" ? " text-2xs text-ink-3" : ""}`}>{relativeFromNow(record.createdAt)}</span>
+                          </span>
+                          <span className="mt-1 line-clamp-1 pl-6 text-ui font-semibold leading-snug">
+                            {record.sender}：{record.text}
+                          </span>
+                          <span className="mt-1 flex min-w-0 items-center gap-2 pl-6">
+                            <span className="min-w-0 flex-1 truncate text-2xs text-ink-3">{summary}</span>
+                            {group ? (
+                              <Pill tone={group.done === group.total ? "positive" : "accent"}>
+                                子任务 {group.done}/{group.total}
+                              </Pill>
+                            ) : null}
+                            {group?.rollup && group.rollup.status !== "sent" ? <Pill tone="warning">总汇报待发</Pill> : null}
+                            {record.confidence != null && record.status !== "sent" && !group ? <Pill tone={confidenceTone}>{confidencePercent(record.confidence)}</Pill> : null}
+                            {taskLabel ? <span className="shrink-0 text-2xs text-ink-2">{taskLabel}</span> : null}
+                            {record.status === "running" && !record.orbitOnly ? <Pill tone="accent">起草中</Pill> : null}
+                          </span>
+                        </button>
+                      </div>
+                      {group && isExpanded ? (
+                        <div className="ml-4 mt-0.5 flex flex-col gap-0.5 border-l border-line pl-2">
+                          {group.children.map((child, idx) => {
+                            const childActive = selected?.id === child.id;
+                            const childStatus = STATUS[child.status];
+                            const branch = child.taskWorkspaces?.[0]?.worktree?.branch || child.taskBranch;
+                            return (
+                              <button
+                                key={child.id}
+                                type="button"
+                                title={child.text}
+                                aria-current={childActive ? "true" : undefined}
+                                onClick={() => setSelectedId(child.id)}
+                                className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-2xs ${childActive ? "bg-selection text-ink-1" : "text-ink-2 hover:bg-fill"}`}
+                              >
+                                <CornerDownRight className="size-3 shrink-0 text-ink-3" strokeWidth={1.75} />
+                                <childStatus.Icon className={`size-3 shrink-0 ${childStatus.className} ${child.status === "running" ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                                <span className="shrink-0 tabular-nums text-ink-3">#{idx + 1}</span>
+                                <span className="min-w-0 flex-1 truncate font-medium">{child.text.split("\n")[0]}</span>
+                                {branch ? <span className="max-w-20 shrink-0 truncate rounded bg-fill px-1 py-px text-ink-3">{branch}</span> : null}
+                              </button>
+                            );
+                          })}
+                          {group.rollup ? (
+                            <button
+                              type="button"
+                              title={group.rollup.text}
+                              aria-current={selected?.id === group.rollup.id ? "true" : undefined}
+                              onClick={() => setSelectedId(group.rollup!.id)}
+                              className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1.5 text-left text-2xs ${selected?.id === group.rollup.id ? "bg-selection text-ink-1" : "text-ink-1 hover:bg-fill"}`}
+                            >
+                              <CornerDownRight className="size-3 shrink-0 text-accent" strokeWidth={1.75} />
+                              <Pill tone={group.rollup.status === "sent" ? "positive" : group.rollup.status === "needs_you" ? "warning" : "accent"}>总汇报</Pill>
+                              <span className="min-w-0 flex-1 truncate">{draftSummary(group.rollup)}</span>
+                            </button>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                };
+                return entry.kind === "group" ? renderRow(entry.group.parent, entry.group) : renderRow(entry.record);
               })}
             </div>
           </div>
@@ -558,7 +688,7 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           {adapter.overlay?.(status.data)}
           {selected && status.data ? (
-            <Detail key={selected.id} record={selected} channel={status.data} adapter={adapter} />
+            <Detail key={selected.id} record={selected} records={records} onSelect={setSelectedId} channel={status.data} adapter={adapter} />
           ) : selected ? null : (
             <div className="flex h-full flex-col items-center justify-center gap-3 px-6 py-16 text-center">
               <span className="grid size-12 place-items-center rounded-2xl bg-fill">

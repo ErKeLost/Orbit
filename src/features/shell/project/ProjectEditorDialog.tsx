@@ -2,14 +2,10 @@ import { useState } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { normalizeProjectPath, projectRoots, type Project } from "../../../lib/projects";
 import { desktopRuntime, report } from "../../../lib/rpc";
+import { shortenPath } from "../../../lib/workspace-roots";
 import { Modal } from "../../../shared/ui/Modal";
 import { TextField } from "../../../shared/ui/controls";
 import { Folder, FolderOpen, Loader, Plus, X } from "../../../shared/ui/icons";
-
-/** 路径展示：主目录缩成 `~`。 */
-function shortenPath(path: string, homeDir: string) {
-  return homeDir && path.startsWith(`${homeDir}/`) ? `~${path.slice(homeDir.length)}` : path;
-}
 
 /**
  * Orbit `ProjectEditorDialog`, on Orbit's tokens.
@@ -80,7 +76,7 @@ export function ProjectEditorDialog({
           </div>
           <div className="overflow-hidden rounded-xl border border-line bg-fill-weak">
             {roots.map((path, index) => {
-              const rootName = path.split("/").filter(Boolean).at(-1) || path;
+              const rootName = path.split(/[\\/]/).filter(Boolean).at(-1) || path;
               const home = index === 0;
               return (
                 <div

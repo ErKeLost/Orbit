@@ -1,7 +1,9 @@
+import { normalizeProjectPath } from "../../lib/projects";
+
 const SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 const HEX_DIGEST = /^[0-9a-f]{64}$/;
 const controls = /[\u0000-\u001f\u007f-\u009f]/u;
-const storageKey = (cwd: string) => `orbit.piTerminalResume.v1:${cwd}`;
+const storageKey = (cwd: string) => `orbit.piTerminalResume.v1:${normalizeProjectPath(cwd)}`;
 
 type ResumeRecord = { owner: string; args: string[] };
 
@@ -42,7 +44,7 @@ export async function readPiResumeReport(data: string, token: string, project: s
   if (!fields) return;
   try {
     const [program, ...args] = fields[1].split(",").map(decodeField);
-    if (program === "pi" && decodeField(fields[2]) === project && resumeArgs(args)) return args;
+    if (program === "pi" && normalizeProjectPath(decodeField(fields[2])) === normalizeProjectPath(project) && resumeArgs(args)) return args;
   } catch { /* Malformed fields never become launch arguments. */ }
 }
 

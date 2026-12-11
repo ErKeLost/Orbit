@@ -559,9 +559,10 @@ export class OrbitRemoteClient {
     this.reconnectTimer = null
   }
 
-  private closePhysical(connection: PhysicalConnection | null): void {
+  private closePhysical(connection: PhysicalConnection | null, reason = "Orbit Host 连接已关闭"): void {
     if (!connection) return
     this.clearConnectionTimers(connection)
+    if (!connection.authenticated) connection.reject(new Error(reason))
     connection.socket.close()
   }
 

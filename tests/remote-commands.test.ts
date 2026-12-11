@@ -186,6 +186,10 @@ const EXCLUDED: Record<string, string> = {
   dingtalk_memory_entries: "lists the desktop's local reply ledger for one bound group so a desktop session can judge what to keep",
   dingtalk_memory_forget: "removes ledger entries the desktop's curation session judged worthless; local file on this machine",
   dingtalk_task_route: "classifies a claimed desktop message and links it to its verified original task",
+  dingtalk_task_continue: "links an unquoted follow-up drafted on the desktop to its verified local task worktree",
+  dingtalk_task_relabel_branch: "renames a desktop task worktree branch to match local repository conventions",
+  dingtalk_dispatch_tasks: "splits a multi-task message into parallel/stacked desktop task worktrees",
+  dingtalk_team_facts: "reads and writes scoped L2 team facts and slang glossary in desktop app_data",
   dingtalk_task_prepare: "reserves a project session for the desktop's authenticated group binding",
   dingtalk_task_context: "selects the prior task's context for an authenticated desktop session",
   dingtalk_images: "loads pictures from the original DingTalk message using the bound desktop account",
@@ -250,7 +254,7 @@ describe("remote command boundary", () => {
     // desktop-only — the exact defect this whole boundary exists to prevent.
     const direct: string[] = []
     for (const file of filesUnder("src")) {
-      if (file.endsWith("lib/native.ts")) continue
+      if (file.replace(/\\/g, "/").endsWith("lib/native.ts")) continue
       const source = readFileSync(file, "utf8")
       if (/import\s*\{[^}]*\binvoke\b[^}]*\}\s*from\s*"@tauri-apps\/api\/core"/.test(source)) direct.push(file)
     }

@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { sessionPathKey } from "../../../lib/projects";
 import { useWorkspace } from "../../../lib/store";
 import { updateComposerDraft } from "../../chat/composerDrafts";
 import { sessionComposerKey } from "../../chat/composerModel";
@@ -45,14 +46,15 @@ function ActivityIcon({ entry }: { entry: LinkedWorkItemActivityEntry }) {
 /** The pane's copy of the notice: reveals the card for its own session, nothing to render otherwise. */
 function LinkedWorkItemNotice({ sessionId, visible = true }: { sessionId: string; visible?: boolean }) {
   const { updates, cards } = useLinkedSessionActivity();
-  const updatedAt = updates.get(sessionId)?.updatedAt;
-  const since = updates.get(sessionId)?.since;
-  const card = cards.get(sessionId);
+  const key = sessionPathKey(sessionId);
+  const updatedAt = updates.get(key)?.updatedAt;
+  const since = updates.get(key)?.since;
+  const card = cards.get(key);
   useEffect(() => {
-    if (visible && updatedAt !== undefined) revealLinkedSessionUpdate(sessionId);
-  }, [sessionId, visible, updatedAt, since]);
+    if (visible && updatedAt !== undefined) revealLinkedSessionUpdate(key);
+  }, [key, visible, updatedAt, since]);
   if (!card || card.updatedAt !== updatedAt || card.since !== since) return null;
-  return <LinkedWorkItemUpdateNotice key={sessionId} sessionId={sessionId} card={card} visible={visible} />;
+  return <LinkedWorkItemUpdateNotice key={key} sessionId={sessionId} card={card} visible={visible} />;
 }
 
 /** Mounted inside a pane's `SessionScope`: reads the session the pane shows. */
@@ -66,7 +68,7 @@ export function ScopedLinkedWorkItemNotice({ visible = true }: { visible?: boole
   );
 }
 
-export function LinkedWorkItemUpdateNotice({
+function LinkedWorkItemUpdateNotice({
   sessionId,
   card,
   visible = true,

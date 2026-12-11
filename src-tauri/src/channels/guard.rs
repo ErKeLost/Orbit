@@ -35,27 +35,38 @@ fn compiled(slot: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     slot.get_or_init(|| Regex::new(pattern).expect("static pattern"))
 }
 
-/// 删掉 ``` / ~~~ 围起来的代码块；没闭合的一直删到结尾。返回删了几块。
+/// 删掉 ``` / ~~~ 围起来的代码块（严格按 CommonMark 围栏长度匹配，防止 4 反引号被内部 3 反引号提前闭合）；
+/// 没闭合的一直删到结尾。返回删了几块。
+fn fence_run(trimmed: &str) -> Option<(u8, usize, &str)> {
+    let first = *trimmed.as_bytes().first()?;
+    if first != b'`' && first != b'~' {
+        return None;
+    }
+    let len = trimmed.bytes().take_while(|&b| b == first).count();
+    if len < 3 {
+        return None;
+    }
+    Some((first, len, &trimmed[len..]))
+}
+
 fn strip_code_fences(text: &str) -> (String, usize) {
     let mut out: Vec<&str> = Vec::new();
     let mut removed = 0;
-    let mut fence: Option<&str> = None;
+    let mut fence: Option<(u8, usize)> = None;
     for line in text.lines() {
         let trimmed = line.trim_start();
-        let marker = if trimmed.starts_with("```") {
-            Some("```")
-        } else if trimmed.starts_with("~~~") {
-            Some("~~~")
-        } else {
-            None
-        };
+        let marker = fence_run(trimmed);
         match (fence, marker) {
-            (None, Some(open)) => {
-                fence = Some(open);
+            (None, Some((ch, len, _))) => {
+                fence = Some((ch, len));
                 removed += 1;
                 out.push(CODE_OMITTED);
             }
-            (Some(open), Some(close)) if open == close => fence = None,
+            (Some((open_ch, open_len)), Some((close_ch, close_len, rest)))
+                if open_ch == close_ch && close_len >= open_len && rest.trim().is_empty() =>
+            {
+                fence = None;
+            }
             (Some(_), _) => {}
             (None, None) => out.push(line),
         }
@@ -81,21 +92,26 @@ fn redact_secrets(text: &str) -> (String, usize) {
     static PEM: OnceLock<Regex> = OnceLock::new();
     static TOKEN: OnceLock<Regex> = OnceLock::new();
     static BEARER: OnceLock<Regex> = OnceLock::new();
+    static URL_CRED: OnceLock<Regex> = OnceLock::new();
     static ASSIGN: OnceLock<Regex> = OnceLock::new();
     let pem = compiled(&PEM, r"(?s)-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)");
     let token = compiled(
         &TOKEN,
-        r"\b(?:sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abprs]-[A-Za-z0-9\-]{10,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{30,}|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})",
+        r"\b(?:sk-[A-Za-z0-9_\-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_\-]{20,}|xox[abprs]-[A-Za-z0-9\-]{10,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_\-]{30,}|eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,})",
     );
     let bearer = compiled(&BEARER, r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/\-]{16,}=*");
+    let url_cred = compiled(&URL_CRED, r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^/\s@]{4,})(@)");
+    // 支持带前缀的 snake_case / kebab-case 密钥变量名（如 DB_PASSWORD、ACCESS_TOKEN、JWT_SECRET），
+    // 不再用左 `\b`（`_` 属于 `\w` 会让 DB_PASSWORD 整体漏检）。
     let assign = compiled(
         &ASSIGN,
-        r#"(?i)\b(password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|authorization)\b(["']?\s*[:=]\s*["']?)([^\s"',;)}\]]{6,})"#,
+        r#"(?i)\b((?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|authorization))\b(["']?\s*[:=]\s*["']?)([^\s"',;)}\]`]{6,})"#,
     );
-    let mut hidden = count(pem, text) + count(token, text) + count(bearer, text);
+    let mut hidden = count(pem, text) + count(token, text) + count(bearer, text) + count(url_cred, text);
     let text = pem.replace_all(text, REDACTED);
     let text = token.replace_all(&text, REDACTED);
     let text = bearer.replace_all(&text, format!("$1 {REDACTED}").as_str());
+    let text = url_cred.replace_all(&text, format!("${{1}}{REDACTED}${{3}}").as_str());
     let mut assigned = 0;
     let text = assign.replace_all(&text, |caps: &Captures| {
         if looks_secret(&caps[3]) {
@@ -109,29 +125,39 @@ fn redact_secrets(text: &str) -> (String, usize) {
     (text.into_owned(), hidden)
 }
 
-/// 项目目录之内的绝对路径改成相对路径；其余的用户目录路径整个遮掉。
+/// 项目目录之内的绝对路径改成相对路径；其余的本机路径与 UNC 路径整个遮掉。
 fn mask_paths(text: &str, cwd: &str) -> (String, usize) {
     static UNIX: OnceLock<Regex> = OnceLock::new();
     static HOME: OnceLock<Regex> = OnceLock::new();
     static WINDOWS: OnceLock<Regex> = OnceLock::new();
+    static UNC: OnceLock<Regex> = OnceLock::new();
     let mut text = text.to_string();
     let root = cwd.trim_end_matches(['/', '\\']);
     if root.chars().count() > 1 {
-        text = text.replace(&format!("{root}/"), "").replace(&format!("{root}\\"), "");
-        text = text.replace(root, ".");
+        let root_fwd = root.replace('\\', "/");
+        let root_back = root.replace('/', "\\");
+        for r in [root_fwd, root_back] {
+            text = text.replace(&format!("{r}/"), "").replace(&format!("{r}\\"), "");
+            text = text.replace(&r, ".");
+        }
     }
-    // 路径只在「开头 / 空白 / 引号 / 括号 / 冒号」之后才算开始，免得把 URL 里的 /Users/x 也遮了。
+    // 路径在「开头 / 空白 / 引号 / 反引号 / 括号 / 冒号 / 中文等非 ASCII 字符」之后才算开始，
+    // 既保住 URL 里的 `https://example.com/Users/guide`，又不会在剥掉反引号后漏掉 `配置在/Users/alice/.ssh/id_rsa`。
     let unix = compiled(
         &UNIX,
-        r#"(^|[\s"'(（\[：:=])((?:/Users|/home|/root|/var/folders|/private|/Volumes)/[^\s"'`)\]>,;，。；：、）】」”’]+)"#,
+        r#"(^|[\s"'(（\[：:=`]|[^\x00-\x7F])((?:/Users|/home|/root|/etc|/var/folders|/private|/Volumes)/[^\s"'`)\]>,;，。；：、）】」”’]+)"#,
     );
-    let home = compiled(&HOME, r#"(^|[\s"'(（\[：:=])(~/[^\s"'`)\]>,;，。；：、）】」”’]+)"#);
+    let home = compiled(&HOME, r#"(^|[\s"'(（\[：:=`]|[^\x00-\x7F])(~/[^\s"'`)\]>,;，。；：、）】」”’]+)"#);
     let windows = compiled(
         &WINDOWS,
-        r#"(^|[\s"'(（\[：:=])([A-Za-z]:\\(?:Users|Documents and Settings)\\[^\s"'`)\]>,;，。；：、）】」”’]*)"#,
+        r#"(^|[\s"'(（\[：:=`]|[^\x00-\x7F])([A-Za-z]:[\\/][^\s"'`)\]>,;，。；：、）】」”’]+)"#,
+    );
+    let unc = compiled(
+        &UNC,
+        r#"(^|[\s"'(（\[：:=`]|[^\x00-\x7F])(\\\\[A-Za-z0-9._-]+\\[^\s"'`)\]>,;，。；：、）】」”’]+)"#,
     );
     let mut masked = 0;
-    for pattern in [unix, home, windows] {
+    for pattern in [unix, home, windows, unc] {
         masked += count(pattern, &text);
         text = pattern.replace_all(&text, format!("${{1}}{LOCAL_PATH}").as_str()).into_owned();
     }
@@ -139,13 +165,22 @@ fn mask_paths(text: &str, cwd: &str) -> (String, usize) {
 }
 
 fn mask_internal_addresses(text: &str) -> (String, usize) {
-    static PRIVATE: OnceLock<Regex> = OnceLock::new();
-    let pattern = compiled(
-        &PRIVATE,
-        r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b(?::\d{1,5})?",
+    static PRIVATE_V4: OnceLock<Regex> = OnceLock::new();
+    static PRIVATE_V6: OnceLock<Regex> = OnceLock::new();
+    // RFC1918 + CGNAT (100.64.0.0/10, Tailscale / 云 VPC) + 链路本地与云元数据 (169.254.0.0/16)
+    let v4 = compiled(
+        &PRIVATE_V4,
+        r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})\b(?::\d{1,5})?",
     );
-    let found = count(pattern, text);
-    (pattern.replace_all(text, INTERNAL_ADDRESS).into_owned(), found)
+    // IPv6 ULA (fc00::/7)、链路本地 (fe80::/10) 与 IPv4-mapped (::ffff:...)
+    let v6 = compiled(
+        &PRIVATE_V6,
+        r"(?i)(?:\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+\b|::ffff:(?:[0-9a-f]{1,4}:[0-9a-f]{1,4}|(?:10|127|169\.254|172\.(?:1[6-9]|2\d|3[01])|192\.168|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}))",
+    );
+    let mut found = count(v4, text);
+    let text = v4.replace_all(text, INTERNAL_ADDRESS);
+    found += count(v6, &text);
+    (v6.replace_all(&text, INTERNAL_ADDRESS).into_owned(), found)
 }
 
 /// 发送纯文本时，把 Markdown 标记换成易读的文本。
@@ -437,5 +472,66 @@ mod tests {
     #[test]
     fn crlf_input_is_normalised() {
         assert_eq!(clean("a\r\nb").text, "a\nb");
+    }
+
+    #[test]
+    fn property_outbound_guard_blocks_nested_fences_snake_secrets_paths_private_ips_and_is_idempotent() {
+        let mut seed: u64 = 0xD1_60A2_D001;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let prefixes = ["DB_", "JWT_", "ACCESS_", "REFRESH_", "APP_", ""];
+        let keys = ["PASSWORD", "SECRET", "TOKEN", "API_KEY"];
+        let drives = ['C', 'D', 'E', 'F'];
+        let private_ips = [
+            "100.64.12.9:8080",
+            "100.127.0.1",
+            "169.254.169.254",
+            "fd12:3456:789a::1",
+            "fe80::1ff:fe23:4567:890a",
+            "::ffff:10.0.0.1",
+            "::ffff:0a00:0001",
+        ];
+
+        for _ in 0..120 {
+            let pfx = prefixes[(next() as usize) % prefixes.len()];
+            let key = keys[(next() as usize) % keys.len()];
+            let secret = format!("S3cr3t_{:012x}", next() & 0xffff_ffff_ffff);
+            let fence_len = 4 + ((next() as usize) % 3);
+            let fence = "`".repeat(fence_len);
+            let drive = drives[(next() as usize) % drives.len()];
+            let ip = private_ips[(next() as usize) % private_ips.len()];
+            let win_path = format!("{drive}:\\corp\\secret_{:04x}\\cfg.toml", next() & 0xffff);
+            let unc_path = format!("\\\\fileserver\\share\\cred_{:04x}.txt", next() & 0xffff);
+            let input = format!(
+                "配置在`/Users/alice/.ssh/id_rsa` 和 {win_path} 以及 {unc_path} 与 /etc/passwd。\n\
+                 {pfx}{key}={secret} postgres://admin:{secret}@db.internal/app glpat-{secret}1234567890\n\
+                 地址 {ip}\n\
+                 {fence}ts\nconst inner = 1;\n```\nconst leakedAfterInner = '{secret}';\n{fence}\n后文保留"
+            );
+
+            for preserve_markdown in [false, true] {
+                let opts = GuardOptions {
+                    cwd: CWD,
+                    allow_code: false,
+                    preserve_markdown,
+                    max_chars: 4000,
+                };
+                let once = sanitize(&input, &opts);
+                assert!(!once.text.contains(&secret), "secret leaked (md={preserve_markdown}): {}", once.text);
+                assert!(!once.text.contains("id_rsa"), "inline unix path leaked: {}", once.text);
+                assert!(!once.text.contains(&win_path), "windows path leaked: {}", once.text);
+                assert!(!once.text.contains(&unc_path), "unc path leaked: {}", once.text);
+                assert!(!once.text.contains("/etc/passwd"), "/etc path leaked: {}", once.text);
+                assert!(!once.text.contains(ip), "internal ip leaked: {}", once.text);
+                assert!(!once.text.contains("leakedAfterInner"), "4+ backtick fence escaped: {}", once.text);
+                assert!(once.text.contains("后文保留"));
+                let twice = sanitize(&once.text, &opts);
+                assert_eq!(once.text, twice.text, "sanitize must be idempotent (md={preserve_markdown})");
+            }
+        }
     }
 }
