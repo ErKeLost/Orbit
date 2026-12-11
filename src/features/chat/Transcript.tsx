@@ -6,6 +6,7 @@ import { branchFromMessage, report } from "../../lib/rpc";
 import { useWorkspace } from "../../lib/store";
 import { Markdown } from "../../components/Markdown";
 import { CodeChange } from "../../components/LazyCodeChange";
+import { TurnChangesCard } from "./TurnChanges";
 import { InlineArtifact } from "../artifacts/ui/InlineArtifact";
 import { GridReveal } from "../../shared/ui/GridReveal";
 import { ImageActionsMenu } from "../../components/chat/ImageActions";
@@ -339,9 +340,9 @@ function ArtifactToolRow({ part, tool }: { part: Part; tool: Tool }) {
 
 /** A tool call in Orbit's "<Verb> <file chip>" form; opens onto its result. */
 function ToolRow({ part, tools }: { part: Part; tools: Record<string, Tool> }) {
-  const [open, setOpen] = useState(false);
   const tool = tools[part.id ?? ""];
   const name = toolName(part, tools);
+  const [open, setOpen] = useState(false);
   const { action, target, file, web, href } = toolLabel(part, tools);
   // A fetch names one site: its logo leads the row. A search only knows its
   // query, so the *returned* sites' logos are appended once the result lands.
@@ -1025,6 +1026,8 @@ const AssistantTurn = memo(
             completedAt={lastTime}
           />
         ) : null}
+        {/* 这一轮改了什么：属于这条消息，行数随改动实时更新，没改动就整块不渲染。 */}
+        <TurnChangesCard items={items} tools={tools} running={streaming} />
       </div>
     );
   },
