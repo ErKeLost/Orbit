@@ -94,6 +94,7 @@ mock.module("../src/lib/rpc", () => ({
     model.projectActive.set(cwd, id)
     useWorkspace.getState().set({ ...snap(id), cwd, connectionId: id, connection: "online" })
   },
+  forgetPersistedSession() {},
   hasWorkspaceConnection: (id: string) => Boolean(id) && model.connections.has(id),
   async openWorkspaceConnection(cwd: string, id: string, options?: { sessionPath?: string }) {
     model.connections.set(id, { cwd })
