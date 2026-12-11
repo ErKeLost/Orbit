@@ -357,7 +357,7 @@ function EmptyTeamRoomWelcome({
         <AgentAvatarStack seeds={members.map((m) => m.avatarSeed)} size={28} max={5} />
         <div>
           <h2 className="text-sm font-semibold text-ink-1">
-            {room.kind === "captain" ? "Captain 全局巡检控制台" : `${room.name} · 团队协同作战室`}
+            {room.kind === "captain" ? "全局巡检控制台" : `${room.name} · 团队协同作战室`}
           </h2>
           <p className="mt-0.5 text-xs text-ink-3">
             {room.kind === "captain"

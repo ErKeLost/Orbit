@@ -186,7 +186,7 @@ export function registerTeamExtension(pi: ExtensionAPI): void {
           type: 'array',
           minItems: 1,
           items: { type: 'string' },
-          description: '要唤醒的成员名称或 ID 列表（如 ["Hydrogen"]）',
+          description: '要唤醒的成员名称或 ID 列表（如 ["天璇"]）',
         },
         message: {
           type: 'string',
@@ -281,7 +281,7 @@ export function registerTeamExtension(pi: ExtensionAPI): void {
     },
     assignee: {
       type: 'string',
-      description: '指派给哪位群内成员执行（填成员名称或 ID，如 "Hydrogen"；不填默认由你自己执行，不可指派给 Captain）',
+      description: '指派给哪位群内成员执行（填成员名称或 ID，如 "天璇"；不填默认由你自己执行，不可指派给 天权）',
     },
     workspace: {
       type: 'string',

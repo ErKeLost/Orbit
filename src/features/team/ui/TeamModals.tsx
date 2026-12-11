@@ -14,7 +14,13 @@ import {
 import { Check, Plus, Trash } from "../../../shared/ui/icons";
 import { Modal } from "../../../shared/ui/Modal";
 import { useShell } from "../../shell/shellStore";
-import { randomAvatarSeed } from "../model/agent-avatar";
+import {
+  AGENT_AVATAR_STYLES,
+  avatarStyleOf,
+  randomAvatarSeed,
+  withAvatarStyle,
+} from "../model/agent-avatar";
+import type { AgentAvatarStyle } from "../model/agent-avatar";
 import type { TeamMember } from "../model/types";
 import { apiTeamRoomUpdate } from "../model/types";
 import {
@@ -354,11 +360,18 @@ function MemberEditorModal({ target }: { target: TeamMember | "new" }) {
   const [saving, setSaving] = useState(false);
 
   const close = () => useTeamStore.getState().setEditingMember(null);
+  const avatarStyle = avatarStyleOf(avatarSeed);
 
-  const rollAvatar = () => {
-    const next = randomAvatarSeed();
+  const applyAvatar = (next: string) => {
     setAvatarSeed(next);
     setHistory((prev) => [next, ...prev.filter((s) => s !== next)].slice(0, 8));
+  };
+
+  const rollAvatar = () => applyAvatar(randomAvatarSeed(avatarStyle));
+
+  const pickStyle = (style: AgentAvatarStyle) => {
+    if (style === avatarStyle) return;
+    applyAvatar(withAvatarStyle(avatarSeed, style));
   };
 
   const handleSave = async () => {
@@ -408,11 +421,27 @@ function MemberEditorModal({ target }: { target: TeamMember | "new" }) {
         <div className="flex items-center gap-3.5 rounded-card border border-line bg-fill-weak p-3">
           <AgentFace seed={avatarSeed} size={44} />
           <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-1.5">
               <SecondaryButton onClick={rollAvatar}>
                 <Dices className="size-3.5" />
                 <span>随机换脸</span>
               </SecondaryButton>
+              <span className="h-3 w-px bg-line" />
+              {AGENT_AVATAR_STYLES.map((option) => (
+                <button
+                  key={option.id}
+                  type="button"
+                  onClick={() => pickStyle(option.id)}
+                  title={`换成${option.label}头像`}
+                  className={`rounded-md px-1.5 py-1 text-2xs font-medium transition-colors ${
+                    option.id === avatarStyle
+                      ? "bg-fill-strong text-ink-1"
+                      : "text-ink-3 hover:bg-fill-strong hover:text-ink-1"
+                  }`}
+                >
+                  {option.label}
+                </button>
+              ))}
             </div>
             {history.length > 1 ? (
               <div className="mt-2 flex items-center gap-1.5">

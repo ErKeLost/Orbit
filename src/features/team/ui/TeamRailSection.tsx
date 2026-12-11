@@ -37,7 +37,7 @@ export const TeamRailSection = memo(function TeamRailSection() {
     void runCaptainPatrolSweep(activeProject).catch(() => undefined);
     void createAndOpenTeamRoom({
       projectCwd: activeProject,
-      name: "Captain 全局巡检",
+      name: "全局巡检",
       kind: "captain",
     });
   };
@@ -45,7 +45,7 @@ export const TeamRailSection = memo(function TeamRailSection() {
   return (
     <div className="mb-1 flex flex-col">
       <div className="flex flex-col gap-1 px-2">
-        {/* 左上角 Captain 舰队总控巡检状态卡 */}
+        {/* 左上角舰队总控巡检状态卡 */}
         {captainMember ? (
           <button
             type="button"

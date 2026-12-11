@@ -406,7 +406,7 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
         );
       })}
 
-      {/* 底部常驻 Captain 舰队总控巡检卡 */}
+      {/* 底部常驻舰队总控巡检卡 */}
       {captainMember && room.kind !== "captain" ? (
         <div className="rounded-card border border-line bg-surface-card p-3 transition-colors hover:border-line-strong">
           <div className="flex items-center justify-between gap-2">
@@ -428,7 +428,7 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
                 void runCaptainPatrolSweep(room.projectCwd).catch(() => undefined);
                 void createAndOpenTeamRoom({
                   projectCwd: room.projectCwd,
-                  name: "Captain 全局巡检",
+                  name: "全局巡检",
                   kind: "captain",
                 });
               }}
