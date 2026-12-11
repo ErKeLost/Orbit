@@ -227,7 +227,7 @@ describe("team incremental briefing & prompt cache watermark", () => {
       }),
     ).toContain("orbit/task-811");
     expect(buildTaskInitialPrompt(task, "eta")).toContain("#811");
-    expect(buildAgentAvatarDataUri("preset:neon")).toStartWith("data:image/svg+xml;utf8,");
+    expect(buildAgentAvatarDataUri("preset:neon")).toStartWith("data:image/svg+xml;charset=utf-8,");
     expect(buildAgentAvatarDataUri("preset:neon")).not.toBe(
       buildAgentAvatarDataUri("preset:hydrogen"),
     );

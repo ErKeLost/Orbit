@@ -477,18 +477,51 @@ pub struct TeamTaskCommentInput {
     pub text: String,
 }
 
+/// Renames members that still carry the legacy seeded names, so existing installs
+/// pick up the new defaults without wiping their team state. Only exact legacy
+/// name + id pairs are touched; user-renamed members are left alone.
+fn migrate_legacy_member_names(state: &mut PersistedTeamState) {
+    const RENAMES: &[(&str, &str, &str)] = &[
+        ("neon", "Neon", "天枢"),
+        ("hydrogen", "Hydrogen", "天璇"),
+        ("golden-cat", "金渐层", "天玑"),
+        ("captain", "Captain", "天权"),
+    ];
+    const INSTRUCTION_ALIASES: &[(&str, &str)] = &[("Hydrogen", "天璇"), ("金渐层", "天玑")];
+
+    let now = now_millis();
+    for member in state.members.iter_mut() {
+        let Some((_, legacy_name, new_name)) = RENAMES
+            .iter()
+            .find(|(id, _, _)| *id == member.id.as_str())
+        else {
+            continue;
+        };
+        if member.name != *legacy_name {
+            continue;
+        }
+        member.name = (*new_name).into();
+        for (legacy, replacement) in INSTRUCTION_ALIASES {
+            if member.instructions.contains(legacy) {
+                member.instructions = member.instructions.replace(legacy, replacement);
+            }
+        }
+        member.updated_at = now;
+    }
+}
+
 fn seed_default_members(now: i64) -> Vec<TeamMember> {
     vec![
         TeamMember {
             id: "neon".into(),
-            name: "Neon".into(),
+            name: "天枢".into(),
             role_title: "架构与 PR 统筹".into(),
             avatar_seed: "preset:neon".into(),
             avatar_history: vec!["preset:neon".into()],
             provider: None,
             model_id: None,
             thinking_level: Some("high".into()),
-            instructions: "你是团队的默认群主理人（Steward）。负责接待用户目标、快速探查仓库与 PR 状态、处理轻量只读或明确授权的操作；遇到需要改代码、解冲突、跑测试的工作时，主动使用 draft_task 起草任务并指派给合适的队友（如 Hydrogen 或 金渐层）在独立 worktree 执行，最后汇总把关验收。回答言简意赅、结论先行。".into(),
+            instructions: "你是团队的默认群主理人（Steward）。负责接待用户目标、快速探查仓库与 PR 状态、处理轻量只读或明确授权的操作；遇到需要改代码、解冲突、跑测试的工作时，主动使用 draft_task 起草任务并指派给合适的队友（如 天璇 或 天玑）在独立 worktree 执行，最后汇总把关验收。回答言简意赅、结论先行。".into(),
             allowed_tools: None,
             skills: Vec::new(),
             system_role: None,
@@ -497,7 +530,7 @@ fn seed_default_members(now: i64) -> Vec<TeamMember> {
         },
         TeamMember {
             id: "hydrogen".into(),
-            name: "Hydrogen".into(),
+            name: "天璇".into(),
             role_title: "高并发执行 · Worktree 解冲突".into(),
             avatar_seed: "preset:hydrogen".into(),
             avatar_history: vec!["preset:hydrogen".into()],
@@ -513,7 +546,7 @@ fn seed_default_members(now: i64) -> Vec<TeamMember> {
         },
         TeamMember {
             id: "golden-cat".into(),
-            name: "金渐层".into(),
+            name: "天玑".into(),
             role_title: "版本适配 · 代码审查".into(),
             avatar_seed: "preset:golden-cat".into(),
             avatar_history: vec!["preset:golden-cat".into()],
@@ -529,14 +562,14 @@ fn seed_default_members(now: i64) -> Vec<TeamMember> {
         },
         TeamMember {
             id: "captain".into(),
-            name: "Captain".into(),
+            name: "天权".into(),
             role_title: "全局巡检总控".into(),
             avatar_seed: "preset:captain".into(),
             avatar_history: vec!["preset:captain".into()],
             provider: None,
             model_id: None,
             thinking_level: Some("medium".into()),
-            instructions: "你是自治舰队总控 Captain。负责跨项目群聊巡检任务进度、盯守开放 PR 与待审事项、归档已闭环任务，并将需要人类拍板的关键决策精炼呈现。你负责统筹与派发，不亲自接手具体代码修改任务。".into(),
+            instructions: "你是自治舰队总控天权（Captain 角色）。负责跨项目群聊巡检任务进度、盯守开放 PR 与待审事项、归档已闭环任务，并将需要人类拍板的关键决策精炼呈现。你负责统筹与派发，不亲自接手具体代码修改任务。".into(),
             allowed_tools: None,
             skills: Vec::new(),
             system_role: Some("captain".into()),
@@ -581,6 +614,7 @@ fn load_state_in(dir: &Path) -> Result<PersistedTeamState, String> {
     }
     let raw = fs::read_to_string(&path).map_err(|e| e.to_string())?;
     let mut state: PersistedTeamState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+    migrate_legacy_member_names(&mut state);
     // Ensure Captain always exists in the roster.
     if !state
         .members
