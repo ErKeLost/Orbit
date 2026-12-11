@@ -3,7 +3,10 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(all(desktop, not(target_os = "linux")))]
+use std::time::Duration;
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(all(desktop, not(target_os = "linux")))]
 use tauri::Emitter;
 
 fn home_dir() -> Result<PathBuf, String> {
@@ -252,11 +255,10 @@ pub async fn browser_import_session(
     let (cookies, skipped, skipped_domains) = tauri::async_runtime::spawn_blocking(move || {
         let view = crate::browser_view::profile_cookie_view(&writer, &target_partition)?;
         let result = write_webview_cookies(&writer, &view, read);
+        #[cfg(all(desktop, not(target_os = "linux")))]
+        crate::browser_cdp::forget(&writer, view.label());
         #[cfg(desktop)]
-        {
-            crate::browser_cdp::forget(&writer, view.label());
-            let _ = view.close();
-        }
+        let _ = view.close();
         result
     })
     .await
@@ -308,11 +310,10 @@ pub fn browser_import_state(app: tauri::AppHandle) -> Result<Option<ImportReport
             .ok_or("导入记录缺少浏览器资料标识")?,
     )?;
     let cookies = native_cookies(&app, &view);
+    #[cfg(all(desktop, not(target_os = "linux")))]
+    crate::browser_cdp::forget(&app, view.label());
     #[cfg(desktop)]
-    {
-        crate::browser_cdp::forget(&app, view.label());
-        let _ = view.close();
-    }
+    let _ = view.close();
     Ok(if cookies?.is_empty() {
         None
     } else {
@@ -365,8 +366,10 @@ fn source_partition(browser: &str, profile: &str) -> String {
 }
 
 /// How often the import says where it is.
+#[cfg(all(desktop, not(target_os = "linux")))]
 const PROGRESS_EVERY: usize = 25;
 /// Where an import has got to, for the banner that started it.
+#[cfg(all(desktop, not(target_os = "linux")))]
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ImportProgress {
@@ -376,6 +379,7 @@ struct ImportProgress {
 
 /// Keep Chromium's CookieParam fields, including host-only domains, SameSite
 /// and real expiration. CHIPS cookies need their original partition context.
+#[cfg(any(test, all(desktop, not(target_os = "linux"))))]
 fn native_cookie(row: &Value) -> Option<Value> {
     if row.get("partitionKey").is_some() || row["partitionKeyOpaque"] == true {
         return None;
@@ -404,7 +408,7 @@ fn native_cookie(row: &Value) -> Option<Value> {
 }
 
 fn native_cookies(app: &tauri::AppHandle, view: &tauri::Webview) -> Result<Vec<Value>, String> {
-    #[cfg(desktop)]
+    #[cfg(all(desktop, not(target_os = "linux")))]
     {
         // getCookies without URLs only sees cookies for about:blank. The page
         // target's Network domain reads all cookies in its own request context.
@@ -421,19 +425,20 @@ fn native_cookies(app: &tauri::AppHandle, view: &tauri::Webview) -> Result<Vec<V
             .cloned()
             .ok_or_else(|| "Chromium 没有返回 Cookie".into())
     }
-    #[cfg(mobile)]
+    #[cfg(any(mobile, target_os = "linux"))]
     {
         let _ = (app, view);
-        Err("浏览器资料导入需要桌面 Host".into())
+        Err("浏览器资料导入需要原生 Chromium (CEF) 桌面运行时".into())
     }
 }
 
 fn write_webview_cookies(
     app: &tauri::AppHandle,
     view: &tauri::Webview,
+    #[cfg_attr(any(mobile, target_os = "linux"), allow(unused_mut))]
     mut read: crate::cookie_import::CookieRead,
 ) -> Result<(usize, usize, Vec<String>), String> {
-    #[cfg(desktop)]
+    #[cfg(all(desktop, not(target_os = "linux")))]
     {
         let total = read.cookies.len();
         let mut expected = Vec::new();
@@ -499,10 +504,10 @@ fn write_webview_cookies(
             read.skipped_domains.into_iter().collect(),
         ))
     }
-    #[cfg(mobile)]
+    #[cfg(any(mobile, target_os = "linux"))]
     {
         let _ = (app, view, read);
-        Err("浏览器资料导入需要桌面 Host".into())
+        Err("浏览器资料导入需要原生 Chromium (CEF) 桌面运行时".into())
     }
 }
 
@@ -547,7 +552,7 @@ mod tests {
     }
 }
 
-#[cfg(desktop)]
+#[cfg(all(desktop, not(target_os = "linux")))]
 fn flush_cookie_store(view: &tauri::Webview) -> Result<(), String> {
     use cef::*;
     use std::sync::mpsc;

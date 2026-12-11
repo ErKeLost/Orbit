@@ -16,5 +16,12 @@
         "shadow": true
       }
     ]
+  },
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "compression": "zlib"
+      }
+    }
   }
 }

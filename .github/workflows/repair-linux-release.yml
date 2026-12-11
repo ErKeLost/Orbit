@@ -31,50 +31,69 @@ jobs:
           [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
           node -e 'const p=require("./package.json");if("v"+p.version!==process.env.RELEASE_TAG)process.exit(1)'
+      - name: Restrict desktop app_lib crate-type to rlib
+        shell: bash
+        run: |
+          node <<'JS'
+          const fs = require('node:fs')
+          const p = 'src-tauri/Cargo.toml'
+          const s = fs.readFileSync(p, 'utf8')
+          const n = s.replace('crate-type = ["staticlib", "cdylib", "rlib"]', 'crate-type = ["rlib"]')
+          if (n === s) throw new Error('Expected [lib] crate-type in src-tauri/Cargo.toml')
+          fs.writeFileSync(p, n)
+          JS
       - uses: actions/setup-node@v7
         with:
           node-version: 24.16.0
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.13'
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: 1.98.1
       - name: Free disk space
-        # Same reason as the release workflow: deb + rpm + target do not fit on a
-        # hosted image that still carries the Android SDK, .NET and GHC.
         run: |
-          df -h /
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
-            /usr/local/share/boost /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force || true
+          sudo rm -rf /usr/local/lib/android
           df -h /
 
       - name: Install native dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-4-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev libasound2-dev libnss3-dev libxss-dev patchelf xdg-utils rpm
-          python -m pip install cmake==4.4.4 ninja==1.13.2
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev libxdo-dev librsvg2-dev libasound2-dev libnss3-dev libxss-dev patchelf xdg-utils rpm clang lld
           echo "ORBIT_BUN_PATH=$(command -v bun)" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=lld" >> "$GITHUB_ENV"
+      - name: Setup sccache
+        if: ${{ vars.SCCACHE_BUCKET != '' }}
+        uses: mozilla-actions/sccache-action@v0.0.11
+      - name: Configure sccache
+        if: ${{ vars.SCCACHE_BUCKET != '' }}
+        shell: bash
+        run: |
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+          echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+          echo "CMAKE_C_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+          echo "CMAKE_CXX_COMPILER_LAUNCHER=sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_BUCKET=${{ vars.SCCACHE_BUCKET }}" >> "$GITHUB_ENV"
+          echo "SCCACHE_REGION=${{ vars.SCCACHE_REGION || 'auto' }}" >> "$GITHUB_ENV"
+          if [ -n "${{ vars.SCCACHE_ENDPOINT }}" ]; then
+            echo "SCCACHE_ENDPOINT=${{ vars.SCCACHE_ENDPOINT }}" >> "$GITHUB_ENV"
+          fi
       - uses: Swatinem/rust-cache@v2
+        if: ${{ vars.SCCACHE_BUCKET == '' }}
         with:
           workspaces: src-tauri
-          key: Linux x86_64
+          key: release-linux
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: true
       - run: bun install --frozen-lockfile
-      - name: Verify AppImage deployment source
-        env:
-          ANYLINUX_LIB_SOURCE: https://raw.githubusercontent.com/FabianLars/Anylinux-AppImages/3e280d1b2270fecfcb2c2c823b490c782ecf1277/useful-tools/lib/anylinux.c
-        run: curl --fail --location --retry 4 "$ANYLINUX_LIB_SOURCE" --output "$RUNNER_TEMP/anylinux.c"
       - uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          ANYLINUX_LIB_SOURCE: https://raw.githubusercontent.com/FabianLars/Anylinux-AppImages/3e280d1b2270fecfcb2c2c823b490c782ecf1277/useful-tools/lib/anylinux.c
+          AWS_ACCESS_KEY_ID: ${{ secrets.SCCACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.SCCACHE_SECRET_ACCESS_KEY }}
         with:
           tauriScript: bun run tauri
           tagName: ${{ inputs.tag }}

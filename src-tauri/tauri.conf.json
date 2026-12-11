@@ -77,7 +77,11 @@
         "depends": []
       },
       "rpm": {
-        "depends": []
+        "depends": [],
+        "compression": {
+          "type": "gzip",
+          "level": 3
+        }
       }
     },
     "resources": [
