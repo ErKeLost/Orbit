@@ -533,7 +533,9 @@ fn mr_follow_up_reuses_the_original_task_and_sends_only_one_update() {
     let checked = changed.clone();
     let branch = task.branch.clone();
     let worker = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // 整套 9 个请求共用的上限；跟其它几百个测试并行时 `follow_merge_requests`
+        // 两次请求之间可能超过十几秒，上限只影响真丢请求时的失败耗时。
+        let deadline = Instant::now() + Duration::from_secs(60);
         for _ in 0..9 {
             let mut socket = loop {
                 match server.accept() {
