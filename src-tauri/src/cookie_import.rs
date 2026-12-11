@@ -968,6 +968,8 @@ mod tests {
         (root,database)
     }
 
+    // 夹具库用 sqlite3 命令行建表；Windows runner 没装它，这组只在有它的平台上跑。
+    #[cfg_attr(windows, ignore = "the Windows runner has no sqlite3 CLI")]
     #[test]
     fn network_database_takes_precedence_over_an_upgrade_leftover() {
         let (root,legacy)=fixture_database("create table cookies (name text);");
@@ -985,6 +987,8 @@ mod tests {
         assert!(decrypt_value_version(&value,PASSWORD,".other.test",24).is_err());
     }
 
+    // 夹具库用 sqlite3 命令行建表；Windows runner 没装它，这组只在有它的平台上跑。
+    #[cfg_attr(windows, ignore = "the Windows runner has no sqlite3 CLI")]
     #[test]
     fn chromium_partitioned_cookies_are_counted_and_never_widened() {
         let (root,db)=fixture_database("create table meta (key text,value text);insert into meta values ('version','24');create table cookies (host_key text,name text,value text,encrypted_value blob,path text,expires_utc integer,is_secure integer,is_httponly integer,samesite integer,top_frame_site_key text);insert into cookies values ('.example.test','session','ok',X'','/',0,1,1,1,'');insert into cookies values ('.example.test','partition','other',X'','/',0,1,1,1,'https://other.test');");
@@ -995,6 +999,8 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    // 夹具库用 sqlite3 命令行建表；Windows runner 没装它，这组只在有它的平台上跑。
+    #[cfg_attr(windows, ignore = "the Windows runner has no sqlite3 CLI")]
     #[test]
     fn firefox_millisecond_expiry_and_container_identity_survive_import() {
         let (root,db)=fixture_database("pragma user_version=16;create table moz_cookies (host text,name text,value text,path text,expiry integer,isSecure integer,isHttpOnly integer,sameSite integer,originAttributes text);insert into moz_cookies values ('example.test','sid','ordinary','/',1893456000000,1,1,1,'');insert into moz_cookies values ('example.test','sid','container','/',1893456000000,1,1,1,'^userContextId=2');");

@@ -5,6 +5,8 @@
 use super::*;
 #[cfg(unix)]
 mod employee_tests;
+// 夹具是一段 bash 写的假 `dws`，Windows 跑不起来；这一组连同下面标了 `cfg(unix)` 的用例都靠它。
+#[cfg(unix)]
 mod evolution_tests;
 #[cfg(unix)]
 mod owner_command_tests;
@@ -447,6 +449,7 @@ fn mock_hindsight(responses: Vec<(u16, Value)>) -> (hindsight::Client, thread::J
     (hindsight::Client::new(format!("http://{addr}")), handle)
 }
 
+#[cfg(unix)]
 #[test]
 fn hindsight_sync_recall_and_fallback_are_scoped_to_the_group_and_project() {
     let f = Fixture::new("scoped-memory");
@@ -554,6 +557,7 @@ fn hindsight_sync_recall_and_fallback_are_scoped_to_the_group_and_project() {
     assert_eq!(requests[9].0, endpoint(&moved_bank, "/recall"));
 }
 
+#[cfg(unix)]
 #[test]
 fn persona_follows_the_verified_owner_across_group_drafts() {
     use crate::dingtalk::persona::Persona;
@@ -589,6 +593,7 @@ fn persona_follows_the_verified_owner_across_group_drafts() {
     assert_eq!(empty.revision, 2);
 }
 
+#[cfg(unix)]
 #[test]
 fn computer_grants_require_an_explicit_current_owner_edit_for_the_original_binding() {
     let f = Fixture::new("computer-grants");
@@ -1063,6 +1068,7 @@ fn standalone_messages_always_get_the_latest_group_lines_plus_relevant_older_one
     assert!(f.calls().contains("--profile test-corp:test-user chat +chat-messages"));
 }
 
+#[cfg(unix)]
 #[test]
 fn queued_messages_from_a_newly_bound_group_use_its_authoritative_scope() {
     let f = Fixture::new("bound-memory");
@@ -1076,6 +1082,7 @@ fn queued_messages_from_a_newly_bound_group_use_its_authoritative_scope() {
     assert_eq!(record.cwd, config.bindings[0].cwd);
 }
 
+#[cfg(unix)]
 #[test]
 fn an_empty_reply_after_filtering_is_refused_not_sent() {
     let f = Fixture::new("empty");
@@ -1135,6 +1142,7 @@ fn automatic_sending_has_its_own_gates_enforced_here_not_in_the_ui() {
     assert!(f.core.send(&ids[3], "第三条", true).unwrap_err().contains("上限"));
 }
 
+#[cfg(unix)]
 #[test]
 fn group_sessions_stay_with_their_group_and_authenticated_account() {
     let f = Fixture::new("owned-group-session");
@@ -1171,6 +1179,7 @@ fn personal_semantic_setting_survives_restart_and_only_takes_effect_after_a_succ
     assert_eq!(read_json::<Config>(&f.dir.join("dingtalk.json")), enabled);
 }
 
+#[cfg(unix)]
 #[test]
 fn changing_a_group_reply_mode_writes_only_that_group_and_keeps_state_on_write_error() {
     let f = Fixture::new("group-mode");
@@ -1443,6 +1452,7 @@ fn clearing_the_inbox_with_memory_off_preserves_hourly_limits_after_restart() {
     assert!(state.memory.is_empty());
 }
 
+#[cfg(unix)]
 #[test]
 fn ignoring_and_reclaiming_a_record_invalidates_the_previous_worker() {
     let f = Fixture::new("ignore-old-run");
@@ -1504,6 +1514,7 @@ fn a_zero_exit_with_success_false_is_still_a_failure() {
     assert!(!stdout_reports_failure("ok"));
 }
 
+#[cfg(unix)]
 #[test]
 fn the_agent_decides_what_is_worth_answering_and_remembering() {
     let f = Fixture::new("agent-judged");
