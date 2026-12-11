@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.115
+
+- **Team Mode 与工作台布局升级**：新增基于纯 Pi 的多成员协作房间（共享时间线、任务看板、工作树任务绑定、Captain 巡检）、可拖拽工作台多面板布局、钉钉结构化团队动态事实与术语词典（Team Facts），以及沙盒只读 `git_archaeology` 考古工具；同步补齐 Windows 端运行时、ConPTY 与 CI 门禁兼容。
+- **全链路热点性能优化**：Git 提交历史合并为单次 `git log --decorate=short`（200 条提交从 ~7.7 秒降至 ~47 ms），当前分支改由 `.git/HEAD` 零子进程直读；会话末条回复改为末尾 16 KiB 逆向扫描，跨会话用量聚合与全文搜索改为零 Base64 分配的强类型并行扫描并解除 16 MB 漏搜上限；缓存 `node` / `pi --version` 探测结果（每次建连省 ~245 ms）；长对话上下文统计引入 `WeakMap` 记忆化并优化消息组 `React.memo`，流式每帧计算开销从 4~11 ms 降至 <0.06 ms；60fps 投屏静止帧先做 BGRA 掩码比对再做 RGB 转换；文件监听与 Git 轮询增加窗口隐藏暂停与空闲退避。
+- **安全边界、隐式不变量修复与属性测试**：收紧 `session-guard` 只读沙箱（修复 Windows shell 路径归一化、NTFS 备用数据流、`.envrc` 与 `.git` 探测绕过）和通道外发防泄漏过滤（CommonMark 围栏长度匹配、带前缀密钥变量、URL 凭据、中文紧邻路径与内网/IPv6 地址）；修复会话分支索引精度、图片缓存哈希防碰撞、请求体字节预算与嵌套图片裁剪、RPC 崩溃草稿保留与分屏布局代数不变量；清理 2,165 行零引用死 CSS 与重复导出，并新增 TypeScript 与 Rust 属性测试集。
+
 ## v1.0.114
 
 - **模型现在知道今天是几号**：组 context 时会在 system prompt 里放一段 `<current_date>`——当地日期、星期、时区和偏移，每个 run 开始时重读一次（跑过午夜的会话不会一直以为昨天是今天）。此前问「最新的日本动漫」，模型会拿训练数据里的年份去猜，搜索 query 里带着错的年份，工具再准也搜不到；现在这类问题有了参照，说明里也明确「以此为准，不要用训练数据里的年份推断」。日期和星期按本机时区算而不是 UTC，跨年跨时区不会写错一天；段落里不含具体时刻，避免每次请求的 system prompt 都变、把前缀缓存废掉。
