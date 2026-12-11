@@ -2,6 +2,43 @@ import { syncBrowserView, type BrowserViewStatus, type ViewRect } from "./browse
 
 const owners = new Map<string, symbol>()
 const pending = new Map<string, Promise<unknown>>()
+const NATIVE_OCCLUSION_SELECTOR = '[role="dialog"][aria-modal="true"], [data-native-view-occluded]'
+const occlusionListeners = new Set<() => void>()
+let occlusionObserver: MutationObserver | null = null
+let lastOccluded = false
+
+/** Whether a modal dialog or command palette currently sits over native child views. */
+export function isNativeViewOccluded(): boolean {
+  return typeof document !== "undefined" && document.querySelector(NATIVE_OCCLUSION_SELECTOR) !== null
+}
+
+function checkOcclusion() {
+  const next = isNativeViewOccluded()
+  if (next === lastOccluded) return
+  lastOccluded = next
+  for (const listener of [...occlusionListeners]) listener()
+}
+
+export function subscribeNativeViewOcclusion(listener: () => void): () => void {
+  occlusionListeners.add(listener)
+  if (!occlusionObserver && typeof MutationObserver !== "undefined" && typeof document !== "undefined" && document.body) {
+    lastOccluded = isNativeViewOccluded()
+    occlusionObserver = new MutationObserver(checkOcclusion)
+    occlusionObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["aria-modal", "data-native-view-occluded", "role"],
+    })
+  }
+  return () => {
+    occlusionListeners.delete(listener)
+    if (occlusionListeners.size === 0 && occlusionObserver) {
+      occlusionObserver.disconnect()
+      occlusionObserver = null
+    }
+  }
+}
 
 /** Serialize native placement and fence a surface's late hide when PiP takes over. */
 export function claimBrowserSurface(tab: string) {

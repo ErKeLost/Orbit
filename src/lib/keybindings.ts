@@ -116,7 +116,7 @@ function modifierToken(modifier: string) {
     case "Command": return IS_MAC ? "⌘" : "Ctrl";
     case "Control": return IS_MAC ? "⌃" : "Ctrl";
     case "Alt": return IS_MAC ? "⌥" : "Alt";
-    case "Shift": return "⇧";
+    case "Shift": return IS_MAC ? "⇧" : "Shift";
     default: return modifier;
   }
 }

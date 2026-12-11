@@ -14,7 +14,8 @@ if(args[0]==='dev'&&env.ORBIT_DEV_PORT){
   args.push('--config',JSON.stringify({build:{devUrl:`http://127.0.0.1:${env.ORBIT_DEV_PORT}`}}))
 }
 const nativeTools=env.ORBIT_NATIVE_TOOLS??resolve(root,'work/build-tools/bin')
-if(existsSync(resolve(nativeTools,'cmake')))env.PATH=nativeTools+delimiter+(env.PATH??'')
+const cmakeBin=process.platform==='win32'?'cmake.exe':'cmake'
+if(existsSync(resolve(nativeTools,cmakeBin)))env.PATH=nativeTools+delimiter+(env.PATH??'')
 const isMobile=args.includes('android')||args.includes('ios')
 const androidIndex=args.indexOf('android')
 const androidAction=androidIndex<0?undefined:args[androidIndex+1]
@@ -39,7 +40,8 @@ if(process.platform==='darwin'&&!isMobile&&args[0]==='build'&&!env.APPLE_SIGNING
   env.APPLE_SIGNING_IDENTITY='-'
   console.log('[tauri] macOS app uses fast ad-hoc signing')
 }
-if(existsSync(resolve(local,'cargo/bin/rustup'))){
+const rustupBin=process.platform==='win32'?'cargo/bin/rustup.exe':'cargo/bin/rustup'
+if(existsSync(resolve(local,rustupBin))){
   env.RUSTUP_HOME=resolve(local,'rustup')
   env.CARGO_HOME=resolve(local,'cargo')
   env.PATH=resolve(local,'cargo/bin')+delimiter+(env.PATH??'')

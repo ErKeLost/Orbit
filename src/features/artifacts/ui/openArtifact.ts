@@ -29,9 +29,7 @@ export function openArtifact(id: string): void {
  */
 export function openArtifactPanel(id: string): void {
   if (!id) return;
-  const shell = useShell.getState();
-  shell.setInspectorOpen(true);
-  shell.setInspectorArtifact(id);
+  useShell.getState().openWorkbenchPanel("artifact", { artifactId: id });
 }
 
 export function subscribeArtifactOpen(listener: (id: string) => void): () => void {

@@ -7,11 +7,13 @@ import {
   firstLeafId,
   leaf,
   leafIds,
-  movePane as movePaneLayout,
   placeNewPane,
   removePane,
+  resetSplitRatioVisible,
   setSplitRatio as setSplitRatioLayout,
+  setSplitRatioVisible,
   siblingLeafId,
+  type LayoutNode,
   type PaneEdge,
 } from "./paneLayout";
 import {
@@ -24,13 +26,22 @@ import {
   insertTab,
   isBrowserPath,
   isHomeWorkspace,
+  isWorkbenchLeafId,
+  moveUnifiedLayout,
   newHomeWorkspace,
   newWorkspaceId,
+  normalizeFileTabPath,
+  parseWorkbenchLayout,
   projectWorkspaceTabs,
   newWorkspaceTab,
   nextEditorPaneId,
   nextSessionPaneId,
   sessionBrowserTabs,
+  STAGE_PANE_ID,
+  WORKBENCH_LEAF_WEIGHTS,
+  WORKBENCH_PANELS,
+  workbenchPanelId,
+  workbenchPanelKind,
   workspaceForScope,
   type CollapsedRailMode,
   type DockPosition,
@@ -38,15 +49,42 @@ import {
   type BrowserTabInfo,
   type OpenFile,
   type SidebarTab,
+  type WorkbenchPanelKind,
   type WorkspaceTab,
 } from "./shellModel";
 
-export { CHAT_PANE_ID, HOME_WORKSPACE_ID, isHomeWorkspace, projectWorkspaceTabs, browserTabPaths, sessionBrowserTabs, newHomeWorkspace, newWorkspaceTab } from "./shellModel";
+export {
+  CHAT_PANE_ID,
+  HOME_WORKSPACE_ID,
+  isHomeWorkspace,
+  isWorkbenchLeafId,
+  isWorkbenchPanelId,
+  projectWorkspaceTabs,
+  browserTabPaths,
+  sessionBrowserTabs,
+  STAGE_PANE_ID,
+  WORKBENCH_LEAF_WEIGHTS,
+  WORKBENCH_PANELS,
+  workbenchPanelId,
+  workbenchPanelKind,
+  newHomeWorkspace,
+  newWorkspaceTab,
+} from "./shellModel";
 
-/** 右侧检视栏的分段（monocode 的右栏）：文件树 / 提交历史。 */
-export type InspectorTab = "explorer" | "history";
+/** 右侧检视栏的分段：单人会话下为 文件树 / 提交历史；团队模式下扩展为 成员 / 任务 / 产物 / 文件 / 历史。 */
+export type InspectorTab = "members" | "tasks" | "artifacts" | "explorer" | "history";
 
-export type { BrowserPipState, CollapsedRailMode, DockPosition, OpenFile, PaneState, SidebarTab, WorkspaceTab } from "./shellModel";
+export type {
+  BrowserPipState,
+  CollapsedRailMode,
+  DockPosition,
+  OpenFile,
+  PaneState,
+  SidebarTab,
+  WorkbenchPanelId,
+  WorkbenchPanelKind,
+  WorkspaceTab,
+} from "./shellModel";
 
 /**
  * Layout state for the Orbit-style shell. Pi state (connections,
@@ -67,7 +105,16 @@ const INSPECTOR_OPEN_KEY = "orbit.shell.inspector";
 const INSPECTOR_TAB_KEY = "orbit.shell.inspectorTab";
 const INSPECTOR_WIDTH_KEY = "orbit.shell.inspectorWidth";
 const ARTIFACT_PREVIEW_WIDTH_KEY = "orbit.shell.artifactPreviewWidth";
+const WORKBENCH_LAYOUT_KEY = "orbit.shell.workbenchLayout.v1";
 export const ARTIFACT_PREVIEW_DEFAULT_WIDTH = 460;
+
+function readRaw(key: string): string | null {
+  try {
+    return localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
 
 function readBool(key: string, fallback: boolean) {
   try {
@@ -158,6 +205,22 @@ type ShellState = {
   quickOpen: boolean;
   setQuickOpen: (open: boolean) => void;
   sidebarTab: SidebarTab;
+  /**
+   * 统一工作台布局树：承载主舞台（`stage`，随会话 Tab 切换内部会话/编辑器网格）
+   * 与四个可自由拖拽停靠的外围面板（`panel:inspector`、`panel:terminal`、
+   * `panel:browser`、`panel:artifact`）。收起的面板保留在树里不丢位置，再次
+   * 打开会回到原处。
+   */
+  workbenchLayout: LayoutNode;
+  openWorkbenchPanel: (
+    kind: WorkbenchPanelKind,
+    options?: { inspectorTab?: InspectorTab; artifactId?: string; url?: string },
+  ) => void;
+  closeWorkbenchPanel: (kind: WorkbenchPanelKind) => void;
+  toggleWorkbenchPanel: (kind: WorkbenchPanelKind) => void;
+  dockWorkbenchPanel: (kind: WorkbenchPanelKind, edge: PaneEdge) => void;
+  setWorkbenchSplitRatio: (splitId: string, visibleIndex: number, boundary: number) => void;
+  resetWorkbenchSplitRatio: (splitId: string, visibleIndex: number) => void;
   /**
    * 右侧检视栏。和浏览器列一样属于窗口而不是某个工作区：切标签、切 pane
    * 都带着它留下，因为它看的是**这个项目**，不是某次会话。
@@ -331,9 +394,45 @@ export function rememberRecent(recent: readonly string[], id: string, limit = 12
 
 function rememberActive(map: Record<string, string>, workspace: WorkspaceTab): Record<string, string> {
   if (isHomeWorkspace(workspace) || !workspace.cwd) return map;
-  const project = owningProject(workspace.cwd);
+  const project = normalizeProjectPath(owningProject(workspace.cwd));
   if (map[project] === workspace.id) return map;
   return { ...map, [project]: workspace.id };
+}
+
+export type WorkbenchVisibilitySlice = Pick<
+  ShellState,
+  "inspectorOpen" | "terminalOpen" | "browserOpen" | "browserTabs" | "activeWorkspaceId" | "inspectorArtifact"
+>;
+
+export function isWorkbenchPanelVisible(state: WorkbenchVisibilitySlice, kind: WorkbenchPanelKind): boolean {
+  if (kind === "inspector") return state.inspectorOpen;
+  if (kind === "terminal") return state.terminalOpen;
+  if (kind === "browser") {
+    return state.browserOpen && sessionBrowserTabs(state.browserTabs, state.activeWorkspaceId).length > 0;
+  }
+  return Boolean(state.inspectorArtifact);
+}
+
+export function visibleWorkbenchLeafIds(state: WorkbenchVisibilitySlice): Set<string> {
+  const visible = new Set<string>([STAGE_PANE_ID]);
+  if (isWorkbenchPanelVisible(state, "inspector")) visible.add(WORKBENCH_PANELS.inspector.id);
+  if (isWorkbenchPanelVisible(state, "terminal")) visible.add(WORKBENCH_PANELS.terminal.id);
+  if (isWorkbenchPanelVisible(state, "browser")) visible.add(WORKBENCH_PANELS.browser.id);
+  if (isWorkbenchPanelVisible(state, "artifact")) visible.add(WORKBENCH_PANELS.artifact.id);
+  return visible;
+}
+
+function readInitialTerminalPosition(): DockPosition {
+  try {
+    const raw = localStorage.getItem("orbit.terminal.position");
+    return raw === "top" || raw === "left" || raw === "right" ? raw : "bottom";
+  } catch {
+    return "bottom";
+  }
+}
+
+function writeWorkbenchLayout(layout: LayoutNode) {
+  write(WORKBENCH_LAYOUT_KEY, JSON.stringify(layout));
 }
 
 export const useShell = create<ShellState>((set, get) => {
@@ -377,7 +476,11 @@ export const useShell = create<ShellState>((set, get) => {
     inspectorOpen: readBool(INSPECTOR_OPEN_KEY, false),
     inspectorTab: (() => {
       try {
-        return localStorage.getItem(INSPECTOR_TAB_KEY) === "history" ? "history" : "explorer";
+        const saved = localStorage.getItem(INSPECTOR_TAB_KEY);
+        if (saved === "members" || saved === "tasks" || saved === "artifacts" || saved === "history" || saved === "explorer") {
+          return saved;
+        }
+        return "explorer";
       } catch { return "explorer"; }
     })(),
     setInspectorOpen: (open) => { write(INSPECTOR_OPEN_KEY, String(open)); set({ inspectorOpen: open }); },
@@ -389,15 +492,117 @@ export const useShell = create<ShellState>((set, get) => {
     },
     inspectorArtifact: null,
     setInspectorArtifact: (id) => set({ inspectorArtifact: id }),
-    terminalPosition: (() => {
-      try {
-        const raw = localStorage.getItem("orbit.terminal.position");
-        return raw === "top" || raw === "left" || raw === "right" ? raw : "bottom";
-      } catch { return "bottom"; }
-    })() as DockPosition,
+    terminalPosition: readInitialTerminalPosition(),
+    workbenchLayout: parseWorkbenchLayout(readRaw(WORKBENCH_LAYOUT_KEY), readInitialTerminalPosition()),
+    openWorkbenchPanel: (kind, options) => {
+      const state = get();
+      if (kind === "inspector") {
+        write(INSPECTOR_OPEN_KEY, "true");
+        if (options?.inspectorTab) write(INSPECTOR_TAB_KEY, options.inspectorTab);
+        set({
+          inspectorOpen: true,
+          ...(options?.inspectorTab ? { inspectorTab: options.inspectorTab } : {}),
+        });
+        return;
+      }
+      if (kind === "terminal") {
+        state.setTerminalOpen(true);
+        return;
+      }
+      if (kind === "browser") {
+        if (options?.url !== undefined) {
+          state.openBrowser(options.url);
+          return;
+        }
+        if (sessionBrowserTabs(state.browserTabs, state.activeWorkspaceId).length > 0) {
+          state.setBrowserOpen(true);
+          return;
+        }
+        state.openBrowser("");
+        return;
+      }
+      if (options?.artifactId !== undefined) {
+        set({ inspectorArtifact: options.artifactId });
+      }
+    },
+    closeWorkbenchPanel: (kind) => {
+      const state = get();
+      if (kind === "inspector") {
+        state.setInspectorOpen(false);
+        return;
+      }
+      if (kind === "terminal") {
+        state.setTerminalOpen(false);
+        return;
+      }
+      if (kind === "browser") {
+        state.setBrowserOpen(false);
+        return;
+      }
+      set({ inspectorArtifact: null });
+    },
+    toggleWorkbenchPanel: (kind) => {
+      const state = get();
+      if (isWorkbenchPanelVisible(state, kind)) state.closeWorkbenchPanel(kind);
+      else state.openWorkbenchPanel(kind);
+    },
+    dockWorkbenchPanel: (kind, edge) => {
+      const state = get();
+      const current = state.workspaces[activeIndex(state)];
+      const next = moveUnifiedLayout(
+        state.workbenchLayout,
+        current.layout,
+        workbenchPanelId(kind),
+        STAGE_PANE_ID,
+        edge,
+      ).workbenchLayout;
+      writeWorkbenchLayout(next);
+      if (kind === "terminal") {
+        write("orbit.terminal.position", edge);
+        set({ workbenchLayout: next, terminalPosition: edge });
+      } else {
+        set({ workbenchLayout: next });
+      }
+    },
+    setWorkbenchSplitRatio: (splitId, visibleIndex, boundary) => {
+      const state = get();
+      const next = setSplitRatioVisible(
+        state.workbenchLayout,
+        visibleWorkbenchLeafIds(state),
+        splitId,
+        visibleIndex,
+        boundary,
+      );
+      if (next === state.workbenchLayout) return;
+      writeWorkbenchLayout(next);
+      set({ workbenchLayout: next });
+    },
+    resetWorkbenchSplitRatio: (splitId, visibleIndex) => {
+      const state = get();
+      const next = resetSplitRatioVisible(
+        state.workbenchLayout,
+        visibleWorkbenchLeafIds(state),
+        splitId,
+        visibleIndex,
+        WORKBENCH_LEAF_WEIGHTS,
+      );
+      if (next === state.workbenchLayout) return;
+      writeWorkbenchLayout(next);
+      set({ workbenchLayout: next });
+    },
     setTerminalPosition: (position) => {
+      const state = get();
+      const current = state.workspaces[activeIndex(state)];
+      const next = moveUnifiedLayout(
+        state.workbenchLayout,
+        current.layout,
+        WORKBENCH_PANELS.terminal.id,
+        STAGE_PANE_ID,
+        position,
+      ).workbenchLayout;
       write("orbit.terminal.position", position);
-      set({ terminalPosition: position });
+      writeWorkbenchLayout(next);
+      set({ terminalPosition: position, workbenchLayout: next });
     },
     terminalSize: readNumber("orbit.terminal.size", 220),
     terminalOpen: (() => { try { return localStorage.getItem("orbit.terminal.open") === "true"; } catch { return false; } })(),
@@ -654,7 +859,8 @@ export const useShell = create<ShellState>((set, get) => {
       });
     },
 
-    openFile: (path, options) => {
+    openFile: (rawPath, options) => {
+      const path = normalizeFileTabPath(rawPath);
       const state = get();
       set({ fileOpenSeq: state.fileOpenSeq + 1 });
       const index = activeIndex(state);
@@ -667,12 +873,13 @@ export const useShell = create<ShellState>((set, get) => {
       if (found) {
         patchActive((current) => {
           const pane = current.panes[found.paneId];
+          const existingPath = pane.files[found.index]?.path ?? path;
           const files = pane.files.map((file) =>
-            file.path === path
-              ? { ...file, preview: options?.pin ? false : file.preview, diff: options?.diff, ...(options?.isDir ? { isDir: true } : {}), ...(options?.name ? { name: options.name } : {}), ...review }
+            normalizeFileTabPath(file.path) === path
+              ? { ...file, path: existingPath, preview: options?.pin ? false : file.preview, diff: options?.diff, ...(options?.isDir ? { isDir: true } : {}), ...(options?.name ? { name: options.name } : {}), ...review }
               : file,
           );
-          return { ...current, panes: { ...current.panes, [found.paneId]: { files, activeFile: path } }, activePane: found.paneId };
+          return { ...current, panes: { ...current.panes, [found.paneId]: { files, activeFile: existingPath } }, activePane: found.paneId };
         });
         return;
       }
@@ -897,34 +1104,37 @@ export const useShell = create<ShellState>((set, get) => {
       set({ browserTabs: tabs.map((item) => (item.path === path ? next : item)) });
     },
 
-    pinFile: (path, paneId) => {
+    pinFile: (rawPath, paneId) => {
+      const path = normalizeFileTabPath(rawPath);
       const workspace = get().workspaces[activeIndex(get())];
       const target = paneId ?? findFile(workspace, path)?.paneId;
       if (!target || !workspace.panes[target]) return;
       patchActive((current) => {
         const pane = current.panes[target];
-        return { ...current, panes: { ...current.panes, [target]: { ...pane, files: pane.files.map((file) => (file.path === path ? { ...file, preview: false } : file)) } } };
+        return { ...current, panes: { ...current.panes, [target]: { ...pane, files: pane.files.map((file) => (normalizeFileTabPath(file.path) === path ? { ...file, preview: false } : file)) } } };
       });
     },
 
-    closeFile: (path, paneId) => {
+    closeFile: (rawPath, paneId) => {
       // A browser tab is closed here, not by the pane holding it: the page is the
       // window's. `browser_view_reconcile` sees the shorter tab list and destroys
       // the native view (`use-browser-views.ts`).
-      if (isBrowserPath(path)) {
-        get().closeBrowserTabs(path, "current");
+      if (isBrowserPath(rawPath)) {
+        get().closeBrowserTabs(rawPath, "current");
         return;
       }
+      const path = normalizeFileTabPath(rawPath);
       const workspace = get().workspaces[activeIndex(get())];
       const target = paneId && workspace.panes[paneId] ? paneId : findFile(workspace, path)?.paneId;
       if (!target) return;
       patchActive((current) => {
         const pane = current.panes[target];
-        const files = pane.files.filter((file) => file.path !== path);
+        const files = pane.files.filter((file) => normalizeFileTabPath(file.path) !== path);
         if (files.length > 0) {
+          const activeWasTarget = pane.activeFile != null && normalizeFileTabPath(pane.activeFile) === path;
           return {
             ...current,
-            panes: { ...current.panes, [target]: { files, activeFile: pane.activeFile === path ? (files.at(-1)?.path ?? null) : pane.activeFile } },
+            panes: { ...current.panes, [target]: { files, activeFile: activeWasTarget ? (files.at(-1)?.path ?? null) : pane.activeFile } },
           };
         }
         // Last tab of an editor pane: the pane itself goes away (Orbit `closeLeaf`).
@@ -942,21 +1152,26 @@ export const useShell = create<ShellState>((set, get) => {
       });
     },
 
-    focusFile: (path, paneId) => {
-      if (path && isBrowserPath(path)) {
-        get().setBrowserActive(path);
+    focusFile: (rawPath, paneId) => {
+      if (rawPath && isBrowserPath(rawPath)) {
+        get().setBrowserActive(rawPath);
         get().setBrowserOpen(true);
         return;
       }
+      const path = rawPath ? normalizeFileTabPath(rawPath) : null;
       const workspace = get().workspaces[activeIndex(get())];
-      const target = paneId && workspace.panes[paneId] ? paneId : (path ? findFile(workspace, path)?.paneId : workspace.activePane);
+      const found = path ? findFile(workspace, path) : null;
+      const target = paneId && workspace.panes[paneId] ? paneId : (found?.paneId ?? (!path ? workspace.activePane : null));
       if (!target || !workspace.panes[target]) {
         if (target === CHAT_PANE_ID) patchActive((current) => ({ ...current, activePane: CHAT_PANE_ID }));
         return;
       }
+      const resolvedActive = path
+        ? (workspace.panes[target].files.find((file) => normalizeFileTabPath(file.path) === path)?.path ?? path)
+        : null;
       patchActive((current) => ({
         ...current,
-        panes: { ...current.panes, [target]: { ...current.panes[target], activeFile: path } },
+        panes: { ...current.panes, [target]: { ...current.panes[target], activeFile: resolvedActive } },
         activePane: target,
       }));
     },
@@ -979,19 +1194,37 @@ export const useShell = create<ShellState>((set, get) => {
     },
 
     movePane: (fromId, toId, edge) => {
-      patchActive((current) => ({
-        ...current,
-        layout: movePaneLayout(current.layout, fromId, toId, edge),
-        activePane: fromId,
-      }));
+      const state = get();
+      const index = activeIndex(state);
+      const current = state.workspaces[index];
+      const moved = moveUnifiedLayout(state.workbenchLayout, current.layout, fromId, toId, edge);
+      if (moved.workbenchLayout !== state.workbenchLayout) {
+        writeWorkbenchLayout(moved.workbenchLayout);
+        const terminalMovedToStage =
+          fromId === WORKBENCH_PANELS.terminal.id && (toId === STAGE_PANE_ID || !isWorkbenchLeafId(toId));
+        if (terminalMovedToStage) write("orbit.terminal.position", edge);
+        set({
+          workbenchLayout: moved.workbenchLayout,
+          ...(terminalMovedToStage ? { terminalPosition: edge } : {}),
+        });
+        return;
+      }
+      if (moved.stageLayout !== current.layout) {
+        patchActive((workspace) => ({
+          ...workspace,
+          layout: moved.stageLayout,
+          activePane: fromId,
+        }));
+      }
     },
 
-    moveFileToPane: (path, fromPane, toPane, index) => {
+    moveFileToPane: (rawPath, fromPane, toPane, index) => {
+      const path = normalizeFileTabPath(rawPath);
       const state = get();
       const workspace = state.workspaces[activeIndex(state)];
       if (fromPane === toPane) return;
       const target = workspace.panes[toPane];
-      const file = workspace.panes[fromPane]?.files.find((item) => item.path === path);
+      const file = workspace.panes[fromPane]?.files.find((item) => normalizeFileTabPath(item.path) === path);
       if (!target || !file) return;
       const detached = detachFile(workspace, path);
       if (!detached) return;
@@ -1000,27 +1233,47 @@ export const useShell = create<ShellState>((set, get) => {
       files.splice(index == null ? files.length : Math.max(0, Math.min(files.length, index)), 0, file);
       patchActive(() => ({
         ...detached,
-        panes: { ...detached.panes, [toPane]: { files, activeFile: path } },
+        panes: { ...detached.panes, [toPane]: { files, activeFile: file.path } },
         activePane: toPane,
       }));
     },
 
-    openFileInNewPane: (path, targetPane, edge) => {
+    openFileInNewPane: (rawPath, targetPane, edge) => {
+      const path = normalizeFileTabPath(rawPath);
       const state = get();
       const workspace = state.workspaces[activeIndex(state)];
       const entry = findFile(workspace, path);
-      const source = entry ? workspace.panes[entry.paneId].files.find((item) => item.path === path) : null;
+      const source = entry ? workspace.panes[entry.paneId].files[entry.index] : null;
+      // 工作区只剩唯一单文件面板时，把它拖向自身边缘不可分裂，直接保持原状，
+      // 防止 `detachFile` 删空 panes 而保留旧叶引发重复叶 ID 或孤儿 activePane。
+      if (
+        entry &&
+        entry.paneId === targetPane &&
+        workspace.panes[entry.paneId].files.length === 1 &&
+        leafIds(workspace.layout).length === 1
+      ) {
+        return;
+      }
       const detached = detachFile(workspace, path) ?? workspace;
-      const paneId = nextEditorPaneId(detached.panes);
+      const leavesAfterDetach = leafIds(detached.layout);
+      const anchorPane = leavesAfterDetach.includes(targetPane)
+        ? targetPane
+        : leavesAfterDetach.includes(detached.activePane)
+          ? detached.activePane
+          : firstLeafId(detached.layout);
+      const occupied: Record<string, unknown> = { ...detached.panes };
+      for (const leafId of leavesAfterDetach) occupied[leafId] = true;
+      const paneId = nextEditorPaneId(occupied as typeof detached.panes);
+      const nextFile = source ?? { path, name: fileName(path), preview: false };
       patchActive(
         () => ({
           ...detached,
-          layout: placeNewPane(detached.layout, targetPane, paneId, edge),
+          layout: placeNewPane(detached.layout, anchorPane, paneId, edge),
           panes: {
             ...detached.panes,
             [paneId]: {
-              files: [source ?? { path, name: fileName(path), preview: false }],
-              activeFile: path,
+              files: [nextFile],
+              activeFile: nextFile.path,
             },
           },
           activePane: paneId,
@@ -1030,6 +1283,11 @@ export const useShell = create<ShellState>((set, get) => {
     },
 
     closePane: (paneId) => {
+      const kind = workbenchPanelKind(paneId);
+      if (kind) {
+        get().closeWorkbenchPanel(kind);
+        return;
+      }
       const workspace = get().workspaces[activeIndex(get())];
       const session = Boolean(workspace.sessions[paneId]);
       if (!session && !workspace.panes[paneId]) return;

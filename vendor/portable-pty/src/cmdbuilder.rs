@@ -581,23 +581,26 @@ impl CommandBuilder {
     fn search_path(&self, exe: &OsStr) -> OsString {
         if let Some(path) = self.get_env("PATH") {
             let extensions = self.get_env("PATHEXT").unwrap_or(OsStr::new(".EXE"));
+            let exe_has_ext = Path::new(exe).extension().is_some();
             for path in std::env::split_paths(&path) {
-                // Check for exactly the user's string in this path dir
-                let candidate = path.join(&exe);
-                if candidate.exists() {
+                let candidate = path.join(exe);
+                if exe_has_ext && candidate.is_file() {
                     return candidate.into_os_string();
                 }
 
-                // otherwise try tacking on some extensions.
-                // Note that this really replaces the extension in the
-                // user specified path, so this is potentially wrong.
                 for ext in std::env::split_paths(&extensions) {
-                    // PATHEXT includes the leading `.`, but `with_extension`
-                    // doesn't want that
-                    let ext = ext.to_str().expect("PATHEXT entries must be utf8");
-                    let path = path.join(&exe).with_extension(&ext[1..]);
-                    if path.exists() {
-                        return path.into_os_string();
+                    let Some(ext) = ext.to_str() else {
+                        continue;
+                    };
+                    let ext = ext.trim().trim_start_matches('.');
+                    if ext.is_empty() {
+                        continue;
+                    }
+                    let mut with_ext = candidate.as_os_str().to_os_string();
+                    with_ext.push(".");
+                    with_ext.push(ext);
+                    if Path::new(&with_ext).is_file() {
+                        return with_ext;
                     }
                 }
             }
@@ -819,5 +822,35 @@ mod tests {
 
         cmd.env_remove("cARGO_pKG_aUTHORS");
         assert!(cmd.get_env("CARGO_PKG_AUTHORS").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_search_path_handles_trailing_semicolon_dots_and_shims() {
+        let dir = std::env::temp_dir().join(format!("portable-pty-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("dirtool")).unwrap();
+        std::fs::write(dir.join("pi"), "#!/bin/sh\n").unwrap();
+        std::fs::write(dir.join("pi.cmd"), "@echo off\r\n").unwrap();
+        std::fs::write(dir.join("foo.bar.exe"), "MZ").unwrap();
+
+        let mut cmd = CommandBuilder::new("pi");
+        cmd.env("PATH", &dir);
+        cmd.env("PATHEXT", ".COM;.EXE;.BAT;.CMD;; ");
+
+        assert_eq!(
+            Path::new(&cmd.search_path(OsStr::new("pi"))),
+            dir.join("pi.cmd")
+        );
+        assert_eq!(
+            Path::new(&cmd.search_path(OsStr::new("foo.bar"))),
+            dir.join("foo.bar.exe")
+        );
+        assert_eq!(
+            cmd.search_path(OsStr::new("dirtool")),
+            OsString::from("dirtool")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

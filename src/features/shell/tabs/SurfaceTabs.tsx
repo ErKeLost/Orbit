@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent, ReactNode } from "react";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { normalizeProjectPath } from "../../../lib/projects";
 import { report } from "../../../lib/rpc";
 import { useWorkspace } from "../../../lib/store";
 import { useAnimatedReorder } from "../../../shared/hooks/useAnimatedReorder";
@@ -120,8 +121,12 @@ export function SurfaceTabs({
   const copy = (text: string) => {
     void navigator.clipboard.writeText(text).catch(report);
   };
-  const relative = (path: string) =>
-    cwd && path.startsWith(cwd) ? path.slice(cwd.length).replace(/^\//, "") : path;
+  const relative = (path: string) => {
+    if (!cwd) return path;
+    const base = `${normalizeProjectPath(cwd).replace(/\/+$/, "")}/`;
+    const normalized = normalizeProjectPath(path);
+    return normalized.startsWith(base) ? normalized.slice(base.length) : path;
+  };
 
   const runMenuAction = (action: string) => {
     if (!menuFile) return;
@@ -194,7 +199,7 @@ export function SurfaceTabs({
           const closing = entry.closing;
           const opening = entry.opening;
           const active = !closing && file.path === pane?.activeFile;
-          const dirty = file.path in drafts;
+          const dirty = file.path in drafts || normalizeProjectPath(file.path) in drafts;
           const tab = (
             <div
               ref={(el) => {

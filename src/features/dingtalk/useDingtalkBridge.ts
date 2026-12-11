@@ -4,15 +4,19 @@ import {
   DINGTALK_INBOX_KEY,
   DINGTALK_STATUS_KEY,
   dingtalkBindingSession,
+  dingtalkDispatchTasks,
   dingtalkEmployee,
   dingtalkFinishDraft,
   dingtalkInbox,
   dingtalkInboxClaim,
   dingtalkInboxUpdate,
+  dingtalkLearnTeamFacts,
   dingtalkMemoryRecall,
   dingtalkSend,
   dingtalkSendFiles,
+  dingtalkSkills,
   dingtalkStatus,
+  dingtalkTaskContinue,
   subscribeDingtalkChanged,
   subscribeDingtalkMessage,
   type DingtalkBinding,
@@ -26,33 +30,60 @@ import { messagePlainText, type PiMessage } from "../../lib/protocol";
 import { employeeScope } from "./employeeScope";
 import { developRequest } from "./model/autoDevelopment";
 import { DraftReads } from "./model/learning";
-import { autoSendBlocker, bindingOf, buildDraftMessage, buildDraftSystemPrompt, isChangeExplanationRequest, isRetrospectiveRequest } from "./model/draft";
+import { autoSendBlocker, bindingOf, buildDraftMessage, buildDraftSystemPrompt, effectiveSkills, isChangeExplanationRequest, isRetrospectiveRequest, resolveSkills } from "./model/draft";
 import { buildStagePrompt, buildStageSystemPrompt, stageQuestion } from "./model/employee";
 import { curateBindingMemory } from "./model/curateMemory";
 import { attachmentSection, loadInboundAttachments } from "./model/inboundAttachments";
-import { withEvolvedSkills } from "./model/skillEvolution";
+import { withEvolvedRoutingHints, withEvolvedSkills } from "./model/skillEvolution";
 
 async function loadConfig(): Promise<DingtalkConfig> {
   return (await dingtalkStatus()).config;
 }
 
-/** 流程任务的一个阶段：向 Rust 要这一阶段的岗位、任务、可见资料和上游结果，再拼两层提示。不设时限，只看会话状态。 */
+/** 流程任务的一个阶段：向 Rust 要这一阶段的岗位、任务、可见资料、完整记忆与群技能，再拼两层提示。不设时限，只看会话状态。 */
 async function prepareStage(record: DingtalkRecord, binding: DingtalkBinding, config: DingtalkConfig) {
   const brief = await dingtalkEmployee<DingtalkStageBrief>(await employeeScope(record), { op: "next", id: record.id, run: record.draftRun ?? "" });
   const readonly = binding.permission !== "full";
-  const [memory, attachments] = await Promise.all([
-    dingtalkMemoryRecall(record.id, extraRootsOf(record.cwd)).catch(() => null),
+  const roots = extraRootsOf(record.cwd);
+  const skillNames = effectiveSkills(config, binding);
+  const [memory, attachments, catalog] = await Promise.all([
+    dingtalkMemoryRecall(record.id, roots).catch(() => null),
     loadInboundAttachments(record),
+    skillNames.length ? dingtalkSkills(binding.cwd, roots).catch(() => []) : Promise.resolve([]),
   ]);
+  const selectedSkills = resolveSkills(skillNames, catalog);
+  const skillSummary = selectedSkills.length
+    ? `\n\n## 本群启用的技能（按需参考）\n${selectedSkills.map((s) => `- ${s.name}：${s.description}`).join("\n")}`
+    : "";
+  const personaHint = memory?.persona && (memory.persona.replyStyle || memory.persona.replyExample)
+    ? `\n\n## 本人的群聊表达偏好\n${JSON.stringify({ 表达偏好: memory.persona.replyStyle, 回复示例: memory.persona.replyExample })}`
+    : "";
   return {
-    // 每个阶段一个新会话：隔离上游上下文，资料和上游结果由提示显式带入。
+    // 每个阶段一个新会话：隔离上游上下文，资料、四层记忆和上游结果由提示显式带入。
     target: { cwd: record.cwd, sessionPath: "", provider: config.sessionProvider, modelId: config.sessionModel, readonly, bindingId: binding.id },
-    systemPrompt: withEvolvedSkills(buildStageSystemPrompt(brief, record.title, { readonly, maxChars: config.maxReplyChars }), memory?.evolvedSkills),
-    prompt: [buildStagePrompt(brief, memory?.context), ...(attachments?.lines ?? []), attachmentSection(attachments?.files), attachments?.notice].filter(Boolean).join("\n\n"),
+    systemPrompt: withEvolvedSkills(
+      `${buildStageSystemPrompt(brief, record.title, { readonly, maxChars: config.maxReplyChars })}${personaHint}${skillSummary}`,
+      memory?.evolvedSkills,
+    ),
+    prompt: [
+      buildStagePrompt(brief, memory?.context, {
+        teamFacts: memory?.teamFacts,
+        repoBranches: memory?.repoBranches,
+        work: memory?.work,
+        lessons: memory?.lessons,
+        personal: memory?.personal,
+        facts: memory?.facts,
+        replies: memory?.replies,
+      }),
+      ...(attachments?.lines ?? []),
+      attachmentSection(attachments?.files),
+      attachments?.notice,
+    ].filter(Boolean).join("\n\n"),
     images: attachments?.images,
     notes: [
       `流程「${brief.flow}」阶段 ${brief.cursor + 1}/${brief.total}「${brief.stage.title}」· 岗位「${brief.worker.name}」`,
       ...(brief.references.length ? [`带入 ${brief.references.length} 份资料`] : []),
+      ...(memory?.teamFacts?.length ? [`带入 ${memory.teamFacts.length} 条本群动态事实`] : []),
       ...(memory?.notes ?? []),
       ...(attachments?.notes ?? []),
     ],
@@ -69,6 +100,9 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   send: dingtalkSend,
   sendFiles: dingtalkSendFiles,
   develop: developRequest,
+  continueTask: (record, taskId) => dingtalkTaskContinue(record.id, record.draftRun ?? "", taskId),
+  dispatchMulti: (record, tasks, summary, confidence) => dingtalkDispatchTasks(record.id, record.draftRun ?? "", tasks, summary, confidence),
+  learnFacts: (record, lines) => dingtalkLearnTeamFacts(record.id, lines),
   async routeTask(record) {
     if (!record.assignment && isRetrospectiveRequest(record.text)) return { action: "retrospective" };
     if (!record.draftRun || record.assignment || (!record.quotedMessageId && !record.taskOriginId && !record.text.includes("orbit/"))) return { action: "standard" };
@@ -114,11 +148,23 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
     const work = memory?.work ?? [];
     const allowIgnore = config.junkFilter !== false;
     // 规范进系统提示；用户消息只有这一条 @ 的数据。
-    const systemPrompt = buildDraftSystemPrompt({ group: record.title, readonly, maxChars: config.maxReplyChars, learn, ignore: allowIgnore, persona: memory?.persona, workflows: statusOnly ? undefined : memory?.workflows });
+    const systemPrompt = buildDraftSystemPrompt({
+      group: record.title,
+      readonly,
+      maxChars: config.maxReplyChars,
+      learn,
+      ignore: allowIgnore,
+      allowGroupClarify: binding.allowGroupClarify,
+      persona: memory?.persona,
+      workflows: statusOnly ? undefined : memory?.workflows,
+    });
     const prompt = buildDraftMessage({
       sender: record.sender,
       text: record.text,
       quoted: memory?.quoted ?? "",
+      teamFacts: memory?.teamFacts,
+      repoBranches: memory?.repoBranches,
+      awaitingPlans: statusOnly ? undefined : memory?.awaitingPlans,
       historyReviews: memory?.historyReviews,
       context: memory?.context ?? [],
       thread: memory?.thread,
@@ -140,12 +186,18 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       // 本群最近的工作（分支、状态、进度）由 Rust 按作用域选取，补上会话里没有的开发进度。
       target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", provider: config.sessionProvider, modelId: config.sessionModel, readonly, singleTurnGuard: statusOnly && binding.permission === "full", bindingId: binding.id },
       allowIgnore,
-      systemPrompt: planning ? systemPrompt : withEvolvedSkills([systemPrompt, guidance].filter(Boolean).join("\n\n"), memory?.evolvedSkills),
+      systemPrompt: planning
+        ? withEvolvedRoutingHints(systemPrompt, memory?.evolvedSkills)
+        : withEvolvedSkills([systemPrompt, guidance].filter(Boolean).join("\n\n"), memory?.evolvedSkills),
       prompt: [prompt, ...(attachments?.lines ?? []), attachmentSection(attachments?.files), attachments?.notice].filter(Boolean).join("\n\n"),
       images: attachments?.images,
       capture,
+      work,
       notes: [
         ...(route?.action === "review" ? [route.reason] : []),
+        ...(memory?.teamFacts?.length ? [`带入 ${memory.teamFacts.length} 条本群动态事实与术语映射`] : []),
+        ...(memory?.repoBranches?.length ? [`带入 ${memory.repoBranches.length} 个仓库的真实分支清单`] : []),
+        ...(memory?.awaitingPlans?.length ? [`关联 ${memory.awaitingPlans.length} 项待确认排查方案`] : []),
         ...(work.length ? [`带入本群最近 ${work.length} 项工作（分支、状态、进度）`] : []),
         ...(memory?.notes ?? []),
         ...(attachments?.notes ?? []),
@@ -158,7 +210,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
     };
   },
   async autoSendBlocker(record) {
-    if (record.assignment) return "流程结果需要走完并由你确认后发送";
+    if (record.assignment && !record.assignment.autoSend) return "流程结果需要走完并由你确认后发送";
     const config = await loadConfig();
     return autoSendBlocker(config, bindingOf(config, record), record);
   },

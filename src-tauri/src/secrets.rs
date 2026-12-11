@@ -99,9 +99,8 @@ pub fn resolve(reference: &str) -> Result<String, String> {
     if !is_command_reference(reference) {
         return Err("不是密钥引用".into());
     }
-    // 不经 shell：`shell_words::split` 只拆词，`$(...)`、`|`、`&&` 都只是普通参数。
-    let words = shell_words::split(reference[1..].trim())
-        .map_err(|_| "密钥命令的引号未闭合".to_string())?;
+    // 不经 shell：只拆词，`$(...)`、`|`、`&&` 都只是普通参数。
+    let words = split_command_words(reference[1..].trim())?;
     let program = words.first().cloned().ok_or("密钥命令为空")?;
     let args: Vec<String> = words.into_iter().skip(1).collect();
     read_command(
@@ -112,7 +111,65 @@ pub fn resolve(reference: &str) -> Result<String, String> {
     )
 }
 
+fn split_command_words(input: &str) -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    {
+        let mut words = Vec::new();
+        let mut current = String::new();
+        let mut in_word = false;
+        let mut quote: Option<char> = None;
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match quote {
+                Some(q) if ch == q => {
+                    quote = None;
+                }
+                Some('"') if ch == '\\' => {
+                    if let Some(&next) = chars.peek() {
+                        if next == '"' || next == '\\' {
+                            current.push(chars.next().unwrap());
+                        } else {
+                            current.push(ch);
+                        }
+                    } else {
+                        current.push(ch);
+                    }
+                }
+                Some(_) => {
+                    current.push(ch);
+                }
+                None if ch.is_whitespace() => {
+                    if in_word {
+                        words.push(std::mem::take(&mut current));
+                        in_word = false;
+                    }
+                }
+                None if ch == '"' || ch == '\'' => {
+                    quote = Some(ch);
+                    in_word = true;
+                }
+                None => {
+                    current.push(ch);
+                    in_word = true;
+                }
+            }
+        }
+        if quote.is_some() {
+            return Err("密钥命令的引号未闭合".to_string());
+        }
+        if in_word {
+            words.push(current);
+        }
+        Ok(words)
+    }
+    #[cfg(not(windows))]
+    {
+        shell_words::split(input).map_err(|_| "密钥命令的引号未闭合".to_string())
+    }
+}
+
 fn read_command(argv: &[&str], program: &str) -> Result<String, String> {
+    use std::io::Read;
     let (executable, args) = match argv.split_first() {
         Some(parts) => parts,
         None => return Err("密钥命令为空".into()),
@@ -127,17 +184,38 @@ fn read_command(argv: &[&str], program: &str) -> Result<String, String> {
     let mut child = command
         .spawn()
         .map_err(|error| format!("无法运行 {program}：{error}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = std::time::Instant::now() + COMMAND_TIMEOUT;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
+                #[cfg(windows)]
+                crate::windows::kill_tree(child.id());
                 let _ = child.kill();
+                let _ = child.wait();
                 return Err(format!("等待 {program} 失败：{error}"));
             }
         }
         if std::time::Instant::now() >= deadline {
+            #[cfg(windows)]
+            crate::windows::kill_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
             return Err(format!(
@@ -146,19 +224,18 @@ fn read_command(argv: &[&str], program: &str) -> Result<String, String> {
             ));
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| format!("读取 {program} 输出失败：{error}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    };
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(if stderr.is_empty() {
-            format!("{program} 退出码 {:?}", output.status.code())
+            format!("{program} 退出码 {:?}", status.code())
         } else {
             stderr
         });
     }
-    let secret = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let secret = String::from_utf8_lossy(&stdout).trim().to_string();
     if secret.is_empty() {
         return Err(format!("{program} 返回了空值"));
     }

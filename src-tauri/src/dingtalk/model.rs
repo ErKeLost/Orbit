@@ -38,6 +38,15 @@ pub struct Binding {
     pub permission: String,
     /// 允许触发的发送人 openDingTalkId；空 = 群里任何人 @ 你都行。
     pub allowed_senders: Vec<String>,
+    /// 群内负责人/领导 openDingTalkId：允许跨人续接开发分支、声明本群 L2 发版事实与术语纠偏。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lead_senders: Vec<String>,
+    /// 允许同群其他成员（如测试/产品）在同一任务分支上续做补充，而不是强行拒单或另开新分支。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_collaborator_continue: bool,
+    /// 需求模糊或需先给排查方案再拍板时，允许在群里发方案/一句确认（否则静默留在 Orbit）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_group_clarify: bool,
     /// 回复里是否允许贴代码块。默认不允许：代码留在会话里，群里只说结论。
     pub allow_code: bool,
     /// 只为这个群、它绑定的项目启用 Hindsight 语义记忆。
@@ -80,6 +89,9 @@ impl Default for Binding {
             allow_auto_develop: None,
             permission: PERMISSION_READONLY.into(),
             allowed_senders: Vec::new(),
+            lead_senders: Vec::new(),
+            allow_collaborator_continue: false,
+            allow_group_clarify: false,
             allow_code: false,
             hindsight: false,
             owner_computer: String::new(),
@@ -98,7 +110,7 @@ impl Binding {
     /// 这个 root 的开发会话从哪个分支切出独立工作树。
     pub(crate) fn base_branch_for(&self, root: &str) -> Option<&str> {
         let branches = self.base_branches.as_ref()?;
-        branches.get(root).or_else(|| branches.get(root.trim_end_matches('/')))
+        branches.get(root).or_else(|| branches.get(root.trim_end_matches(['/', '\\'])))
             .map(String::as_str).filter(|branch| !branch.is_empty())
     }
 }
@@ -122,7 +134,7 @@ fn clean_base_branches(branches: Option<BTreeMap<String, String>>) -> Result<Opt
     let Some(branches) = branches else { return Ok(None) };
     let mut cleaned = BTreeMap::new();
     for (root, branch) in branches {
-        let root = root.trim().trim_end_matches('/').to_owned();
+        let root = root.trim().trim_end_matches(['/', '\\']).to_owned();
         let branch = branch.trim().to_owned();
         if root.is_empty() || branch.is_empty() {
             continue;
@@ -322,7 +334,7 @@ impl Config {
         for binding in &mut self.bindings {
             binding.conversation_id = binding.conversation_id.trim().to_string();
             binding.title = binding.title.trim().to_string();
-            binding.cwd = binding.cwd.trim().trim_end_matches('/').to_string();
+            binding.cwd = binding.cwd.trim().trim_end_matches(['/', '\\']).to_string();
             if binding.conversation_id.is_empty() {
                 return Err("每个绑定都需要群的 openConversationId".into());
             }
@@ -384,6 +396,13 @@ impl Config {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty() && senders.insert(value.clone()))
                 .collect();
+            let mut leads = HashSet::new();
+            binding.lead_senders = binding
+                .lead_senders
+                .iter()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty() && leads.insert(value.clone()))
+                .collect();
             // 群名和会话文件都是运行时记下的：事件带来群名、首次起草带来会话。设置页保存的是
             // 它打开时看到的那份，不该把它们冲掉。
             let existing = previous.binding(&binding.id).filter(|old| old.cwd == binding.cwd && old.conversation_id == binding.conversation_id);
@@ -432,7 +451,7 @@ fn clean_skills(skills: Vec<String>, label: &str) -> Result<Vec<String>, String>
 mod tests {
     use super::*;
     fn dir() -> String {
-        std::env::temp_dir().to_string_lossy().trim_end_matches('/').to_string()
+        std::env::temp_dir().to_string_lossy().trim_end_matches(['/', '\\']).to_string()
     }
     fn binding(conversation: &str) -> Binding {
         Binding {
@@ -600,11 +619,12 @@ mod tests {
         b.skills = Some((1..=super::super::skills::MAX_SKILLS_PER_BINDING as u8 + 1).map(|i| format!("s{i}")).collect());
         config.bindings = vec![b];
         assert!(config.normalized(&Config::default()).unwrap_err().contains("最多选"));
-        let partial: Config = serde_json::from_str(&format!(r#"{{"defaultSkills":["a","a"],"bindings":[{{"conversationId":"cidA","cwd":"{}","skills":["b"]}}]}}"#, dir())).unwrap();
+        let escaped_dir = dir().replace('\\', "\\\\");
+        let partial: Config = serde_json::from_str(&format!(r#"{{"defaultSkills":["a","a"],"bindings":[{{"conversationId":"cidA","cwd":"{escaped_dir}","skills":["b"]}}]}}"#)).unwrap();
         let normalized = partial.normalized(&Config::default()).unwrap();
         assert_eq!(normalized.default_skills, ["a"]);
         assert_eq!(normalized.bindings[0].skills, Some(vec!["b".to_string()]));
-        let partial: Config = serde_json::from_str(&format!(r#"{{"bindings":[{{"conversationId":"cidA","cwd":"{}"}}]}}"#, dir())).unwrap();
+        let partial: Config = serde_json::from_str(&format!(r#"{{"bindings":[{{"conversationId":"cidA","cwd":"{escaped_dir}"}}]}}"#)).unwrap();
         assert!(partial.bindings[0].skills.is_none(), "bindings saved before skills existed inherit the default");
     }
 }

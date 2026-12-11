@@ -73,6 +73,7 @@ mod artifacts;
 mod notes;
 mod quick_composer;
 mod automations;
+mod team;
 // 频道（钉钉 / 抖音）：以用户本人身份在消息平台上收话回话。依赖桌面专属的进程与窗口生命周期。
 #[cfg(desktop)]
 mod channels;
@@ -106,6 +107,47 @@ fn normalize_path() {
         }
     }
     std::env::set_var("PATH", entries.join(":"));
+}
+
+#[cfg(windows)]
+fn normalize_windows_path() {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries: Vec<std::path::PathBuf> = std::env::split_paths(&current).collect();
+    let mut seen: std::collections::HashSet<String> = entries
+        .iter()
+        .map(|entry| entry.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase())
+        .collect();
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+        let home = std::path::PathBuf::from(home);
+        candidates.push(home.join(".local").join("bin"));
+        candidates.push(home.join(".bun").join("bin"));
+        candidates.push(home.join(".cargo").join("bin"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        candidates.push(std::path::PathBuf::from(appdata).join("npm"));
+    }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        candidates.push(std::path::PathBuf::from(local).join("Programs").join("GitHub CLI"));
+    }
+    candidates.push(std::path::PathBuf::from(r"C:\Program Files\Git\cmd"));
+    candidates.push(std::path::PathBuf::from(r"C:\Program Files\GitHub CLI"));
+    let mut changed = false;
+    for dir in candidates {
+        if !dir.is_dir() {
+            continue;
+        }
+        let key = dir.to_string_lossy().trim_end_matches(['\\', '/']).to_ascii_lowercase();
+        if seen.insert(key) {
+            entries.push(dir);
+            changed = true;
+        }
+    }
+    if changed {
+        if let Ok(joined) = std::env::join_paths(&entries) {
+            std::env::set_var("PATH", joined);
+        }
+    }
 }
 
 /// Hide the console window that Windows allocates for GUI-spawned children.
@@ -265,6 +307,10 @@ pub fn run() {
         // PATH semantics (';' separators, no login shell) and is left alone.
         normalize_path();
         adopt_login_shell_path();
+    }
+    #[cfg(windows)]
+    {
+        normalize_windows_path();
     }
     // The desktop runtime is chosen per platform. Linux keeps WRY (GTK3/WebKitGTK):
     // `tauri` 2.11.5 still links GTK3 unconditionally through muda and webkit2gtk,
@@ -654,6 +700,18 @@ pub fn run() {
             automations::automation_run_now,
             automations::automations_claim_due,
             automations::automation_run_update,
+            team::team_bootstrap,
+            team::team_member_upsert,
+            team::team_member_delete,
+            team::team_room_get,
+            team::team_room_create_or_upgrade,
+            team::team_room_update,
+            team::team_timeline_append,
+            team::team_timeline_patch,
+            team::team_task_create_or_confirm,
+            team::team_draft_discard,
+            team::team_task_patch,
+            team::team_captain_patrol,
             #[cfg(desktop)]
             dingtalk::dingtalk_status,
             #[cfg(desktop)]
@@ -704,6 +762,14 @@ pub fn run() {
             dingtalk::dingtalk_learned_method,
             #[cfg(desktop)]
             dingtalk::dingtalk_task_route,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_task_continue,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_task_relabel_branch,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_dispatch_tasks,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_team_facts,
             #[cfg(desktop)]
             dingtalk::dingtalk_task_prepare,
             #[cfg(desktop)]

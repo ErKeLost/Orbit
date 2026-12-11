@@ -68,6 +68,33 @@ pub struct Record {
     /// 基线由本轮起草选出，经宿主核对原文，手动开始开发时也沿用。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) requested_base_branch: Option<String>,
+    /// MR 合入的目标分支（允许与切出基线 `requested_base_branch` 分离，例如从某特性分支切出、合回 dev）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) requested_target_branch: Option<String>,
+    /// 多仓库项目中本任务单元实际需要检出 Worktree 的目标 root 子集；为空表示按全部绑定 root 处理。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) target_roots: Vec<String>,
+    /// 一拆多派单（`1 Envelope -> N WorkUnits`）时，子任务指向父委托记录的 ID。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub parent_id: String,
+    /// 父委托记录拆分出的子任务 ID 列表（按执行拓扑排序）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sub_task_ids: Vec<String>,
+    /// 串行/堆叠分支（Stacked Worktree）任务依赖的上游兄弟子任务 ID。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub depends_on_id: String,
+    /// 数字员工发出诊断方案/澄清问题后等待群内拍板确认的状态标记。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_confirm: bool,
+    /// 发送前若经主人人工改稿，保留 Agent 原稿用于负反馈 Diff 自进化复盘。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) original_draft: String,
+    /// 当前 `RUNNING` 轮次被认领的时间戳（毫秒），用于 WebView 重载/断连后的僵尸租约超时自动回收。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) claimed_at: Option<i64>,
+    /// 租约超时自动回收重试次数，超过上限转 `needs_you` 避免无限死循环。
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub(crate) claim_attempts: u32,
     /// 旧版本记录的绑定目录分支，保留用于读取历史。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub(crate) task_branch: String,
@@ -131,6 +158,10 @@ fn default_source() -> String {
     SOURCE_DINGTALK.into()
 }
 
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 fn clamp<T: PartialOrd>(value: T, min: T, max: T) -> T {
     if value < min {
         min
@@ -170,6 +201,15 @@ impl Default for Record {
             task_workspaces: None,
             task_origin_id: String::new(),
             requested_base_branch: None,
+            requested_target_branch: None,
+            target_roots: Vec::new(),
+            parent_id: String::new(),
+            sub_task_ids: Vec::new(),
+            depends_on_id: String::new(),
+            awaiting_confirm: false,
+            original_draft: String::new(),
+            claimed_at: None,
+            claim_attempts: 0,
             task_branch: String::new(),
             task_started_at: None,
             development_completed: false,
@@ -208,6 +248,9 @@ pub struct RecordPatch {
     /// A worker can withhold a reply. Only a verified task result can release it.
     pub orbit_only: Option<bool>,
     pub requested_base_branch: Option<String>,
+    pub requested_target_branch: Option<String>,
+    pub target_roots: Option<Vec<String>>,
+    pub awaiting_confirm: Option<bool>,
     pub status: Option<String>,
     pub draft: Option<String>,
     pub confidence: Option<f64>,
@@ -225,7 +268,11 @@ impl Record {
     }
 
     pub(crate) fn has_development(&self) -> bool {
-        self.task_session.is_some() || self.task_workspaces.is_some() || self.dev_task.is_some()
+        self.task_session.is_some()
+            || self.task_workspaces.is_some()
+            || self.dev_task.is_some()
+            || !self.sub_task_ids.is_empty()
+            || !self.parent_id.is_empty()
     }
 
     pub(crate) fn apply(&mut self, patch: RecordPatch) -> Result<(), String> {
@@ -259,6 +306,9 @@ impl Record {
         }
         if let Some(worth) = patch.memory_worth {
             self.memory_worth = Some(worth);
+        }
+        if let Some(awaiting) = patch.awaiting_confirm {
+            self.awaiting_confirm = awaiting;
         }
         Ok(())
     }

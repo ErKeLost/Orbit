@@ -271,26 +271,156 @@ fn chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
+/// 绑定仓库真实存在的活跃分支清单：让起草规划层把领导口语（「35 发版分支」「内测分支」）准确映射到真实分支。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoBranches {
+    pub root: String,
+    pub repo: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub default_branch: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub configured_base: String,
+    pub branches: Vec<String>,
+}
+
+/// 正在等待群内确认/拍板的排查方案（`propose_plan` / `clarify`）。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AwaitingPlan {
+    pub id: String,
+    pub ask: String,
+    pub sender: String,
+    pub plan: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub base_branch: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub target_branch: String,
+    pub sent_at: i64,
+}
+
+/// 扫描单个 Git 仓库当前本地与 `origin/*` 的活跃分支（纯只读、不联网、不碰工作区，毫秒级）。
+pub(crate) fn discover_repo_branches(root: &str, configured_base: Option<&str>) -> Option<RepoBranches> {
+    let path = crate::git::expand_home(root);
+    if !path.is_dir() || crate::git::git_stdout(&path, &["rev-parse", "--show-toplevel"]).is_none() {
+        return None;
+    }
+    let repo = path.file_name().and_then(|n| n.to_str()).unwrap_or(root).to_owned();
+    let default_branch = crate::git::git_stdout(&path, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+        .map(|s| s.strip_prefix("origin/").unwrap_or(&s).to_owned())
+        .or_else(|| crate::git::git_stdout(&path, &["symbolic-ref", "--quiet", "--short", "HEAD"]))
+        .unwrap_or_default();
+    let raw = crate::git::git_stdout(
+        &path,
+        &[
+            "for-each-ref",
+            "--sort=-committerdate",
+            "--format=%(refname:short)",
+            "refs/remotes/origin",
+            "refs/heads",
+        ],
+    )
+    .unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut branches = Vec::new();
+    for line in raw.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if line == "origin" || line == "origin/HEAD" || line.ends_with("/HEAD") {
+            continue;
+        }
+        let short = line.strip_prefix("origin/").unwrap_or(line);
+        if short.starts_with("orbit/") || !super::model::valid_branch_name(short) {
+            continue;
+        }
+        if seen.insert(short.to_owned()) {
+            branches.push(short.to_owned());
+            if branches.len() >= 24 {
+                break;
+            }
+        }
+    }
+    Some(RepoBranches {
+        root: root.to_owned(),
+        repo,
+        default_branch,
+        configured_base: configured_base.unwrap_or_default().to_owned(),
+        branches,
+    })
+}
+
+/// 收集本群近 4 小时内已发出或待确认的「排查方案 / 澄清追问」，让领导无需点击引用回复也能直接拍板推进。
+pub(crate) fn awaiting_plans(record: &Record, inbox: &[Record], now_ms: i64) -> Vec<AwaitingPlan> {
+    const WINDOW_MS: i64 = 4 * 60 * 60 * 1000;
+    let scope = Scope::from(record);
+    let mut plans: Vec<_> = inbox
+        .iter()
+        .filter(|other| {
+            other.id != record.id
+                && other.binding_id == record.binding_id
+                && other.awaiting_confirm
+                && other.status == status::SENT
+                && other.sent_at.is_some_and(|at| now_ms.saturating_sub(at) <= WINDOW_MS)
+                && scope.matches(&other.owner_profile, &other.cwd, &other.conversation_id)
+        })
+        .map(|other| AwaitingPlan {
+            id: other.id.clone(),
+            ask: chars(other.text.trim(), 160),
+            sender: chars(&other.sender, 80),
+            plan: chars(other.reply.trim(), 280),
+            base_branch: other.requested_base_branch.clone().unwrap_or_default(),
+            target_branch: other.requested_target_branch.clone().unwrap_or_default(),
+            sent_at: other.sent_at.unwrap_or(other.received_at),
+        })
+        .collect();
+    plans.sort_by_key(|p| std::cmp::Reverse(p.sent_at));
+    plans.truncate(3);
+    plans
+}
+
 pub(crate) fn work(record: &Record, inbox: &[Record], quoted_task: Option<&str>) -> Vec<WorkItem> {
     let scope = Scope::from(record);
     let mut items: Vec<_> = inbox
         .iter()
-        .filter(|other| other.id != record.id && other.binding_id == record.binding_id && other.has_development()
+        .filter(|other| other.id != record.id && other.binding_id == record.binding_id
+            && (other.has_development() || other.assignment.is_some())
             && scope.matches(&other.owner_profile, &other.cwd, &other.conversation_id))
         .filter_map(|other| {
-            let state = match other.status.as_str() {
-                status::RUNNING => "开发中",
-                status::DRAFTED => "等确认",
-                status::NEEDS_YOU => "需要本人",
-                status::SENT => "已回复",
-                _ => return None,
+            let state = if let Some(assignment) = &other.assignment {
+                if assignment.finished {
+                    if other.status == status::SENT { "流程已回复" } else { "流程待确认" }
+                } else if !assignment.waiting.is_empty() {
+                    "流程等本人"
+                } else {
+                    match other.status.as_str() {
+                        status::RUNNING | status::QUEUED => "流程执行中",
+                        status::NEEDS_YOU => "流程需要本人",
+                        _ => return None,
+                    }
+                }
+            } else {
+                match other.status.as_str() {
+                    status::RUNNING => "开发中",
+                    status::DRAFTED => "等确认",
+                    status::NEEDS_YOU => "需要本人",
+                    status::SENT => "已回复",
+                    _ => return None,
+                }
             };
             let session_path = other.task_session.as_ref().map(|s| s.session_path.clone()).unwrap_or_default();
-            let session = session_path.rsplit('/').next().unwrap_or("").to_string();
+            let session = session_path.rsplit(['/', '\\']).next().unwrap_or("").to_string();
             let task_id = other.development_id();
             let branch = other.task_workspaces.as_ref()
                 .and_then(|roots| roots.iter().find_map(|root| root.worktree.as_ref().map(|tree| &tree.branch)))
                 .or_else(|| other.dev_task.as_ref().map(|task| &task.branch));
+            let workflow_summary = other.assignment.as_ref().and_then(|work| {
+                work.history.last().map(|last| format!("流程「{}」阶段「{}」：{}", work.flow, last.stage, chars(last.text.trim(), 140)))
+            });
+            let reply_text = if other.status == status::SENT {
+                chars(other.reply.trim(), 200)
+            } else if !other.draft.trim().is_empty() {
+                chars(other.draft.trim(), 200)
+            } else {
+                workflow_summary.unwrap_or_default()
+            };
             Some((task_id, WorkItem {
                 id: other.id.clone(),
                 quoted: quoted_task == Some(task_id),
@@ -301,7 +431,7 @@ pub(crate) fn work(record: &Record, inbox: &[Record], quoted_task: Option<&str>)
                 session,
                 session_path,
                 progress: String::new(),
-                reply: chars(if other.status == status::SENT { other.reply.trim() } else { other.draft.trim() }, 200),
+                reply: reply_text,
                 received_at: other.received_at,
                 started_at: other.task_started_at,
             }))
@@ -373,6 +503,13 @@ mod tests {
         assert_eq!(items.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(), ["running", "old"], "newest first, failures and other groups excluded, the current message excluded");
         assert_eq!(items[0].state, "开发中");
         assert_eq!(items[0].session, "orbit-abc.jsonl");
+        let mut win_task = dev_record("win", status::RUNNING, 80);
+        win_task.task_session = Some(crate::dingtalk::development::ProjectSession {
+            cwd: "/project".into(),
+            session_path: r"C:\Users\dev\.pi\sessions\orbit-win.jsonl".into(),
+        });
+        let win_items = work(&current, &[win_task], None);
+        assert_eq!(win_items[0].session, "orbit-win.jsonl");
         let plain = Record::default();
         assert!(work(&plain, &inbox, None).is_empty(), "a message without an account, project or group has no scope");
     }

@@ -23,12 +23,14 @@ const nodeRuntime = runtime && existsSync(runtime) ? realpathSync(runtime) : run
  */
 class RpcProcess {
   readonly child: ChildProcessWithoutNullStreams
+  private readonly closed: Promise<void>
   private buffer = ""
   private sequence = 0
   private readonly pending = new Map<string, { resolve: (value: RpcResponse) => void; reject: (error: Error) => void }>()
 
   private constructor(child: ChildProcessWithoutNullStreams) {
     this.child = child
+    this.closed = new Promise<void>((resolve) => child.once("close", () => resolve()))
     child.stdout.setEncoding("utf8")
     child.stdout.on("data", (chunk: string) => this.consume(chunk))
     // The bridge deliberately drains stderr as well. Keep the fixture faithful
@@ -50,10 +52,17 @@ class RpcProcess {
 
   /** Start Pi with an explicit argument list (the worker launches with its own). */
   static async startWithArgs(cwd: string, args: string[]): Promise<RpcProcess> {
-    const child = spawn(nodeRuntime, [cli, ...args], { cwd, stdio: ["pipe", "pipe", "pipe"] })
-    const process = new RpcProcess(child)
-    await process.request({ type: "get_state" })
-    return process
+    const agentDir = await mkdtemp(join(tmpdir(), "orbit-pi-agent-"))
+    fixtures.push(agentDir)
+    const child = spawn(nodeRuntime, [cli, ...args], {
+      cwd,
+      env: { ...process.env, PI_CODING_AGENT_DIR: agentDir },
+      windowsHide: true,
+      stdio: ["pipe", "pipe", "pipe"],
+    })
+    const instance = new RpcProcess(child)
+    await instance.request({ type: "get_state" })
+    return instance
   }
 
   private consume(chunk: string) {
@@ -100,10 +109,11 @@ class RpcProcess {
   }
 
   async stop() {
-    if (this.child.exitCode !== null || this.child.signalCode !== null) return
-    this.child.stdin.end()
-    this.child.kill()
-    await new Promise<void>((resolve) => this.child.once("exit", () => resolve()))
+    if (this.child.exitCode === null && this.child.signalCode === null) {
+      this.child.stdin.end()
+      this.child.kill()
+    }
+    await this.closed
   }
 }
 

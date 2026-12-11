@@ -209,7 +209,14 @@ export const DraftField = memo(
             }}
             onKeyDown={(event) => {
               const intent = draftKeyIntent(
-                { key: event.key, shiftKey: event.shiftKey, altKey: event.altKey, metaKey: event.metaKey, composing: event.nativeEvent.isComposing },
+                {
+                  key: event.key,
+                  shiftKey: event.shiftKey,
+                  altKey: event.altKey,
+                  metaKey: event.metaKey,
+                  ctrlKey: event.ctrlKey,
+                  composing: event.nativeEvent.isComposing,
+                },
                 { paletteOpen, hasGhost: Boolean(ghost) },
               );
               // While the palette is open it owns the arrows, Enter and Escape.

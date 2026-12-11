@@ -51,6 +51,7 @@ struct EntryMeta {
     parent_id: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
+    version: Option<u64>,
     timestamp: Option<String>,
     summary: Option<String>,
     first_kept_entry_id: Option<String>,
@@ -71,6 +72,13 @@ struct Line {
     length: usize,
 }
 
+struct IndexResult {
+    lines: Vec<Line>,
+    /// 任一非空记录未能被 `EntryMeta` 解析，或会话头版本低于 v3（需 Pi 执行迁移）：
+    /// 此时不能声称 `exact = true`，防止静默丢行造成等长分支劫持。
+    lossless: bool,
+}
+
 fn valid_root(path: &Path) -> bool {
     path.extension().and_then(|value| value.to_str()) == Some("jsonl")
 }
@@ -79,10 +87,11 @@ fn valid_root(path: &Path) -> bool {
 ///
 /// The bodies are where the bytes are: a 169 MB session parses in one pass here
 /// because `serde` skips the unknown `message.content` field without allocating.
-fn index(file: &mut File) -> Result<Vec<Line>, String> {
+fn index(file: &mut File) -> Result<IndexResult, String> {
     let mut reader = BufReader::with_capacity(1 << 20, file);
     let mut raw: Vec<u8> = Vec::with_capacity(8192);
     let mut lines: Vec<Line> = Vec::new();
+    let mut lossless = true;
     let mut offset: u64 = 0;
     loop {
         raw.clear();
@@ -94,21 +103,30 @@ fn index(file: &mut File) -> Result<Vec<Line>, String> {
         }
         let slice = crate::sessions::trim_line_pub(&raw);
         if !slice.is_empty() {
-            if let Ok(meta) = serde_json::from_slice::<EntryMeta>(slice) {
-                // The header is not part of the tree: Pi's index skips it, so a
-                // header-only file has no leaf and no messages.
-                if meta.kind.as_deref() != Some("session") {
-                    lines.push(Line {
-                        meta,
-                        offset,
-                        length,
-                    });
+            match serde_json::from_slice::<EntryMeta>(slice) {
+                Ok(meta) => {
+                    // The header is not part of the tree: Pi's index skips it, so a
+                    // header-only file has no leaf and no messages.
+                    if meta.kind.as_deref() == Some("session") {
+                        if meta.version.unwrap_or(1) < 3 {
+                            lossless = false;
+                        }
+                    } else {
+                        lines.push(Line {
+                            meta,
+                            offset,
+                            length,
+                        });
+                    }
+                }
+                Err(_) => {
+                    lossless = false;
                 }
             }
         }
         offset += length as u64;
     }
-    Ok(lines)
+    Ok(IndexResult { lines, lossless })
 }
 
 fn read_line(file: &mut File, offset: u64, length: usize) -> Result<Value, String> {
@@ -300,7 +318,7 @@ pub fn project(path: &Path, leaf: Option<&str>) -> Result<Projection, String> {
     }
     let mut file = File::open(path).map_err(|error| format!("会话文件不可读：{error}"))?;
     // Offsets and message bodies must come from the same open file.
-    let lines = index(&mut file)?;
+    let IndexResult { lines, lossless } = index(&mut file)?;
     let path_entries = session_path(&lines, leaf)?;
     let leaf_id = path_entries.last().and_then(|line| line.meta.id.clone());
     let known_path = leaf.is_some() || path_entries.len() == lines.len();
@@ -355,7 +373,7 @@ pub fn project(path: &Path, leaf: Option<&str>) -> Result<Projection, String> {
     Ok(Projection {
         messages,
         count,
-        exact: exact && known_path,
+        exact: lossless && exact && known_path,
         leaf: leaf_id,
     })
 }
@@ -380,11 +398,15 @@ pub fn read_image(path: &Path, at: u64, ordinal: usize) -> Result<(String, Strin
     }
     let entry: Value = serde_json::from_slice(crate::sessions::trim_line_pub(&raw))
         .map_err(|error| format!("会话记录无法解析：{error}"))?;
-    let content = entry
-        .pointer("/message/content")
-        .filter(|value| value.is_array())
-        .or_else(|| entry.get("content").filter(|value| value.is_array()))
-        .ok_or_else(|| "这条记录没有图片".to_string())?;
+    let content = match entry.get("type").and_then(Value::as_str) {
+        Some("custom_message") => entry.get("content").filter(|value| value.is_array()),
+        Some("message") => entry.pointer("/message/content").filter(|value| value.is_array()),
+        _ => entry
+            .pointer("/message/content")
+            .filter(|value| value.is_array())
+            .or_else(|| entry.get("content").filter(|value| value.is_array())),
+    }
+    .ok_or_else(|| "这条记录没有图片".to_string())?;
     let mut images: Vec<(&str, &str)> = Vec::new();
     collect_images(content, &mut images);
     let (mime, data) = images.get(ordinal).copied().ok_or_else(|| "图片不存在".to_string())?;
@@ -566,6 +588,48 @@ mod tests {
         let path = dir.join("s.jsonl");
         write(&path, &[HEADER.into(), message("loop", "loop", "user", "2025-03-01T10:00:01Z", r#""once""#)]);
         assert!(project(&path, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unparseable_sibling_branch_never_reports_exact_true() {
+        // 反例 H2：活跃分支 b1 因 timestamp 为数字无法按 EntryMeta 反序列化时，
+        // 绝不能把废弃分支 a1 误标为 exact = true。
+        let dir = temp_dir("branch-hijack");
+        let path = dir.join("s.jsonl");
+        write(
+            &path,
+            &[
+                HEADER.into(),
+                message("m1", "s1", "user", "2025-03-01T10:00:01.000Z", r#""Deploy to prod?""#),
+                message("a1", "m1", "assistant", "2025-03-01T10:00:02.000Z", r#""YES, DEPLOY!""#),
+                r#"{"type":"message","id":"b1","parentId":"m1","timestamp":1740823203000,"message":{"role":"assistant","content":"NO, DO NOT DEPLOY!"}}"#.into(),
+            ],
+        );
+        let projection = project(&path, None).unwrap();
+        assert!(!projection.exact, "dropped non-empty entry must invalidate exact projection");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_message_read_image_is_not_shadowed_by_nested_message_field() {
+        let dir = temp_dir("custom-img-shadow");
+        let png = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, b"\x89PNG");
+        let path = dir.join("s.jsonl");
+        write(
+            &path,
+            &[
+                HEADER.into(),
+                format!(
+                    r#"{{"type":"custom_message","id":"c1","parentId":"s1","timestamp":"2025-03-01T10:00:01.000Z","customType":"note","message":{{"role":"user","content":[]}},"content":[{{"type":"image","mimeType":"image/png","data":"{png}"}}]}}"#
+                ),
+            ],
+        );
+        let projection = project(&path, None).unwrap();
+        let at = projection.messages[0]["content"][0]["at"].as_u64().unwrap();
+        let (mime, data) = read_image(&path, at, 0).unwrap();
+        assert_eq!(mime, "image/png");
+        assert_eq!(data, png);
         let _ = fs::remove_dir_all(&dir);
     }
 }

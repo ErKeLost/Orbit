@@ -206,3 +206,47 @@ fn changed_task_evidence_invalidates_a_pending_suggestion() {
     command(&f, json!({"op":"decide","taskId":task,"apply":false})).unwrap();
     assert!(command(&f, json!({"op":"claim","taskId":task})).unwrap()["token"].is_string());
 }
+
+#[test]
+fn human_edited_draft_triggers_negative_feedback_review_and_exports_skill_to_project() {
+    let f = Fixture::new("evolution-human-edit-export");
+    f.core.save_config(f.config()).unwrap();
+    command(&f, json!({"op":"setEnabled","enabled":true})).unwrap();
+    let task = deliver(&f, "edited-qa", "cidBound", false);
+
+    // Simulate a human-edited reply (original_draft differs from sent reply).
+    {
+        let mut inner = f.core.lock();
+        let rec = inner.inbox.iter_mut().find(|r| r.id == task).unwrap();
+        rec.original_draft = "初稿：去查一下旧接口。".into();
+        rec.reply = "实发：这是 CheckoutModalV2 引起的，查 src/pay.ts。".into();
+        rec.draft = rec.reply.clone();
+    }
+
+    assert!(f.core.review_skill(Some(OWNER), Some(task.clone()), |_cwd, _system, prompt| {
+        let input: Value = serde_json::from_str(prompt).unwrap();
+        assert_eq!(input["evidence"]["agentOriginalDraft"], "初稿：去查一下旧接口。");
+        Ok(serde_json::to_string(&json!({
+            "skillId": null,
+            "baseVersion": null,
+            "reason": "人工纠正了接口定位，沉淀为群内排查技能。",
+            "content": {
+                "name": "支付弹窗排查",
+                "description": "定位老支付弹窗相关问题",
+                "routingHint": "遇到支付弹窗报错时优先排查 CheckoutModalV2",
+                "instructions": "1. 直接检查 CheckoutModalV2 与 src/pay.ts。\n2. 不要误查已下线旧接口。"
+            }
+        })).unwrap())
+    }).unwrap());
+
+    let applied = command(&f, json!({"op":"decide","taskId":task,"apply":true})).unwrap();
+    let skill_id = applied["skills"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(applied["skills"][0]["revisions"][0]["content"]["routingHint"], "遇到支付弹窗报错时优先排查 CheckoutModalV2");
+
+    let exported = command(&f, json!({"op":"exportToProject","skillId":skill_id})).unwrap();
+    let exported_path = PathBuf::from(exported["exportedPath"].as_str().unwrap());
+    assert!(exported_path.is_file(), "exported SKILL.md should exist at {:?}", exported_path);
+    let content = std::fs::read_to_string(&exported_path).unwrap();
+    assert!(content.contains("name:"));
+    assert!(content.contains("CheckoutModalV2"));
+}

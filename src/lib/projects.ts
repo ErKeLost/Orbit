@@ -69,18 +69,37 @@ const LEGACY_PROJECTS_KEY = ["pi-gui", "projects"].join(".")
 
 /** 去掉尾部斜杠，分隔符与大小写原样保留：用于存储和交给系统的路径。 */
 function trimPath(value: string): string {
+  if (/^[A-Za-z]:[\\/]+$/.test(value)) return `${value[0]}:${value.includes("\\") ? "\\" : "/"}`
   return value.replace(/[\\/]+$/, "") || value
 }
 
 /**
- * 路径比较键：去尾斜杠，并把 Windows 的反斜杠统一成正斜杠。
+ * 路径比较键：去尾斜杠，统一正斜杠，并把 Windows 盘符统一为大写。
  *
- * 会话文件 header 里的 cwd 是 `D:\\adny\\orbit`（pi 原样写入），而侧栏注册的
- * 项目是 `D:/adny/orbit`（目录选择器给的）。只去尾部斜杠不统一分隔符，同一条会话
- * 就会被判成「不属于当前项目」：列表里一条、live 再补一条，会话列表出现重复。
+ * 会话文件 header 里的 cwd 是 `D:\\adny\\orbit` 或 `d:\\adny\\orbit`（pi 原样写入），
+ * 而侧栏注册的项目是 `D:/adny/orbit`（目录选择器给的）。统一分隔符与盘符大小写后，
+ * 同一路径的不同写法始终落在同一个比较键上。
  */
 export function normalizeProjectPath(value: string): string {
-  return value.replace(/\\/g, "/").replace(/\/+$/, "") || "/"
+  const plain = value.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "")
+  const rawSlashed = plain.replace(/\\/g, "/")
+  // 折叠连续重复分隔符（保留 UNC 前导 `//`），防止 `D:\\foo` 与 `D:/foo` 落到不同比较键。
+  const slashed = rawSlashed.startsWith("//")
+    ? `//${rawSlashed.slice(2).replace(/\/+/g, "/")}`
+    : rawSlashed.replace(/\/+/g, "/")
+  if (/^[a-zA-Z]:\/+$/.test(slashed)) return `${slashed[0]!.toUpperCase()}:/`
+  const trimmed = slashed.replace(/\/+$/, "") || "/"
+  return /^[a-z]:(?=\/|$)/.test(trimmed)
+    ? `${trimmed[0]!.toUpperCase()}${trimmed.slice(1)}`
+    : trimmed
+}
+
+/**
+ * 会话文件路径的比较键。列表里的 path 来自 Rust（`read_dir` 原样拼出来），live 的 path 来自 Pi 的
+ * `state.sessionFile`（`path.resolve`），两边分隔符与 Windows 盘符大小写可能不同。
+ */
+export function sessionPathKey(path: string): string {
+  return path ? normalizeProjectPath(path) : ""
 }
 
 /** 路径最后一段目录名；同时认 `/` 和 `\\`，Windows 路径不会退回整条路径。 */

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef } from "react";
 import { Globe, PanelRight, X } from "../../shared/ui/icons";
-import { claimBrowserSurface } from "../../lib/browser-surface";
+import { claimBrowserSurface, isNativeViewOccluded, subscribeNativeViewOcclusion } from "../../lib/browser-surface";
 import { useShell } from "../shell/shellStore";
 import { workspaceTabs } from "../shell/use-workspace-tabs";
 import { useBrowserImportStatus } from "../../lib/browser-import";
@@ -73,17 +73,18 @@ export function BrowserPip() {
       frame = 0;
       const rect = element.getBoundingClientRect();
       if (rect.width < 1 || rect.height < 1) return;
-      void surface.present({ x: rect.x, y: rect.y, width: rect.width, height: rect.height }, url || undefined).catch(() => undefined);
+      void surface.present({ x: rect.x, y: rect.y, width: rect.width, height: rect.height }, url || undefined, !isNativeViewOccluded()).catch(() => undefined);
     };
     const schedule = () => { if (!frame) frame = requestAnimationFrame(sync); };
     place.current = schedule;
     // Position changes while dragging; size also changes on viewport resize.
     const observer = new ResizeObserver(schedule);
     observer.observe(element);
+    const stopOcclusion = subscribeNativeViewOcclusion(schedule);
     window.addEventListener("resize", schedule);
     window.addEventListener("orbit:browser-profile-changed", schedule);
     sync();
-    return () => { cancelAnimationFrame(frame); observer.disconnect(); window.removeEventListener("resize", schedule); window.removeEventListener("orbit:browser-profile-changed", schedule); place.current = () => undefined; surface.release(); };
+    return () => { cancelAnimationFrame(frame); observer.disconnect(); stopOcclusion(); window.removeEventListener("resize", schedule); window.removeEventListener("orbit:browser-profile-changed", schedule); place.current = () => undefined; surface.release(); };
   }, [path, url, importing, importRevision]);
   useEffect(() => { place.current(); }, [pip]);
   useEffect(() => {

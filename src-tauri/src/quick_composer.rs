@@ -26,12 +26,28 @@ mod platform {
     /// 离屏幕顶部多远：够高到不挡菜单栏，够低到像「从上面掉下来的一行」。
     const TOP: f64 = 96.0;
 
+    fn position_window(app: &AppHandle, window: &tauri::WebviewWindow) {
+        let monitor = app
+            .get_webview_window("main")
+            .and_then(|main| main.current_monitor().ok().flatten())
+            .or_else(|| window.current_monitor().ok().flatten())
+            .or_else(|| window.primary_monitor().ok().flatten());
+        if let Some(monitor) = monitor {
+            let size = monitor.size();
+            let scale = monitor.scale_factor();
+            let origin = monitor.position();
+            let x = origin.x + ((size.width as f64 - WIDTH * scale) / 2.0).round() as i32;
+            let y = origin.y + (TOP * scale).round() as i32;
+            let _ = window.set_position(tauri::PhysicalPosition::new(x, y));
+        }
+    }
+
     fn build(app: &AppHandle) -> Result<tauri::WebviewWindow, String> {
         let window = WebviewWindowBuilder::new(app, QUICK_LABEL, WebviewUrl::App("quick-composer.html".into()))
             .title("Orbit")
             .inner_size(WIDTH, HEIGHT)
             .decorations(false)
-            .transparent(true)
+            .transparent(!cfg!(windows))
             .always_on_top(true)
             .skip_taskbar(true)
             .resizable(false)
@@ -41,13 +57,7 @@ mod platform {
             .build()
             .map_err(|error| error.to_string())?;
         // 无边框窗口没有标题栏，位置只能自己摆：水平居中，靠上。
-        if let Ok(Some(monitor)) = window.current_monitor() {
-            let size = monitor.size();
-            let scale = monitor.scale_factor();
-            let width = size.width as f64 / scale;
-            let x = (width - WIDTH) / 2.0;
-            let _ = window.set_position(tauri::PhysicalPosition::new((x * scale) as i32, (TOP * scale) as i32));
-        }
+        position_window(app, &window);
         // 点走焦点就收起：它是一次对话，不是一个面板。
         let handle = app.clone();
         window.on_window_event(move |event| {
@@ -75,8 +85,8 @@ mod platform {
         }
         if let Some(main) = app.get_webview_window("main") {
             let _ = main.emit_to(QUICK_LABEL, crate::quick_composer::QUICK_SCOPE_EVENT, ());
-            let _ = main.set_focus();
         }
+        position_window(app, &window);
         window.show().map_err(|error| error.to_string())?;
         window.set_focus().map_err(|error| error.to_string())?;
         Ok(true)

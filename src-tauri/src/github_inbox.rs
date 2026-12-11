@@ -168,19 +168,22 @@ pub struct GitHubCheckAnnotation {
     pub level: String,
 }
 
-fn dirs_home() -> Option<String> {
-    std::env::var("HOME").ok().filter(|value| !value.is_empty())
+fn dirs_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
 }
 
 fn expand_home(input: &str) -> PathBuf {
     if input == "~" {
-        return dirs_home()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(input));
+        return dirs_home().unwrap_or_else(|| PathBuf::from(input));
     }
-    if let Some(rest) = input.strip_prefix("~/") {
+    if let Some(rest) = input
+        .strip_prefix("~/")
+        .or_else(|| input.strip_prefix("~\\"))
+    {
         return dirs_home()
-            .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("~"))
             .join(rest);
     }
@@ -1943,21 +1946,50 @@ fn gui_search_path() -> String {
     if let Ok(existing) = std::env::var("PATH") {
         parts.extend(std::env::split_paths(std::ffi::OsStr::new(&existing)));
     }
-    let home = dirs_home();
-    let fixed = [
-        "/opt/homebrew/bin",
-        "/opt/local/bin",
-        "/usr/local/bin",
-        "/usr/bin",
-        "/bin",
-        "/usr/sbin",
-        "/sbin",
-    ];
-    for dir in fixed {
-        parts.push(PathBuf::from(dir));
+    #[cfg(windows)]
+    {
+        let mut candidates = Vec::new();
+        let user_profile = std::env::var_os("USERPROFILE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs_home);
+        if let Some(home) = user_profile {
+            candidates.push(home.join(r".local\bin"));
+            candidates.push(home.join(r".bun\bin"));
+            candidates.push(home.join(r".cargo\bin"));
+        }
+        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(appdata).join("npm"));
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files\GitHub CLI"));
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            candidates.push(PathBuf::from(local_appdata).join(r"Programs\GitHub CLI"));
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files\Git\cmd"));
+        for dir in candidates {
+            if dir.is_dir() {
+                parts.push(dir);
+            }
+        }
     }
-    if let Some(home) = home {
-        parts.push(PathBuf::from(home).join(".local/bin"));
+    #[cfg(not(windows))]
+    {
+        let home = dirs_home();
+        let fixed = [
+            "/opt/homebrew/bin",
+            "/opt/local/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/usr/sbin",
+            "/sbin",
+        ];
+        for dir in fixed {
+            parts.push(PathBuf::from(dir));
+        }
+        if let Some(home) = home {
+            parts.push(home.join(".local/bin"));
+        }
     }
     std::env::join_paths(parts.iter().filter(|dir| !dir.as_os_str().is_empty()))
         .map(|joined| joined.to_string_lossy().into_owned())

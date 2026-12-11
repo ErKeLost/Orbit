@@ -131,6 +131,10 @@ async fn connect_prism(key: &str) -> Result<Socket, String> {
             }
         }
     }
+    #[cfg(windows)]
+    {
+        let _ = crate::windows::load_system_root_certs(builder.cert_store_mut());
+    }
     let ssl = builder
         .build()
         .configure()

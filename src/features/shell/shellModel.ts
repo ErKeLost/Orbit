@@ -1,10 +1,14 @@
+import { normalizeProjectPath } from "../../lib/projects";
 import { owningProject } from "../../lib/worktree-projects";
 import {
   firstLeafId,
   leaf,
+  leafIds,
+  movePane,
   removePane,
   siblingLeafId,
   type LayoutNode,
+  type PaneEdge,
 } from "./paneLayout";
 
 /**
@@ -133,6 +137,190 @@ export function workspaceForScope(
 /** The session pane's leaf id; editor panes use `editor:<n>`. */
 export const CHAT_PANE_ID = "chat";
 
+/**
+ * The shared workbench layout's primary slot: holds the active workspace tab's
+ * own session/editor pane tree, while surrounding workbench panels (`panel:*`)
+ * stay docked across session tab switches.
+ */
+export const STAGE_PANE_ID = "stage";
+
+export type WorkbenchPanelKind = "inspector" | "terminal" | "browser" | "artifact";
+export type WorkbenchPanelId = `panel:${WorkbenchPanelKind}`;
+
+type WorkbenchPanelSpec = {
+  kind: WorkbenchPanelKind;
+  id: WorkbenchPanelId;
+  label: string;
+  defaultEdge: PaneEdge;
+  preferredShare: { right: number; down: number };
+  defaultWeight: number;
+};
+
+export const WORKBENCH_PANELS: Record<WorkbenchPanelKind, WorkbenchPanelSpec> = {
+  inspector: {
+    kind: "inspector",
+    id: "panel:inspector",
+    label: "检视栏",
+    defaultEdge: "right",
+    preferredShare: { right: 0.22, down: 0.30 },
+    defaultWeight: 0.26,
+  },
+  terminal: {
+    kind: "terminal",
+    id: "panel:terminal",
+    label: "终端",
+    defaultEdge: "bottom",
+    preferredShare: { right: 0.32, down: 0.28 },
+    defaultWeight: 0.38,
+  },
+  artifact: {
+    kind: "artifact",
+    id: "panel:artifact",
+    label: "产物",
+    defaultEdge: "right",
+    preferredShare: { right: 0.34, down: 0.38 },
+    defaultWeight: 0.50,
+  },
+  browser: {
+    kind: "browser",
+    id: "panel:browser",
+    label: "浏览器",
+    defaultEdge: "right",
+    preferredShare: { right: 0.38, down: 0.42 },
+    defaultWeight: 0.60,
+  },
+};
+
+export const WORKBENCH_LEAF_WEIGHTS: Record<string, number> = {
+  [STAGE_PANE_ID]: 1,
+  "panel:inspector": WORKBENCH_PANELS.inspector.defaultWeight,
+  "panel:terminal": WORKBENCH_PANELS.terminal.defaultWeight,
+  "panel:artifact": WORKBENCH_PANELS.artifact.defaultWeight,
+  "panel:browser": WORKBENCH_PANELS.browser.defaultWeight,
+};
+
+const REQUIRED_WORKBENCH_LEAVES = [
+  STAGE_PANE_ID,
+  WORKBENCH_PANELS.inspector.id,
+  WORKBENCH_PANELS.terminal.id,
+  WORKBENCH_PANELS.artifact.id,
+  WORKBENCH_PANELS.browser.id,
+] as const;
+
+export function workbenchPanelId(kind: WorkbenchPanelKind): WorkbenchPanelId {
+  return WORKBENCH_PANELS[kind].id;
+}
+
+export function workbenchPanelKind(id: string): WorkbenchPanelKind | null {
+  if (id === "panel:inspector") return "inspector";
+  if (id === "panel:terminal") return "terminal";
+  if (id === "panel:browser") return "browser";
+  if (id === "panel:artifact") return "artifact";
+  return null;
+}
+
+export function isWorkbenchPanelId(id: string): id is WorkbenchPanelId {
+  return workbenchPanelKind(id) !== null;
+}
+
+export function isWorkbenchLeafId(id: string): boolean {
+  return id === STAGE_PANE_ID || isWorkbenchPanelId(id);
+}
+
+export function defaultWorkbenchLayout(terminalPosition: DockPosition = "bottom"): LayoutNode {
+  const terminalLeaf = leaf(WORKBENCH_PANELS.terminal.id);
+  const stageLeaf = leaf(STAGE_PANE_ID);
+  const mainGroup: LayoutNode =
+    terminalPosition === "top"
+      ? { type: "split", id: "wb-main", dir: "down", children: [terminalLeaf, stageLeaf], sizes: [0.28, 0.72] }
+      : terminalPosition === "left"
+        ? { type: "split", id: "wb-main", dir: "right", children: [terminalLeaf, stageLeaf], sizes: [0.32, 0.68] }
+        : terminalPosition === "right"
+          ? { type: "split", id: "wb-main", dir: "right", children: [stageLeaf, terminalLeaf], sizes: [0.68, 0.32] }
+          : { type: "split", id: "wb-main", dir: "down", children: [stageLeaf, terminalLeaf], sizes: [0.72, 0.28] };
+
+  const weights = [1, WORKBENCH_PANELS.inspector.defaultWeight, WORKBENCH_PANELS.artifact.defaultWeight, WORKBENCH_PANELS.browser.defaultWeight];
+  const total = weights.reduce((sum, w) => sum + w, 0);
+  return {
+    type: "split",
+    id: "wb-root",
+    dir: "right",
+    children: [
+      mainGroup,
+      leaf(WORKBENCH_PANELS.inspector.id),
+      leaf(WORKBENCH_PANELS.artifact.id),
+      leaf(WORKBENCH_PANELS.browser.id),
+    ],
+    sizes: weights.map((w) => w / total),
+  };
+}
+
+function isValidLayoutShape(node: unknown): node is LayoutNode {
+  if (!node || typeof node !== "object") return false;
+  const record = node as Record<string, unknown>;
+  if (record.type === "leaf") return typeof record.id === "string" && record.id.length > 0;
+  if (record.type !== "split") return false;
+  if (typeof record.id !== "string" || (record.dir !== "right" && record.dir !== "down")) return false;
+  if (!Array.isArray(record.children) || !Array.isArray(record.sizes)) return false;
+  if (record.children.length < 2 || record.children.length !== record.sizes.length) return false;
+  const total = record.sizes.reduce<number>((sum, n) => (typeof n === "number" && Number.isFinite(n) && n > 0 ? sum + n : NaN), 0);
+  if (!Number.isFinite(total) || total <= 0) return false;
+  return record.children.every(isValidLayoutShape);
+}
+
+export function parseWorkbenchLayout(raw: string | null, terminalPosition: DockPosition = "bottom"): LayoutNode {
+  if (!raw) return defaultWorkbenchLayout(terminalPosition);
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!isValidLayoutShape(parsed)) return defaultWorkbenchLayout(terminalPosition);
+    const ids = leafIds(parsed);
+    if (ids.length !== REQUIRED_WORKBENCH_LEAVES.length) return defaultWorkbenchLayout(terminalPosition);
+    const unique = new Set(ids);
+    if (unique.size !== REQUIRED_WORKBENCH_LEAVES.length) return defaultWorkbenchLayout(terminalPosition);
+    for (const required of REQUIRED_WORKBENCH_LEAVES) {
+      if (!unique.has(required)) return defaultWorkbenchLayout(terminalPosition);
+    }
+    return parsed;
+  } catch {
+    return defaultWorkbenchLayout(terminalPosition);
+  }
+}
+
+/**
+ * Unified drag-and-drop across workbench panels (`panel:*` / `stage`) and
+ * per-tab stage panes (`chat` / `session:*` / `editor:*`).
+ */
+export function moveUnifiedLayout(
+  workbenchLayout: LayoutNode,
+  stageLayout: LayoutNode,
+  fromId: string,
+  toId: string,
+  edge: PaneEdge,
+): { workbenchLayout: LayoutNode; stageLayout: LayoutNode } {
+  if (fromId === toId) return { workbenchLayout, stageLayout };
+  const fromWorkbench = isWorkbenchLeafId(fromId);
+  const toWorkbench = isWorkbenchLeafId(toId);
+  if (!fromWorkbench && !toWorkbench) {
+    return { workbenchLayout, stageLayout: movePane(stageLayout, fromId, toId, edge) };
+  }
+  const source = fromWorkbench ? fromId : STAGE_PANE_ID;
+  const target = toWorkbench ? toId : STAGE_PANE_ID;
+  if (source === target) return { workbenchLayout, stageLayout };
+  const axis = edge === "left" || edge === "right" ? "right" : "down";
+  const fromKind = workbenchPanelKind(source);
+  const toKind = workbenchPanelKind(target);
+  const share =
+    fromKind && target === STAGE_PANE_ID
+      ? WORKBENCH_PANELS[fromKind].preferredShare[axis]
+      : source === STAGE_PANE_ID && toKind
+        ? 1 - WORKBENCH_PANELS[toKind].preferredShare[axis]
+        : undefined;
+  return {
+    workbenchLayout: movePane(workbenchLayout, source, target, edge, share),
+    stageLayout,
+  };
+}
+
 export type WorkspaceTab = {
   id: string;
   cwd: string;
@@ -193,9 +381,15 @@ export function isHomeWorkspace(workspace: WorkspaceTab | undefined): boolean {
   return workspace?.id === HOME_WORKSPACE_ID;
 }
 
-/** 去掉尾部斜杠再比，`/a` 与 `/a/` 是同一个项目。 */
+/** 统一分隔符、去尾斜杠、统一 Windows 盘符大小写后再比。 */
 function sameProjectCwd(left: string, right: string): boolean {
-  return (left.replace(/\/+$/, "") || "/") === (right.replace(/\/+$/, "") || "/");
+  return normalizeProjectPath(left) === normalizeProjectPath(right);
+}
+
+/** Normalize real filesystem paths for editor tabs while leaving synthetic review/browser ids intact. */
+export function normalizeFileTabPath(path: string): string {
+  if (!path || /^(?:browser|changes|commit):/.test(path)) return path;
+  return normalizeProjectPath(path);
 }
 
 /**
@@ -226,8 +420,9 @@ export function insertTab(workspaces: WorkspaceTab[], tab: WorkspaceTab): Worksp
 }
 
 export function findFile(workspace: WorkspaceTab, path: string) {
+  const target = normalizeFileTabPath(path);
   for (const [paneId, pane] of Object.entries(workspace.panes)) {
-    const index = pane.files.findIndex((file) => file.path === path);
+    const index = pane.files.findIndex((file) => normalizeFileTabPath(file.path) === target);
     if (index >= 0) return { paneId, index };
   }
   return null;
@@ -241,11 +436,13 @@ export function nextEditorPaneId(panes: Record<string, PaneState>) {
 
 /** Take a file out of its pane; the pane closes when it was its last tab. */
 export function detachFile(workspace: WorkspaceTab, path: string): WorkspaceTab | null {
-  const found = findFile(workspace, path);
+  const target = normalizeFileTabPath(path);
+  const found = findFile(workspace, target);
   if (!found) return null;
   const pane = workspace.panes[found.paneId];
-  const files = pane.files.filter((file) => file.path !== path);
-  const activeFile = pane.activeFile === path ? (files.at(-1)?.path ?? null) : pane.activeFile;
+  const files = pane.files.filter((file) => normalizeFileTabPath(file.path) !== target);
+  const activeWasTarget = pane.activeFile != null && normalizeFileTabPath(pane.activeFile) === target;
+  const activeFile = activeWasTarget ? (files.at(-1)?.path ?? null) : pane.activeFile;
   if (files.length > 0) {
     return { ...workspace, panes: { ...workspace.panes, [found.paneId]: { files, activeFile } } };
   }

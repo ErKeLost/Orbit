@@ -3,7 +3,7 @@ import { useWorkspace } from "../../lib/store";
 import { useRootScope } from "../../lib/active-root";
 import { persistedSessionFile, report } from "../../lib/rpc";
 import { useWorkspaceTabs } from "../shell/use-workspace-tabs";
-import { useProjects } from "../../lib/projects";
+import { normalizeProjectPath, sessionPathKey, useProjects } from "../../lib/projects";
 import { MIN_QUERY, useFileSearch, useSessionSearch, type SearchFileHit, type SearchSessionHit } from "../../lib/search";
 import { useShell } from "../shell/shellStore";
 import { TrafficLightSpacer } from "../shell/chrome";
@@ -111,7 +111,7 @@ export function SearchView() {
     return () => window.clearTimeout(timer);
   }, [raw]);
 
-  const project = workspaceMode === "project" && cwd && cwd !== homeDir ? cwd : "";
+  const project = workspaceMode === "project" && cwd && (!homeDir || normalizeProjectPath(cwd) !== normalizeProjectPath(homeDir)) ? cwd : "";
   // 搜索范围跟着 composer 里选中的那颗 root 走，而不是永远搜主目录。
   const { active: root } = useRootScope(project);
   const files = useFileSearch(root, query, tab === "all" || tab === "files");
@@ -270,7 +270,7 @@ export function SearchView() {
                     }}
                     icon={<MessageSquare className="size-3.5 text-ink-3" strokeWidth={1.75} />}
                     title={<MatchText text={hit.title || "未命名会话"} query={query} />}
-                    meta={hit.path === persistedSessionFile(cwd) ? "当前" : undefined}
+                    meta={sessionPathKey(hit.path) === sessionPathKey(persistedSessionFile(cwd)) ? "当前" : undefined}
                     onClick={() => openSession(hit)}
                   >
                     {hit.snippet ? <MatchText text={hit.snippet} query={query} /> : null}

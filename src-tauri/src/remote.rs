@@ -438,6 +438,7 @@ mod desktop {
         // Prefer the route to the LAN gateway. A UDP socket connected to a
         // public address can select a Clash/TUN 198.18.x.x interface, which
         // is not reachable from a phone on the local Wi-Fi network.
+        #[cfg(target_os = "macos")]
         if let Ok(output) = std::process::Command::new("route")
             .args(["-n", "get", "default"])
             .output()
@@ -639,6 +640,7 @@ mod desktop {
                 return value.trim().to_owned();
             }
         }
+        #[cfg(target_os = "macos")]
         if let Ok(output) = std::process::Command::new("scutil")
             .args(["--get", "LocalHostName"])
             .output()
@@ -718,12 +720,12 @@ mod desktop {
         let mut batch: Vec<Value> = Vec::new();
         let mut batch_bytes = 0usize;
         for payload in payloads {
-            let bytes = serde_json::to_vec(&payload)
-                .map(|encoded| encoded.len())
-                .unwrap_or(usize::MAX);
+            // 只序列化一次并复用结果字符串，避免大负载在 `to_vec` 后又在 `split_payload` 里做第二次全量序列化。
+            let encoded = serde_json::to_string(&payload).ok();
+            let bytes = encoded.as_ref().map_or(usize::MAX, String::len);
             if bytes > MAX_EVENT_PAYLOAD_BYTES {
                 flush_batch(&mut frames, project, &mut batch, &mut batch_bytes);
-                match split_payload(project, &payload) {
+                match encoded.as_deref().and_then(|text| split_payload_text(project, &payload, text)) {
                     Some(chunks) => frames.extend(chunks),
                     None => {
                         log::warn!("丢弃无法切片的 Pi 事件（{bytes} 字节）");
@@ -746,8 +748,7 @@ mod desktop {
     /// 切的是序列化后的 JSON 文本，并且只落在字符边界上，所以手机把片段顺序拼起来
     /// 就是原封不动的那条 payload。超过 `MAX_CHUNKED_PAYLOAD_BYTES` 的，如果是一
     /// 条 `response`，就换一条明确的失败响应——让手机拿到“太大”，而不是干等超时。
-    fn split_payload(project: &str, payload: &Value) -> Option<Vec<String>> {
-        let text = serde_json::to_string(payload).ok()?;
+    fn split_payload_text(project: &str, payload: &Value, text: &str) -> Option<Vec<String>> {
         if text.len() > MAX_CHUNKED_PAYLOAD_BYTES {
             return oversized_response(payload, text.len())
                 .map(|frame| vec![frame.to_string()]);
@@ -1574,6 +1575,10 @@ mod desktop {
                     let _ = builder.cert_store_mut().add_cert(cert);
                 }
             }
+        }
+        #[cfg(windows)]
+        {
+            let _ = crate::windows::load_system_root_certs(builder.cert_store_mut());
         }
         let ssl = builder
             .build()

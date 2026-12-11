@@ -30,12 +30,40 @@ pub(crate) struct Resolved {
     pub managed: bool,
 }
 
+pub(crate) fn cli_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "douyin-open-cli.exe"
+    } else {
+        CLI_NAME
+    }
+}
+
 pub(crate) fn managed_bin(data_dir: &Path) -> PathBuf {
-    data_dir.join("douyin").join("bin").join(CLI_NAME)
+    data_dir.join("douyin").join("bin").join(cli_binary_name())
 }
 
 pub(crate) fn default_user_bin() -> PathBuf {
-    std::env::var_os("HOME").map_or_else(|| PathBuf::from(".local/bin").join(CLI_NAME), |home| PathBuf::from(home).join(".local").join("bin").join(CLI_NAME))
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map_or_else(
+            || PathBuf::from(".local").join("bin").join(cli_binary_name()),
+            |home| PathBuf::from(home).join(".local").join("bin").join(cli_binary_name()),
+        )
+}
+
+#[cfg(any(windows, test))]
+fn prefer_windows_exe(path: PathBuf) -> PathBuf {
+    let is_wrapper = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    if is_wrapper {
+        let exe = path.with_extension("exe");
+        if exe.is_file() {
+            return exe;
+        }
+    }
+    path
 }
 
 /// 配置里写的路径 → Orbit 自己装的 → 官方安装脚本的默认位置 → PATH。
@@ -44,6 +72,8 @@ pub(crate) fn resolve(configured: &str, data_dir: &Path) -> Result<Resolved, Str
     if !configured.is_empty() {
         let path = PathBuf::from(configured);
         return if path.is_file() {
+            #[cfg(windows)]
+            let path = prefer_windows_exe(path);
             Ok(Resolved { path, managed: false })
         } else {
             Err(format!("配置的 douyin-open-cli 路径不存在：{configured}"))
@@ -57,7 +87,18 @@ pub(crate) fn resolve(configured: &str, data_dir: &Path) -> Result<Resolved, Str
     if user.is_file() {
         return Ok(Resolved { path: user, managed: false });
     }
-    match crate::github_inbox::resolve_gui_binary(CLI_NAME) {
+    let resolved = if cfg!(windows) {
+        crate::github_inbox::resolve_gui_binary("douyin-open-cli.exe")
+            .or_else(|| crate::github_inbox::resolve_gui_binary(CLI_NAME))
+            .map(|path| {
+                #[cfg(windows)]
+                let path = prefer_windows_exe(path);
+                path
+            })
+    } else {
+        crate::github_inbox::resolve_gui_binary(CLI_NAME)
+    };
+    match resolved {
         Some(path) => Ok(Resolved { path, managed: false }),
         None => Err("没有找到 douyin-open-cli。可以在这里安装一份到 Orbit，或自己运行官方安装脚本".into()),
     }
@@ -372,15 +413,15 @@ pub(crate) struct Release {
 }
 
 fn platform() -> Result<(&'static str, &'static str), String> {
-    let os = if cfg!(target_os = "macos") {
-        "darwin"
-    } else if cfg!(target_os = "linux") {
-        "linux"
-    } else {
-        return Err("这个系统请手动安装：运行官方 install.ps1 或把 douyin-open-cli 放进 PATH".into());
-    };
-    let arch = if cfg!(target_arch = "aarch64") { "arm64" } else if cfg!(target_arch = "x86_64") { "amd64" } else { return Err("不支持的 CPU 架构".into()) };
-    Ok((os, arch))
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "x86_64") => Ok(("darwin", "amd64")),
+        ("macos", "aarch64") => Ok(("darwin", "arm64")),
+        ("linux", "x86_64") => Ok(("linux", "amd64")),
+        ("linux", "aarch64") => Ok(("linux", "arm64")),
+        ("windows", "x86_64") => Ok(("windows", "amd64")),
+        ("windows", "aarch64") => Ok(("windows", "arm64")),
+        _ => Err("不支持的操作系统或 CPU 架构，请手动把 douyin-open-cli 放进 PATH".into()),
+    }
 }
 
 /// 问版本接口要最新版本号。
@@ -393,13 +434,31 @@ pub(crate) fn fetch_latest_version() -> Result<String, String> {
 /// 按平台挑发行包，并从校验文件里取出它的 SHA256。
 pub(crate) fn pick_release(version: &str, sums: &str) -> Result<Release, String> {
     let (os, arch) = platform()?;
-    let file_name = format!("{CLI_NAME}-{version}-{os}-{arch}.tar.gz");
-    let sha256 = sums
-        .lines()
-        .find(|line| line.trim().ends_with(&file_name) || line.split_whitespace().nth(1) == Some(file_name.as_str()))
-        .and_then(|line| line.split_whitespace().next())
-        .map(str::to_lowercase)
-        .ok_or_else(|| format!("校验文件里没有 {file_name}"))?;
+    let candidates = if os == "windows" {
+        [
+            format!("{CLI_NAME}-{version}-{os}-{arch}.zip"),
+            format!("{CLI_NAME}-{version}-{os}-{arch}.tar.gz"),
+        ]
+    } else {
+        [
+            format!("{CLI_NAME}-{version}-{os}-{arch}.tar.gz"),
+            format!("{CLI_NAME}-{version}-{os}-{arch}.zip"),
+        ]
+    };
+    let (file_name, sha256) = candidates
+        .iter()
+        .find_map(|candidate| {
+            let sha = sums
+                .lines()
+                .find(|line| {
+                    line.trim().ends_with(candidate.as_str())
+                        || line.split_whitespace().nth(1) == Some(candidate.as_str())
+                })
+                .and_then(|line| line.split_whitespace().next())
+                .map(str::to_lowercase)?;
+            Some((candidate.clone(), sha))
+        })
+        .ok_or_else(|| format!("校验文件里没有 {}", candidates[0]))?;
     if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(format!("{file_name} 的校验和格式不对"));
     }
@@ -427,35 +486,162 @@ pub(crate) fn install(release: &Release, dest: &Path) -> Result<(), String> {
     unpack(release, &archive, dest)
 }
 
-/// 校验 SHA256，再从 `.tar.gz` 里只解出可执行文件放到 `dest`。先解 gzip 再读 tar。
+/// 校验 SHA256，再从 `.tar.gz` 或 `.zip` 里只解出可执行文件放到 `dest`。
 pub(crate) fn unpack(release: &Release, archive: &[u8], dest: &Path) -> Result<(), String> {
     use sha2::{Digest, Sha256};
     let digest: String = Sha256::digest(archive).iter().map(|byte| format!("{byte:02x}")).collect();
     if digest != release.sha256 {
         return Err(format!("{} 校验和不符：期望 {}，实际 {digest}", release.file_name, release.sha256));
     }
+    extract_binary(&release.file_name, archive, dest)
+}
+
+fn write_extracted_binary(mut reader: impl std::io::Read, dest: &Path) -> Result<(), String> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
+    std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(())
+}
+
+fn extract_binary(file_name: &str, archive: &[u8], dest: &Path) -> Result<(), String> {
+    let wanted: &[&str] = if file_name.to_ascii_lowercase().ends_with(".zip") {
+        &["douyin-open-cli.exe", CLI_NAME]
+    } else {
+        &[CLI_NAME, "douyin-open-cli.exe"]
+    };
+    if file_name.to_ascii_lowercase().ends_with(".zip") {
+        let bytes = extract_zip_entry(archive, wanted)?;
+        return write_extracted_binary(bytes.as_slice(), dest);
+    }
     // 发行包是 .tar.gz：先过 gzip 再读 tar（tar 本身不会解压）。
     let gz = flate2::read::GzDecoder::new(archive);
     let mut tar = tar::Archive::new(gz);
     let entries = tar.entries().map_err(|e| format!("解压失败：{e}"))?;
     for entry in entries {
-        let mut entry = entry.map_err(|e| e.to_string())?;
+        let entry = entry.map_err(|e| e.to_string())?;
         let path = entry.path().map_err(|e| e.to_string())?.to_path_buf();
-        if path.file_name().and_then(|name| name.to_str()) == Some(CLI_NAME) && entry.header().entry_type().is_file() {
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
-            std::io::copy(&mut entry, &mut file).map_err(|e| e.to_string())?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755));
-            }
-            return Ok(());
+        let matches_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| wanted.iter().any(|candidate| name.eq_ignore_ascii_case(candidate)));
+        if matches_name && entry.header().entry_type().is_file() {
+            return write_extracted_binary(entry, dest);
         }
     }
-    Err(format!("{} 里没有 {}", release.file_name, CLI_NAME))
+    Err(format!("{file_name} 里没有 {}", wanted[0]))
+}
+
+/// 纯 Rust 解析 ZIP 中央目录并用 `DeflateDecoder` 解出匹配的单个可执行文件。
+/// 走中央目录而非顺扫本地头：Go `archive/zip` 默认开启 bit 3 流式描述符，本地头里的压缩后大小为 0。
+fn extract_zip_entry(archive: &[u8], wanted: &[&str]) -> Result<Vec<u8>, String> {
+    const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
+    const CDFH_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
+    const LFH_SIG: [u8; 4] = [0x50, 0x4b, 0x03, 0x04];
+
+    if archive.len() < 22 {
+        return Err("ZIP 归档过短".into());
+    }
+    let read_u16 = |offset: usize| -> Result<u16, String> {
+        let bytes: [u8; 2] = archive
+            .get(offset..offset + 2)
+            .ok_or_else(|| "ZIP 头越界".to_string())?
+            .try_into()
+            .map_err(|_| "ZIP 头读取失败".to_string())?;
+        Ok(u16::from_le_bytes(bytes))
+    };
+    let read_u32 = |offset: usize| -> Result<u32, String> {
+        let bytes: [u8; 4] = archive
+            .get(offset..offset + 4)
+            .ok_or_else(|| "ZIP 头越界".to_string())?
+            .try_into()
+            .map_err(|_| "ZIP 头读取失败".to_string())?;
+        Ok(u32::from_le_bytes(bytes))
+    };
+
+    let min_eocd = archive.len().saturating_sub(22 + 65_535);
+    let max_eocd = archive.len() - 22;
+    let eocd = (min_eocd..=max_eocd)
+        .rev()
+        .find(|&pos| {
+            archive.get(pos..pos + 4) == Some(&EOCD_SIG)
+                && read_u16(pos + 20)
+                    .map(|comment_len| pos + 22 + usize::from(comment_len) == archive.len())
+                    .unwrap_or(false)
+        })
+        .ok_or_else(|| "无效的 ZIP 归档（找不到 EOCD）".to_string())?;
+
+    let total_entries = usize::from(read_u16(eocd + 10)?);
+    let cd_size = read_u32(eocd + 12)? as usize;
+    let cd_offset = read_u32(eocd + 16)? as usize;
+    let cd_end = cd_offset.checked_add(cd_size).filter(|&end| end <= eocd).ok_or("ZIP 中央目录范围无效")?;
+
+    let mut pos = cd_offset;
+    for _ in 0..total_entries {
+        if pos >= cd_end {
+            break;
+        }
+        if archive.get(pos..pos + 4) != Some(&CDFH_SIG) {
+            return Err("ZIP 中央目录项签名无效".into());
+        }
+        let method = read_u16(pos + 10)?;
+        let comp_size = read_u32(pos + 20)? as usize;
+        let uncomp_size = read_u32(pos + 24)? as usize;
+        let name_len = usize::from(read_u16(pos + 28)?);
+        let extra_len = usize::from(read_u16(pos + 30)?);
+        let comment_len = usize::from(read_u16(pos + 32)?);
+        let lfh_offset = read_u32(pos + 42)? as usize;
+
+        let name_start = pos.checked_add(46).ok_or("ZIP 文件名偏移溢出")?;
+        let name_end = name_start.checked_add(name_len).ok_or("ZIP 文件名长度溢出")?;
+        let next_pos = name_end
+            .checked_add(extra_len)
+            .and_then(|v| v.checked_add(comment_len))
+            .filter(|&end| end <= cd_end)
+            .ok_or("ZIP 中央目录项越界")?;
+
+        if let Ok(entry_name) = std::str::from_utf8(&archive[name_start..name_end]) {
+            let is_dir = entry_name.ends_with('/') || entry_name.ends_with('\\');
+            let base = entry_name.rsplit(['/', '\\']).next().unwrap_or(entry_name);
+            if !is_dir && wanted.iter().any(|candidate| base.eq_ignore_ascii_case(candidate)) {
+                if archive.get(lfh_offset..lfh_offset + 4) != Some(&LFH_SIG) {
+                    return Err("ZIP 本地文件头签名无效".into());
+                }
+                let local_name_len = usize::from(read_u16(lfh_offset + 26)?);
+                let local_extra_len = usize::from(read_u16(lfh_offset + 28)?);
+                let data_start = lfh_offset
+                    .checked_add(30)
+                    .and_then(|v| v.checked_add(local_name_len))
+                    .and_then(|v| v.checked_add(local_extra_len))
+                    .ok_or("ZIP 数据偏移溢出")?;
+                let data_end = data_start.checked_add(comp_size).ok_or("ZIP 数据长度溢出")?;
+                let compressed = archive.get(data_start..data_end).ok_or("ZIP 压缩数据越界")?;
+                let out = match method {
+                    0 => compressed.to_vec(),
+                    8 => {
+                        let mut decoder = flate2::read::DeflateDecoder::new(compressed);
+                        let mut decoded = Vec::with_capacity(uncomp_size.min(64 * 1024 * 1024));
+                        std::io::Read::read_to_end(&mut decoder, &mut decoded)
+                            .map_err(|e| format!("解压 ZIP Deflate 数据失败：{e}"))?;
+                        decoded
+                    }
+                    other => return Err(format!("不支持的 ZIP 压缩算法：{other}")),
+                };
+                if out.len() != uncomp_size {
+                    return Err(format!("ZIP 解压大小不符：期望 {uncomp_size}，实际 {}", out.len()));
+                }
+                return Ok(out);
+            }
+        }
+        pos = next_pos;
+    }
+    Err(format!("ZIP 归档里没有 {}", wanted[0]))
 }
 
 #[cfg(test)]
@@ -526,10 +712,17 @@ mod tests {
 
     #[test]
     fn release_files_are_picked_by_platform_and_checked() {
-        let sums = "d8126ea9824d244d23362a97bf981e09f9548274f578a5f2e9ba4dc7d4de0d31  douyin-open-cli-1.0.3-darwin-amd64.tar.gz\n82fd06e02596cb48a0e889adba83164a64ae4ec264c136a415b9955f4ce8cc22  douyin-open-cli-1.0.3-darwin-arm64.tar.gz\n";
+        let sums = "\
+d8126ea9824d244d23362a97bf981e09f9548274f578a5f2e9ba4dc7d4de0d31  douyin-open-cli-1.0.3-darwin-amd64.tar.gz\n\
+82fd06e02596cb48a0e889adba83164a64ae4ec264c136a415b9955f4ce8cc22  douyin-open-cli-1.0.3-darwin-arm64.tar.gz\n\
+1111111111111111111111111111111111111111111111111111111111111111  douyin-open-cli-1.0.3-linux-amd64.tar.gz\n\
+2222222222222222222222222222222222222222222222222222222222222222  douyin-open-cli-1.0.3-linux-arm64.tar.gz\n\
+3333333333333333333333333333333333333333333333333333333333333333  douyin-open-cli-1.0.3-windows-amd64.zip\n\
+4444444444444444444444444444444444444444444444444444444444444444  douyin-open-cli-1.0.3-windows-arm64.zip\n";
         let release = pick_release("1.0.3", sums).unwrap();
         let (os, arch) = platform().unwrap();
-        assert_eq!(release.file_name, format!("{CLI_NAME}-1.0.3-{os}-{arch}.tar.gz"));
+        let ext = if os == "windows" { "zip" } else { "tar.gz" };
+        assert_eq!(release.file_name, format!("{CLI_NAME}-1.0.3-{os}-{arch}.{ext}"));
         assert_eq!(release.sha256.len(), 64);
         assert!(pick_release("9.9.9", sums).is_err());
     }
@@ -575,6 +768,89 @@ mod tests {
     }
 
     #[test]
+    fn unpacking_extracts_douyin_exe_from_a_streaming_zip_archive() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("orbit-douyin-zip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("out")).unwrap();
+
+        fn build_test_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+            let mut archive = Vec::new();
+            let mut central = Vec::new();
+            for &(name, body) in entries {
+                let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(body).unwrap();
+                let compressed = encoder.finish().unwrap();
+                let lfh_offset = archive.len() as u32;
+                // Simulate Go archive/zip streaming mode (bit 3 set, LFH sizes = 0).
+                archive.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+                archive.extend_from_slice(&20u16.to_le_bytes()); // version needed
+                archive.extend_from_slice(&0x0008u16.to_le_bytes()); // bit 3 flag
+                archive.extend_from_slice(&8u16.to_le_bytes()); // deflate
+                archive.extend_from_slice(&0u32.to_le_bytes()); // time/date
+                archive.extend_from_slice(&0u32.to_le_bytes()); // crc32 (in descriptor)
+                archive.extend_from_slice(&0u32.to_le_bytes()); // comp_size (in CDFH)
+                archive.extend_from_slice(&0u32.to_le_bytes()); // uncomp_size (in CDFH)
+                archive.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                archive.extend_from_slice(&0u16.to_le_bytes()); // extra len
+                archive.extend_from_slice(name.as_bytes());
+                archive.extend_from_slice(&compressed);
+
+                central.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+                central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+                central.extend_from_slice(&20u16.to_le_bytes()); // version needed
+                central.extend_from_slice(&0x0008u16.to_le_bytes()); // flags
+                central.extend_from_slice(&8u16.to_le_bytes()); // deflate
+                central.extend_from_slice(&0u32.to_le_bytes()); // time/date
+                central.extend_from_slice(&0u32.to_le_bytes()); // crc32
+                central.extend_from_slice(&(compressed.len() as u32).to_le_bytes());
+                central.extend_from_slice(&(body.len() as u32).to_le_bytes());
+                central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+                central.extend_from_slice(&0u16.to_le_bytes()); // extra
+                central.extend_from_slice(&0u16.to_le_bytes()); // comment
+                central.extend_from_slice(&0u16.to_le_bytes()); // disk
+                central.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+                central.extend_from_slice(&0u32.to_le_bytes()); // external attr
+                central.extend_from_slice(&lfh_offset.to_le_bytes());
+                central.extend_from_slice(name.as_bytes());
+            }
+            let cd_offset = archive.len() as u32;
+            let cd_size = central.len() as u32;
+            archive.extend_from_slice(&central);
+            archive.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            archive.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+            archive.extend_from_slice(&cd_size.to_le_bytes());
+            archive.extend_from_slice(&cd_offset.to_le_bytes());
+            archive.extend_from_slice(&0u16.to_le_bytes());
+            archive
+        }
+
+        let exe_body = b"MZ-douyin-open-cli-windows-binary";
+        let archive = build_test_zip(&[
+            ("douyin-open-cli-9.9.9-windows-amd64/skills/SKILL.md", b"---\nname: douyin\n"),
+            ("douyin-open-cli-9.9.9-windows-amd64/douyin-open-cli.exe", exe_body),
+        ]);
+        let digest: String = Sha256::digest(&archive).iter().map(|byte| format!("{byte:02x}")).collect();
+        let release = Release {
+            file_name: "douyin-open-cli-9.9.9-windows-amd64.zip".into(),
+            sha256: digest,
+        };
+        let dest = dir.join("out").join("douyin-open-cli.exe");
+        unpack(&release, &archive, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), exe_body);
+
+        // Also check prefer_windows_exe wrapper helper.
+        let wrapper = dir.join("out").join("douyin-open-cli.cmd");
+        std::fs::write(&wrapper, "@echo off\r\n").unwrap();
+        assert_eq!(prefer_windows_exe(wrapper), dest);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reply_arguments_name_the_video_the_comment_and_the_text() {
         assert_eq!(reply_args("730", "11", "谢谢支持"), ["comment", "reply", "--video-id", "730", "--comment-id", "11", "--text", "谢谢支持", "--yes"]);
         assert_eq!(comments_args("730", 20, "0"), ["comment", "list", "--video-id", "730", "--page-size", "20", "--page-token", "0"]);
@@ -614,7 +890,7 @@ mod live {
         eprintln!("live: version {version}, fetching sums");
         let sums = fetch_text(&format!("{}/SHA256SUMS-{version}", release_base())).unwrap();
         let release = pick_release(&version, &sums).unwrap();
-        let dest = dir.join(CLI_NAME);
+        let dest = dir.join(cli_binary_name());
         eprintln!("live: downloading {}", release.file_name);
         install(&release, &dest).unwrap();
         eprintln!("live: installed, running --version");

@@ -23,6 +23,13 @@ describe("links that would replace the app's webview", () => {
     expect(navigatesWebview("file:///home/me/hero.svg")).toBe(true)
     expect(navigatesWebview("asset://localhost/home/me/hero.svg")).toBe(true)
     expect(navigatesWebview("orbitartifact://localhost/abc")).toBe(true)
+    expect(navigatesWebview("http://asset.localhost/D%3A/shot.png")).toBe(true)
+    expect(navigatesWebview("http://orbitartifact.localhost/abc")).toBe(true)
+    expect(navigatesWebview("https://tauri.localhost/index.html")).toBe(true)
+    expect(opensExternally("http://asset.localhost/D%3A/shot.png")).toBe(false)
+    expect(opensExternally("http://orbitartifact.localhost/abc")).toBe(false)
+    expect(opensExternally("https://tauri.localhost/index.html")).toBe(false)
+    expect(opensExternally("http://localhost:3000/app")).toBe(true)
     expect(navigatesWebview("//example.com/x")).toBe(true)
   })
 

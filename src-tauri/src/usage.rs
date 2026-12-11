@@ -17,7 +17,7 @@
 //! 并没有重新发生。这里不按 entry id 去重（需要对每条条目留指纹，几个 GB 的会话目录
 //! 撑不住），而是把分叉数量报给界面，让读数的人知道这笔账的口径。
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
@@ -25,6 +25,47 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
+
+#[derive(Deserialize, Default)]
+struct RawCost {
+    total: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RawUsage {
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    total_tokens: Option<u64>,
+    cost: Option<RawCost>,
+}
+
+#[derive(Deserialize, Default)]
+struct RawMessage {
+    role: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    usage: Option<RawUsage>,
+}
+
+/// 零 `Value` DOM 的强类型行视图：`serde` 直接跳过 `message.content` 等巨型图片/正文载荷，
+/// 不产生任何堆分配。
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RawEntry {
+    #[serde(rename = "type")]
+    entry_type: Option<String>,
+    timestamp: Option<String>,
+    cwd: Option<String>,
+    parent_session: Option<String>,
+    kind: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
+    usage: Option<RawUsage>,
+    message: Option<RawMessage>,
+}
 
 /// 一条 assistant 回答、一次压缩、一次缓存预热都算一次「请求」。
 #[derive(Clone, Copy, Default, Serialize)]
@@ -40,13 +81,12 @@ pub struct Totals {
 }
 
 impl Totals {
-    fn add(&mut self, usage: &Value) {
-        let number = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-        let input = number("input");
-        let output = number("output");
-        let cache_read = number("cacheRead");
-        let cache_write = number("cacheWrite");
-        let total = number("totalTokens");
+    fn add_raw(&mut self, usage: &RawUsage) {
+        let input = usage.input.unwrap_or(0);
+        let output = usage.output.unwrap_or(0);
+        let cache_read = usage.cache_read.unwrap_or(0);
+        let cache_write = usage.cache_write.unwrap_or(0);
+        let total = usage.total_tokens.unwrap_or(0);
         self.input = self.input.saturating_add(input);
         self.output = self.output.saturating_add(output);
         self.cache_read = self.cache_read.saturating_add(cache_read);
@@ -54,11 +94,7 @@ impl Totals {
         self.total = self
             .total
             .saturating_add(if total > 0 { total } else { input + output + cache_read + cache_write });
-        self.cost += usage
-            .get("cost")
-            .and_then(|cost| cost.get("total"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
+        self.cost += usage.cost.as_ref().and_then(|c| c.total).unwrap_or(0.0);
         self.requests += 1;
     }
 
@@ -134,72 +170,105 @@ fn day_of(timestamp: &str) -> String {
     }
 }
 
-fn text_of(value: Option<&Value>) -> String {
-    value
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_string()
+fn normalize_project_key(project: &str) -> String {
+    if project.is_empty() {
+        return String::new();
+    }
+    let stripped = project
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!("//{rest}"))
+        .or_else(|| project.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| project.to_owned());
+    let mut normalized = stripped.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {
+            break;
+        }
+        normalized.pop();
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_lowercase()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'/')
+    {
+        let upper = (bytes[0] as char).to_ascii_uppercase();
+        normalized.replace_range(0..1, &upper.to_string());
+    }
+    normalized
 }
 
-/// 一条 JSONL 条目 → 用量。assistant 消息、`usage` 条目、压缩与分支摘要都会花钱，
-/// 分类记录，前端可以只看对话或连缓存预热一起看。
-fn entry_usage(entry: &Value) -> Option<(String, String, String, &Value)> {
-    let kind = entry.get("type").and_then(Value::as_str)?;
-    match kind {
-        "message" => {
-            let message = entry.get("message")?;
-            if message.get("role").and_then(Value::as_str)? != "assistant" {
-                return None;
-            }
-            let usage = message.get("usage")?;
-            Some((
-                "message".to_string(),
-                text_of(message.get("provider")),
-                text_of(message.get("model")),
-                usage,
-            ))
-        }
-        "usage" => {
-            let usage = entry.get("usage")?;
-            let kind = text_of(entry.get("kind"));
-            Some((
-                if kind.is_empty() { "usage".to_string() } else { kind },
-                text_of(entry.get("provider")),
-                text_of(entry.get("model")),
-                usage,
-            ))
-        }
-        "compaction" | "branch_summary" => {
-            let usage = entry.get("usage")?;
-            Some((kind.to_string(), String::new(), String::new(), usage))
-        }
-        _ => None,
-    }
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 fn scan_file(path: &Path) -> Option<FileUsage> {
     let file = File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut raw = Vec::with_capacity(8192);
     let mut usage = FileUsage::default();
     let mut buckets: HashMap<Key, Totals> = HashMap::new();
-    for line in BufReader::new(file).lines() {
-        let Ok(line) = line else { continue };
-        let line = line.trim();
+    let mut project_key = String::new();
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => continue,
+        }
+        let line = crate::sessions::trim_line_pub(&raw);
         if line.is_empty() {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<Value>(line) else { continue };
-        if entry.get("type").and_then(Value::as_str) == Some("session") {
-            usage.cwd = text_of(entry.get("cwd"));
-            usage.forked = entry.get("parentSession").and_then(Value::as_str).is_some();
+        // 高速字节预筛：不含 `"usage"` 且不是 `"session"` 头行（如 user/toolResult 含图行）
+        // 直接跳过 JSON 解析，避免无谓消耗 CPU。
+        let is_header = usage.name.is_empty() && contains_bytes(line, b"\"session\"");
+        if !is_header && !contains_bytes(line, b"\"usage\"") {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<RawEntry>(line) else { continue };
+        let Some(entry_type) = entry.entry_type.as_deref() else { continue };
+        if entry_type == "session" {
+            usage.cwd = entry.cwd.unwrap_or_default();
+            project_key = normalize_project_key(&usage.cwd);
+            usage.forked = entry.parent_session.is_some();
             usage.name = path
                 .file_stem()
                 .map(|stem| stem.to_string_lossy().to_string())
                 .unwrap_or_default();
             continue;
         }
-        let Some((kind, provider, model, entry_usage)) = entry_usage(&entry) else { continue };
-        let timestamp = text_of(entry.get("timestamp"));
-        let day = day_of(&timestamp);
+        let (kind, provider, model, raw_usage) = match entry_type {
+            "message" => {
+                let Some(message) = entry.message else { continue };
+                if message.role.as_deref() != Some("assistant") {
+                    continue;
+                }
+                let Some(u) = message.usage else { continue };
+                (
+                    "message".to_string(),
+                    message.provider.unwrap_or_default(),
+                    message.model.unwrap_or_default(),
+                    u,
+                )
+            }
+            "usage" => {
+                let Some(u) = entry.usage else { continue };
+                let k = entry.kind.unwrap_or_default();
+                (
+                    if k.is_empty() { "usage".to_string() } else { k },
+                    entry.provider.unwrap_or_default(),
+                    entry.model.unwrap_or_default(),
+                    u,
+                )
+            }
+            "compaction" | "branch_summary" => {
+                let Some(u) = entry.usage else { continue };
+                (entry_type.to_string(), String::new(), String::new(), u)
+            }
+            _ => continue,
+        };
+        let day = entry.timestamp.as_deref().map(day_of).unwrap_or_default();
         if day.is_empty() {
             continue;
         }
@@ -210,26 +279,62 @@ fn scan_file(path: &Path) -> Option<FileUsage> {
             day,
             provider,
             model,
-            project: usage.cwd.clone(),
+            project: project_key.clone(),
             kind,
         };
-        buckets.entry(key).or_default().add(entry_usage);
+        buckets.entry(key).or_default().add_raw(&raw_usage);
     }
     usage.points = buckets.into_iter().collect();
     Some(usage)
 }
 
-fn file_usage(path: &Path, stamp: Stamp) -> FileUsage {
+/// 批量加载所有会话文件的用量：一次锁内命中缓存，未命中项释放全局互斥锁后多线程并行扫描，
+/// 最后统一写回缓存，彻底消除冷启动锁串行阻塞。
+fn load_usages_parallel(files: &[(PathBuf, Stamp)]) -> Vec<FileUsage> {
+    let mut results: Vec<Option<FileUsage>> = Vec::with_capacity(files.len());
+    let mut misses: Vec<usize> = Vec::new();
     with_cache(|cache| {
-        if let Some((cached, usage)) = cache.get(path) {
-            if *cached == stamp {
-                return usage.clone();
+        for (idx, (path, stamp)) in files.iter().enumerate() {
+            if let Some((cached, usage)) = cache.get(path) {
+                if *cached == *stamp {
+                    results.push(Some(usage.clone()));
+                    continue;
+                }
             }
+            results.push(None);
+            misses.push(idx);
         }
-        let usage = scan_file(path).unwrap_or_default();
-        cache.insert(path.to_path_buf(), (stamp, usage.clone()));
-        usage
-    })
+    });
+    if !misses.is_empty() {
+        let max_threads = misses.len().clamp(1, 8);
+        let threads = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZero::get)
+            .clamp(1, max_threads);
+        let chunk = misses.len().div_ceil(threads);
+        let scanned: Mutex<Vec<(usize, FileUsage)>> = Mutex::new(Vec::with_capacity(misses.len()));
+        std::thread::scope(|scope| {
+            for group in misses.chunks(chunk.max(1)) {
+                let scanned = &scanned;
+                scope.spawn(move || {
+                    let mut local = Vec::with_capacity(group.len());
+                    for &idx in group {
+                        local.push((idx, scan_file(&files[idx].0).unwrap_or_default()));
+                    }
+                    if let Ok(mut guard) = scanned.lock() {
+                        guard.extend(local);
+                    }
+                });
+            }
+        });
+        let fresh = scanned.into_inner().unwrap_or_default();
+        with_cache(|cache| {
+            for (idx, usage) in fresh {
+                cache.insert(files[idx].0.clone(), (files[idx].1, usage.clone()));
+                results[idx] = Some(usage);
+            }
+        });
+    }
+    results.into_iter().map(Option::unwrap_or_default).collect()
 }
 
 /// `<agentDir>/sessions` 下的全部 `.jsonl`。Pi 按项目分子目录。
@@ -297,8 +402,8 @@ pub(crate) fn report(agent_dir: &Path, days: u32, now_ms: i64) -> Value {
     let mut scanned = 0usize;
     let mut forked = 0usize;
 
-    for (path, stamp) in &files {
-        let usage = file_usage(path, *stamp);
+    let usages = load_usages_parallel(&files);
+    for usage in usages {
         if usage.points.is_empty() {
             continue;
         }
@@ -336,7 +441,10 @@ pub(crate) fn report(agent_dir: &Path, days: u32, now_ms: i64) -> Value {
                 by_model.entry(label).or_default().merge(point);
             }
             if !key.project.is_empty() {
-                by_project.entry(key.project.clone()).or_default().merge(point);
+                by_project
+                    .entry(normalize_project_key(&key.project))
+                    .or_default()
+                    .merge(point);
             }
         }
     }
@@ -414,8 +522,8 @@ pub(crate) fn per_session(agent_dir: &Path, limit: usize, now_ms: i64) -> Value 
     let files = session_files(&root);
     let cutoff = day_from_epoch_ms(now_ms - 30 * 86_400_000);
     let mut rows: Vec<Value> = Vec::new();
-    for (path, stamp) in &files {
-        let usage = file_usage(path, *stamp);
+    let usages = load_usages_parallel(&files);
+    for ((path, _), usage) in files.iter().zip(usages) {
         if usage.points.is_empty() || usage.latest_day < cutoff {
             continue;
         }
@@ -577,5 +685,33 @@ mod tests {
         assert_eq!(day_from_epoch_ms(0), "1970-01-01");
         assert_eq!(day_from_epoch_ms(1_798_675_200_000), "2026-12-31");
         assert_eq!(day_from_epoch_ms(1_764_000_000_000), "2025-11-24");
+    }
+
+    #[test]
+    fn merges_windows_project_keys_across_slashes_and_drive_casing() {
+        let root = std::env::temp_dir().join(format!("orbit-usage-win-{}", uuid::Uuid::new_v4()));
+        let sessions = root.join("sessions");
+        write_session(
+            &sessions,
+            "lower.jsonl",
+            &[
+                r#"{"type":"session","id":"s1","timestamp":"2026-11-20T10:00:00.000Z","cwd":"d:\\repo\\"}"#,
+                r#"{"type":"message","id":"m1","timestamp":"2026-11-20T10:00:00.000Z","message":{"role":"assistant","provider":"openai","model":"gpt","usage":{"input":10,"output":5,"totalTokens":15,"cost":{"total":0.1}}}}"#,
+            ],
+        );
+        write_session(
+            &sessions,
+            "upper.jsonl",
+            &[
+                r#"{"type":"session","id":"s2","timestamp":"2026-11-20T11:00:00.000Z","cwd":"D:/repo"}"#,
+                r#"{"type":"message","id":"m2","timestamp":"2026-11-20T11:00:00.000Z","message":{"role":"assistant","provider":"openai","model":"gpt","usage":{"input":20,"output":5,"totalTokens":25,"cost":{"total":0.2}}}}"#,
+            ],
+        );
+        let value = report(&root, 0, 1_798_675_200_000);
+        let projects = value["projects"].as_array().unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0]["key"], "D:/repo");
+        assert_eq!(projects[0]["requests"], 2);
+        fs::remove_dir_all(root).unwrap();
     }
 }

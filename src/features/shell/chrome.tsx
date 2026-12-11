@@ -16,33 +16,6 @@ export function TrafficLightSpacer() {
   return <div className="w-[78px] shrink-0" data-tauri-drag-region="deep" />;
 }
 
-/** Orbit's tab-group palette, hashed per project path. */
-const PROJECT_COLORS = [
-  "oklch(0.65 0.01 255)",
-  "oklch(0.72 0.11 255)",
-  "oklch(0.72 0.12 30)",
-  "oklch(0.78 0.11 85)",
-  "oklch(0.74 0.11 155)",
-  "oklch(0.72 0.11 195)",
-  "oklch(0.72 0.11 330)",
-  "oklch(0.72 0.1 300)",
-  "oklch(0.75 0.11 55)",
-] as const;
-
-export function projectColor(project: string): string {
-  let hash = 0;
-  for (let i = 0; i < project.length; i++) hash = (hash * 31 + project.charCodeAt(i)) >>> 0;
-  return PROJECT_COLORS[(hash % (PROJECT_COLORS.length - 1)) + 1];
-}
-
-/** The Pi harness mark from Orbit's HarnessIcon, drawn in currentColor. */
-
-export function formatInteger(value: number) {
-  return value.toLocaleString("en-US");
-}
-
-/** `+12 -3` in the diff palette, as on Orbit's project cards. */
-
 export function TitleIconButton({
   label,
   active,

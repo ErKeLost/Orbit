@@ -5,7 +5,7 @@ use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -18,14 +18,16 @@ fn dirs_home() -> Option<std::path::PathBuf> {
 }
 
 pub(crate) fn expand_home(path: &str) -> std::path::PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return std::path::PathBuf::from(home).join(rest);
-        }
-    }
     if path == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
-            return std::path::PathBuf::from(home);
+        if let Some(home) = dirs_home() {
+            return home;
+        }
+    } else if let Some(rest) = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\"))
+    {
+        if let Some(home) = dirs_home() {
+            return home.join(rest);
         }
     }
     std::path::PathBuf::from(path)
@@ -36,7 +38,13 @@ fn terminate_all(pids: &[u32]) {
     for pid in pids {
         unsafe { libc::kill(-(*pid as i32), libc::SIGKILL); }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    for pid in pids {
+        if *pid > 1 {
+            crate::windows::kill_tree(*pid);
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = pids;
 }
 
@@ -182,10 +190,7 @@ fn checked_resume_args(args: Vec<String>) -> Result<Vec<String>, String> {
     {
         return Err(invalid());
     }
-    let flags = args[position + 2..].iter()
-        .map(|flag| shell_words::quote(flag).into_owned())
-        .collect::<Vec<_>>().join(" ");
-    crate::pi_runtime_settings::parse_launch_args(&flags)?;
+    crate::pi_runtime_settings::validate_launch_arg_words(args[position + 2..].to_vec())?;
     Ok(args)
 }
 
@@ -499,7 +504,12 @@ fn spawn_windows(
     cmd.env("COLORTERM", "truecolor");
     cmd.env("COLORFGBG", "15;0");
     cmd.env("TERM_PROGRAM", "Orbit");
-    cmd.env("PATH", std::env::var("PATH").unwrap_or_default());
+    let registry_path = cmd.get_env("PATH").map(std::ffi::OsStr::to_os_string);
+    let process_path = std::env::var_os("PATH");
+    if let Some(merged_path) = merge_windows_path(registry_path.as_deref(), process_path.as_deref())
+    {
+        cmd.env("PATH", merged_path);
+    }
     if let Some(home) = dirs_home() {
         cmd.env("HOME", &home);
         cmd.env("USERPROFILE", &home);
@@ -532,19 +542,44 @@ fn spawn_windows(
 
     let data_app = app.clone();
     let data_id = id.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(32);
     thread::spawn(move || {
         let mut buf = vec![0_u8; READ_CHUNK];
         loop {
             match reader.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    // ponytail: caps bridge traffic at 125 emits/s; use a timed
-                    // drain only if sustained PTY throughput becomes limiting.
-                    thread::sleep(PTY_COALESCE);
-                    emit_pty_data(&data_app, &data_id, &buf[..n]);
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
                 }
-                Err(_) => break,
             }
+        }
+    });
+    thread::spawn(move || {
+        use std::sync::mpsc::RecvTimeoutError;
+        let mut acc = Vec::with_capacity(READ_CHUNK);
+        let mut last_emit = Instant::now()
+            .checked_sub(PTY_COALESCE)
+            .unwrap_or_else(Instant::now);
+        while let Ok(chunk) = rx.recv() {
+            acc.extend_from_slice(&chunk);
+            while acc.len() < READ_CHUNK {
+                match rx.try_recv() {
+                    Ok(more) => acc.extend_from_slice(&more),
+                    Err(_) => break,
+                }
+            }
+            while !pty_should_flush(acc.len(), last_emit.elapsed()) {
+                let wait = PTY_COALESCE.saturating_sub(last_emit.elapsed());
+                match rx.recv_timeout(wait) {
+                    Ok(more) => acc.extend_from_slice(&more),
+                    Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            emit_pty_data(&data_app, &data_id, &acc);
+            acc.clear();
+            last_emit = Instant::now();
         }
     });
 
@@ -573,15 +608,67 @@ fn working_dir(cwd: &str) -> std::path::PathBuf {
     dirs_home().unwrap_or(path)
 }
 
+#[cfg(any(windows, test))]
+fn merge_windows_path(
+    registry_path: Option<&std::ffi::OsStr>,
+    process_path: Option<&std::ffi::OsStr>,
+) -> Option<std::ffi::OsString> {
+    let mut merged: Vec<std::path::PathBuf> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for source in [registry_path, process_path].into_iter().flatten() {
+        for entry in std::env::split_paths(source) {
+            if entry.as_os_str().is_empty() {
+                continue;
+            }
+            let mut key = entry.to_string_lossy().replace('/', "\\");
+            while key.len() > 3 && key.ends_with('\\') {
+                key.pop();
+            }
+            if seen.insert(key.to_ascii_lowercase()) {
+                merged.push(entry);
+            }
+        }
+    }
+    std::env::join_paths(merged).ok()
+}
+
+#[cfg(windows)]
+fn default_shell_windows() -> (String, Vec<String>) {
+    use std::path::PathBuf;
+
+    let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+
+    let mut pwsh_candidates: Vec<PathBuf> = path_dirs.iter().map(|d| d.join("pwsh.exe")).collect();
+    if let Some(pf) = std::env::var_os("ProgramFiles") {
+        pwsh_candidates.push(PathBuf::from(pf).join(r"PowerShell\7\pwsh.exe"));
+    }
+    if let Some(pwsh) = pwsh_candidates.into_iter().find(|p| p.is_file()) {
+        return (pwsh.to_string_lossy().into_owned(), vec!["-NoLogo".into()]);
+    }
+
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let mut ps_candidates = vec![system_root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")];
+    ps_candidates.extend(path_dirs.iter().map(|d| d.join("powershell.exe")));
+    if let Some(ps) = ps_candidates.into_iter().find(|p| p.is_file()) {
+        return (ps.to_string_lossy().into_owned(), vec!["-NoLogo".into()]);
+    }
+
+    if let Ok(comspec) = std::env::var("COMSPEC") {
+        if !comspec.is_empty() {
+            return (comspec, Vec::new());
+        }
+    }
+    ("cmd.exe".into(), Vec::new())
+}
+
 fn default_shell() -> (String, Vec<String>) {
     #[cfg(windows)]
     {
-        if let Ok(comspec) = std::env::var("COMSPEC") {
-            if !comspec.is_empty() {
-                return (comspec, Vec::new());
-            }
-        }
-        ("powershell.exe".into(), vec!["-NoLogo".into()])
+        default_shell_windows()
     }
     #[cfg(not(windows))]
     {
@@ -651,13 +738,7 @@ fn terminate(pid: u32) {
     }
     #[cfg(windows)]
     {
-        let mut cmd = std::process::Command::new("taskkill");
-        crate::hide_window_console(&mut cmd);
-        let _ = cmd
-            .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        crate::windows::kill_tree(pid);
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -801,7 +882,7 @@ fn emit_pty_exit(app: &AppHandle, id: &str, code: Option<i32>) {
     );
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn pty_should_flush(buffered: usize, since: Duration) -> bool {
     buffered >= READ_CHUNK || since >= PTY_COALESCE
 }
@@ -953,5 +1034,43 @@ mod tests {
         assert!(host.get("term").is_some());
         assert!(host.remove_if_pid("term", 42).is_some());
         assert!(host.get("term").is_none());
+    }
+}
+
+#[cfg(test)]
+mod cross_platform_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn expand_home_supports_forward_and_backslash_tilde() {
+        if let Some(home) = dirs_home() {
+            assert_eq!(expand_home("~"), home);
+            assert_eq!(expand_home("~/workspace"), home.join("workspace"));
+            assert_eq!(expand_home(r"~\workspace"), home.join("workspace"));
+        }
+        assert_eq!(expand_home("relative/dir"), std::path::PathBuf::from("relative/dir"));
+    }
+
+    #[test]
+    fn merge_windows_path_preserves_registry_and_process_entries_without_duplicates() {
+        let reg = std::env::join_paths([r"C:\Windows\System32", r"C:\Program Files\Git\cmd"]).unwrap();
+        let proc_p = std::env::join_paths([
+            r"c:\windows\system32\",
+            r"D:\custom\dev-tools",
+        ])
+        .unwrap();
+        let merged = merge_windows_path(Some(OsStr::new(&reg)), Some(OsStr::new(&proc_p))).unwrap();
+        let entries: Vec<String> = std::env::split_paths(&merged)
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                r"C:\Windows\System32",
+                r"C:\Program Files\Git\cmd",
+                r"D:\custom\dev-tools",
+            ]
+        );
     }
 }

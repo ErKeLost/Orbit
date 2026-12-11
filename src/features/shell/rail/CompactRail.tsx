@@ -2,7 +2,7 @@ import { owningProject, useWorktreeProjects } from "../../../lib/worktree-projec
 import { useMemo } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { useWorkspace } from "../../../lib/store";
-import { activeProjects, derivedProjectColor, projectColor, sortPinnedFirst, useProjects } from "../../../lib/projects";
+import { activeProjects, derivedProjectColor, normalizeProjectPath, projectColor, sortPinnedFirst, useProjects } from "../../../lib/projects";
 import { report } from "../../../lib/rpc";
 import { useWorkspaceTabs } from "../use-workspace-tabs";
 import { useGitDiffStats } from "../../../lib/git";
@@ -103,26 +103,29 @@ export function CompactRail() {
   const panel = useWorkspace((state) => state.panel);
   const liveSessions = useWorkspace((state) => state.liveSessions);
   const { projects } = useProjects();
-  const sidebarOpen = useShell((state) => state.sessionSidebarOpen);
-  const sidebarTab = useShell((state) => state.sidebarTab);
+  const inspectorOpen = useShell((state) => state.inspectorOpen);
+  const inspectorTab = useShell((state) => state.inspectorTab);
   const setProjectRailOpen = useShell((state) => state.setProjectRailOpen);
-  const withSessions = workspaceMode === "project" && Boolean(cwd) && cwd !== homeDir;
-  const running = new Set(liveSessions.filter((session) => session.running).map((session) => owningProject(session.cwd, owners)));
+  const withSessions = workspaceMode === "project" && Boolean(cwd) && (!homeDir || normalizeProjectPath(cwd) !== normalizeProjectPath(homeDir));
+  const running = new Set(liveSessions.filter((session) => session.running).map((session) => normalizeProjectPath(owningProject(session.cwd, owners))));
   const sortedProjects = useMemo(() => sortPinnedFirst(activeProjects(projects)), [projects]);
-  const stats = useGitDiffStats(withSessions ? cwd : undefined, !sidebarOpen).data;
+  const stats = useGitDiffStats(withSessions ? cwd : undefined, !inspectorOpen).data;
   const hasChanges = (stats?.files ?? 0) > 0;
   const inboxUnseen = useInboxUnseenCount();
   const dingtalkWaiting = useDingtalkWaiting();
   const chromeless = panel === "settings" || panel === "inbox" || panel === "search" || panel === "automations" || panel === "dingtalk" || panel === "douyin" || panel === "mobile-access" || panel === "notes";
 
   const openWorkspaceTab = (next: SidebarTab) => {
-    // 先退出当前全屏面板（搜索/设置等），否则侧栏被 chromeless 规则藏著，
-    // 点了标签也看不到任何变化（monocode 的 onLeaveActive 行为）。
+    // 先退出当前全屏面板（搜索/设置等），否则工作台被 chromeless 规则藏着。
     useWorkspace.getState().set({ panel: "chat" });
-    // 文件 / 变更现在住在右栏的「代码」分段里。
     const shell = useShell.getState();
-    shell.setInspectorOpen(true);
-    shell.setInspectorTab(next === "files" ? "explorer" : "explorer");
+    if (next === "sessions") {
+      shell.setProjectRailOpen(true);
+      return;
+    }
+    shell.openWorkbenchPanel("inspector", {
+      inspectorTab: next === "changes" ? "history" : "explorer",
+    });
   };
 
   const togglePanel = (id: "inbox" | "notes" | "automations" | "dingtalk" | "douyin" | "mobile-access") => {
@@ -156,7 +159,12 @@ export function CompactRail() {
                 tab
                 label={item.label}
                 icon={item.icon}
-                active={!chromeless && sidebarOpen && sidebarTab === item.id}
+                active={
+                  !chromeless &&
+                  inspectorOpen &&
+                  ((item.id === "files" && inspectorTab === "explorer") ||
+                    (item.id === "changes" && inspectorTab === "history"))
+                }
                 dot={item.id === "changes" && hasChanges}
                 onClick={() => openWorkspaceTab(item.id)}
               />
@@ -187,7 +195,8 @@ export function CompactRail() {
       {/* 中段：项目 + 添加，放得下就全展示，放不下滚动 */}
       <div className="flex min-h-0 w-full flex-1 flex-col items-center gap-1.5 overflow-y-auto py-1.5">
         {sortedProjects.map((project) => {
-          const selected = workspaceMode === "project" && project.path === projectCwd;
+          const projectKey = normalizeProjectPath(project.path);
+          const selected = workspaceMode === "project" && Boolean(projectCwd) && projectKey === normalizeProjectPath(projectCwd);
           return (
             <button
               key={project.path}
@@ -221,7 +230,7 @@ export function CompactRail() {
                   )}
                 </span>
               )}
-              {running.has(project.path) ? <span aria-hidden className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-accent" /> : null}
+              {running.has(projectKey) ? <span aria-hidden className="absolute right-1.5 top-1.5 size-1.5 rounded-full bg-accent" /> : null}
             </button>
           );
         })}

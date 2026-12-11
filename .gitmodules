@@ -24,3 +24,6 @@
 [submodule "cindy"]
 	path = references/cindy
 	url = https://github.com/makecindy/cindy.git
+[submodule "eta"]
+	path = references/eta
+	url = https://github.com/0xfe-project/eta.git

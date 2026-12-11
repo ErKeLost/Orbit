@@ -68,13 +68,15 @@ describe("本轮改动卡", () => {
     expect(host.querySelector("[data-turn-changes]")).toBeNull();
   });
 
-  test("「查看改动」把侧边栏切到变更页", async () => {
-    useShell.setState({ sessionSidebarOpen: false, sidebarTab: "files" });
+  test("「查看改动」把检视栏与侧边栏切到变更历史页", async () => {
+    useShell.setState({ sessionSidebarOpen: false, sidebarTab: "files", inspectorOpen: false, inspectorTab: "explorer" });
     await show();
     const buttons = [...host.querySelectorAll("button")];
     const review = buttons.find((button) => button.textContent?.includes("查看改动"));
     await act(async () => review?.click());
     expect(useShell.getState().sessionSidebarOpen).toBe(true);
     expect(useShell.getState().sidebarTab).toBe("changes");
+    expect(useShell.getState().inspectorOpen).toBe(true);
+    expect(useShell.getState().inspectorTab).toBe("history");
   });
 });

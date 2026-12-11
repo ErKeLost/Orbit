@@ -8,6 +8,7 @@ import { useProjects, activeProjects, pathFolderName, projectRoots } from "../..
 import { ProjectPicker } from "../../channels/ProjectPicker";
 import { SkillPicker } from "../../dingtalk/SkillPicker";
 import { EmployeePanel, type EmployeeDraftCache } from "../../dingtalk/EmployeePanel";
+import { TeamFactsPanel } from "../../dingtalk/TeamFactsPanel";
 import { DingtalkPersonaSettings } from "./DingtalkPersonaSettings";
 import { toast } from "../../../shared/ui/toast";
 import { DingTalkMark } from "../../../shared/ui/DingTalkMark";
@@ -553,7 +554,37 @@ export function DingtalkSettingsPage() {
                       on={binding.allowAutoDevelop === true}
                       onChange={(allowAutoDevelop) => patchBinding({ allowAutoDevelop })}
                     />
-                    <span className="text-ink-3">开启后，明确的开发需求可以在绑定项目里自动启动开发会话。关闭时由你在收件箱里发起。</span>
+                    <span className="text-ink-3">开启后，明确的开发需求可以在绑定项目里自动启动开发会话（支持一拆多并行 Worktree）。关闭时由你在收件箱里发起。</span>
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center gap-4 text-xs">
+                    <label className="flex items-center gap-2">
+                      <span>群内方案确认</span>
+                      <Toggle
+                        label={`群内方案确认 · ${binding.title || "这个群"}`}
+                        on={Boolean(binding.allowGroupClarify)}
+                        onChange={(allowGroupClarify) => patchBinding({ allowGroupClarify })}
+                      />
+                      <span className="text-ink-3">模糊 Bug 或方案选型先在群里给排查结论 + 确认点</span>
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <span>跨成员同分支续做</span>
+                      <Toggle
+                        label={`跨成员同分支续做 · ${binding.title || "这个群"}`}
+                        on={Boolean(binding.allowCollaboratorContinue)}
+                        onChange={(allowCollaboratorContinue) => patchBinding({ allowCollaboratorContinue })}
+                      />
+                      <span className="text-ink-3">允许测试/产品在同一任务分支追加修改</span>
+                    </label>
+                  </div>
+                  <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+                    <span className="text-ink-3">群负责人 / 领导</span>
+                    <Input
+                      aria-label="群负责人名单"
+                      value={(binding.leadSenders ?? []).join(", ")}
+                      placeholder="填 openDingTalkId（逗号分隔）；允许跨人续接分支与声明发版分支事实"
+                      onChange={(event) => patchBinding({ leadSenders: event.target.value.split(/[,，\s]+/).filter(Boolean) })}
+                      className="w-96 max-w-full"
+                    />
                   </div>
                   <Disclosure title="开发基线分支" className="mt-3" defaultOpen={false}>
                     <div className="grid max-w-lg gap-2 pl-5 text-xs text-ink-2">
@@ -598,7 +629,10 @@ export function DingtalkSettingsPage() {
                     <Input aria-label="发送人名单" value={binding.allowedSenders.join(", ")} placeholder="留空 = 群里任何人；填 openDingTalkId，多个用逗号分开" onChange={(event) => patchBinding({ allowedSenders: event.target.value.split(/[,，\s]+/).filter(Boolean) })} className="w-96 max-w-full" />
                   </div>
                   {savedBinding && verifiedOwner && binding.cwd === savedBinding.cwd && binding.enabled && savedBinding.enabled ? (
-                    <EmployeePanel key={JSON.stringify([verifiedOwner, binding.id, binding.cwd])} binding={savedBinding} owner={verifiedOwner} draftCache={employeeDrafts} />
+                    <>
+                      <TeamFactsPanel key={`facts-${verifiedOwner}-${binding.id}-${binding.cwd}`} binding={savedBinding} />
+                      <EmployeePanel key={JSON.stringify([verifiedOwner, binding.id, binding.cwd])} binding={savedBinding} owner={verifiedOwner} draftCache={employeeDrafts} />
+                    </>
                   ) : null}
               </section>
             ) : <p className="px-4 py-3 text-sm text-ink-3">没有匹配的群</p>}

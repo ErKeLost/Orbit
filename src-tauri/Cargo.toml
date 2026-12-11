@@ -70,6 +70,7 @@ image = { version = "=0.25.10", default-features = false, features = ["jpeg"] }
 # for the connection loops, which only exist on desktop.
 tokio = { version = "=1.53.1", features = ["rt", "macros", "sync", "time", "net", "io-util"] }
 uuid = { version = "=1.26.0", features = ["v4"] }
+flate2 = "=1.1.10"
 # Process control for the terminal PTY (kill/setsid/ioctl) on every unix target;
 # the macOS accessibility stack reuses the same pin below.
 libc = "=0.2.189"
@@ -91,7 +92,6 @@ time = { version = "=0.3.55", features = ["formatting"] }
 # (both already in the tree via tauri's updater).
 sha2 = "=0.10.9"
 tar = "=0.4.46"
-flate2 = "=1.1.10"
 openssl = { version = "=0.10.73", features = ["vendored"] }
 openssl-probe = "=0.1.6"
 tauri-plugin-updater = { git = "https://github.com/tauri-apps/plugins-workspace", rev = "835adce473e8f059f6ba84660dd07bcb19fb9030" }
@@ -161,7 +161,7 @@ tauri-runtime-wry = { git = "https://github.com/tauri-apps/tauri", rev = "9d1a5b
 [target.'cfg(windows)'.dependencies]
 # ConPTY child management for the terminal: children join a job object so a
 # crashed host never leaves orphaned shells, and console windows stay hidden.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Shell"] }
 
 
 # Release: the shipped binary. Cargo's defaults (`lto = false`, 16 codegen units,

@@ -8,6 +8,7 @@ import {
   buildDraftMessage,
   buildDraftSystemPrompt,
   confidencePercent,
+  describeWorkspaces,
   draftSummary,
   effectiveMode,
   effectiveSkills,
@@ -479,4 +480,106 @@ test("the development system prompt makes the agent read every selected skill fi
   expect(message).toContain("【项目目录对应的 GitLab 仓库】\n/Users/me/project → http://git.example/ide/plugin");
   expect(buildDevelopmentMessage({ text: "x", quoted: "" })).not.toContain("补充说明");
   expect(buildDevelopmentMessage({ text: "x", quoted: "" })).not.toContain("数字员工技能");
+});
+
+/* ----------------------------------------------------- Digital Employee 2.0 */
+
+test("Digital Employee 2.0 parses continue_task, multi_dispatch, propose_plan, TARGET_BRANCH and FACT_LEARN", () => {
+  const cont = parseDraft(
+    "CONFIDENCE: 0.92\nREPLY_ACTION: continue_task\nTASK_ID: W1\nFACT_LEARN: release_branch | 4.35 | 本周发版分支为 release/4.35 | branch=release/4.35\n\n好的，继续在原任务分支补修。",
+    true,
+  );
+  expect(cont).toMatchObject({
+    action: "continue_task",
+    continueTaskId: "W1",
+    needsMe: false,
+    learnedFacts: ["release_branch | 4.35 | 本周发版分支为 release/4.35 | branch=release/4.35"],
+    body: "好的，继续在原任务分支补修。",
+    warnings: [],
+  });
+  expect(cont.body).not.toContain("FACT_LEARN");
+
+  const multi = parseDraft(
+    [
+      "CONFIDENCE: 0.9",
+      "REPLY_ACTION: multi_dispatch",
+      "TASKS: [{\"title\":\"登录校验\",\"prompt\":\"修登录超时\",\"sourceBranch\":\"release/4.35\",\"targetBranch\":\"dev\"},{\"title\":\"前端文案\",\"prompt\":\"基于登录修复调整提示\",\"dependsOn\":0}]",
+      "",
+      "收到，我已拆成 2 个子任务并排期执行。",
+    ].join("\n"),
+    true,
+  );
+  expect(multi).toMatchObject({
+    action: "multi_dispatch",
+    needsMe: false,
+    warnings: [],
+    subTasks: [
+      { title: "登录校验", prompt: "修登录超时", sourceBranch: "release/4.35", targetBranch: "dev" },
+      { title: "前端文案", prompt: "基于登录修复调整提示", dependsOn: 0 },
+    ],
+  });
+
+  // Invalid / self-referential dependsOn falls back to needsMe with warning
+  const badCycle = parseDraft(
+    "CONFIDENCE: 0.9\nREPLY_ACTION: multi_dispatch\nTASKS: [{\"title\":\"A\",\"prompt\":\"p\",\"dependsOn\":1},{\"title\":\"B\",\"prompt\":\"q\",\"dependsOn\":0}]\n\n拆分",
+    true,
+  );
+  expect(badCycle.action).toBeUndefined();
+  expect(badCycle.needsMe).toBe(true);
+  expect(badCycle.warnings.join("|")).toContain("TASKS");
+
+  const plan = parseDraft(
+    "CONFIDENCE: 0.85\nREPLY_ACTION: propose_plan\nBASE_BRANCH: release/4.35\nTARGET_BRANCH: dev\n\n我定位到是合并 c1234 引起的，拟基于 release/4.35 修复并合入 dev，确认后我立刻开干。",
+    true,
+  );
+  expect(plan).toMatchObject({
+    action: "propose_plan",
+    baseBranch: "release/4.35",
+    targetBranch: "dev",
+    needsMe: false,
+    warnings: [],
+  });
+});
+
+test("Digital Employee 2.0 prompt includes teamFacts, repoBranches, awaitingPlans, allowGroupClarify and separated targetBranch", () => {
+  const sys = buildDraftSystemPrompt({
+    group: "研发大群",
+    readonly: true,
+    maxChars: 1200,
+    learn: true,
+    ignore: true,
+    allowGroupClarify: true,
+  });
+  expect(sys).toContain("git_archaeology");
+  expect(sys).toContain("multi_dispatch");
+  expect(sys).toContain("propose_plan");
+  expect(sys).toContain("FACT_LEARN:");
+
+  const msg = buildDraftMessage({
+    sender: "王总",
+    text: "按 4.35 那个分支查下登录白屏",
+    quoted: "",
+    context: [],
+    teamFacts: [
+      { id: "f1", category: "release_branch", key: "4.35", value: "本周发版基线", branch: "release/4.35", revision: 1, authority: "owner", updatedAt: 1000 },
+      { id: "f2", category: "glossary", key: "老支付弹窗", value: "对应 CheckoutModalV2", revision: 1, authority: "owner", updatedAt: 1000 },
+    ],
+    repoBranches: [
+      { root: "/repo/web-app", repo: "web-app", defaultBranch: "origin/dev", configuredBase: "dev", branches: ["origin/dev", "origin/release/4.35"] },
+    ],
+    awaitingPlans: [
+      { id: "rec-plan", ask: "登录白屏排查", sender: "王总", plan: "基于 release/4.35 修复", baseBranch: "release/4.35", targetBranch: "dev", sentAt: 1000 },
+    ],
+  });
+  expect(msg).toContain("【本群动态事实与术语表】");
+  expect(msg).toContain("release/4.35");
+  expect(msg).toContain("老支付弹窗");
+  expect(msg).toContain("【仓库可用分支】");
+  expect(msg).toContain("web-app");
+  expect(msg).toContain("【等待确认的排查方案】");
+
+  const ws = [{ root: "/repo/app", baseBranch: "release/4.35", targetBranch: "dev", worktree: { cwd: "/wt/1", branch: "orbit/dt-1", base: "abcdef123456" } }];
+  const devSys = buildDevelopmentSystemPrompt([], ws);
+  expect(devSys).toContain("git branch -m");
+  expect(describeWorkspaces(ws)).toContain("基于 release/4.35（abcdef12），MR 目标：dev");
 });

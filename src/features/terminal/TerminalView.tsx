@@ -160,15 +160,19 @@ export function TerminalView({ id, cwd, active, launch, onStatus, onCheckpoint }
       void invoke("pty_resize", { id, cols: terminal.cols, rows: terminal.rows }).catch(() => undefined);
     };
 
-    // ⌘/Ctrl+C copies the selection; ⌘/Ctrl+V pastes.
+    // ⌘/Ctrl+C copies the selection; ⌘/Ctrl+V pastes. Ignore AltGr (Ctrl+Alt on Windows).
     terminal.attachCustomKeyEventHandler((event) => {
       if (event.type !== "keydown") return true;
-      const mod = event.metaKey || event.ctrlKey;
+      const mod = (event.metaKey || event.ctrlKey) && !event.altKey;
       if (mod && event.key.toLowerCase() === "c" && terminal.hasSelection()) {
+        event.preventDefault();
+        event.stopPropagation();
         void navigator.clipboard.writeText(terminal.getSelection());
         return false;
       }
       if (mod && event.key.toLowerCase() === "v") {
+        event.preventDefault();
+        event.stopPropagation();
         void navigator.clipboard.readText().then((text) => {
           if (text) terminal.paste(text);
         }).catch(() => undefined);

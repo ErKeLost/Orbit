@@ -7,14 +7,17 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 fn expand_home(path: &str) -> PathBuf {
-    if let Some(rest) = path.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    }
+    let home = || std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
     if path == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
+        if let Some(home) = home() {
             return PathBuf::from(home);
+        }
+    } else if let Some(rest) = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\"))
+    {
+        if let Some(home) = home() {
+            return PathBuf::from(home).join(rest);
         }
     }
     PathBuf::from(path)
@@ -388,10 +391,12 @@ fn offload_content(node: &mut Value, stamp: &str, dir: &Path, ordinal: &mut usiz
                 let mime = map.get("mimeType").and_then(Value::as_str).unwrap_or("image/png").to_string();
                 let index = *ordinal;
                 *ordinal += 1;
-                // 名字只用消息标识、base64 长度和序号：第二次装载只 stat 一次，
-                // 不重新解码 166MB。session JSONL 是不可变的，同一个位置不会换成
-                // 另一张图。
-                let name = format!("{stamp}-{}-{index}.{}", data.len(), image_extension(&mime));
+                // 名字纳入消息标识、base64 长度、64 位 FNV-1a 内容摘要和序号：
+                // 既保持缓存命中零解码，又杜绝并发会话同毫秒等长图片文件名碰撞。
+                let hash = data.as_bytes().iter().fold(0xcbf29ce484222325u64, |acc, &b| {
+                    (acc ^ u64::from(b)).wrapping_mul(0x100000001b3)
+                });
+                let name = format!("{stamp}-{}-{hash:016x}-{index}.{}", data.len(), image_extension(&mime));
                 let path = dir.join(name);
                 if !path.exists() {
                     let Ok(bytes) = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.as_bytes()) else {
@@ -510,5 +515,30 @@ mod tests {
         assert!(!over_remote_media_limit(MAX_REMOTE_MEDIA_BYTES));
         assert!(!over_remote_media_limit(0));
         assert!(over_remote_media_limit(MAX_REMOTE_MEDIA_BYTES + 1));
+    }
+
+    #[test]
+    fn offload_content_hashes_same_length_payloads_distinctly() {
+        let dir = std::env::temp_dir().join(format!("orbit-media-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut a = json!({
+            "type": "response", "command": "get_messages", "success": true,
+            "data": {"messages": [{"timestamp": 1700000000000u64, "content": [
+                {"type": "image", "mimeType": "image/png", "data": "iVBORw0K"}
+            ]}]}
+        });
+        let mut b = json!({
+            "type": "response", "command": "get_messages", "success": true,
+            "data": {"messages": [{"timestamp": 1700000000000u64, "content": [
+                {"type": "image", "mimeType": "image/png", "data": "iVBORw0L"}
+            ]}]}
+        });
+        assert_eq!(offload_history(&mut a, &dir), 1);
+        assert_eq!(offload_history(&mut b, &dir), 1);
+        let file_a = a["data"]["messages"][0]["content"][0]["file"].as_str().unwrap();
+        let file_b = b["data"]["messages"][0]["content"][0]["file"].as_str().unwrap();
+        assert_ne!(file_a, file_b, "same timestamp + same length + different bytes must not collide");
+        assert_ne!(std::fs::read(file_a).unwrap(), std::fs::read(file_b).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

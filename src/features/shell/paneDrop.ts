@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from "react";
 import { paneEdgeFromPoint, type PaneEdge } from "./paneLayout";
+import { isWorkbenchPanelId, STAGE_PANE_ID } from "./shellModel";
 
 /**
  * Drag targets for the pane tree, ported from Orbit's
@@ -18,9 +19,16 @@ type TabDrop = {
   edge: PaneEdge | null;
 };
 
-export function paneDropFromPoint(x: number, y: number): { id: string; edge: PaneEdge } | null {
+export function paneDropFromPoint(x: number, y: number, fromId?: string): { id: string; edge: PaneEdge } | null {
   const element = document.elementFromPoint(x, y);
-  const pane = element?.closest("[data-pane-id]") as HTMLElement | null;
+  if (!element) return null;
+  if (fromId && isWorkbenchPanelId(fromId)) {
+    const stage = element.closest(`[data-workbench-leaf="${STAGE_PANE_ID}"]`) as HTMLElement | null;
+    if (stage) {
+      return { id: STAGE_PANE_ID, edge: paneEdgeFromPoint(x, y, stage.getBoundingClientRect()) };
+    }
+  }
+  const pane = element.closest("[data-pane-id]") as HTMLElement | null;
   const id = pane?.dataset.paneId;
   if (!id || !pane) return null;
   return { id, edge: paneEdgeFromPoint(x, y, pane.getBoundingClientRect()) };
@@ -98,9 +106,9 @@ export function tabDropFromPoint(
     if (skip?.(element)) continue;
     const strip = element.closest("[data-tab-strip]") as HTMLElement | null;
     if (strip?.dataset.tabStrip) return { toPane: strip.dataset.tabStrip, edge: null };
-    const pane = element.closest("[data-pane-id]") as HTMLElement | null;
-    if (pane?.dataset.paneId) {
-      return { toPane: pane.dataset.paneId, edge: paneEdgeFromPoint(x, y, pane.getBoundingClientRect()) };
+    const pane = element.closest("[data-stage-pane]") as HTMLElement | null;
+    if (pane?.dataset.stagePane) {
+      return { toPane: pane.dataset.stagePane, edge: paneEdgeFromPoint(x, y, pane.getBoundingClientRect()) };
     }
   }
   return null;

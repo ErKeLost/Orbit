@@ -44,16 +44,68 @@ fn bucket(storage: &Path, project: &Path) -> PathBuf {
     ))
 }
 
+fn valid_branch_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && !slug.starts_with('-')
+        && !slug.ends_with('-')
+        && !slug.contains("--")
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// 保护共享基线分支：任务工作树绝不能被重命名或同步成公共集成/发版分支。
+pub(crate) fn is_protected_branch(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "main" | "master" | "dev" | "develop" | "alpha" | "beta" | "staging" | "head"
+    ) || lower.starts_with("release/")
+}
+
+/// 校验合规的任务分支名（兼容 `orbit/<uuid>`、`feat/xxx`、`fix/xxx`、`hotfix/xxx` 或三词连字符规范）。
+pub(crate) fn valid_task_branch(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 120
+        || name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.ends_with('.')
+        || name == "@"
+        || name.contains("..")
+        || name.contains("@{")
+        || name.contains('\\')
+        || is_protected_branch(name)
+    {
+        return false;
+    }
+    if name
+        .chars()
+        .any(|c| c.is_ascii_control() || c.is_whitespace() || "~^:?*[".contains(c))
+    {
+        return false;
+    }
+    name.split('/')
+        .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
 fn read_record(meta: &Path) -> Option<SessionWorktree> {
     if !meta.symlink_metadata().ok()?.is_file() {
         return None;
     }
     let record: SessionWorktree = serde_json::from_slice(&fs::read(meta).ok()?).ok()?;
     let id = Uuid::parse_str(&record.id).ok()?;
+    let valid_branch = record.branch == format!("orbit/{id}")
+        || record
+            .branch
+            .strip_prefix("orbit/")
+            .is_some_and(valid_branch_slug)
+        || valid_task_branch(&record.branch);
     (record.id == id.to_string()
         && record.tree == meta.with_extension("")
         && record.tree.file_name()?.to_str()? == record.id
-        && record.branch == format!("orbit/{id}")
+        && valid_branch
         && record.cwd.starts_with(&record.tree)
         && !record
             .cwd
@@ -153,6 +205,55 @@ pub(crate) fn records_in(storage: &Path, project: &Path) -> Result<Vec<SessionWo
     Ok(records)
 }
 
+fn write_replace(path: &Path, value: &impl Serialize) -> Result<(), String> {
+    let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("无效的会话路径")?)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut tmp, value).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
+/// 将独立工作树的当前分支按仓库规范（如 `uniapp.md` 规定的 `fix/xxx` 或连字符短名）原子重命名并同步索引元数据。
+pub(crate) fn relabel_branch(record: &SessionWorktree, new_branch: &str) -> Result<SessionWorktree, String> {
+    let target = new_branch.trim();
+    if !valid_task_branch(target) {
+        return Err(format!("任务分支名不合法或属于受保护基线分支：{target}"));
+    }
+    let tree = crate::session_worktree_remove::verify_checkout_location(record)?;
+    let current = git_stdout(&tree, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+        .ok_or("工作树处于游离 HEAD 状态，无法重命名分支")?;
+    if current != target {
+        if git_stdout(&tree, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{target}")]).is_some() {
+            return Err(format!("本地已存在同名分支：{target}"));
+        }
+        git_checked(&tree, &["branch", "-m", &current, target])?;
+    }
+    let mut updated = record.clone();
+    updated.branch = target.to_owned();
+    write_replace(&record.tree.with_extension("json"), &updated)?;
+    Ok(updated)
+}
+
+/// 如果开发会话按照 `uniapp.md` / `SKILL.md` 在独立工作树内重命名了分支，核对它仍基于原 `base` 且非受保护分支后同步元数据。
+pub(crate) fn sync_branch_from_checkout(record: &SessionWorktree) -> Option<SessionWorktree> {
+    let tree = crate::session_worktree_remove::verify_checkout_location(record).ok()?;
+    let current = git_stdout(&tree, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    if current == record.branch || !valid_task_branch(&current) {
+        return None;
+    }
+    // 确认新分支仍建立在原任务基线提交之上，避免误同步到无关分支。
+    if !record.base.is_empty()
+        && git_checked(&tree, &["merge-base", "--is-ancestor", &record.base, "HEAD"]).is_err()
+    {
+        return None;
+    }
+    let mut updated = record.clone();
+    updated.branch = current;
+    write_replace(&record.tree.with_extension("json"), &updated).ok()?;
+    Some(updated)
+}
+
 fn write_new(path: &Path, value: &impl Serialize) -> Result<(), String> {
     let mut tmp = tempfile::NamedTempFile::new_in(path.parent().ok_or("无效的会话路径")?)
         .map_err(|e| e.to_string())?;
@@ -166,6 +267,7 @@ fn write_new(path: &Path, value: &impl Serialize) -> Result<(), String> {
 pub(crate) struct SetupOptions {
     pub(crate) include_changes: bool,
     pub(crate) fetch_latest: bool,
+    pub(crate) branch_slug: Option<String>,
 }
 
 pub(crate) fn create(
@@ -219,7 +321,23 @@ pub(crate) fn create(
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let id = Uuid::new_v4().to_string();
     let tree = dir.join(&id);
-    let branch = format!("orbit/{id}");
+    let branch = if let Some(raw_slug) = options.branch_slug.as_deref() {
+        let slug = raw_slug.trim().to_ascii_lowercase();
+        if !valid_branch_slug(&slug) {
+            return Err(format!("无效的工作树分支标识：{raw_slug}"));
+        }
+        let candidate = format!("orbit/{slug}");
+        let candidate_ref = format!("refs/heads/{candidate}");
+        if git_stdout(&source, &["show-ref", "--verify", "--quiet", &candidate_ref]).is_some()
+            || git_checked(&source, &["show-ref", "--verify", "--quiet", &candidate_ref]).is_ok()
+        {
+            format!("orbit/{slug}-{}", &id[..6])
+        } else {
+            candidate
+        }
+    } else {
+        format!("orbit/{id}")
+    };
     let reference = format!("refs/heads/{branch}");
     let path = tree.to_str().ok_or("工作树路径无法编码")?;
     // Claim our ref atomically. On rollback only delete it if its tip is still the initial commit.
@@ -352,6 +470,7 @@ pub(crate) async fn create_session_worktree(
     base: String,
     include_changes: Option<bool>,
     fetch_latest: Option<bool>,
+    branch_slug: Option<String>,
 ) -> Result<SessionWorktree, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _checkout = crate::session_worktree_remove::CHECKOUT_GATE
@@ -365,6 +484,7 @@ pub(crate) async fn create_session_worktree(
             SetupOptions {
                 include_changes: include_changes.unwrap_or(false),
                 fetch_latest: fetch_latest.unwrap_or(false),
+                branch_slug,
             },
             crate::sessions::encoded_sessions_dir,
         )
@@ -409,6 +529,32 @@ pub(crate) fn ensure_present(record: &SessionWorktree) -> Result<(), String> {
     crate::session_worktree_remove::verify_checkout_location(record).map(|_| ())
 }
 
+fn normalize_worktree_compare_path(value: &str) -> String {
+    let stripped = value
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!("//{rest}"))
+        .or_else(|| value.strip_prefix(r"\\?\").map(str::to_owned))
+        .unwrap_or_else(|| value.to_owned());
+    let mut normalized = stripped.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {
+            break;
+        }
+        normalized.pop();
+    }
+    normalized
+}
+
+fn same_worktree_path(listed: &str, expected: &str) -> bool {
+    let a = normalize_worktree_compare_path(listed);
+    let b = normalize_worktree_compare_path(expected);
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(&b)
+    } else {
+        a == b
+    }
+}
+
 pub(crate) fn restore(record: &SessionWorktree) -> Result<(), String> {
     if record.tree.symlink_metadata().is_ok() {
         return Err("工作树路径已存在，请重新打开列表".into());
@@ -426,7 +572,8 @@ pub(crate) fn restore(record: &SessionWorktree) -> Result<(), String> {
         .ok_or("无法读取仓库工作树列表")?;
     if listing
         .split('\0')
-        .any(|field| field.strip_prefix("worktree ") == Some(path))
+        .filter_map(|field| field.strip_prefix("worktree "))
+        .any(|listed| same_worktree_path(listed, path))
     {
         git_checked(&record.source, &["worktree", "remove", "--", path])?;
     }
@@ -648,5 +795,56 @@ mod tests {
         );
         assert_eq!(git_stdout(&repo, &["show-ref"]), refs);
         assert!(records_in(&storage, &repo).unwrap().is_empty());
+    }
+
+    #[test]
+    fn custom_task_branch_slug_is_indexed_and_falls_back_on_collision() {
+        let (dir, repo, storage) = fixture();
+        let sessions = dir.path().join("sessions");
+        let first = create(
+            &storage,
+            &repo,
+            &repo,
+            "HEAD",
+            SetupOptions {
+                branch_slug: Some("task-811".into()),
+                ..Default::default()
+            },
+            |_| sessions.clone(),
+        )
+        .unwrap();
+        assert_eq!(first.branch, "orbit/task-811");
+        assert!(records_in(&storage, &repo).unwrap().contains(&first));
+
+        let second = create(
+            &storage,
+            &repo,
+            &repo,
+            "HEAD",
+            SetupOptions {
+                branch_slug: Some("task-811".into()),
+                ..Default::default()
+            },
+            |_| sessions.clone(),
+        )
+        .unwrap();
+        assert!(second.branch.starts_with("orbit/task-811-"));
+        assert!(records_in(&storage, &repo).unwrap().contains(&second));
+    }
+
+    #[test]
+    fn worktree_path_comparison_normalizes_slashes_and_windows_case() {
+        assert_eq!(
+            normalize_worktree_compare_path(r"\\?\D:\Users\Alice\worktrees\abc\"),
+            "D:/Users/Alice/worktrees/abc"
+        );
+        if cfg!(windows) {
+            assert!(same_worktree_path(
+                "D:/Users/Alice/worktrees/abc",
+                r"d:\users\alice\worktrees\abc\"
+            ));
+        } else {
+            assert!(same_worktree_path("/tmp/wt/", "/tmp/wt"));
+        }
     }
 }

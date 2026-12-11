@@ -113,6 +113,13 @@ impl PiRuntimeSettings {
         let path = if value.contains('/') || value.contains('\\') {
             expand_absolute_path(value)?
         } else {
+            #[cfg(windows)]
+            let configured = self.value("PATH").and_then(|path| {
+                let pathext_env = std::env::var("PATHEXT").ok();
+                let pathext = self.value("PATHEXT").or(pathext_env.as_deref());
+                resolve_command_in_path_windows(path, value, pathext)
+            });
+            #[cfg(not(windows))]
             let configured = self.value("PATH").and_then(|path| {
                 std::env::split_paths(path)
                     .map(|entry| entry.join(value))
@@ -125,7 +132,9 @@ impl PiRuntimeSettings {
         if !path.is_file() {
             return Err("Pi 路径不是文件".into());
         }
-        path.canonicalize().map(Some).map_err(|e| e.to_string())
+        path.canonicalize()
+            .map(|canonical| Some(crate::bridge::native_path(&canonical)))
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn arguments(&self) -> Result<Vec<String>, String> {
@@ -157,8 +166,155 @@ pub(crate) fn configured_agent_dir() -> Result<Option<PathBuf>, String> {
         .transpose()
 }
 
+#[cfg(any(windows, test))]
+fn resolve_command_in_path_windows(
+    path_env: &str,
+    value: &str,
+    pathext: Option<&str>,
+) -> Option<PathBuf> {
+    let has_ext = Path::new(value).extension().is_some();
+    let raw_exts = pathext.unwrap_or(".EXE;.CMD;.BAT;.COM");
+    let mut exts: Vec<String> = raw_exts
+        .split(';')
+        .map(|ext| ext.trim().trim_start_matches('.').to_string())
+        .filter(|ext| !ext.is_empty())
+        .collect();
+    for default_ext in ["exe", "cmd", "bat", "com"] {
+        if !exts.iter().any(|ext| ext.eq_ignore_ascii_case(default_ext)) {
+            exts.push(default_ext.to_string());
+        }
+    }
+    let dirs: Vec<PathBuf> = std::env::split_paths(path_env).collect();
+    if has_ext {
+        for dir in &dirs {
+            let candidate = dir.join(value);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    for dir in &dirs {
+        for ext in &exts {
+            let candidate = dir.join(format!("{value}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if !has_ext {
+        for dir in &dirs {
+            let candidate = dir.join(value);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(windows, test))]
+fn split_launch_args_windows(input: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '\\' {
+                    let mut backslashes = 1usize;
+                    while chars.peek() == Some(&'\\') {
+                        chars.next();
+                        backslashes += 1;
+                    }
+                    if chars.peek() == Some(&'"') {
+                        for _ in 0..(backslashes / 2) {
+                            current.push('\\');
+                        }
+                        chars.next();
+                        if backslashes % 2 == 1 {
+                            current.push('"');
+                        } else {
+                            quote = None;
+                        }
+                    } else {
+                        for _ in 0..backslashes {
+                            current.push('\\');
+                        }
+                    }
+                } else if ch == '"' {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if ch.is_whitespace() {
+                    if in_token {
+                        words.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else if ch == '\'' || ch == '"' {
+                    in_token = true;
+                    quote = Some(ch);
+                } else if ch == '\\' {
+                    in_token = true;
+                    let mut backslashes = 1usize;
+                    while chars.peek() == Some(&'\\') {
+                        chars.next();
+                        backslashes += 1;
+                    }
+                    if chars.peek() == Some(&'"') {
+                        for _ in 0..(backslashes / 2) {
+                            current.push('\\');
+                        }
+                        chars.next();
+                        if backslashes % 2 == 1 {
+                            current.push('"');
+                        } else {
+                            quote = Some('"');
+                        }
+                    } else {
+                        for _ in 0..backslashes {
+                            current.push('\\');
+                        }
+                    }
+                } else {
+                    in_token = true;
+                    current.push(ch);
+                }
+            }
+        }
+    }
+
+    if quote.is_some() {
+        return Err("启动参数的引号未闭合".to_string());
+    }
+    if in_token {
+        words.push(current);
+    }
+    Ok(words)
+}
+
 pub(crate) fn parse_launch_args(input: &str) -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    let words = split_launch_args_windows(input)?;
+    #[cfg(not(windows))]
     let words = shell_words::split(input).map_err(|_| "启动参数的引号未闭合".to_string())?;
+    validate_launch_arg_words(words)
+}
+
+pub(crate) fn validate_launch_arg_words(words: Vec<String>) -> Result<Vec<String>, String> {
     let with_values = [
         "--append-system-prompt",
         "--exclude-tools",
@@ -474,5 +630,94 @@ mod tests {
         let mut illegal = settings.public_view();
         illegal.environment[0].name = "RENAMED_SECRET".into();
         assert!(resolve_draft(illegal, &settings).is_err());
+    }
+
+    #[test]
+    fn windows_tokenizer_preserves_backslash_paths_and_quotes() {
+        assert_eq!(
+            split_launch_args_windows(r"--extension C:\Users\Alice\ext.ts --thinking high")
+                .unwrap(),
+            vec!["--extension", r"C:\Users\Alice\ext.ts", "--thinking", "high"]
+        );
+        assert_eq!(
+            split_launch_args_windows(
+                r#"--extension "C:\Users\Alice\My Extensions\ext.ts" --system-prompt 'C:\literal\path'"#
+            )
+            .unwrap(),
+            vec![
+                "--extension",
+                r"C:\Users\Alice\My Extensions\ext.ts",
+                "--system-prompt",
+                r"C:\literal\path",
+            ]
+        );
+        assert_eq!(
+            split_launch_args_windows(r#"--system-prompt "say \"hello\" from C:\foo\bar\\""#)
+                .unwrap(),
+            vec!["--system-prompt", r#"say "hello" from C:\foo\bar\"#]
+        );
+        assert_eq!(
+            split_launch_args_windows(r#"--system-prompt C:\foo\bar\""#).unwrap(),
+            vec!["--system-prompt", r#"C:\foo\bar""#]
+        );
+        assert_eq!(
+            split_launch_args_windows("--model='provider/model id' --system-prompt \"\"").unwrap(),
+            vec!["--model=provider/model id", "--system-prompt", ""]
+        );
+        assert!(split_launch_args_windows(r#"--extension "C:\unclosed"#).is_err());
+        assert!(split_launch_args_windows(r#"--extension "C:\unclosed\""#).is_err());
+
+        #[cfg(windows)]
+        assert_eq!(
+            parse_launch_args(r#"--extension C:\Users\Alice\ext.ts -e "D:\My Tools\b.ts""#)
+                .unwrap(),
+            vec![
+                "--extension",
+                r"C:\Users\Alice\ext.ts",
+                "-e",
+                r"D:\My Tools\b.ts",
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_path_lookup_prefers_pathext_over_extensionless_shim() {
+        let dir = std::env::temp_dir().join(format!("orbit-pi-pathext-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let shim = dir.join("pi");
+        let cmd = dir.join("pi.cmd");
+        fs::write(&shim, "#!/bin/sh\n").unwrap();
+        fs::write(&cmd, "@ECHO off\r\n").unwrap();
+
+        let path_env = std::env::join_paths([&dir]).unwrap();
+        let found = resolve_command_in_path_windows(
+            &path_env.to_string_lossy(),
+            "pi",
+            Some(".COM;.EXE;.BAT;.CMD;"),
+        )
+        .unwrap();
+        assert_eq!(found, cmd);
+
+        #[cfg(windows)]
+        {
+            let settings = PiRuntimeSettings {
+                binary_path: "pi".into(),
+                environment: vec![EnvironmentVariable {
+                    name: "PATH".into(),
+                    value: path_env.to_string_lossy().into_owned(),
+                    sensitive: false,
+                    value_redacted: false,
+                }],
+                ..Default::default()
+            };
+            let resolved = settings.resolved_binary().unwrap().unwrap();
+            assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+            assert_eq!(
+                resolved.file_name().and_then(|n| n.to_str()),
+                Some("pi.cmd")
+            );
+        }
+
+        let _ = fs::remove_dir_all(dir);
     }
 }

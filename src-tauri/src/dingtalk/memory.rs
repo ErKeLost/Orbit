@@ -71,6 +71,9 @@ pub struct Entry {
     pub(crate) lesson: Option<super::learning::Lesson>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) lesson_retired: bool,
+    /// 已通过开发会话完成交付（如提 MR / 源码核验）的自动回复，可作为高可信工程记忆召回。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) verified_delivery: bool,
     #[serde(default)]
     pub received_at: i64,
 }
@@ -83,12 +86,15 @@ impl Entry {
             edited, confidence: r.confidence, auto: r.auto, sent_at: r.sent_at.unwrap_or_default(),
             owner_profile: r.owner_profile.clone(), sender_id: r.sender_id.clone(), message_id: r.message_id.clone(),
             reply_message_id: r.reply_message_id.clone(), thread_id: r.thread_id.clone(), thread_subject,
-            received_at: r.received_at, lesson: r.pending_lesson.clone(), ..Self::default()
+            received_at: r.received_at, lesson: r.pending_lesson.clone(),
+            verified_delivery: r.development_completed || r.dev_task.as_ref().is_some_and(|t| t.mr.is_some()),
+            ..Self::default()
         }
     }
 
     pub(crate) fn reusable(&self) -> bool {
-        (self.group_correction.is_some() || (!self.auto && self.lesson.is_none() && !self.lesson_retired))
+        (self.group_correction.is_some()
+            || ((!self.auto || self.verified_delivery) && self.lesson.is_none() && !self.lesson_retired))
             && (searchable(&self.question).is_some() || searchable(&self.thread_subject).is_some())
             && searchable(self.group_answer()).is_some()
     }
@@ -201,6 +207,15 @@ pub struct Recall {
     pub workflows: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) evolved_skills: Vec<super::engine::evolution::ActiveSkill>,
+    /// 本群与当前项目生效的 L2 动态事实卡（发版分支、跨组黑话↔模块映射、职责边界、团队约定）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) team_facts: Vec<super::facts::TeamFact>,
+    /// 各绑定仓库真实存在的活跃分支摘要（如 `origin/dev`, `origin/release/4.35`），避免口语简称失配。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) repo_branches: Vec<super::draft_context::RepoBranches>,
+    /// 本群正在等待群友/领导确认的排查方案（`propose_plan` / `clarify`）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) awaiting_plans: Vec<super::draft_context::AwaitingPlan>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub history_reviews: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

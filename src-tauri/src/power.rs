@@ -136,7 +136,66 @@ mod mac {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+mod mac {
+    use std::sync::mpsc;
+    use std::thread;
+    use windows_sys::Win32::System::Power::{
+        SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+    };
+
+    /// `SetThreadExecutionState` is per-thread on Windows: a dedicated idle thread
+    /// holds the assertion until dropped, then clears it cleanly on that same thread.
+    pub struct Assertion {
+        release: Option<mpsc::Sender<()>>,
+        worker: Option<thread::JoinHandle<()>>,
+    }
+
+    impl Drop for Assertion {
+        fn drop(&mut self) {
+            drop(self.release.take());
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+
+    pub fn acquire() -> Option<Assertion> {
+        let (tx, rx) = mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = mpsc::channel::<bool>();
+        let worker = thread::Builder::new()
+            .name("orbit-keep-awake".into())
+            .spawn(move || {
+                let acquired = unsafe {
+                    SetThreadExecutionState(
+                        ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED,
+                    ) != 0
+                };
+                let _ = ready_tx.send(acquired);
+                if !acquired {
+                    return;
+                }
+                let _ = rx.recv();
+                unsafe {
+                    let _ = SetThreadExecutionState(ES_CONTINUOUS);
+                }
+            })
+            .ok()?;
+        match ready_rx.recv() {
+            Ok(true) => Some(Assertion {
+                release: Some(tx),
+                worker: Some(worker),
+            }),
+            _ => {
+                drop(tx);
+                let _ = worker.join();
+                None
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod mac {
     /// No implementation on this platform: the operating system's power
     /// settings stay in charge, and the caller learns that from `set` returning

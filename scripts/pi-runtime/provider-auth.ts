@@ -5,11 +5,15 @@
 import { createInterface } from "node:readline";
 import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
+import { installOrbitHttpDispatcher } from "./http.ts";
 import { ModelRuntime, readStoredCredential, SettingsManager } from "./index.ts";
 import { getSupportedThinkingLevels, type AuthPrompt, type Model, type Api } from "@earendil-works/pi-ai";
 import { getBuiltinProviders, getBuiltinModels, getBuiltinImageModels } from "@earendil-works/pi-ai/providers/all";
 
 const [operation, agentDir, providerId] = process.argv.slice(2);
+if (operation !== "builtin-catalog") {
+  installOrbitHttpDispatcher({ agentDir });
+}
 const controller = new AbortController();
 const timeout = setTimeout(() => {
   controller.abort(new Error("操作超时，请重试"));

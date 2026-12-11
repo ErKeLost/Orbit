@@ -126,7 +126,7 @@ impl Config {
             return Err("看哪些作品只能是 all 或 bound".into());
         }
         self.cli_path = self.cli_path.trim().to_string();
-        self.workspace = self.workspace.trim().trim_end_matches('/').to_string();
+        self.workspace = self.workspace.trim().trim_end_matches(['/', '\\']).to_string();
         self.persona = self.persona.trim().to_string();
         if self.persona.chars().count() > 2000 {
             return Err("人设说明太长了（最多 2000 字）".into());
@@ -154,7 +154,7 @@ impl Config {
         for binding in &mut self.bindings {
             binding.item_id = binding.item_id.trim().to_string();
             binding.title = binding.title.trim().to_string();
-            binding.cwd = binding.cwd.trim().trim_end_matches('/').to_string();
+            binding.cwd = binding.cwd.trim().trim_end_matches(['/', '\\']).to_string();
             if !is_numeric_id(&binding.item_id) {
                 return Err(format!("作品「{}」的 ID 必须是数字", display_title(binding)));
             }
@@ -210,8 +210,15 @@ pub(crate) fn watched_items<'a>(config: &'a Config, recent: &'a [String]) -> Vec
 mod tests {
     use super::*;
 
+    fn temp_dir() -> String {
+        std::env::temp_dir()
+            .to_string_lossy()
+            .trim_end_matches(['/', '\\'])
+            .to_string()
+    }
+
     fn base() -> Config {
-        Config { workspace: "/tmp".into(), ..Config::default() }
+        Config { workspace: temp_dir(), ..Config::default() }
     }
 
     fn binding(item_id: &str, cwd: &str) -> VideoBinding {
@@ -240,12 +247,13 @@ mod tests {
 
     #[test]
     fn normalizing_clamps_numbers_and_assigns_ids() {
+        let dir = temp_dir();
         let mut config = base();
         config.poll_interval_secs = 1;
         config.recent_videos = 99;
         config.min_confidence = 7.0;
         config.max_reply_chars = 5;
-        config.bindings = vec![binding("730", "/tmp")];
+        config.bindings = vec![binding("730", &dir)];
         let saved = config.normalized(&Config::default()).unwrap();
         assert_eq!(saved.poll_interval_secs, 60);
         assert_eq!(saved.recent_videos, 30);
@@ -256,6 +264,7 @@ mod tests {
 
     #[test]
     fn normalizing_rejects_what_would_be_ambiguous_or_unsafe() {
+        let dir = temp_dir();
         let mut config = base();
         config.mode = "yolo".into();
         assert!(config.normalized(&Config::default()).is_err());
@@ -263,10 +272,10 @@ mod tests {
         config.watch = "some".into();
         assert!(config.normalized(&Config::default()).is_err());
         let mut config = base();
-        config.bindings = vec![binding("not-a-number", "/tmp")];
+        config.bindings = vec![binding("not-a-number", &dir)];
         assert!(config.normalized(&Config::default()).unwrap_err().contains("数字"));
         let mut config = base();
-        config.bindings = vec![binding("730", "/tmp"), binding("730", "/tmp")];
+        config.bindings = vec![binding("730", &dir), binding("730", &dir)];
         assert!(config.normalized(&Config::default()).unwrap_err().contains("不止一次"));
         let mut config = base();
         config.bindings = vec![binding("730", "/no/such/dir")];
@@ -279,14 +288,15 @@ mod tests {
         assert!(config.normalized(&Config::default()).unwrap_err().contains("工作目录"), "unbound videos need somewhere to draft");
         let mut config = Config::default();
         config.watch = WATCH_BOUND.into();
-        config.bindings = vec![binding("730", "/tmp")];
+        config.bindings = vec![binding("730", &dir)];
         assert!(config.normalized(&Config::default()).is_ok(), "bound-only needs no workspace");
     }
 
     #[test]
     fn the_runtime_session_path_is_kept_across_saves_and_dropped_when_the_item_changes() {
+        let dir = temp_dir();
         let mut previous = base();
-        previous.bindings = vec![VideoBinding { id: "b1".into(), item_id: "730".into(), title: "旧标题".into(), cwd: "/tmp".into(), session_path: "/s.jsonl".into(), ..VideoBinding::default() }];
+        previous.bindings = vec![VideoBinding { id: "b1".into(), item_id: "730".into(), title: "旧标题".into(), cwd: dir, session_path: "/s.jsonl".into(), ..VideoBinding::default() }];
         let mut next = previous.clone();
         next.bindings[0].session_path = String::new();
         next.bindings[0].title = String::new();
@@ -299,9 +309,10 @@ mod tests {
 
     #[test]
     fn watched_items_are_the_bound_ones_plus_the_recent_when_watching_all() {
+        let dir = temp_dir();
         let recent = vec!["2".to_string(), "3".to_string()];
         let mut config = base();
-        config.bindings = vec![VideoBinding { item_id: "1".into(), cwd: "/tmp".into(), ..VideoBinding::default() }, VideoBinding { item_id: "4".into(), cwd: "/tmp".into(), enabled: false, ..VideoBinding::default() }];
+        config.bindings = vec![VideoBinding { item_id: "1".into(), cwd: dir.clone(), ..VideoBinding::default() }, VideoBinding { item_id: "4".into(), cwd: dir, enabled: false, ..VideoBinding::default() }];
         assert_eq!(watched_items(&config, &recent), ["1", "2", "3"]);
         config.watch = WATCH_BOUND.into();
         assert_eq!(watched_items(&config, &recent), ["1"]);
@@ -309,8 +320,9 @@ mod tests {
 
     #[test]
     fn binding_lookup_is_by_item_and_never_matches_empty() {
+        let dir = temp_dir();
         let mut config = base();
-        config.bindings = vec![binding("730", "/tmp")];
+        config.bindings = vec![binding("730", &dir)];
         assert!(config.binding_for("730").is_some());
         assert!(config.binding_for("").is_none());
         assert!(config.binding_for("0").is_none());

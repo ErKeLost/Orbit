@@ -158,7 +158,7 @@ mock.module("../src/lib/rpc", () => ({
   mobileRuntime: () => false,
 }))
 
-const { useWorkspaceTabs } = await import("../src/features/shell/use-workspace-tabs")
+const { MAX_LIVE_CONNECTIONS, useWorkspaceTabs } = await import("../src/features/shell/use-workspace-tabs")
 const { useShell, HOME_WORKSPACE_ID, newHomeWorkspace } = await import("../src/features/shell/shellStore")
 
 function reset(cwd = "/p") {
@@ -499,9 +499,9 @@ describe("多 session 后台运行", () => {
   test("连接预算：超过上限时空闲后台连接被休眠，标签页保留 sessionPath", async () => {
     const tabs = useWorkspaceTabs()
     await tabs.show(HOME_WORKSPACE_ID)
-    // 直接塞 10 条空闲、有正文的连接（超过 MAX_LIVE_CONNECTIONS = 8）
+    // 直接塞 MAX_LIVE_CONNECTIONS + 2 条空闲、有正文的连接（超过 MAX_LIVE_CONNECTIONS）
     const ids: string[] = []
-    for (let i = 0; i < 10; i += 1) {
+    for (let i = 0; i < MAX_LIVE_CONNECTIONS + 2; i += 1) {
       const id = `/p#idle-${i}`
       model.connections.set(id, { cwd: "/p" })
       patch(id, { connection: "online", state: { sessionFile: `/p/idle-${i}.jsonl` }, transcript: { messages: [{ id: "user", message: { role: "user" } }], running: false } as never })
@@ -529,7 +529,7 @@ describe("多 session 后台运行", () => {
     model.connections.set(blankId, { cwd: "/p" })
     patch(blankId, { connection: "online", state: { sessionFile: "/p/unused.jsonl", messageCount: 0 } })
     const blank = useShell.getState().newWorkspace("/p", blankId, { background: true })
-    for (let i = 0; i < 8; i++) {
+    for (let i = 0; i < MAX_LIVE_CONNECTIONS; i++) {
       const id = `/p#busy-${i}`
       model.connections.set(id, { cwd: "/p" })
       patch(id, { connection: "online", transcript: { messages: [], running: true, compacting: false } })

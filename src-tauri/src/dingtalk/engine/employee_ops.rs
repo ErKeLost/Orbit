@@ -113,7 +113,7 @@ impl Core {
         Ok((spec, flow))
     }
 
-    fn launch(&self, scope: &Scope, revision: u64, flow: &str, input: &str, key: &str, source: &str) -> Result<Record, String> {
+    fn launch(&self, scope: &Scope, revision: u64, flow: &str, input: &str, key: &str, source: &str, auto_send: bool) -> Result<Record, String> {
         let record = {
             let mut inner = self.lock();
             let binding = Self::scoped_binding(&inner, scope)?;
@@ -147,6 +147,9 @@ impl Core {
                 ..Record::default()
             };
             start_flow(&mut record, flow, revision, source, None, now);
+            if let Some(work) = record.assignment.as_mut() {
+                work.auto_send = auto_send;
+            }
             inner.inbox.push(record.clone());
             self.persist_inbox(&mut inner);
             record
@@ -220,7 +223,7 @@ impl Core {
                 self.sink.changed();
                 Ok(json!({ "current": file.current }))
             }
-            Operation::Launch { revision, flow, input, key } => self.launch(scope, revision, &flow, &input, &key, "手动发起").map(|r| json!(r)),
+            Operation::Launch { revision, flow, input, key } => self.launch(scope, revision, &flow, &input, &key, "手动发起", false).map(|r| json!(r)),
             Operation::Dispatch { id, run, plan } => {
                 let record = {
                     let mut inner = self.lock();
@@ -430,7 +433,7 @@ impl Core {
             for plan in file.current.spec.schedules.clone() {
                 let Some(slot) = plan.due(now, file.clocks.get(&plan.id)) else { continue };
                 let key = format!("{}:{slot}", plan.id);
-                match self.launch(&scope, file.current.revision, &plan.flow, &plan.input, &key, "定时计划") {
+                match self.launch(&scope, file.current.revision, &plan.flow, &plan.input, &key, "定时计划", plan.auto_send) {
                     Ok(_) => {
                         let clock = file.clocks.entry(plan.id.clone()).or_default();
                         clock.slot = slot;

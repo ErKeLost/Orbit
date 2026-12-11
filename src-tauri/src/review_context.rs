@@ -344,9 +344,14 @@ fn expand_includes(root: &Path, text: &str) -> String {
 
 fn expand_home(input: &str) -> PathBuf {
     if input == "~" {
-        return dirs_home().map(PathBuf::from).unwrap_or_else(|| PathBuf::from(input));
+        return dirs_home()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(input));
     }
-    if let Some(rest) = input.strip_prefix("~/") {
+    if let Some(rest) = input
+        .strip_prefix("~/")
+        .or_else(|| input.strip_prefix("~\\"))
+    {
         return dirs_home()
             .map(|home| PathBuf::from(home).join(rest))
             .unwrap_or_else(|| PathBuf::from("~").join(rest));
@@ -355,5 +360,12 @@ fn expand_home(input: &str) -> PathBuf {
 }
 
 fn dirs_home() -> Option<String> {
-    std::env::var("HOME").ok().filter(|value| !value.is_empty())
+    std::env::var("HOME")
+        .ok()
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|value| !value.is_empty())
+        })
 }

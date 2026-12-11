@@ -53,11 +53,37 @@ pub(crate) fn managed_binary(data_dir: &Path) -> PathBuf {
     managed_package_dir(data_dir).join("vendor").join(name)
 }
 
+/// Windows 上 `npm install -g` 会生成 `dws.cmd` / `dws.bat` 包装脚本。直接经 `cmd.exe` 启动会因
+/// Rust CVE-2024-24576 拒绝带换行的参数，也会干扰工作目录，因此优先解包到 `vendor/dws.exe` 原生二进制。
+#[cfg(any(windows, test))]
+fn unwrap_windows_shim(path: PathBuf) -> PathBuf {
+    let is_shim = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+    if !is_shim {
+        return path;
+    }
+    let Some(shim_dir) = path.parent() else {
+        return path;
+    };
+    let mut candidates = vec![
+        shim_dir.join("node_modules").join(DWS_PACKAGE).join("vendor").join("dws.exe"),
+    ];
+    if let Some(parent) = shim_dir.parent() {
+        candidates.push(parent.join("node_modules").join(DWS_PACKAGE).join("vendor").join("dws.exe"));
+        candidates.push(parent.join(DWS_PACKAGE).join("vendor").join("dws.exe"));
+    }
+    candidates.into_iter().find(|candidate| candidate.is_file()).unwrap_or(path)
+}
+
 pub(crate) fn resolve(configured: &str, data_dir: &Path) -> Result<Resolved, String> {
     let configured = configured.trim();
     if !configured.is_empty() {
         let path = PathBuf::from(configured);
         return if path.is_file() {
+            #[cfg(windows)]
+            let path = unwrap_windows_shim(path);
             Ok(Resolved { path, managed: false })
         } else {
             Err(format!("指定的 dws 路径不存在：{configured}"))
@@ -68,7 +94,11 @@ pub(crate) fn resolve(configured: &str, data_dir: &Path) -> Result<Resolved, Str
         return Ok(Resolved { path: managed, managed: true });
     }
     crate::github_inbox::resolve_gui_binary("dws")
-        .map(|path| Resolved { path, managed: false })
+        .map(|path| {
+            #[cfg(windows)]
+            let path = unwrap_windows_shim(path);
+            Resolved { path, managed: false }
+        })
         .ok_or_else(|| "没有找到 dws。可以在设置里一键安装，或自己安装：npm install -g dingtalk-workspace-cli".to_string())
 }
 
@@ -569,9 +599,36 @@ mod tests {
         let binary = managed_binary(data);
         assert!(binary.starts_with("/data/orbit/dingtalk/node_modules/dingtalk-workspace-cli/vendor"));
         assert!(!binary.to_string_lossy().contains(".bin"), "not the node launcher script");
-        let args = npm_install_args(&managed_prefix(data));
-        assert!(args.windows(2).any(|w| w == ["--prefix", "/data/orbit/dingtalk"]));
+        let prefix = managed_prefix(data);
+        let args = npm_install_args(&prefix);
+        assert!(args.windows(2).any(|w| w == ["--prefix", prefix.to_string_lossy().as_ref()]));
         assert!(args.contains(&DWS_PACKAGE.to_string()));
+    }
+
+    #[test]
+    fn windows_cmd_shim_unwraps_to_vendor_native_binary() {
+        let dir = std::env::temp_dir().join(format!("orbit-dws-shim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let npm_dir = dir.join("npm");
+        let shim = npm_dir.join("dws.cmd");
+        let vendor = npm_dir.join("node_modules").join(DWS_PACKAGE).join("vendor").join("dws.exe");
+        std::fs::create_dir_all(vendor.parent().unwrap()).unwrap();
+        std::fs::write(&shim, "@ECHO off\r\n").unwrap();
+        // Without vendor/dws.exe present, keep the shim as-is.
+        assert_eq!(unwrap_windows_shim(shim.clone()), shim);
+        std::fs::write(&vendor, b"MZ").unwrap();
+        assert_eq!(unwrap_windows_shim(shim), vendor);
+
+        // Also check <shim_dir>/../node_modules/dingtalk-workspace-cli/vendor/dws.exe
+        let bin_dir = dir.join("prefix").join("bin");
+        let bin_shim = bin_dir.join("dws.BAT");
+        let parent_vendor = dir.join("prefix").join("node_modules").join(DWS_PACKAGE).join("vendor").join("dws.exe");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(parent_vendor.parent().unwrap()).unwrap();
+        std::fs::write(&bin_shim, "@ECHO off\r\n").unwrap();
+        std::fs::write(&parent_vendor, b"MZ").unwrap();
+        assert_eq!(unwrap_windows_shim(bin_shim), parent_vendor);
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn resolution_prefers_an_explicit_path_then_the_managed_copy() {

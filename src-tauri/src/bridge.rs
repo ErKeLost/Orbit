@@ -65,14 +65,14 @@ fn worker_key(workers: &HashMap<String, Worker>, project: &str) -> Option<String
     if workers.contains_key(project) {
         return Some(project.to_owned());
     }
-    let canonical = PathBuf::from(project).canonicalize().ok()?;
+    let canonical = native_path(&PathBuf::from(project).canonicalize().ok()?);
     // Several workers can share one directory (one session each). Pick the smallest id
     // rather than whichever the HashMap happens to yield first: the frontend resolves a
     // lost route the same deterministic way, and the two sides must agree on which
     // process "this project" means.
     workers
         .iter()
-        .filter(|(_, worker)| worker.cwd == canonical)
+        .filter(|(_, worker)| same_native_path(&worker.cwd, &canonical))
         .map(|(id, _)| id)
         .min()
         .cloned()
@@ -139,6 +139,8 @@ impl Bridge {
         if let Some(worker) = worker {
             drop(worker.stdin);
             if let Ok(mut child) = worker.child.lock() {
+                #[cfg(windows)]
+                crate::windows::kill_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
             }
@@ -209,13 +211,16 @@ pub(crate) fn executable(name: &str) -> Result<PathBuf, String> {
     if let Ok(found) = where_exe.output() {
         if let Some(path) = String::from_utf8_lossy(&found.stdout)
             .lines()
+            .map(str::trim)
             .map(PathBuf::from)
-            .find(|path| path.is_file())
+            .find(|path| path.extension().is_some() && path.is_file())
         {
             return Ok(path);
         }
     }
-    let script = format!("Get-Command {name} -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source");
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Command {name} -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Source"
+    );
     let mut powershell = Command::new("powershell.exe");
     powershell.args(["-NoLogo", "-Command", &script]);
     crate::hide_window_console(&mut powershell);
@@ -224,7 +229,7 @@ pub(crate) fn executable(name: &str) -> Result<PathBuf, String> {
             .lines()
             .map(str::trim)
             .map(PathBuf::from)
-            .find(|path| path.is_file())
+            .find(|path| path.extension().is_some() && path.is_file())
         {
             return Ok(path);
         }
@@ -242,20 +247,25 @@ pub(crate) fn executable(name: &str) -> Result<PathBuf, String> {
 fn pi_path() -> Result<PathBuf, String> {
     let launcher = executable("pi")?;
     #[cfg(windows)]
-    if matches!(
-        launcher
-            .extension()
-            .and_then(|extension| extension.to_str()),
-        Some("cmd" | "ps1")
-    ) {
+    if launcher
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("ps1"))
+    {
         if let Some(parent) = launcher.parent() {
-            let script =
-                parent.join("node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js");
-            if script.is_file() {
-                return script
-                    .canonicalize()
-                    .map(|path| native_path(&path))
-                    .map_err(|error| error.to_string());
+            for base in [Some(parent), parent.parent()].into_iter().flatten() {
+                for relative in [
+                    "node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js",
+                    "node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
+                ] {
+                    let script = base.join(relative);
+                    if script.is_file() {
+                        return script
+                            .canonicalize()
+                            .map(|path| native_path(&path))
+                            .map_err(|error| error.to_string());
+                    }
+                }
             }
         }
     }
@@ -444,13 +454,37 @@ fn probe_pi_once(
             )
         }
     };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = thread::spawn(move || {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let mut poll_ms = 2u64;
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) => {}
             Err(error) => {
+                #[cfg(windows)]
+                crate::windows::kill_tree(child.id());
                 let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_reader.join();
+                let _ = stderr_reader.join();
                 return ProbeOutcome::failed(
                     invocation,
                     started.elapsed().as_millis() as u64,
@@ -459,30 +493,33 @@ fn probe_pi_once(
             }
         }
         if std::time::Instant::now() >= deadline {
+            #[cfg(windows)]
+            crate::windows::kill_tree(child.id());
             let _ = child.kill();
             let _ = child.wait();
+            let stdout_bytes = stdout_reader.join().unwrap_or_default();
+            let stderr_bytes = stderr_reader.join().unwrap_or_default();
             let mut outcome = ProbeOutcome::failed(
                 invocation,
                 started.elapsed().as_millis() as u64,
                 format!("--version 在 {:.0} 秒内没有退出", timeout.as_secs_f64()),
             );
             outcome.timed_out = true;
+            outcome.stdout_tail = tail(&String::from_utf8_lossy(&stdout_bytes), 400);
+            outcome.stderr_tail = tail(&String::from_utf8_lossy(&stderr_bytes), 600);
             return outcome;
         }
-        thread::sleep(std::time::Duration::from_millis(25));
-    }
-    let elapsed_ms = started.elapsed().as_millis() as u64;
-    let output = match child.wait_with_output() {
-        Ok(output) => output,
-        Err(error) => {
-            return ProbeOutcome::failed(invocation, elapsed_ms, format!("读取 Pi 输出失败：{error}"))
-        }
+        thread::sleep(std::time::Duration::from_millis(poll_ms));
+        poll_ms = (poll_ms * 2).min(25);
     };
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-    let version = output.status.success().then(|| parse_pi_version(&stdout)).flatten();
-    let reason = if !output.status.success() {
-        Some(match output.status.code() {
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).to_string();
+    let version = status.success().then(|| parse_pi_version(&stdout)).flatten();
+    let reason = if !status.success() {
+        Some(match status.code() {
             Some(code) => format!("Pi --version 退出码 {code}"),
             None => "Pi --version 被信号终止".to_string(),
         })
@@ -496,7 +533,7 @@ fn probe_pi_once(
         version,
         invocation,
         elapsed_ms,
-        exit_code: output.status.code(),
+        exit_code: status.code(),
         timed_out: false,
         stdout_tail: tail(&stdout, 400),
         stderr_tail: tail(&stderr, 600),
@@ -511,6 +548,73 @@ fn probe_pi_once(
 /// the second attempt runs against warm file cache. A non-zero exit or an
 /// unparsable version is not retried, because neither is a timing problem and
 /// retrying would only double the time the user waits for a real error.
+type BinaryFingerprint = (PathBuf, u64, u128);
+
+fn binary_fingerprint(path: &Path) -> BinaryFingerprint {
+    let meta = fs::metadata(path).ok();
+    let len = meta.as_ref().map_or(0, fs::Metadata::len);
+    let mtime = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    (path.to_path_buf(), len, mtime)
+}
+
+static NODE_VERSION_CACHE: std::sync::LazyLock<Mutex<HashMap<BinaryFingerprint, String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_node_version(node: &Path) -> Result<String, String> {
+    let key = binary_fingerprint(node);
+    if let Ok(guard) = NODE_VERSION_CACHE.lock() {
+        if let Some(version) = guard.get(&key) {
+            return Ok(version.clone());
+        }
+    }
+    let version = node_version(node)?;
+    if let Ok(mut guard) = NODE_VERSION_CACHE.lock() {
+        guard.insert(key, version.clone());
+    }
+    Ok(version)
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct PiProbeCacheKey {
+    node: BinaryFingerprint,
+    pi: BinaryFingerprint,
+    executable: bool,
+    settings_json: String,
+}
+
+static PI_PROBE_CACHE: std::sync::LazyLock<Mutex<HashMap<PiProbeCacheKey, ProbeOutcome>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn cached_pi_version(
+    node: &Path,
+    pi: &Path,
+    executable: bool,
+    settings: &crate::pi_runtime_settings::PiRuntimeSettings,
+) -> ProbeOutcome {
+    let key = PiProbeCacheKey {
+        node: binary_fingerprint(node),
+        pi: binary_fingerprint(pi),
+        executable,
+        settings_json: serde_json::to_string(settings).unwrap_or_default(),
+    };
+    if let Ok(guard) = PI_PROBE_CACHE.lock() {
+        if let Some(outcome) = guard.get(&key) {
+            return outcome.clone();
+        }
+    }
+    let outcome = pi_version(node, pi, executable, settings);
+    // 仅缓存成功的探测结果，避免临时故障或用户刚补装运行时后卡在旧失败态。
+    if outcome.ok {
+        if let Ok(mut guard) = PI_PROBE_CACHE.lock() {
+            guard.insert(key, outcome.clone());
+        }
+    }
+    outcome
+}
+
 fn pi_version(
     node: &Path,
     pi: &Path,
@@ -536,10 +640,29 @@ fn pi_version(
 
 fn pi_is_executable(path: &Path) -> bool {
     use std::io::Read;
-    if path.extension().is_some_and(|extension| ["js", "mjs", "cjs"].iter().any(|value| extension == *value)) { return false; }
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            ["js", "mjs", "cjs"]
+                .iter()
+                .any(|value| extension.eq_ignore_ascii_case(value))
+        })
+    {
+        return false;
+    }
     let mut prefix = Vec::new();
-    if let Ok(file) = fs::File::open(path) { let _ = file.take(256).read_to_end(&mut prefix); }
-    let first_line = String::from_utf8_lossy(&prefix).lines().next().unwrap_or("").to_string();
+    if let Ok(file) = fs::File::open(path) {
+        let _ = file.take(256).read_to_end(&mut prefix);
+    }
+    let first_line = String::from_utf8_lossy(&prefix)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    if cfg!(windows) && first_line.starts_with("#!") {
+        return false;
+    }
     !(first_line.starts_with("#!") && first_line.contains("node"))
 }
 
@@ -640,6 +763,10 @@ fn required_resources(
             "Session guard helper",
         ),
         (
+            resources_dir.join("git-archaeology.ts"),
+            "Read-only Git archaeology tool",
+        ),
+        (
             resources_dir.join("channel-context.ts"),
             "Channel context helper",
         ),
@@ -705,7 +832,7 @@ impl RuntimePaths {
         // 下面所有 Pi/Node 参数都从这里派生，先去掉 Windows 的 `\\?\` 前缀。
         let resources_dir = native_path(&resources_dir);
         let host_node = bundled_node_path(app)?;
-        let node_version = node_version(&host_node)?;
+        let node_version = cached_node_version(&host_node)?;
         let node = orbit_process_node(host_node.clone(), app, &node_version)?;
         let (pi, pi_source) = if let Some(configured) = settings.resolved_binary()? {
             (configured, "configured")
@@ -730,7 +857,7 @@ impl RuntimePaths {
         // used to make the whole application unusable with a single opaque
         // toast; the diagnostics page now shows the real reason, and a session
         // that really cannot start fails with Pi's own stderr attached.
-        let probe = pi_version(&node, &pi, pi_executable, &settings);
+        let probe = cached_pi_version(&node, &pi, pi_executable, &settings);
         let pi_version = probe
             .version
             .clone()
@@ -1115,6 +1242,25 @@ pub(crate) fn native_path(path: &Path) -> PathBuf {
         }
     }
     path.to_path_buf()
+}
+
+pub(crate) fn same_native_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        fn norm(path: &Path) -> String {
+            let stripped = native_path(path);
+            let mut s = stripped.to_string_lossy().replace('/', "\\");
+            while s.len() > 3 && s.ends_with('\\') {
+                s.pop();
+            }
+            s
+        }
+        norm(a).eq_ignore_ascii_case(&norm(b))
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
 }
 
 pub(crate) fn project(cwd: &str) -> Result<PathBuf, String> {

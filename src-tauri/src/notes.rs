@@ -4,6 +4,10 @@
 //! the Orbit notes feature so the UI code is shared verbatim.
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -72,26 +76,23 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-fn dirs_home() -> Option<String> {
-    std::env::var("HOME").ok().filter(|value| !value.is_empty())
+fn dirs_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
 }
 
 fn expand_home(path: &str) -> PathBuf {
     if path == "~" {
-        return dirs_home()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(path));
+        return dirs_home().unwrap_or_else(|| PathBuf::from(path));
     }
-    let rest = path.strip_prefix("~/").or_else(|| {
-        if cfg!(windows) {
-            path.strip_prefix("~\\")
-        } else {
-            None
-        }
-    });
-    if let Some(rest) = rest {
+    if let Some(rest) = path
+        .strip_prefix("~/")
+        .or_else(|| path.strip_prefix("~\\"))
+    {
         if let Some(home) = dirs_home() {
-            return PathBuf::from(home).join(rest);
+            return home.join(rest);
         }
     }
     PathBuf::from(path)
@@ -116,12 +117,21 @@ fn read_note_file(path: &Path) -> Option<Note> {
     serde_json::from_str(&raw).ok()
 }
 
+static NOTE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static NOTE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn write_note_file(dir: &Path, note: &Note) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(note).map_err(|e| e.to_string())?;
     let path = note_file(dir, &note.id);
-    let tmp = dir.join(format!("{}.tmp", note.id));
+    let seq = NOTE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.{}.{}.tmp", note.id, std::process::id(), seq));
+    let _guard = NOTE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     std::fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
+    Ok(())
 }
 
 fn all_notes(dir: &Path) -> Vec<Note> {
@@ -710,5 +720,31 @@ mod tests {
         assert_eq!(slugify("Hello, World!"), "hello-world");
         assert_eq!(slugify("***"), "note");
         assert_eq!(slugify("Ä"), "note");
+    }
+
+    #[test]
+    fn concurrent_writes_to_same_note_do_not_collide() {
+        let dir = temp_dir("concurrent");
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let dir = &dir;
+                scope.spawn(move || {
+                    let note = Note {
+                        id: "shared".into(),
+                        slug: "shared".into(),
+                        title: format!("Title {i}"),
+                        body: format!("Body {i}"),
+                        tags: vec![],
+                        source_session_id: None,
+                        source_cwd: None,
+                        created_at: 1,
+                        updated_at: i,
+                    };
+                    write_note_file(dir, &note).unwrap();
+                });
+            }
+        });
+        assert!(stored_note(&dir, "shared").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

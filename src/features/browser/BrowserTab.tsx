@@ -9,8 +9,10 @@ import {
   browserViewStop,
   type ViewRect,
 } from "../../lib/browser-view"
-import { claimBrowserSurface } from "../../lib/browser-surface"
+import { claimBrowserSurface, isNativeViewOccluded, subscribeNativeViewOcclusion } from "../../lib/browser-surface"
 import { useShell } from "../shell/shellStore"
+import { LAYOUT_CHANGE_EVENT } from "../shell/paneLayout"
+import type { BrowserSashGutter } from "../shell/WorkbenchLayout"
 import { BrowserImportPrompt } from "./BrowserImportPrompt"
 import { BrowserStart } from "./BrowserStart"
 import { useBrowserImportStatus } from "../../lib/browser-import"
@@ -29,7 +31,23 @@ import "../../styles/browser-channel.css"
  * session's column, so it survives the pane it was opened from and a switch to
  * a full-page surface. This component only owns the page.
  */
-export function BrowserTab({ path, url, title, active = true, agent = false, scope }: { path: string; url: string; title?: string; active?: boolean; agent?: boolean; scope?: string }) {
+export function BrowserTab({
+  path,
+  url,
+  title,
+  active = true,
+  agent = false,
+  scope,
+  gutter,
+}: {
+  path: string
+  url: string
+  title?: string
+  active?: boolean
+  agent?: boolean
+  scope?: string
+  gutter?: BrowserSashGutter
+}) {
   const updateBrowser = useShell((state) => state.updateBrowser)
   /**
    * 这一页现在是不是浮在窗口上。
@@ -118,10 +136,12 @@ export function BrowserTab({ path, url, title, active = true, agent = false, sco
       const element = stage.current
       if (!element) return
       const rect = element.getBoundingClientRect()
-      // 收起的面板量到的是 0×0（切到设置/笔记这类整页界面时网格只是 `hidden`）：
+      const occluded = isNativeViewOccluded()
+      // 收起的面板量到的是 0×0（切到设置/笔记这类整页界面时网格只是 `hidden`），
+      // 模态弹窗/命令面板打开时也必须暂时隐藏原生子视图（Win32 HWND_TOP 永远盖在 DOM 之上）：
       // 原生子视图不是页面布局的一部分，没人报告矩形它就会浮在别的界面上。这里
       // 主动 hide —— 只是隐藏，页面本身、滚动和登录态都留着，回来重新 show 同一页。
-      if (rect.width < 1 || rect.height < 1) {
+      if (occluded || rect.width < 1 || rect.height < 1) {
         // A collapsed browser remains a valid task surface. Create/keep its
         // native page hidden, so navigation and DOM work need not reopen UI.
         if (agent) {
@@ -162,7 +182,9 @@ export function BrowserTab({ path, url, title, active = true, agent = false, sco
     schedule()
     const observer = new ResizeObserver(schedule)
     if (stage.current) observer.observe(stage.current)
+    const stopOcclusion = subscribeNativeViewOcclusion(schedule)
     window.addEventListener("resize", schedule)
+    window.addEventListener(LAYOUT_CHANGE_EVENT, schedule)
     // A pane that slides in when a split creates it changes its *position* with
     // its size unchanged, and a ResizeObserver only reports size: measuring once
     // left the view parked where the animation happened to be (measured: a page
@@ -187,7 +209,9 @@ export function BrowserTab({ path, url, title, active = true, agent = false, sco
     return () => {
       cancelled = true
       observer.disconnect()
+      stopOcclusion()
       window.removeEventListener("resize", schedule)
+      window.removeEventListener(LAYOUT_CHANGE_EVENT, schedule)
       document.removeEventListener("animationend", onAnimationEnd, true)
       window.clearInterval(poll)
       if (frame) window.cancelAnimationFrame(frame)
@@ -343,7 +367,21 @@ export function BrowserTab({ path, url, title, active = true, agent = false, sco
           and a toast at the bottom right is covered by the page's native view. */}
       {/* 所有标签页都常驻（页面不属于 pane），所以导入提示只由前台那个画一次。 */}
       {active ? <BrowserImportPrompt requested={importRequested} onClose={() => setImportRequested(false)} /> : null}
-      <div ref={stage} role="application" aria-label="浏览器页面" className="browser-stage relative min-h-0 min-w-0 flex-1 overflow-hidden outline-none">
+      <div
+        ref={stage}
+        role="application"
+        aria-label="浏览器页面"
+        style={
+          gutter
+            ? {
+                marginLeft: gutter.left ? 6 : 0,
+                marginRight: gutter.right ? 6 : 0,
+                marginBottom: gutter.bottom ? 6 : 0,
+              }
+            : undefined
+        }
+        className="browser-stage relative min-h-0 min-w-0 flex-1 overflow-hidden outline-none"
+      >
         {!live ? <BrowserStart onOpen={go} /> : null}
         {/* 页面在浮的时候，这里是空的：那一页画在窗口上层，别处的画中画卡片里。 */}
         {live && floating ? (

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import { normalizeProjectPath } from "../../lib/projects";
 import { useWorkspace } from "../../lib/store";
 import { report } from "../../lib/rpc";
 import {
@@ -77,7 +78,7 @@ export function InboxView() {
   const workspaceCwd = useWorkspace((state) => state.cwd);
   const homeDir = useWorkspace((state) => state.homeDir);
   const workspaceMode = useWorkspace((state) => state.workspaceMode);
-  const project = workspaceMode === "project" && workspaceCwd && workspaceCwd !== homeDir ? workspaceCwd : "";
+  const project = workspaceMode === "project" && workspaceCwd && (!homeDir || normalizeProjectPath(workspaceCwd) !== normalizeProjectPath(homeDir)) ? workspaceCwd : "";
   const queryClient = useQueryClient();
   const shellTabs = useWorkspaceTabs();
   // One column on a phone: the list is the surface until an item is opened, then

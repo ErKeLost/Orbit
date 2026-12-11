@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
+import { normalizeProjectPath } from "../../../lib/projects";
 import { FileDiff, LoaderCircle } from "../../../shared/ui/icons";
 import { gitFileDiff, type GitFileDiffKind } from "../../../platform/tauri/fs";
 import { buildUnifiedFileAsync } from "../model/asyncUnifiedDiff";
@@ -11,8 +12,9 @@ import { UnifiedDiffView, type UnifiedDiffFileModel } from "./UnifiedDiffView";
  * 与文件标签共享同一套三栏布局。
  */
 export function GitFileDiffView({ cwd, path, kind }: { cwd: string; path: string; kind: GitFileDiffKind }) {
-  const root = cwd.replace(/\/+$/, "");
-  const relative = path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
+  const root = normalizeProjectPath(cwd).replace(/\/+$/, "");
+  const normalizedPath = normalizeProjectPath(path);
+  const relative = root && normalizedPath.startsWith(`${root}/`) ? normalizedPath.slice(root.length + 1) : normalizedPath;
 
   const query = useQuery({
     queryKey: ["git", "file-diff", cwd, relative, kind],

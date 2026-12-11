@@ -44,7 +44,7 @@ pub(super) fn mentions_branch(text: &str, branch: &str) -> bool {
     })
 }
 
-fn referenced_development<'a>(current: &Record, inbox: &'a [Record]) -> Option<&'a Record> {
+fn referenced_development<'a>(current: &Record, inbox: &'a [Record], binding: Option<&super::model::Binding>) -> Option<&'a Record> {
     if !current.quoted_message_id.is_empty() {
         return quoted_development(current, inbox);
     }
@@ -53,19 +53,29 @@ fn referenced_development<'a>(current: &Record, inbox: &'a [Record]) -> Option<&
             && other.task_workspaces.iter().flatten().any(|workspace| {
                 workspace.worktree.as_ref().is_some_and(|tree| mentions_branch(&current.text, &tree.branch))
             })
-            && continuation_origin(current, inbox, &other.id).is_ok()
+            && continuation_origin(current, inbox, &other.id, binding).is_ok()
     });
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
 }
 
-pub(super) fn continuation_origin<'a>(current: &Record, inbox: &'a [Record], id: &str) -> Result<&'a Record, String> {
+pub(super) fn continuation_origin<'a>(
+    current: &Record,
+    inbox: &'a [Record],
+    id: &str,
+    binding: Option<&super::model::Binding>,
+) -> Result<&'a Record, String> {
     let origin = inbox.iter().find(|other| {
         other.id == id && in_scope(current, other) && other.assignment.is_none() && !other.owner_command
             && !matches!(other.status.as_str(), status::UNBOUND | status::IGNORED)
     }).ok_or("原开发任务已不存在或群绑定已变更")?;
-    if current.sender_id.is_empty() || current.sender_id != origin.sender_id {
-        return Err("请由原需求发起人在原群引用任务继续开发".into());
+    let same_sender = !current.sender_id.is_empty() && current.sender_id == origin.sender_id;
+    let authorized_collaborator = binding.is_some_and(|b| {
+        b.allow_collaborator_continue
+            || (!current.sender_id.is_empty() && b.lead_senders.contains(&current.sender_id))
+    });
+    if !same_sender && !authorized_collaborator {
+        return Err("请由原需求发起人或本群授权负责人在原群引用任务继续开发".into());
     }
     if origin.task_session.is_none() || origin.task_workspaces.is_none() {
         return Err("原任务没有可续做的开发会话，请在 Orbit 中检查".into());
@@ -166,7 +176,8 @@ impl Core {
         let (inner, owner) = self.verified_owner()?;
         let record = route_record(&inner, &owner, id, run)?;
         let cwd = crate::git::expand_home(&record.cwd);
-        let original = referenced_development(record, &inner.inbox);
+        let binding = inner.config.binding(&record.binding_id);
+        let original = referenced_development(record, &inner.inbox, binding);
         let workspaces = original.and_then(|task| task.task_workspaces.clone());
         let referenced = original.is_some() || !record.quoted_message_id.is_empty();
         drop(inner);
@@ -203,7 +214,8 @@ impl Core {
             return Ok(Some(RouteInput { task_id: record.task_origin_id.clone(), body: None }));
         }
         if record.has_development() { return Ok(None); }
-        let Some(referenced) = referenced_development(record, &inner.inbox) else { return Ok(None); };
+        let binding = inner.config.binding(&record.binding_id);
+        let Some(referenced) = referenced_development(record, &inner.inbox, binding) else { return Ok(None); };
         let task_id = referenced.development_id();
         let subject = inner.inbox.iter().find(|other| other.id == task_id && in_scope(record, other)).unwrap_or(referenced);
         Ok(Some(RouteInput { task_id: task_id.to_owned(), body: Some(classification_body(record, subject)) }))
@@ -217,10 +229,11 @@ impl Core {
         if record.assignment.is_some() || record.owner_command || (!previously_linked && record.has_development()) {
             return Err("这条消息的任务类型已变更".into());
         }
-        if !previously_linked && !referenced_development(record, &inner.inbox).is_some_and(|other| other.development_id() == task_id) {
+        let binding = inner.config.binding(&record.binding_id);
+        if !previously_linked && !referenced_development(record, &inner.inbox, binding).is_some_and(|other| other.development_id() == task_id) {
             return review("找不到这条消息对应的原开发任务".into());
         }
-        if let Err(reason) = continuation_origin(record, &inner.inbox, task_id) { return review(reason); }
+        if let Err(reason) = continuation_origin(record, &inner.inbox, task_id, binding) { return review(reason); }
         if !previously_linked {
             let mut inbox = inner.inbox.clone();
             let row = inbox.iter_mut().find(|row| row.id == id).ok_or("消息已删除")?;
@@ -233,6 +246,27 @@ impl Core {
         Ok(TaskRoute::Continue { task_id: task_id.to_owned() })
     }
 
+    /// 允许起草规划模型在不依赖 Jev Key 的情况下，根据【本群最近的工作】将无引用补充直接挂接到原开发任务分支。
+    pub(crate) fn link_continuation_by_triage(&self, id: &str, run: &str, task_id: &str) -> Result<TaskRoute, String> {
+        let (mut inner, owner) = self.verified_owner()?;
+        let record = route_record(&inner, &owner, id, run)?;
+        if record.assignment.is_some() || record.owner_command || record.has_development() {
+            return Err("这条消息的任务类型已变更".into());
+        }
+        let binding = inner.config.binding(&record.binding_id);
+        if let Err(reason) = continuation_origin(record, &inner.inbox, task_id, binding) {
+            return Ok(TaskRoute::Review { reason });
+        }
+        let mut inbox = inner.inbox.clone();
+        let row = inbox.iter_mut().find(|row| row.id == id).ok_or("消息已删除")?;
+        row.task_origin_id = task_id.to_owned();
+        super::write_json(&self.dir.join("dingtalk-inbox.json"), &inbox)?;
+        inner.inbox = inbox;
+        drop(inner);
+        self.sink.changed();
+        Ok(TaskRoute::Continue { task_id: task_id.to_owned() })
+    }
+
     pub(crate) async fn route_task(self: &Arc<Self>, id: String, run: String) -> Result<TaskRoute, String> {
         let core = self.clone();
         let (id, run, input) = tauri::async_runtime::spawn_blocking(move || {
@@ -241,7 +275,12 @@ impl Core {
         }).await.map_err(|error| error.to_string())??;
         let Some(input) = input else { return Ok(TaskRoute::Standard); };
         let decision = match input.body {
-            Some(body) => crate::voice_gate::systemone_classify(body).await.as_ref().map_or(Intent::Unclear, intent),
+            Some(body) => match crate::voice_gate::systemone_classify(body).await {
+                Ok(resp) => intent(&resp),
+                // 去 Jev 强依赖：未配置 Jev Key 或请求失败时退回 Standard，让带全量上下文的起草模型决定
+                // `continue_task` / `answer` / `develop` / `propose_plan`，不再死锁在收件箱。
+                Err(_) => Intent::Standard,
+            },
             None => Intent::Resume,
         };
         match decision {

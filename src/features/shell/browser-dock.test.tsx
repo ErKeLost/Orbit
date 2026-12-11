@@ -124,6 +124,35 @@ describe("the browser column", () => {
     expect(nativeCall).toHaveBeenCalledWith("browser_view_sync", expect.objectContaining({tab:"browser:blank-agent",visible:true}));
     bounds.mockRestore();
   });
+  test("hides the native view while a modal dialog is open and restores it on close", async () => {
+    const box = { x: 100, y: 100, width: 520, height: 600, top: 100, left: 100, right: 620, bottom: 700, toJSON: () => ({}) };
+    const bounds = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(box as DOMRect);
+    await mount();
+    let path = "";
+    await act(async () => { path = useShell.getState().openBrowser("https://example.com/modal-test"); });
+    await act(async () => { await new Promise(resolve => requestAnimationFrame(resolve)); });
+    expect(nativeCall).toHaveBeenCalledWith("browser_view_sync", expect.objectContaining({ tab: path, visible: true }));
+
+    nativeCall.mockClear();
+    const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    await act(async () => {
+      document.body.append(modal);
+      await Promise.resolve();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    });
+    expect(nativeCall).toHaveBeenCalledWith("browser_view_sync", expect.objectContaining({ tab: path, visible: false }));
+
+    nativeCall.mockClear();
+    await act(async () => {
+      modal.remove();
+      await Promise.resolve();
+      await new Promise(resolve => requestAnimationFrame(resolve));
+    });
+    expect(nativeCall).toHaveBeenCalledWith("browser_view_sync", expect.objectContaining({ tab: path, visible: true }));
+    bounds.mockRestore();
+  });
   test("stays hidden until opened, and keeps its pages when collapsed", async () => {
     const host = await mount();
     const dock = host.querySelector("[data-browser-dock]") as HTMLElement & { hidden: boolean };

@@ -1,4 +1,5 @@
 import { formatBytes, mediaKind } from "./media";
+import { normalizeProjectPath } from "./projects";
 import type { DirEntry } from "./git";
 
 /**
@@ -110,17 +111,32 @@ export function formatEntryDate(mtimeMs: number, now = Date.now()): string {
  * and a crumb that resolves against nothing opens nothing.
  */
 export function pathCrumbs(path: string, cwd = "", tail = 3): { label: string; path: string }[] {
-  const separator = path.includes("\\") && !path.startsWith("/") ? "\\" : "/";
-  const absolute = isAbsolute(path) || !cwd ? path : `${cwd.replace(/[/\\]+$/, "")}${separator}${path}`;
+  const pathIsAbs = isAbsolute(path);
+  const separator = pathIsAbs
+    ? (path.includes("\\") && !path.startsWith("/") ? "\\" : "/")
+    : ((path.includes("\\") || cwd.includes("\\")) && !cwd.startsWith("/") ? "\\" : "/");
+  const absolute = pathIsAbs || !cwd ? path : `${cwd.replace(/[/\\]+$/, "")}${separator}${path}`;
   const crumbs: { label: string; path: string }[] = [];
-  if (cwd && (absolute === cwd || absolute.startsWith(`${cwd}${separator}`))) {
-    const rest = absolute === cwd ? [] : absolute.slice(cwd.length + 1).split(/[/\\]/).filter(Boolean);
-    crumbs.push({ label: cwd.split(/[/\\]/).filter(Boolean).at(-1) ?? cwd, path: cwd });
-    rest.forEach((segment, index) => crumbs.push({ label: segment, path: `${cwd}${separator}${rest.slice(0, index + 1).join(separator)}` }));
+  const normAbs = normalizeProjectPath(absolute);
+  const normCwd = cwd ? normalizeProjectPath(cwd) : "";
+  const normCwdPrefix = normCwd.endsWith("/") ? normCwd : `${normCwd}/`;
+  if (normCwd && (normAbs === normCwd || normAbs.startsWith(normCwdPrefix))) {
+    const cwdSep = cwd.includes("\\") && !cwd.startsWith("/") ? "\\" : "/";
+    const cwdClean = /^[A-Za-z]:[/\\]+$/.test(cwd) ? `${cwd[0]}:${cwdSep}` : (cwd.replace(/[/\\]+$/, "") || "/");
+    const cwdJoinBase = cwdClean.replace(/[/\\]+$/, "");
+    const rest = normAbs === normCwd ? [] : normAbs.slice(normCwdPrefix.length).split("/").filter(Boolean);
+    crumbs.push({ label: cwdClean.split(/[/\\]/).filter(Boolean).at(-1) ?? cwdClean, path: cwdClean });
+    rest.forEach((segment, index) => crumbs.push({ label: segment, path: `${cwdJoinBase}${cwdSep}${rest.slice(0, index + 1).join(cwdSep)}` }));
   } else {
     const segments = absolute.split(/[/\\]/).filter(Boolean);
+    const hasDrive = /^[A-Za-z]:$/.test(segments[0] ?? "");
     const root = absolute.startsWith("/") ? "/" : "";
-    segments.forEach((segment, index) => crumbs.push({ label: segment, path: root + segments.slice(0, index + 1).join(separator) }));
+    segments.forEach((segment, index) => {
+      const crumbPath = hasDrive && index === 0
+        ? `${segment}${separator}`
+        : root + segments.slice(0, index + 1).join(separator);
+      crumbs.push({ label: segment, path: crumbPath });
+    });
   }
   if (crumbs.length <= tail + 1) return crumbs;
   const kept = crumbs.slice(-tail);
@@ -128,5 +144,5 @@ export function pathCrumbs(path: string, cwd = "", tail = 3): { label: string; p
 }
 
 function isAbsolute(path: string) {
-  return path.startsWith("/") || path.startsWith("~") || /^[A-Za-z]:[/\\]/.test(path);
+  return path.startsWith("/") || path.startsWith("~") || /^[A-Za-z]:(?:[/\\]|$)/.test(path);
 }

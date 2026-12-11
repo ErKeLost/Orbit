@@ -5,10 +5,10 @@ import { usePageVisible } from "./page-visibility";
 import { mobileRuntime } from "./runtime";
 import { remoteCanInvoke } from "./remote-workspace";
 
-export type GitDiffStats = { files: number; additions: number; deletions: number };
+type GitDiffStats = { files: number; additions: number; deletions: number };
 export type GitChangedFile = { path: string; status: "M" | "A" | "D" | "U"; additions: number; deletions: number };
 export type GitBranchEntry = { name: string; current: boolean; remote: string | null };
-export type GitBranches = { current: string | null; detached: boolean; branches: GitBranchEntry[] };
+type GitBranches = { current: string | null; detached: boolean; branches: GitBranchEntry[] };
 /** One listing row. `size` is 0 for folders; `mtimeMs` is 0 when unknown. */
 export type DirEntry = { name: string; path: string; isDir: boolean; ignored: boolean; size: number; mtimeMs: number };
 
@@ -25,10 +25,10 @@ function hasWorkspaceBackend() {
   return target === "desktop" || target === "mobile";
 }
 
-export const gitDiffStats = (cwd: string) => invoke<GitDiffStats>("git_diff_stats", { cwd });
+const gitDiffStats = (cwd: string) => invoke<GitDiffStats>("git_diff_stats", { cwd });
 const gitChangedFiles = (cwd: string) => invoke<GitChangedFile[]>("git_changed_files", { cwd });
 
-export const gitBranches = (cwd: string) => invoke<GitBranches>("git_branches", { cwd });
+const gitBranches = (cwd: string) => invoke<GitBranches>("git_branches", { cwd });
 export const gitCurrentBranchKey = (cwd: string | undefined) => ["git", "current-branch", cwd] as const;
 
 async function gitCurrentBranch(cwd: string, mobile: boolean) {

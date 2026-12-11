@@ -91,15 +91,23 @@ export type RequestBudgetResult<T extends BudgetMessage> = {
   overLimit: boolean
 }
 
-/** 一张图片在消息里的位置：用它做「留下还是略去」的键，位置比对象引用省。 */
-type ImageSlot = { message: number; block: number; bytes: number }
+/** 一张图片在消息里的位置（支持一级块及 `tool_result.content` 嵌套块）。 */
+type ImageSlot = { message: number; path: string; bytes: number }
 
-const slotKey = (slot: { message: number; block: number }) => `${slot.message}:${slot.block}`
+const slotKey = (slot: { message: number; path: string }) => `${slot.message}:${slot.path}`
 
 function isImageBlock(block: unknown): block is { type: "image"; data: string; mimeType?: string } {
   if (!block || typeof block !== "object") return false
   const value = block as BudgetBlock
   return value.type === "image" && typeof value.data === "string" && value.data.length > 0
+}
+
+/** 含控制字符（如 MIME 换行 `\r\n`）、引号、反斜杠或非 ASCII 时按真实 JSON 转义后 UTF-8 字节计数。 */
+const NEEDS_JSON_ESCAPE_OR_UTF8 = /[\u0000-\u001f"\\\u0080-\uffff]/
+
+function imageDataBytes(data: string): number {
+  if (!NEEDS_JSON_ESCAPE_OR_UTF8.test(data)) return data.length
+  return Math.max(0, serializedBytes(data) - 2)
 }
 
 function utf8Bytes(text: string): number {
@@ -147,25 +155,89 @@ export function resolveRequestBudgetSettings(stored: unknown, modelLimitBytes?: 
   }
 }
 
+function shimContentArray(content: unknown[], addBytes: (bytes: number) => void): { next: unknown[]; changed: boolean } {
+  let changed = false
+  const next = content.map((block) => {
+    if (isImageBlock(block)) {
+      changed = true
+      addBytes(imageDataBytes(block.data))
+      return { ...block, data: "" }
+    }
+    if (block && typeof block === "object" && Array.isArray((block as BudgetMessage).content)) {
+      const nested = shimContentArray((block as BudgetMessage).content as unknown[], addBytes)
+      if (nested.changed) {
+        changed = true
+        return { ...(block as Record<string, unknown>), content: nested.next }
+      }
+    }
+    return block
+  })
+  return { next, changed }
+}
+
 /**
- * 这一次请求的估算体积：非图片部分按 UTF-8 序列化算，图片部分直接数 base64 字符
- * （base64 字母表不含需要转义的字符，一个字符就是一个字节）。
+ * 这一次请求的估算体积：非图片部分按 UTF-8 序列化算，图片部分对纯 base64 直接数
+ * 字符长度，含换行/转义或非 ASCII 时按真实 JSON 转义后的 UTF-8 字节数计（覆盖一级
+ * 及 `tool_result.content` 嵌套图片块）。
  */
 export function estimateRequestBytes(messages: readonly BudgetMessage[]): number {
   let images = 0
   const shimmed = messages.map((message) => {
     const content = message.content
     if (!Array.isArray(content)) return message
-    let changed = false
-    const next = content.map((block) => {
-      if (!isImageBlock(block)) return block
-      changed = true
-      images += block.data.length
-      return { ...block, data: "" }
+    const { next, changed } = shimContentArray(content, (bytes) => {
+      images += bytes
     })
     return changed ? { ...message, content: next } : message
   })
   return serializedBytes(shimmed) + images
+}
+
+function collectImageSlots(content: unknown[], message: number, prefix: string, out: ImageSlot[]): void {
+  for (const [position, item] of content.entries()) {
+    const path = prefix ? `${prefix}.${position}` : String(position)
+    if (isImageBlock(item)) {
+      out.push({ message, path, bytes: imageDataBytes(item.data) })
+    } else if (item && typeof item === "object" && Array.isArray((item as BudgetMessage).content)) {
+      collectImageSlots((item as BudgetMessage).content as unknown[], message, path, out)
+    }
+  }
+}
+
+function rewriteContentArray(
+  content: unknown[],
+  message: number,
+  prefix: string,
+  kept: ReadonlySet<string>,
+  placeholderText: string,
+  state: { placed: boolean },
+): unknown[] {
+  const keptBlocks: unknown[] = []
+  for (const [position, block] of content.entries()) {
+    const path = prefix ? `${prefix}.${position}` : String(position)
+    if (isImageBlock(block) && !kept.has(slotKey({ message, path }))) {
+      if (!state.placed) {
+        keptBlocks.push({ type: "text", text: placeholderText })
+        state.placed = true
+      }
+      continue
+    }
+    if (block && typeof block === "object" && Array.isArray((block as BudgetMessage).content)) {
+      const nestedState = { placed: false }
+      const nested = rewriteContentArray(
+        (block as BudgetMessage).content as unknown[],
+        message,
+        path,
+        kept,
+        placeholderText,
+        nestedState,
+      )
+      keptBlocks.push({ ...(block as Record<string, unknown>), content: nested })
+      continue
+    }
+    keptBlocks.push(block)
+  }
+  return keptBlocks
 }
 
 function placeholder(settings: RequestBudgetSettings, count: number, reason: "count" | "budget" | "both"): string {
@@ -209,9 +281,7 @@ export function applyRequestBudget<T extends BudgetMessage>(
   for (const [message, entry] of messages.entries()) {
     const content = entry.content
     if (!Array.isArray(content)) continue
-    for (const [block, item] of content.entries()) {
-      if (isImageBlock(item)) images.push({ message, block, bytes: item.data.length })
-    }
+    collectImageSlots(content, message, "", images)
   }
   if (!images.length) return unchanged
 
@@ -231,38 +301,44 @@ export function applyRequestBudget<T extends BudgetMessage>(
     keptCount += 1
     keptBytes += image.bytes
   }
-  const droppedByBudget = candidates.length - keptCount
-  const dropped = droppedByCount + droppedByBudget
-  if (dropped === 0) return unchanged
 
-  const kept = new Set(candidates.slice(candidates.length - keptCount).map(slotKey))
-  const droppedByMessage = new Map<number, number>()
-  for (const image of images) {
-    if (kept.has(slotKey(image))) continue
-    droppedByMessage.set(image.message, (droppedByMessage.get(image.message) ?? 0) + 1)
-  }
-  const reason = droppedByCount && droppedByBudget ? "both" : droppedByCount ? "count" : "budget"
-  const next = messages.map((message, index) => {
-    const count = droppedByMessage.get(index)
-    if (!count) return message
-    const content = message.content as unknown[]
-    const keptBlocks: unknown[] = []
-    let placed = false
-    for (const [position, block] of content.entries()) {
-      if (isImageBlock(block) && !kept.has(slotKey({ message: index, block: position }))) {
-        if (!placed) {
-          keptBlocks.push({ type: "text", text: placeholder(settings, count, reason) })
-          placed = true
-        }
-        continue
-      }
-      keptBlocks.push(block)
+  const buildTrimmed = (keepN: number) => {
+    const droppedByBudget = candidates.length - keepN
+    const dropped = droppedByCount + droppedByBudget
+    if (dropped === 0) return unchanged
+    const kept = new Set(candidates.slice(candidates.length - keepN).map(slotKey))
+    const droppedByMessage = new Map<number, number>()
+    for (const image of images) {
+      if (kept.has(slotKey(image))) continue
+      droppedByMessage.set(image.message, (droppedByMessage.get(image.message) ?? 0) + 1)
     }
-    return { ...message, content: keptBlocks } as T
-  })
+    const reason = droppedByCount && droppedByBudget ? "both" : droppedByCount ? "count" : "budget"
+    const next = messages.map((message, index) => {
+      const count = droppedByMessage.get(index)
+      if (!count) return message
+      const content = message.content as unknown[]
+      const keptBlocks = rewriteContentArray(content, index, "", kept, placeholder(settings, count, reason), { placed: false })
+      return { ...message, content: keptBlocks } as T
+    })
+    const bytesAfter = estimateRequestBytes(next)
+    return {
+      messages: next,
+      dropped,
+      droppedByCount,
+      droppedByBudget,
+      bytesBefore: before,
+      bytesAfter,
+      limit: settings.maxRequestBytes,
+      overLimit: bytesAfter > settings.maxRequestBytes,
+    }
+  }
 
-  // 量发出去的东西本身，而不是用各部分拼一个预测值：裁剪自己插进去的占位文本也是请求
-  // 体的一部分，把它漏掉会让这个数报出一个装得下、实际装不下的请求。
-  const bytesAfter = estimateRequestBytes(next)
-  return { messages: next, dropped, droppedByCount, droppedByBudget, bytesBefore: before, bytesAfter, limit: settings.maxRequestBytes, overLimit: bytesAfter > settings.maxRequestBytes }
+  // 占位文本本身会带来数十至上百字节净增量：若恰好在边界处把总字节推超预算，
+  // 且仍有可裁剪图片（高于 keepRecentImages 保底线），再多裁最旧的一张直到落回预算内。
+  let result = buildTrimmed(keptCount)
+  while (result.overLimit && keptCount > settings.keepRecentImages) {
+    keptCount -= 1
+    result = buildTrimmed(keptCount)
+  }
+  return result
 }

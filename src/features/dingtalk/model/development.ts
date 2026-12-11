@@ -1,3 +1,4 @@
+import { normalizeProjectPath, sessionPathKey } from "../../../lib/projects";
 import { useWorkspace } from "../../../lib/store";
 import { connectionCwd, connectionOwningSession, connectionSnapshot, request, sendPrompt } from "../../../lib/rpc";
 import { attachTaskRoots, rootsAttached, taskParts, workspaceBelongsTo, workspaceRoots } from "./taskWorkspace";
@@ -17,7 +18,7 @@ export function isDevelopmentSession(file?: string): file is string {
 
 export function taskInScope(record: DingtalkRecord, status?: DingtalkStatusReport): boolean {
   return Boolean(record.ownerProfile && status?.auth.authenticated && record.ownerProfile === status.auth.ownerProfile &&
-    status.config.bindings.some(b => b.enabled && b.id === record.bindingId && b.conversationId === record.conversationId && b.cwd === record.cwd));
+    status.config.bindings.some(b => b.enabled && b.id === record.bindingId && b.conversationId === record.conversationId && normalizeProjectPath(b.cwd) === normalizeProjectPath(record.cwd)));
 }
 
 export function linkDevelopmentSession(task: DingtalkDevTask) {
@@ -37,19 +38,21 @@ export function openTaskMr(task: DingtalkDevTask) {
 const opening = new Map<string, Promise<void>>();
 export function openDevelopmentSession(record: DingtalkRecord, task: DingtalkPreparedTask,
   open: (session: { path: string; cwd: string }) => Promise<void>, getStatus: () => DingtalkStatusReport | undefined): Promise<void> {
-  const pending = opening.get(task.sessionPath);
+  const openKey = sessionPathKey(task.sessionPath);
+  const pending = opening.get(openKey);
   if (pending) return pending;
   const run = async () => {
     const inScope = () => taskInScope(record, getStatus());
     if (!inScope() || !workspaceBelongsTo(task.workspaces[0], record.cwd)) throw new Error("钉钉账号或项目绑定已变更");
     const cwd = task.cwd;
+    const cwdKey = normalizeProjectPath(cwd);
     const roots = workspaceRoots(task.workspaces);
     await open({ cwd, path: task.sessionPath });
     const id = connectionOwningSession(task.sessionPath);
-    const owns = () => Boolean(id && connectionOwningSession(task.sessionPath) === id && connectionCwd(id) === cwd && connectionSnapshot(id)?.state?.sessionFile === task.sessionPath);
+    const owns = () => Boolean(id && connectionOwningSession(task.sessionPath) === id && normalizeProjectPath(connectionCwd(id) ?? "") === cwdKey && sessionPathKey(connectionSnapshot(id)?.state?.sessionFile ?? "") === openKey);
     if (!id || !owns()) throw new Error("无法定位任务的 Pi 会话");
     const state = await request<RpcSessionState>({ type: "get_state" }, 15_000, id);
-    if (state.sessionFile !== task.sessionPath) throw new Error("Pi 未打开选定的开发会话");
+    if (sessionPathKey(state.sessionFile ?? "") !== openKey) throw new Error("Pi 未打开选定的开发会话");
     useWorkspace.getState().set({ panel: "chat" });
     if (state.isStreaming || state.isCompacting || (record.orbitOnly && record.status === "running")) return;
     await attachTaskRoots(id, roots);
@@ -84,8 +87,8 @@ export function openDevelopmentSession(record: DingtalkRecord, task: DingtalkPre
     }
     await sendPrompt({ type: "prompt", message, ...(images?.length && { images }) }, id, false, check);
   };
-  const operation = run().finally(() => opening.delete(task.sessionPath));
-  opening.set(task.sessionPath, operation);
+  const operation = run().finally(() => opening.delete(openKey));
+  opening.set(openKey, operation);
   return operation;
 }
 

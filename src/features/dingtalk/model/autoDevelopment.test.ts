@@ -83,9 +83,10 @@ ${record.cwd} → /worktrees/blue/project：分支 orbit/blue，基于 dev（sha
   expect(context).toContain("这个群没有勾选技能");
   expect(context).toContain("不建分支");
   expect(context).toContain("第一行写 CONFIDENCE: 0 到 1 的把握值");
-  // 有了独立工作树，技能里「从 base 切分支」那一步明确跳过。
+  // 有了独立工作树，技能里「从 base 切分支」那一步明确跳过，但允许按仓库规范原地重命名分支。
   expect(context).toContain("## 独立工作树（宿主已经准备好）");
-  expect(context).toContain("不要 git switch、checkout、stash，不要新建或重命名分支");
+  expect(context).toContain("严禁 `git switch` / `git checkout` 到共享基线分支");
+  expect(context).toContain("git branch -m");
   expect(context).toContain("已配置或明确要求的 MR 目标需核对远端");
   // 侧栏按原项目归集这个会话。
   expect(owningProject(task.cwd)).toBe(record.cwd);

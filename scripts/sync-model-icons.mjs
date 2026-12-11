@@ -100,7 +100,7 @@ lines.push(
 const output = lines.join("\n");
 if (check) {
   const current = existsSync(outFile) ? readFileSync(outFile, "utf8") : "";
-  if (current !== output) { console.error("src/components/modelIconCatalog.ts is out of date; run: node scripts/sync-model-icons.mjs"); process.exit(1); }
+  if (current.replace(/\r\n/g, "\n") !== output.replace(/\r\n/g, "\n")) { console.error("src/components/modelIconCatalog.ts is out of date; run: node scripts/sync-model-icons.mjs"); process.exit(1); }
   console.log(`model icon catalog up to date (${entries.length} entries, ${importsOut.size} marks)`);
 } else {
   writeFileSync(outFile, output);

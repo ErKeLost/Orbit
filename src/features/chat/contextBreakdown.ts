@@ -35,6 +35,56 @@ export const IMAGE_TOKENS = 1_100;
 const zero = (): ContextSources => ({ system: 0, conversation: 0, tools: 0, app: 0 });
 
 /**
+ * 历史 `DisplayMessage` 与已完成 `ToolSnapshot` 对象在流式更新中保持引用不变。
+ * 按对象身份做 WeakMap 缓存后，每帧只需重新估算正在流式增长的那 1 条消息或工具，
+ * 将悬停/固定 ContextMeter 期间的每帧复杂度从 O(TotalSessionChars) 降为 O(1)。
+ */
+const messageSourceCache = new WeakMap<DisplayMessage, ContextSources>();
+const toolSourceCache = new WeakMap<ToolSnapshot, ContextSources>();
+let lastSystemPrompt: string | null | undefined = undefined;
+let lastSystemPromptTokens = 0;
+
+function estimateMessageSources(entry: DisplayMessage): ContextSources {
+  const cached = messageSourceCache.get(entry);
+  if (cached) return cached;
+  const sources = zero();
+  const message = entry.message;
+  // 工具结果的消息体不进 messages（它们归到 transcript.tools），数了就重复。
+  if (message.role !== "toolResult") {
+    const content = message.content;
+    if (typeof content === "string") {
+      sources.conversation += estimateTextTokens(content);
+    } else if (Array.isArray(content)) {
+      for (const part of content) {
+        if (part.type === "image") {
+          sources.app += IMAGE_TOKENS;
+          continue;
+        }
+        if (part.type === "toolCall") {
+          // 调用参数只在这里数一次：transcript.tools 里那份是同一通调用。
+          sources.tools += estimateTextTokens(part.arguments ? JSON.stringify(part.arguments) : part.argsText);
+          continue;
+        }
+        sources.conversation += estimateTextTokens(part.text ?? part.thinking);
+      }
+    }
+  }
+  messageSourceCache.set(entry, sources);
+  return sources;
+}
+
+function estimateToolSources(tool: ToolSnapshot): ContextSources {
+  const cached = toolSourceCache.get(tool);
+  if (cached) return cached;
+  const sources = zero();
+  const result = typeof tool.result === "string" ? tool.result : tool.result == null ? "" : JSON.stringify(tool.result);
+  sources.tools = estimateTextTokens(result) + estimateTextTokens(tool.args ? JSON.stringify(tool.args) : "");
+  sources.app = IMAGE_TOKENS * (tool.images?.length ?? 0);
+  toolSourceCache.set(tool, sources);
+  return sources;
+}
+
+/**
  * 字符 → token。
  *
  * 中日韩字符按 0.7 token/字（cl100k 与 DeepSeek 分词器的中位表现），其余按
@@ -67,34 +117,21 @@ type ContextSourcesInput = {
 export function estimateContextSources({ systemPrompt, toolSchemaChars, messages = [], tools = {} }: ContextSourcesInput): ContextSources {
   const sources = zero();
   // 系统提示词 + 工具定义。工具 schema 是 JSON，基本全是 ASCII，字符数 / 4 就够。
-  sources.system = estimateTextTokens(systemPrompt) + Math.ceil((toolSchemaChars ?? 0) / 4);
+  if (systemPrompt !== lastSystemPrompt) {
+    lastSystemPrompt = systemPrompt;
+    lastSystemPromptTokens = estimateTextTokens(systemPrompt);
+  }
+  sources.system = lastSystemPromptTokens + Math.ceil((toolSchemaChars ?? 0) / 4);
   for (const entry of messages) {
-    const message = entry.message;
-    // 工具结果的消息体不进 messages（它们归到 transcript.tools），数了就重复。
-    if (message.role === "toolResult") continue;
-    const content = message.content;
-    if (typeof content === "string") {
-      sources.conversation += estimateTextTokens(content);
-      continue;
-    }
-    if (!Array.isArray(content)) continue;
-    for (const part of content) {
-      if (part.type === "image") {
-        sources.app += IMAGE_TOKENS;
-        continue;
-      }
-      if (part.type === "toolCall") {
-        // 调用参数只在这里数一次：transcript.tools 里那份是同一通调用。
-        sources.tools += estimateTextTokens(part.arguments ? JSON.stringify(part.arguments) : part.argsText);
-        continue;
-      }
-      sources.conversation += estimateTextTokens(part.text ?? part.thinking);
-    }
+    const part = estimateMessageSources(entry);
+    sources.conversation += part.conversation;
+    sources.tools += part.tools;
+    sources.app += part.app;
   }
   for (const tool of Object.values(tools)) {
-    const result = typeof tool.result === "string" ? tool.result : tool.result == null ? "" : JSON.stringify(tool.result);
-    sources.tools += estimateTextTokens(result) + estimateTextTokens(tool.args ? JSON.stringify(tool.args) : "");
-    sources.app += IMAGE_TOKENS * (tool.images?.length ?? 0);
+    const part = estimateToolSources(tool);
+    sources.tools += part.tools;
+    sources.app += part.app;
   }
   return sources;
 }
@@ -106,17 +143,23 @@ export function estimateContextSources({ systemPrompt, toolSchemaChars, messages
  * 和顶部那个大数必须是同一套账，否则用户一眼就看出「加起来不对」。
  */
 export function fitToUsed(sources: ContextSources, used: number): ContextSources {
+  if (!Number.isFinite(used)) return zero();
   const target = Math.max(0, Math.round(used));
-  const total = CONTEXT_SOURCE_KEYS.reduce((sum, key) => sum + Math.max(0, sources[key] ?? 0), 0);
+  const clean = CONTEXT_SOURCE_KEYS.map((key) => {
+    const value = sources[key];
+    return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+  });
+  const total = clean.reduce((sum, value) => sum + value, 0);
   if (target <= 0 || total <= 0) return zero();
-  const scaled = CONTEXT_SOURCE_KEYS.map((key) => (Math.max(0, sources[key] ?? 0) * target) / total);
+  const scaled = clean.map((value) => (value * target) / total);
   const tokens = scaled.map(Math.floor);
   const fractions = scaled.map((value, index) => ({ index, fraction: value - Math.floor(value) })).sort((a, b) => b.fraction - a.fraction);
   let rest = target - tokens.reduce((sum, value) => sum + value, 0);
   for (const { index } of fractions) {
     if (rest <= 0) break;
-    // 只给本来就有量的一段加，别凭空造出一段 1 token 的来源。
-    if (scaled[index] < 1) continue;
+    // 只给本来就有量（> 0）的一段加，别凭空造出没有来源的 1 token；
+    // 不能用 `< 1`，否则 0 < scaled[i] < 1 的真实来源被跳过会导致四段之和严格小于 target。
+    if (scaled[index] <= 0) continue;
     tokens[index] += 1;
     rest -= 1;
   }

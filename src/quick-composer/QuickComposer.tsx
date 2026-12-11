@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "../lib/native";
+import { IS_WIN } from "../lib/platform";
 import { listen } from "@tauri-apps/api/event";
 
 /** 主窗口广播过来的当前范围（`quick_composer.rs` 的 `QUICK_SCOPE_EVENT`）。 */
@@ -77,8 +78,14 @@ export function QuickComposer() {
   }
 
   return (
-    <div className="h-full w-full p-2">
-      <div className="flex h-full flex-col overflow-hidden rounded-panel border border-line bg-surface-canvas/95 shadow-dialog backdrop-blur-xl">
+    <div className={IS_WIN ? "h-full w-full" : "h-full w-full p-2"}>
+      <div
+        className={
+          IS_WIN
+            ? "flex h-full flex-col overflow-hidden border border-line bg-surface-canvas"
+            : "flex h-full flex-col overflow-hidden rounded-panel border border-line bg-surface-canvas/95 shadow-dialog backdrop-blur-xl"
+        }
+      >
         <div className="flex h-8 shrink-0 items-center gap-2 px-3 text-2xs text-ink-3">
           <span className="size-1.5 shrink-0 rounded-full bg-accent" />
           <span className="min-w-0 truncate font-medium text-ink-2">{projectName(cwd) || "没有项目"}</span>

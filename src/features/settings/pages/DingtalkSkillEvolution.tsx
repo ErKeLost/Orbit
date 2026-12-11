@@ -7,6 +7,7 @@ import {
 } from "../../../lib/dingtalk";
 import { Button, Disclosure, Notice, Row, Toggle } from "../../../shared/ui/controls";
 import { Sparkles } from "../../../shared/ui/icons";
+import { toast } from "../../../shared/ui/toast";
 import { reviewDingtalkSkill } from "../../dingtalk/model/skillEvolution";
 import { openDingtalkRecord } from "../../dingtalk/model/development";
 
@@ -32,6 +33,9 @@ function SkillText({ title, content }: { title: string; content: DingtalkSkillCo
       <div className="text-2xs text-ink-3">{title}</div>
       <div className="mt-1 font-medium text-ink-1">{content.name}</div>
       <p className="mt-1 break-words text-ink-2">{content.description}</p>
+      {content.routingHint ? (
+        <p className="mt-1.5 rounded bg-fill-weak px-2 py-1 text-2xs text-ink-2">路由提示：{content.routingHint}</p>
+      ) : null}
       <p className="mt-2 max-h-56 overflow-auto whitespace-pre-wrap break-words">{content.instructions}</p>
     </div>
   );
@@ -54,12 +58,17 @@ function EvolutionSettings({ owner }: { owner: string }) {
     mutationFn: (taskId: string) => reviewDingtalkSkill(taskId, owner),
     onSettled: () => void client.invalidateQueries({ queryKey: key }),
   });
+  const exportSkill = useMutation({
+    mutationFn: (skillId: string) => dingtalkSkillEvolution<{ exportedPath: string }>({ op: "exportToProject", skillId }, owner),
+    onSuccess: (res) => toast.success("已导出为标准仓库 Skill", { description: res.exportedPath }),
+    onError: (err) => toast.error("导出 Skill 失败", { description: err instanceof Error ? err.message : String(err) }),
+  });
   const view = query.data;
   if (!view) return query.isError
     ? <Row label="读取失败" description={String(query.error)}><Button onClick={() => void query.refetch()}>重试</Button></Row>
     : <Notice>正在读取自进化 Skill…</Notice>;
 
-  const busy = update.isPending || review.isPending;
+  const busy = update.isPending || review.isPending || exportSkill.isPending;
   const reviewing = view.reviewing || review.isPending;
   const error = update.error ?? review.error;
   const hasSkillsOrSuggestions = view.skills.length > 0 || view.suggestions.length > 0;
@@ -111,6 +120,9 @@ function EvolutionSettings({ owner }: { owner: string }) {
                     </Row>
                     <Row label="允许提出新版本">
                       <Toggle label={`允许 ${current.content.name} 自进化`} on={allowEvolution} disabled={busy} onChange={(on) => update.mutate({ op: "configure", skillId: id, enabled, allowEvolution: on })} />
+                    </Row>
+                    <Row label="晋升为项目标准技能" description="导出为项目 .agents/skills/<name>/SKILL.md 便于随 Git 团队共享">
+                      <Button variant="outline" disabled={busy} onClick={() => exportSkill.mutate(id)}>导出到仓库</Button>
                     </Row>
                     <Disclosure title="历史版本" className="mt-2">
                       {[...revisions].reverse().map((revision) => (

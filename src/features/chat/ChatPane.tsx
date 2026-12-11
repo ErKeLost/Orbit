@@ -61,8 +61,9 @@ function EmptySession({ cwd, onSubmitted, paneId, visible }: { cwd: string; onSu
   const wallpaper = useAppearance((state) => state.chatBackground);
   // 项目名只显示目录名（不显示整条路径）；cwd 的分隔符可能和注册的不一致，比较走比较键。
   const key = cwd ? normalizeProjectPath(cwd) : "";
+  const homeKey = homeDir ? normalizeProjectPath(homeDir) : "";
   const registered = projects.find((item) => normalizeProjectPath(item.path) === key)?.name;
-  const project = cwd && cwd !== homeDir ? registered ?? pathFolderName(cwd) : null;
+  const project = key && key !== homeKey ? registered ?? pathFolderName(cwd) : null;
   const title = project ? `What should we work on in ${project}?` : "What should we work on?";
   return (
     // `orbit-galaxy-surface` pins the whole home page to the dark theme: the
@@ -175,7 +176,10 @@ export function ChatPane({
     // 子 agent 会话开成独立标签页：当前会话（可能正在跑）不受影响。
     if (agent.sessionPath) void tabs.openSession({ path: agent.sessionPath }).catch(report);
   }, [tabs]);
-  const activity = agents && (agents.active.length > 0 || agents.recent.length > 0) ? <AgentActivityFeed snapshot={agents} onOpenAgent={openAgent} /> : undefined;
+  const activity = useMemo(
+    () => (agents && (agents.active.length > 0 || agents.recent.length > 0) ? <AgentActivityFeed snapshot={agents} onOpenAgent={openAgent} /> : undefined),
+    [agents, openAgent],
+  );
 
   const activeGroup = transcript.active < 0 ? -1 : groups.findLastIndex(group => group.start <= transcript.active && transcript.active < group.end);
   // 最后一条 assistant 消息自带的错误已由轮内（AssistantTurn）渲染；底部横幅

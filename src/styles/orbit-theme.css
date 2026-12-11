@@ -364,19 +364,6 @@ html:not(.is-mac) #root {
   color: var(--color-content);
 }
 
-/* Keep project controls from appearing as rows pass beneath the pointer. */
-.project-reorder-item[data-reordering] [data-no-drag] {
-  visibility: hidden;
-}
-
-.project-reorder-item[data-reordering] > button:first-of-type {
-  padding-right: 0;
-}
-
-.project-reorder-item[data-reordering] .project-card-stats {
-  display: flex;
-}
-
 .sidebar-glass {
   background: color-mix(in srgb, var(--color-background-base) 90%, black);
   transition: background-color var(--motion-feedback-duration)
@@ -532,144 +519,6 @@ html.has-workspace-theme.theme-light .sidebar-glass {
   mask-image: var(--chat-background-image-session-fade-mask);
 }
 
-/* Each masked copy samples the same artwork; only the image is blurred. */
-.gradient-blur-background {
-  --gradient-blur-soft: 7px;
-  --gradient-blur-strong: 18px;
-  --gradient-blur-soft-mask: linear-gradient(
-    to bottom,
-    transparent 18%,
-    #000 60%
-  );
-  --gradient-blur-strong-mask: linear-gradient(
-    to bottom,
-    transparent 28%,
-    #000 76%
-  );
-  --gradient-blur-overlay: linear-gradient(
-    to bottom,
-    transparent 16%,
-    color-mix(in srgb, var(--color-background-base) 26%, transparent) 38%,
-    color-mix(in srgb, var(--color-background-base) 55%, transparent) 55%,
-    color-mix(in srgb, var(--color-background-base) 78%, transparent) 75%
-  );
-  --gradient-blur-mask: linear-gradient(
-    to bottom,
-    #000 0 19%,
-    rgb(0 0 0 / 94%) 30%,
-    rgb(0 0 0 / 72%) 42%,
-    rgb(0 0 0 / 42%) 54%,
-    rgb(0 0 0 / 16%) 66%,
-    rgb(0 0 0 / 4%) 78%,
-    transparent 90%
-  );
-  overflow: hidden;
-  pointer-events: none;
-  background-image: var(--chat-background-image, none);
-  background-position: center;
-  background-size: cover;
-  background-repeat: no-repeat;
-  -webkit-mask-image: var(--gradient-blur-mask);
-  mask-image: var(--gradient-blur-mask);
-}
-
-.gradient-blur-preview {
-  --gradient-blur-soft: 2px;
-  --gradient-blur-strong: 5px;
-}
-
-.gradient-blur-background > span {
-  position: absolute;
-  inset: 0;
-  background-image: var(--chat-background-image, none);
-  background-position: center;
-  background-size: cover;
-  background-repeat: no-repeat;
-}
-
-.gradient-blur-background-soft {
-  filter: blur(var(--gradient-blur-soft));
-  -webkit-mask-image: var(--gradient-blur-soft-mask);
-  mask-image: var(--gradient-blur-soft-mask);
-}
-
-.gradient-blur-background-strong {
-  filter: blur(var(--gradient-blur-strong));
-  -webkit-mask-image: var(--gradient-blur-strong-mask);
-  mask-image: var(--gradient-blur-strong-mask);
-}
-
-.gradient-blur-background::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background-image:
-    repeating-linear-gradient(
-      to bottom,
-      color-mix(in srgb, var(--color-background-base) 36%, transparent) 0 1px,
-      transparent 1px 3px
-    ),
-    var(--gradient-blur-overlay);
-}
-
-.chat-pane-background > .gradient-blur-background {
-  display: none;
-  position: absolute;
-  left: var(--chat-background-left, 0);
-  top: var(--chat-background-top, 0);
-  width: var(--chat-background-width, 100%);
-  height: var(--chat-background-height, 100%);
-  z-index: -1;
-  opacity: 0;
-  transition: opacity var(--motion-feedback-duration) var(--motion-ease-out);
-}
-
-/* Keep the active transcript clear of the wide blurred haze used by the empty hero. */
-.chat-pane-background[data-session-empty="false"] > .gradient-blur-background {
-  --gradient-blur-soft: 5px;
-  --gradient-blur-strong: 12px;
-  --gradient-blur-soft-mask: linear-gradient(
-    to bottom,
-    transparent 18%,
-    #000 70%
-  );
-  --gradient-blur-strong-mask: linear-gradient(
-    to bottom,
-    transparent 22%,
-    #000 76%
-  );
-  --gradient-blur-overlay: linear-gradient(
-    to bottom,
-    transparent 15%,
-    color-mix(in srgb, var(--color-background-base) 70%, transparent) 76%
-  );
-  --gradient-blur-mask: linear-gradient(to bottom, #000 0 18%, transparent 76%);
-}
-
-html.chat-background-gradient-blur
-  .chat-pane-background[data-project-chat-background="false"]
-  > .gradient-blur-background,
-.chat-pane-background[data-project-background-effect="gradient-blur"]
-  > .gradient-blur-background {
-  display: block;
-}
-
-html.has-chat-background.chat-background-effect-ready.chat-background-gradient-blur
-  .chat-pane-background[data-project-chat-background="false"]
-  > .gradient-blur-background,
-.chat-pane-background[data-project-background-effect="gradient-blur"]
-  > .gradient-blur-background {
-  opacity: var(--chat-background-empty-opacity);
-}
-
-html.has-chat-background.chat-background-effect-ready.chat-background-gradient-blur
-  .chat-pane-background[data-project-chat-background="false"][data-session-empty="false"]
-  > .gradient-blur-background,
-.chat-pane-background[data-project-background-effect="gradient-blur"][data-session-empty="false"]
-  > .gradient-blur-background {
-  opacity: var(--chat-background-session-opacity);
-}
-
 html.has-chat-background.chat-background-effect-ready:not(
     .chat-background-gradient-blur
   )
@@ -711,25 +560,6 @@ html.has-chat-background.chat-background-effect-ready:not(
   .chat-pane-background[data-project-chat-background="false"][data-session-empty="false"]::before,
 .chat-pane-background[data-project-chat-background="true"][data-project-background-scope="empty"][data-session-empty="false"]::before {
   opacity: 0;
-}
-
-/* Scope and visibility follow the same rules as the existing image layer. */
-html.has-chat-background.chat-background-effect-ready.chat-background-gradient-blur.chat-background-empty-only
-  .chat-pane-background[data-project-chat-background="false"][data-session-empty="false"]
-  > .gradient-blur-background,
-.chat-pane-background[data-project-background-scope="empty"][data-session-empty="false"]
-  > .gradient-blur-background {
-  opacity: 0;
-}
-
-.chat-pane-background[data-session-empty="false"] > .gradient-blur-background {
-  transition-duration: 600ms;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .chat-pane-background > .gradient-blur-background {
-    transition-duration: 0ms;
-  }
 }
 
 /*
@@ -807,25 +637,6 @@ html.has-chat-background.chat-background-effect-ready.chat-background-gradient-b
   padding-bottom: 2.5rem;
 }
 
-.mono-transcript-fades {
-  --mono-transcript-mask: linear-gradient(
-    to bottom,
-    transparent,
-    #000 1.5rem,
-    #000 calc(100% - 2rem),
-    transparent
-  );
-  -webkit-mask-image: var(--mono-transcript-mask);
-  mask-image: var(--mono-transcript-mask);
-}
-
-/* Mono history is already paged in groups of ten. Lay out those turns at
-   their real heights so opening and scrolling never correct placeholders. */
-.mono-transcript-fades .transcript-turn {
-  content-visibility: visible;
-  contain-intrinsic-block-size: none;
-}
-
 .agent-transcript
   [data-transcript-search-current="true"]
   .user-message-bubble
@@ -875,576 +686,9 @@ html.has-chat-background.chat-background-effect-ready.chat-background-gradient-b
   }
 }
 
-.user-message-with-link {
-  display: block;
-}
-
 html.has-user-accent .user-message-bubble {
   background: color-mix(in srgb, var(--user-accent-color) 24%, transparent);
   border-color: color-mix(in srgb, var(--user-accent-color) 30%, transparent);
-}
-
-/*
- * A freshly sent /operator turn lights up once: the bubble blooms with a warm
- * halo, a golden sheen sweeps across it, and sparkles drift up from a glow at
- * its base, twinkling as they rise and fading out past the top edge.
- */
-.orbit-sparkles {
-  --sparkle-color: var(--warning);
-  --sparkle-glow: color-mix(in oklab, var(--warning) 90%, transparent);
-  position: absolute;
-  inset: 0;
-  overflow: hidden;
-  border-radius: inherit;
-  pointer-events: none;
-  animation: orbit-halo 2400ms 150ms ease-out both;
-}
-
-
-
-.orbit-sparkles::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(
-    105deg,
-    transparent 30%,
-    rgb(254 243 199 / 0.5) 48%,
-    rgb(251 191 36 / 0.35) 52%,
-    transparent 70%
-  );
-  transform: translateX(-120%);
-  animation: orbit-sheen 1100ms 300ms cubic-bezier(0.4, 0, 0.2, 1) both;
-}
-
-.orbit-sparkles::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: radial-gradient(
-    120% 70% at 50% 100%,
-    rgb(251 191 36 / 0.35),
-    transparent 70%
-  );
-  animation: orbit-ember-glow 2200ms 100ms ease-out both;
-}
-
-.orbit-sparkle {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: var(--x);
-  z-index: 1;
-  width: 0;
-  animation: orbit-rise var(--duration) var(--delay)
-    cubic-bezier(0.3, 0.6, 0.4, 1) both;
-}
-
-.orbit-sparkle-glyph {
-  position: absolute;
-  bottom: calc(var(--size) * -1);
-  left: calc(var(--size) / -2);
-  width: var(--size);
-  height: var(--size);
-  color: var(--sparkle-color);
-  filter: drop-shadow(0 0 3px var(--sparkle-glow));
-  animation: orbit-twinkle var(--duration) var(--delay) ease-in-out both;
-}
-
-.orbit-sparkle-ember {
-  border-radius: 9999px;
-  background: radial-gradient(circle, var(--surface-card), var(--sparkle-color) 70%);
-}
-
-@keyframes orbit-rise {
-  from {
-    transform: translate(0, 0);
-  }
-  to {
-    transform: translate(var(--drift), calc(-100% - 6px));
-  }
-}
-
-@keyframes orbit-twinkle {
-  0% {
-    opacity: 0;
-    transform: scale(0.2) rotate(0deg);
-  }
-  18% {
-    opacity: 1;
-    transform: scale(1) rotate(calc(var(--spin) * 0.3));
-  }
-  42% {
-    opacity: 0.75;
-    transform: scale(0.65) rotate(calc(var(--spin) * 0.5));
-  }
-  62% {
-    opacity: 1;
-    transform: scale(1.1) rotate(calc(var(--spin) * 0.7));
-  }
-  100% {
-    opacity: 0;
-    transform: scale(0.3) rotate(var(--spin));
-  }
-}
-
-@keyframes orbit-halo {
-  0% {
-    box-shadow:
-      0 0 0 0 rgb(245 158 11 / 0),
-      0 0 0 0 rgb(245 158 11 / 0);
-  }
-  25% {
-    box-shadow:
-      0 0 0 1px rgb(245 158 11 / 0.55),
-      0 0 24px 3px rgb(245 158 11 / 0.35);
-  }
-  100% {
-    box-shadow:
-      0 0 0 0 rgb(245 158 11 / 0),
-      0 0 0 0 rgb(245 158 11 / 0);
-  }
-}
-
-@keyframes orbit-sheen {
-  to {
-    transform: translateX(120%);
-  }
-}
-
-@keyframes orbit-ember-glow {
-  0% {
-    opacity: 0;
-  }
-  30% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 0;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .orbit-sparkles {
-    display: none;
-  }
-}
-
-/*
- * Plan and Orchestrator turns share the /operator bloom and upward exit.
- * Numbered plan marks and a small agent network keep their own shapes and
- * colors as they travel from the bottom of the bubble past its top edge.
- */
-.plan-steps,
-.orchestrator-constellation {
-  position: absolute;
-  inset: 0;
-  overflow: hidden;
-  border-radius: inherit;
-  pointer-events: none;
-  animation: turn-mode-halo 2400ms 150ms ease-out both;
-}
-
-.plan-steps::before,
-.orchestrator-constellation::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(
-    105deg,
-    transparent 30%,
-    color-mix(in srgb, var(--mode-color) 32%, transparent) 48%,
-    color-mix(in srgb, var(--mode-glow) 28%, transparent) 52%,
-    transparent 70%
-  );
-  transform: translateX(-120%);
-}
-
-.plan-steps::after,
-.orchestrator-constellation::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: radial-gradient(
-    120% 70% at 50% 100%,
-    color-mix(in srgb, var(--mode-glow) 35%, transparent),
-    transparent 70%
-  );
-  animation: orbit-ember-glow 2200ms 100ms ease-out both;
-}
-
-@keyframes turn-mode-halo {
-  0% {
-    box-shadow:
-      0 0 0 0 transparent,
-      0 0 0 0 transparent;
-  }
-  25% {
-    box-shadow:
-      0 0 0 1px color-mix(in srgb, var(--mode-glow) 60%, transparent),
-      0 0 24px 3px color-mix(in srgb, var(--mode-glow) 38%, transparent);
-  }
-  100% {
-    box-shadow:
-      0 0 0 0 transparent,
-      0 0 0 0 transparent;
-  }
-}
-
-@keyframes turn-mode-sheen {
-  to {
-    transform: translateX(120%);
-  }
-}
-
-.plan-steps {
-  --mode-color: var(--accent);
-  --mode-glow: color-mix(in oklab, var(--accent) 85%, transparent);
-  --mode-ink: var(--accent-fg);
-}
-
-.plan-steps::before {
-  animation: turn-mode-sheen 1100ms 300ms cubic-bezier(0.4, 0, 0.2, 1) both;
-}
-
-.plan-step {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: var(--x);
-  z-index: 2;
-  width: 0;
-  animation: orbit-rise var(--duration) var(--delay)
-    cubic-bezier(0.3, 0.6, 0.4, 1) both;
-}
-
-.plan-step-dot {
-  position: absolute;
-  bottom: -16px;
-  left: -8px;
-  display: grid;
-  place-items: center;
-  width: 16px;
-  height: 16px;
-  border: 1.5px solid var(--mode-color);
-  border-radius: 9999px;
-  color: var(--mode-color);
-  font-size: 8.5px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  line-height: 1;
-  box-shadow: 0 0 8px var(--mode-glow);
-  animation: plan-step-dot var(--duration) var(--delay) ease-out both;
-}
-
-.plan-step-number,
-.plan-step-check {
-  grid-area: 1 / 1;
-}
-
-.plan-step-number {
-  animation: plan-step-number var(--duration) var(--delay) ease-out both;
-}
-
-.plan-step-check {
-  width: 10px;
-  height: 10px;
-  fill: none;
-  stroke: var(--mode-ink);
-  stroke-width: 1.8;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-dasharray: 10;
-  animation: plan-step-check var(--duration) var(--delay) ease-out both;
-}
-
-.plan-step-ember {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: var(--x);
-  z-index: 1;
-  width: 0;
-  animation: orbit-rise var(--duration) var(--delay)
-    cubic-bezier(0.3, 0.6, 0.4, 1) both;
-}
-
-.plan-step-ember-glyph {
-  --spin: 0deg;
-  position: absolute;
-  bottom: calc(var(--size) * -1);
-  left: calc(var(--size) / -2);
-  width: var(--size);
-  height: var(--size);
-  border-radius: 9999px;
-  background: radial-gradient(circle, var(--surface-card), var(--mode-color) 70%);
-  box-shadow: 0 0 5px var(--mode-glow);
-  animation: orbit-twinkle var(--duration) var(--delay) ease-in-out both;
-}
-
-@keyframes plan-step-dot {
-  0% {
-    opacity: 0;
-    transform: scale(0.3);
-    background: color-mix(in srgb, var(--mode-color) 12%, transparent);
-  }
-  10% {
-    opacity: 1;
-    transform: scale(1.2);
-  }
-  20%,
-  38% {
-    transform: scale(1);
-  }
-  34% {
-    background: color-mix(in srgb, var(--mode-color) 12%, transparent);
-  }
-  44% {
-    transform: scale(1.14);
-    background: var(--mode-color);
-  }
-  52% {
-    transform: scale(1);
-  }
-  85% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 0;
-    transform: scale(0.8);
-    background: var(--mode-color);
-  }
-}
-
-@keyframes plan-step-number {
-  0%,
-  34% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  42%,
-  100% {
-    opacity: 0;
-    transform: scale(0.5);
-  }
-}
-
-@keyframes plan-step-check {
-  0%,
-  36% {
-    opacity: 0;
-    stroke-dashoffset: 10;
-  }
-  50%,
-  100% {
-    opacity: 1;
-    stroke-dashoffset: 0;
-  }
-}
-
-.orchestrator-constellation {
-  --mode-color: var(--accent-ink);
-  --mode-glow: color-mix(in oklab, var(--accent-ink) 85%, transparent);
-  --mode-spark: color-mix(in oklab, var(--accent-ink) 30%, var(--ink-1));
-}
-
-.orchestrator-constellation::before {
-  animation: turn-mode-sheen 1100ms 300ms cubic-bezier(0.4, 0, 0.2, 1) both;
-}
-
-.orchestrator-network {
-  position: absolute;
-  inset: 0;
-  animation: orchestrator-network-rise 2200ms 300ms
-    cubic-bezier(0.3, 0.6, 0.4, 1) both;
-}
-
-.orchestrator-edges {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  overflow: visible;
-}
-
-.orchestrator-edge,
-.orchestrator-pulse {
-  fill: none;
-  stroke-linecap: round;
-}
-
-.orchestrator-edge {
-  stroke: color-mix(in srgb, var(--mode-color) 60%, transparent);
-  stroke-width: 1.25;
-  stroke-dasharray: var(--length);
-  animation: orchestrator-edge-draw var(--draw) var(--delay)
-    cubic-bezier(0.3, 0.6, 0.4, 1) both;
-}
-
-/* A bright head rides the tip of each edge as it draws out. */
-.orchestrator-pulse {
-  stroke: var(--mode-spark);
-  stroke-width: 2.5;
-  stroke-dasharray: 6 var(--length);
-  filter: drop-shadow(0 0 3px var(--mode-glow));
-  animation: orchestrator-pulse var(--draw) var(--delay)
-    cubic-bezier(0.3, 0.6, 0.4, 1) both;
-}
-
-.orchestrator-hub,
-.orchestrator-node {
-  position: absolute;
-  z-index: 2;
-  width: var(--size);
-  height: var(--size);
-  margin: calc(var(--size) / -2) 0 0 calc(var(--size) / -2);
-  border-radius: 9999px;
-  background: radial-gradient(circle, var(--mode-spark), var(--mode-color) 70%);
-  box-shadow: 0 0 8px var(--mode-glow);
-}
-
-.orchestrator-hub::after,
-.orchestrator-node::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border: 1.5px solid var(--mode-color);
-  border-radius: inherit;
-  opacity: 0;
-}
-
-.orchestrator-hub {
-  --size: 8px;
-  animation: orchestrator-hub 600ms 120ms ease-out both;
-}
-
-.orchestrator-hub::after {
-  animation: orchestrator-ring 700ms 220ms ease-out both;
-}
-
-.orchestrator-node {
-  --size: 6px;
-  animation: orchestrator-node 600ms var(--delay) ease-out both;
-}
-
-.orchestrator-node[data-child="true"] {
-  --size: 4.5px;
-}
-
-.orchestrator-node::after {
-  animation: orchestrator-ring 500ms var(--delay) ease-out both;
-}
-
-@keyframes orchestrator-edge-draw {
-  from {
-    stroke-dashoffset: var(--length);
-  }
-  to {
-    stroke-dashoffset: 0;
-  }
-}
-
-@keyframes orchestrator-network-rise {
-  0% {
-    opacity: 1;
-    transform: translateY(0);
-  }
-  85% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 0;
-    transform: translateY(calc(-100% - 12px));
-  }
-}
-
-@keyframes orchestrator-pulse {
-  0% {
-    opacity: 1;
-    stroke-dashoffset: 6;
-  }
-  85% {
-    opacity: 1;
-  }
-  100% {
-    opacity: 0;
-    stroke-dashoffset: calc(var(--length) * -1);
-  }
-}
-
-@keyframes orchestrator-hub {
-  0% {
-    opacity: 0;
-    transform: scale(0.3);
-  }
-  30% {
-    opacity: 1;
-    transform: scale(1.35);
-  }
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
-@keyframes orchestrator-node {
-  0% {
-    opacity: 0;
-    transform: scale(0.2);
-  }
-  30% {
-    opacity: 1;
-    transform: scale(1.4);
-  }
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
-@keyframes orchestrator-ring {
-  0% {
-    opacity: 0.8;
-    transform: scale(1);
-  }
-  100% {
-    opacity: 0;
-    transform: scale(3.5);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .plan-steps,
-  .orchestrator-constellation {
-    display: none;
-  }
-}
-
-.edit-last-turn-composer {
-  border-style: dashed;
-  border-color: color-mix(
-    in srgb,
-    var(--user-accent-color, var(--color-accent)) 32%,
-    transparent
-  );
-}
-
-.edit-last-turn-bubble {
-  outline: 1px dashed
-    color-mix(
-      in srgb,
-      var(--user-accent-color, var(--color-accent)) 45%,
-      transparent
-    );
-  outline-offset: 1px;
-}
-
-.edit-last-turn-button {
-  color: var(--user-accent-color, var(--color-accent));
-  background: color-mix(
-    in srgb,
-    var(--user-accent-color, var(--color-accent)) 10%,
-    transparent
-  );
 }
 
 .user-message-bubble[data-draft="true"] {
@@ -1454,17 +698,6 @@ html.has-user-accent .user-message-bubble {
 html.has-user-accent .user-message-bubble[data-draft="true"] {
   background: color-mix(in srgb, var(--user-accent-color) 8%, transparent);
   border-color: color-mix(in srgb, var(--user-accent-color) 38%, transparent);
-}
-
-.user-link-preview {
-  display: inline;
-  white-space: normal;
-}
-
-.user-link-preview-title {
-  display: inline;
-  white-space: normal;
-  overflow-wrap: anywhere;
 }
 
 /*
@@ -1522,18 +755,6 @@ input,
   top: calc(35px + 0.5rem);
 }
 
-.inbox-comment-md.agent-markdown p:first-child,
-.inbox-comment-md.agent-markdown li:first-child,
-.inbox-comment-md.agent-markdown blockquote:first-child {
-  margin-top: 0;
-}
-
-.inbox-comment-md.agent-markdown p:last-child,
-.inbox-comment-md.agent-markdown li:last-child,
-.inbox-comment-md.agent-markdown blockquote:last-child {
-  margin-bottom: 0;
-}
-
 .agent-markdown [data-streamdown="blockquote"] {
   padding-left: 0;
   padding-inline-start: 1rem;
@@ -1555,16 +776,6 @@ input,
   padding-inline-start: 1.5rem;
 }
 
-.inbox-comment-md.agent-markdown blockquote {
-  margin: 0.4em 0;
-  padding: 0.15em 0;
-  padding-inline-start: 0.75em;
-  border: 0;
-  border-inline-start: 2px solid
-    color-mix(in srgb, var(--color-content) 16%, transparent);
-  color: color-mix(in srgb, var(--color-content) 55%, transparent);
-}
-
 .workspace-surface[aria-hidden="true"] {
   visibility: hidden;
   pointer-events: none;
@@ -1574,55 +785,6 @@ html.is-reordering,
 html.is-reordering * {
   -webkit-user-select: none !important;
   user-select: none !important;
-}
-
-html.is-explorer-file-dragging,
-html.is-explorer-file-dragging * {
-  cursor: grabbing !important;
-}
-
-.explorer-file-drag-preview {
-  position: fixed !important;
-  inset: 0 auto auto 0 !important;
-  z-index: 2147483647;
-  display: flex !important;
-  width: max-content !important;
-  max-width: min(280px, calc(100vw - 16px));
-  height: 26px !important;
-  align-items: center;
-  gap: 6px;
-  margin: 0 !important;
-  padding: 0 9px 0 7px !important;
-  overflow: hidden;
-  pointer-events: none !important;
-  border: 1px solid color-mix(in srgb, var(--color-content) 12%, transparent);
-  border-radius: 5px;
-  background: color-mix(
-    in srgb,
-    var(--color-background-base) 96%,
-    var(--color-content) 4%
-  ) !important;
-  box-shadow:
-    0 4px 12px rgb(0 0 0 / 18%),
-    0 1px 2px rgb(0 0 0 / 20%);
-  color: var(--color-content) !important;
-  font-size: 12px !important;
-  line-height: 1 !important;
-  white-space: nowrap;
-  opacity: 0.94 !important;
-  will-change: transform;
-  contain: paint;
-}
-
-.explorer-file-drag-preview > span {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-}
-
-html.theme-light .explorer-file-drag-preview {
-  background: var(--color-background-base) !important;
-  opacity: 1 !important;
 }
 
 html.is-resizing,
@@ -1812,6 +974,86 @@ header[data-tauri-drag-region] button {
   padding-right: 138px;
 }
 
+[data-window-controls="caption"] .screen-sheet-backdrop {
+  padding-top: calc(44px + var(--safe-top, 0px));
+}
+
+.window-resize-handle {
+  position: fixed;
+  z-index: 1001;
+  user-select: none;
+  -webkit-app-region: no-drag;
+  app-region: no-drag;
+}
+
+.window-resize-north {
+  top: 0;
+  left: 10px;
+  right: 138px;
+  height: 5px;
+  cursor: ns-resize;
+}
+
+.window-resize-south {
+  bottom: 0;
+  left: 10px;
+  right: 10px;
+  height: 5px;
+  cursor: ns-resize;
+}
+
+.window-resize-west {
+  top: 10px;
+  bottom: 10px;
+  left: 0;
+  width: 5px;
+  cursor: ew-resize;
+}
+
+.window-resize-east {
+  top: 40px;
+  bottom: 10px;
+  right: 0;
+  width: 5px;
+  cursor: ew-resize;
+}
+
+.window-resize-northwest {
+  top: 0;
+  left: 0;
+  width: 10px;
+  height: 10px;
+  z-index: 1002;
+  cursor: nwse-resize;
+}
+
+.window-resize-northeast {
+  top: 0;
+  right: 0;
+  width: 6px;
+  height: 6px;
+  z-index: 1002;
+  cursor: nesw-resize;
+}
+
+.window-resize-southwest {
+  bottom: 0;
+  left: 0;
+  width: 10px;
+  height: 10px;
+  z-index: 1002;
+  cursor: nesw-resize;
+}
+
+.window-resize-southeast {
+  bottom: 0;
+  right: 0;
+  width: 10px;
+  height: 10px;
+  z-index: 1002;
+  cursor: nwse-resize;
+}
+
 .window-controls {
   position: fixed;
   top: 0;
@@ -1910,16 +1152,6 @@ header[data-tauri-drag-region] button {
   border-color: color-mix(in srgb, var(--color-content) 10%, transparent);
   border-radius: 10px;
   background: color-mix(in srgb, var(--color-content) 6%, transparent);
-}
-
-/* 完成的消息绝不能依赖厂商的淡入动画跑完才可见。Streamdown 给段落和
- * 代码块的 <pre>（.stream-block）加 opacity:0 + forwards 动画；主窗口
- * 在闪屏后面隐藏挂载时 WebKit 可能不启动这段动画，内容就永远透明——
- * 代码框里只剩头部一行。只要不在流式输出中，直接完整呈现。 */
-.agent-markdown.markdown-static .stream-block,
-.agent-markdown:not(.is-streaming) .stream-block {
-  opacity: 1;
-  animation: none;
 }
 
 .agent-markdown [data-streamdown="code-block"] {
@@ -2136,24 +1368,6 @@ header[data-tauri-drag-region] button {
   font-size: 18px;
 }
 
-.whats-new-md.agent-markdown [data-streamdown="heading-3"] {
-  margin-top: 1.15rem;
-  margin-bottom: 0.35rem;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: color-mix(in srgb, var(--color-content) 55%, transparent);
-}
-
-.whats-new-md.agent-markdown [data-streamdown="heading-3"]:first-child {
-  margin-top: 0;
-}
-
-.whats-new-md.agent-markdown ul {
-  margin-top: 0.15rem;
-}
-
 .agent-markdown [data-streamdown="code-block-header"] {
   height: auto;
   min-height: 36px;
@@ -2324,15 +1538,6 @@ header[data-tauri-drag-region] button {
   margin-inline: auto;
 }
 
-.agent-markdown .inbox-media {
-  vertical-align: middle;
-}
-
-.agent-markdown .inbox-media :is(img, img-auto-parallax),
-.agent-markdown .inbox-media video {
-  vertical-align: middle;
-}
-
 @keyframes approval-toast-in {
   from {
     opacity: 0;
@@ -2374,10 +1579,6 @@ header[data-tauri-drag-region] button {
   to {
     transform: none;
   }
-}
-
-.linked-panel-slide {
-  animation: linked-panel-slide 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* New split panes; same motion as the linked panel's slide. */
@@ -2432,10 +1633,6 @@ header[data-tauri-drag-region] button {
   }
 }
 
-.linked-panel-reveal {
-  animation: linked-panel-reveal 240ms cubic-bezier(0.22, 1, 0.36, 1) 90ms both;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .linked-panel-slide,
   .linked-panel-reveal,
@@ -2466,457 +1663,6 @@ header[data-tauri-drag-region] button {
   animation: shimmer-text var(--shimmer-duration, 2s) linear infinite;
 }
 
-/* One light sweep across a composer mode command as it appears. */
-.composer-mode-shimmer {
-  background-image: linear-gradient(
-    100deg,
-    currentColor 0 40%,
-    color-mix(in srgb, currentColor 25%, white) 50%,
-    currentColor 60% 100%
-  );
-  background-size: 300% 100%;
-  background-position: 0% 0;
-  background-clip: text;
-  -webkit-background-clip: text;
-  -webkit-text-fill-color: transparent;
-  animation: composer-mode-shimmer 900ms ease-out;
-}
-
-@keyframes composer-mode-shimmer {
-  from {
-    background-position: 100% 0;
-  }
-  to {
-    background-position: 0% 0;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .composer-mode-shimmer {
-    animation: none;
-  }
-}
-
-/* Two-frame mascot loop — a hard swap plus a one-pixel hop, arcade style. */
-.mascot-active {
-  animation: mascot-hop var(--mascot-beat, 460ms) infinite;
-}
-
-.mascot-rest {
-  animation: mascot-rest var(--mascot-beat, 460ms) infinite;
-}
-
-.mascot-talk {
-  animation: mascot-talk var(--mascot-beat, 460ms) infinite;
-}
-
-@keyframes mascot-hop {
-  0%,
-  49.99% {
-    transform: translateY(0);
-  }
-  50%,
-  100% {
-    transform: translateY(-1px);
-  }
-}
-
-@keyframes mascot-rest {
-  0%,
-  49.99% {
-    opacity: 1;
-  }
-  50%,
-  100% {
-    opacity: 0;
-  }
-}
-
-@keyframes mascot-talk {
-  0%,
-  49.99% {
-    opacity: 0;
-  }
-  50%,
-  100% {
-    opacity: 1;
-  }
-}
-
-.composer-coin-face {
-  animation: mascot-rest 320ms infinite;
-}
-
-.composer-coin-edge {
-  animation: mascot-talk 320ms infinite;
-}
-
-/* Freeze the hop while the runner is seeing stars after a chevron bonk. */
-.mascot-stunned .mascot-active,
-.mascot-stunned .mascot-rest,
-.mascot-stunned .mascot-talk {
-  animation: none;
-}
-
-.mascot-stunned .mascot-rest {
-  opacity: 1;
-}
-
-.mascot-stunned .mascot-talk {
-  opacity: 0;
-}
-
-/* The agent's name pill, which the mascot stands on. */
-.mono-pill {
-  border-color: color-mix(in srgb, var(--color-content) 14%, transparent);
-  background: color-mix(in srgb, var(--color-content) 6%, transparent);
-}
-
-/* Messaging-app bubbles. The tail is a sibling shape that inherits the
-   bubble's fill and only covers what sits outside the rounded corner, so
-   translucent bubbles never darken where the two meet. */
-.agent-chat-bubble {
-  position: relative;
-}
-
-.agent-chat-bubble-tail-left::after,
-.agent-chat-bubble-tail-right::after {
-  content: "";
-  position: absolute;
-  bottom: calc(var(--agent-bubble-radius, 12px) / -3);
-  width: calc(var(--agent-bubble-radius, 12px) * 4 / 3);
-  height: calc(var(--agent-bubble-radius, 12px) * 4 / 3);
-  background: inherit;
-  pointer-events: none;
-  -webkit-mask: var(--agent-bubble-tail) center / 100% 100% no-repeat;
-  mask: var(--agent-bubble-tail) center / 100% 100% no-repeat;
-  /* Drawn against an 18px left corner and scaled to the bubble's radius.
-     It only fills what lies outside the corner, so nothing is painted twice. */
-  --agent-bubble-tail: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M9 15.6C9.05 16.3 9.05 17.4 9.05 18.6C9.05 20 8.3 21.4 7.4 22.6Q6.9 23.4 7.8 23.5C9.6 23.3 11.6 22.3 13.2 21.5C15 20.5 16.2 19.6 17.2 18.8C17.9 18.25 18.6 18 19.6 18L18 18A18 18 0 0 1 9 15.6Z'/%3E%3C/svg%3E");
-}
-
-.agent-chat-bubble-tail-left::after {
-  left: 0;
-}
-
-.agent-chat-bubble-tail-right::after {
-  right: 0;
-  transform: scaleX(-1);
-}
-
-/* New bubbles pop up from their tail corner with a little overshoot, the
-   way a sent message lifts off the composer. */
-.agent-chat-bubble-in-left,
-.agent-chat-bubble-in-right {
-  animation: agent-chat-bubble-in 380ms cubic-bezier(0.2, 1.2, 0.4, 1) both;
-}
-
-.agent-chat-bubble-in-left {
-  transform-origin: 0% 100%;
-}
-
-.agent-chat-bubble-in-right {
-  transform-origin: 100% 100%;
-}
-
-@keyframes agent-chat-bubble-in {
-  from {
-    opacity: 0;
-    transform: scale(0.9);
-  }
-  40% {
-    opacity: 1;
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-.agent-chat-fade-in {
-  animation: agent-chat-fade-in 240ms ease-out both;
-}
-
-@keyframes agent-chat-fade-in {
-  from {
-    opacity: 0;
-  }
-}
-
-/* Typing dots rise and brighten in a wave. */
-.agent-chat-typing-dot {
-  animation: agent-chat-typing 1.1s ease-in-out infinite;
-}
-
-@keyframes agent-chat-typing {
-  0%,
-  60%,
-  100% {
-    opacity: 0.35;
-    transform: translateY(0);
-  }
-  30% {
-    opacity: 1;
-    transform: translateY(-3px);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .agent-chat-bubble-in-left,
-  .agent-chat-bubble-in-right,
-  .agent-chat-fade-in {
-    animation: none;
-  }
-
-  .agent-chat-typing-dot {
-    animation-name: agent-chat-typing-fade;
-  }
-}
-
-@keyframes agent-chat-typing-fade {
-  0%,
-  60%,
-  100% {
-    opacity: 0.35;
-  }
-  30% {
-    opacity: 1;
-  }
-}
-
-html.has-user-accent .agent-chat-user-bubble {
-  background: color-mix(in srgb, var(--user-accent-color) 24%, transparent);
-}
-
-html.theme-light .agent-chat-user-bubble {
-  background: var(--ink-1);
-  color: var(--surface-canvas);
-}
-
-html.theme-light.has-user-accent .agent-chat-user-bubble {
-  background: color-mix(in srgb, var(--user-accent-color) 24%, transparent);
-  color: var(--color-content);
-}
-
-html.theme-light .mono-pill {
-  background: var(--surface-card);
-  border-color: rgb(0 0 0 / 0.06);
-  box-shadow:
-    0 1px 2px rgb(0 0 0 / 0.06),
-    0 4px 14px rgb(0 0 0 / 0.08);
-}
-
-/* Agent chat bubbles: trim only the outer edges so paragraphs keep their gaps.
-   Each block sits in its own direction wrapper, so :first-child on the
-   paragraph itself would match every block. */
-/* A habit run's report, read inside its row on the habit page: the row's
-   own size and rhythm, with lists hung just inside the text's left edge. */
-.mono-run-report.agent-markdown {
-  font-size: 12px;
-  line-height: 20px;
-}
-
-.mono-run-report.agent-markdown p,
-.mono-run-report.agent-markdown li {
-  margin-block: 0;
-}
-
-.mono-run-report.agent-markdown > * + * {
-  margin-top: 8px;
-}
-
-.mono-run-report.agent-markdown [data-streamdown="ordered-list"],
-.mono-run-report.agent-markdown [data-streamdown="unordered-list"] {
-  margin-block: 0;
-  padding-inline-start: 14px;
-}
-
-.mono-run-report.agent-markdown li + li {
-  margin-top: 2px;
-}
-
-/* The activity panel is narrow: its steps read at the panel's size. */
-.mono-activity-steps .text-sm {
-  font-size: 12px;
-  line-height: 18px;
-}
-
-.agent-chat-bubble-md.agent-markdown > :first-child,
-.agent-chat-bubble-md.agent-markdown > .agent-markdown-block:first-child > * {
-  margin-top: 0;
-}
-
-.agent-chat-bubble-md.agent-markdown > :last-child,
-.agent-chat-bubble-md.agent-markdown > .agent-markdown-block:last-child > * {
-  margin-bottom: 0;
-}
-
-/* Inline code must fit inside the dots' 24px line box. A 24px inline-flex
-   badge on the text baseline makes even a one-line reply a pixel taller. */
-.agent-chat-bubble-md.agent-markdown :not(pre) > code {
-  min-height: 0;
-  line-height: 1.4;
-}
-
-/* Shaded pixel mascots. Motion moves half a sprite cell at a time and stays
-   unhurried; blinks swap in closed eyes instead of squashing open ones. */
-.pixel-bob {
-  animation: pixel-bob 3.6s step-end infinite;
-}
-
-.pixel-hop {
-  animation: pixel-bob 1.2s step-end infinite;
-}
-
-.pixel-frame-a {
-  animation: pixel-frame-a 600ms step-end infinite;
-}
-
-.pixel-frame-b {
-  opacity: 0;
-  animation: pixel-frame-b 600ms step-end infinite;
-}
-
-.pixel-eyes-open {
-  animation: pixel-eyes-open 5.2s step-end infinite;
-}
-
-.pixel-eyes-closed {
-  opacity: 0;
-  animation: pixel-eyes-closed 5.2s step-end infinite;
-}
-
-.pixel-bulb {
-  animation: pixel-flicker 2.4s step-end infinite;
-}
-
-@keyframes pixel-bob {
-  0% {
-    transform: translateY(0);
-  }
-  50% {
-    transform: translateY(-0.75px);
-  }
-}
-
-@keyframes pixel-frame-a {
-  0% {
-    opacity: 1;
-  }
-  50% {
-    opacity: 0;
-  }
-}
-
-@keyframes pixel-frame-b {
-  0% {
-    opacity: 0;
-  }
-  50% {
-    opacity: 1;
-  }
-}
-
-@keyframes pixel-eyes-open {
-  0% {
-    opacity: 1;
-  }
-  96% {
-    opacity: 0;
-  }
-  98.5% {
-    opacity: 1;
-  }
-}
-
-@keyframes pixel-eyes-closed {
-  0% {
-    opacity: 0;
-  }
-  96% {
-    opacity: 1;
-  }
-  98.5% {
-    opacity: 0;
-  }
-}
-
-@keyframes pixel-flicker {
-  0% {
-    opacity: 1;
-  }
-  40% {
-    opacity: 0.7;
-  }
-  48% {
-    opacity: 1;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .pixel-mascot * {
-    animation: none !important;
-  }
-}
-
-/* Mono intro: the mascots march in and line up, then the user's mono drops
-   into the spotlight. Every step holds its end state, so reduced motion just
-   skips to the final scene. */
-.mono-intro-march {
-  animation: mono-intro-march 700ms var(--delay) cubic-bezier(0.2, 0.8, 0.3, 1)
-    both;
-}
-
-.mono-intro-march .mono-intro-hop {
-  animation: mono-intro-hop 175ms var(--delay) ease-out 4 alternate;
-}
-
-.mono-intro-drop {
-  transform-origin: bottom center;
-  animation: mono-intro-drop 650ms 1350ms ease-in both;
-}
-
-@keyframes mono-intro-march {
-  from {
-    transform: translateX(var(--from));
-  }
-}
-
-@keyframes mono-intro-hop {
-  to {
-    transform: translateY(-5px);
-  }
-}
-
-@keyframes mono-intro-drop {
-  0% {
-    transform: translateY(-240px);
-  }
-  55% {
-    transform: translateY(0);
-  }
-  68% {
-    transform: scale(1.16, 0.82);
-    animation-timing-function: ease-out;
-  }
-  84% {
-    transform: translateY(-10px) scale(0.95, 1.06);
-  }
-  100% {
-    transform: none;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .mono-intro * {
-    animation-duration: 1ms !important;
-    animation-delay: 0s !important;
-  }
-  .mono-intro .mono-intro-hop {
-    animation: none !important;
-  }
-}
-
 @keyframes shimmer-text {
   from {
     background-position: 100% center;
@@ -2931,18 +1677,6 @@ html.theme-light .mono-pill {
   overflow: hidden;
   /* Shell padding; full-screen TUIs use the alt buffer and drop to 0. */
   padding: 8px 10px;
-}
-
-.orbit-terminal--alt-screen {
-  padding: 0;
-}
-
-.orbit-terminal--alt-screen .orbit-terminal-host,
-.orbit-terminal--alt-screen .xterm,
-.orbit-terminal--alt-screen .xterm-viewport,
-.orbit-terminal--alt-screen .xterm-scrollable-element {
-  width: 100%;
-  height: 100%;
 }
 
 .orbit-terminal .xterm .xterm-scrollable-element > .scrollbar {
@@ -3117,64 +1851,6 @@ html.theme-light .mono-pill {
   border-bottom-left-radius: 8px;
 }
 
-/*
- * Prose the fold holds is the agent talking while it works — process, not
- * result. It stays readable at one notch quieter: muted ink, headings
- * demoted to bold lines, and tighter spacing, so a mid-run note never poses
- * as the answer it led to.
- */
-.zen-fold-prose .agent-markdown > :not(:last-child) {
-  margin-block-end: 0.5rem;
-}
-
-.zen-fold-prose .agent-markdown p,
-.zen-fold-prose .agent-markdown li {
-  color: color-mix(in srgb, var(--color-content) 65%, transparent);
-}
-
-.zen-fold-prose .agent-markdown p strong,
-.zen-fold-prose .agent-markdown p em,
-.zen-fold-prose .agent-markdown p [data-streamdown="strong"],
-.zen-fold-prose .agent-markdown li strong,
-.zen-fold-prose .agent-markdown li em,
-.zen-fold-prose .agent-markdown li [data-streamdown="strong"] {
-  color: color-mix(in srgb, var(--color-content) 80%, transparent) !important;
-}
-
-/* A heading in a work note is a bold line, not a display size. */
-.zen-fold-prose .agent-markdown [data-streamdown="heading-1"],
-.zen-fold-prose .agent-markdown [data-streamdown="heading-2"],
-.zen-fold-prose .agent-markdown [data-streamdown="heading-3"],
-.zen-fold-prose .agent-markdown [data-streamdown="heading-4"],
-.zen-fold-prose .agent-markdown [data-streamdown="heading-5"],
-.zen-fold-prose .agent-markdown [data-streamdown="heading-6"] {
-  margin-top: 0.75rem;
-  margin-bottom: 0.25rem;
-  font-size: 14px;
-  font-weight: 600;
-  color: color-mix(in srgb, var(--color-content) 80%, transparent);
-}
-
-.zen-fold-prose .agent-markdown [data-streamdown="blockquote"],
-.zen-fold-prose .agent-markdown .markdown-code-shell {
-  margin-block: 0.5rem;
-}
-
-.zen-fold-prose .agent-markdown [data-streamdown="code-block"],
-.zen-fold-prose .agent-markdown [data-streamdown="table-wrapper"] {
-  border-color: color-mix(in srgb, var(--color-content) 8%, transparent);
-  background: color-mix(in srgb, var(--color-content) 4%, transparent);
-}
-
-.zen-fold-prose .agent-markdown [data-streamdown="table-header-cell"],
-.zen-fold-prose .agent-markdown [data-streamdown="table-cell"] {
-  color: color-mix(in srgb, var(--color-content) 65%, transparent);
-}
-
-.zen-fold-prose .agent-markdown [data-streamdown="horizontal-rule"] {
-  margin-block: 0.75rem;
-}
-
 .zen-fold-item[data-fold-state="closed"] {
   display: grid;
   grid-template-rows: 0fr;
@@ -3343,23 +2019,6 @@ html.theme-light .mono-pill {
     cubic-bezier(0.16, 1, 0.3, 1) calc(var(--step-ms) * 0.5) both;
 }
 
-/*
- * A streamed word fading in as the paced reveal lets it out (wordFade.tsx).
- * Opacity only: a word that moved would jostle the line it is set on. The
- * fade plays as a word's span is added, and words already on screen keep
- * theirs while the reply is coming in. The spans come off once the fade
- * ends, so a finished reply hidden and shown again never replays.
- */
-@keyframes word-fade-in {
-  from {
-    opacity: 0;
-  }
-}
-
-.agent-markdown.word-fading [data-word-fade] {
-  animation: word-fade-in 320ms ease-out both;
-}
-
 @keyframes zen-thinking-pulse {
   0%,
   100% {
@@ -3370,60 +2029,9 @@ html.theme-light .mono-pill {
   }
 }
 
-.mono-details-panel[data-open="false"] {
-  display: none;
-}
-
-/* A Mono's activity rolls through one clipped line without moving the chat. */
-.mono-work-ticker {
-  height: 24px;
-  overflow: hidden;
-}
-
-.mono-work-ticker-track {
-  display: flex;
-  flex-direction: column;
-}
-
-.mono-work-ticker-row {
-  height: 24px;
-  flex-shrink: 0;
-}
-
-.mono-work-ticker-track[data-moving="true"] {
-  animation: mono-work-tick 340ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-@keyframes mono-work-tick {
-  from {
-    transform: translateY(0);
-  }
-  to {
-    transform: translateY(-24px);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .mono-work-ticker-track[data-moving="true"] {
-    animation: none;
-    transform: translateY(-24px);
-  }
-}
-
 /* The thinking line breathes while reasoning streams in. */
 .zen-thinking-pulse {
   animation: zen-thinking-pulse 1.8s ease-in-out infinite;
-}
-
-@keyframes zen-spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-/* The dashed ring on a running tool turns slowly, so the line reads as live. */
-.zen-tool-spin {
-  animation: zen-spin 3.6s linear infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -3540,352 +2148,6 @@ html.has-window-wallpaper.theme-light .popover-backdrop {
   opacity: 0;
 }
 
-/* Held on the first frame until the freshly mounted sheet has painted. */
-.btw-overlay[data-morph="pending"] .btw-sheet-body,
-.btw-overlay[data-morph="pending"] .btw-burst,
-.btw-overlay[data-morph="pending"] .btw-burst * {
-  animation-play-state: paused;
-}
-
-/* The composer's outline, carried between the session composer's box and
-   the side composer's box while their contents cross-fade inside it. */
-.btw-morph-frame {
-  position: absolute;
-  top: 0;
-  left: 0;
-  width: 0;
-  height: 0;
-  opacity: 0;
-  pointer-events: none;
-  border: 1px solid color-mix(in srgb, var(--color-content) 12%, transparent);
-  border-radius: var(--radius-lg, 0.5rem);
-  background: color-mix(in srgb, var(--color-content) 3%, transparent);
-}
-
-html.theme-light .btw-morph-frame {
-  background: var(--color-background-base);
-  box-shadow:
-    0 6px 24px color-mix(in srgb, var(--color-content) 9%, transparent),
-    0 2px 6px color-mix(in srgb, var(--color-content) 6%, transparent);
-}
-
-/*
- * Opening a side question: question marks drift up out of the composer into
- * the panel, wobbling as they rise, while the composer box glows and a sheen
- * crosses it. The /operator sparkles' cousin, in the accent color.
- */
-.btw-burst {
-  --burst-color: color-mix(
-    in srgb,
-    var(--user-accent-color, var(--color-accent)) 70%,
-    white
-  );
-  --burst-glow: color-mix(
-    in srgb,
-    var(--user-accent-color, var(--color-accent)) 75%,
-    transparent
-  );
-  position: absolute;
-  pointer-events: none;
-  border-radius: var(--radius-lg, 0.5rem);
-  animation: btw-burst-halo 1100ms 60ms ease-out both;
-}
-
-html.theme-light .btw-burst {
-  --burst-color: var(--user-accent-color, var(--color-accent));
-  --burst-glow: color-mix(
-    in srgb,
-    var(--user-accent-color, var(--color-accent)) 45%,
-    transparent
-  );
-}
-
-.btw-burst-sheen {
-  position: absolute;
-  inset: 0;
-  overflow: hidden;
-  border-radius: inherit;
-}
-
-.btw-burst-sheen::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(
-    105deg,
-    transparent 30%,
-    color-mix(in srgb, var(--burst-color) 30%, transparent) 50%,
-    transparent 70%
-  );
-  transform: translateX(-120%);
-  animation: btw-burst-sheen 900ms 140ms cubic-bezier(0.4, 0, 0.2, 1) both;
-}
-
-.btw-burst-mark {
-  position: absolute;
-  bottom: 45%;
-  left: var(--x);
-  width: 0;
-  height: 0;
-  animation: btw-mark-rise var(--duration) var(--delay)
-    cubic-bezier(0.2, 0.7, 0.3, 1) both;
-}
-
-.btw-burst-glyph {
-  position: absolute;
-  bottom: 0;
-  left: calc(var(--size) / -2);
-  width: var(--size);
-  color: var(--burst-color);
-  font-size: var(--size);
-  font-weight: 700;
-  line-height: 1;
-  text-align: center;
-  text-shadow: 0 0 6px var(--burst-glow);
-  transform-origin: 50% 80%;
-  animation: btw-mark-wobble var(--duration) var(--delay) ease-in-out both;
-}
-
-.btw-burst-ember {
-  left: calc(var(--size) / -2);
-  height: var(--size);
-  border-radius: 9999px;
-  background: radial-gradient(circle, white, var(--burst-color) 70%);
-  box-shadow: 0 0 6px var(--burst-glow);
-}
-
-@keyframes btw-mark-rise {
-  from {
-    transform: translate(0, 0);
-  }
-  to {
-    transform: translate(var(--drift), calc(var(--rise) * -1));
-  }
-}
-
-@keyframes btw-mark-wobble {
-  0% {
-    opacity: 0;
-    transform: scale(0.3) rotate(0deg);
-  }
-  15% {
-    opacity: 1;
-    transform: scale(1.15) rotate(var(--tilt));
-  }
-  45% {
-    transform: scale(0.9) rotate(calc(var(--tilt) * -0.6));
-  }
-  70% {
-    opacity: 0.9;
-    transform: scale(1) rotate(calc(var(--tilt) * 0.4));
-  }
-  100% {
-    opacity: 0;
-    transform: scale(0.6) rotate(0deg);
-  }
-}
-
-@keyframes btw-burst-halo {
-  0% {
-    box-shadow:
-      0 0 0 0 transparent,
-      0 0 0 0 transparent;
-  }
-  30% {
-    box-shadow:
-      0 0 0 1px var(--burst-glow),
-      0 0 28px 4px color-mix(in srgb, var(--burst-glow) 45%, transparent);
-  }
-  100% {
-    box-shadow:
-      0 0 0 0 transparent,
-      0 0 0 0 transparent;
-  }
-}
-
-@keyframes btw-burst-sheen {
-  to {
-    transform: translateX(120%);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .btw-burst {
-    display: none;
-  }
-}
-
-.btw-sheet {
-  top: clamp(2.5rem, 18%, 12rem);
-}
-
-/* Match the composer box it morphs out of. */
-.btw-sheet-glass {
-  border: 1px solid color-mix(in srgb, var(--color-content) 10%, transparent);
-  border-bottom: 0;
-  border-radius: var(--radius-lg, 0.5rem) var(--radius-lg, 0.5rem) 0 0;
-  box-shadow:
-    0 20px 25px -5px rgb(0 0 0 / 0.1),
-    0 8px 10px -6px rgb(0 0 0 / 0.1);
-}
-
-/* Tabs and messages arrive once the panel has mostly opened; the composer
-   is where the morph starts, so it stays put. */
-.btw-sheet-body {
-  animation: btw-body-in 240ms 100ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
-}
-
-.btw-overlay[data-state="closed"] {
-  pointer-events: none;
-}
-
-/* On close the side composer gives way to the session composer beneath
-   right away, while the panel is still folding down. */
-.btw-overlay[data-state="closed"] .btw-sheet-body,
-.btw-overlay[data-state="closed"] .btw-sheet-composer {
-  animation: btw-fade-out 120ms ease-in both;
-}
-
-@keyframes btw-body-in {
-  from {
-    opacity: 0;
-    transform: translateY(10px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-@keyframes btw-fade-out {
-  from {
-    opacity: 1;
-  }
-  to {
-    opacity: 0;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .btw-sheet-body,
-  .btw-overlay[data-state="closed"] .btw-sheet-body,
-  .btw-overlay[data-state="closed"] .btw-sheet-composer {
-    animation: none;
-  }
-}
-
-.btw-error {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 11px;
-  border: 1px solid color-mix(in oklab, var(--negative) 24%, transparent);
-  border-radius: var(--radius-control);
-  background: color-mix(in oklab, var(--negative) 7%, transparent);
-}
-
-/* The selected project mascot turns banked resets into a tiny status scene. */
-.reset-mascot-scene {
-  position: absolute;
-  right: 8px;
-  bottom: 5px;
-  width: 68px;
-  height: 68px;
-  display: grid;
-  place-items: center;
-  isolation: isolate;
-  pointer-events: none;
-}
-
-.reset-mascot-glow {
-  position: absolute;
-  inset: 14px 8px 3px;
-  z-index: -1;
-  border-radius: 999px;
-  background: currentColor;
-  opacity: 0.14;
-  filter: blur(12px);
-}
-
-.reset-mascot-sprite {
-  width: 56px;
-  height: 56px;
-  overflow: visible;
-  filter: drop-shadow(0 5px 6px rgb(0 0 0 / 0.18));
-  transform-origin: 50% 100%;
-}
-
-.reset-mascot-scene[data-reset-mascot-mood="happy"] .reset-mascot-sprite {
-  animation: reset-mascot-happy-in 720ms cubic-bezier(0.2, 0.9, 0.25, 1) both;
-}
-
-.reset-mascot-spark {
-  position: absolute;
-  width: 5px;
-  height: 5px;
-  background: currentColor;
-  box-shadow: 0 0 8px currentColor;
-  transform: rotate(45deg);
-  animation: reset-mascot-spark-in 620ms 260ms cubic-bezier(0.16, 1, 0.3, 1)
-    both;
-}
-
-.reset-mascot-spark-a {
-  top: 8px;
-  right: 7px;
-}
-
-.reset-mascot-spark-b {
-  top: 19px;
-  left: 3px;
-  width: 3px;
-  height: 3px;
-  animation-delay: 360ms;
-}
-
-@keyframes reset-mascot-happy-in {
-  0% {
-    opacity: 0;
-    transform: translateY(9px) scale(0.82);
-  }
-  30% {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
-  50% {
-    transform: translateY(-10px) rotate(-3deg) scaleY(1.05);
-  }
-  68% {
-    transform: translateY(0) scaleX(1.08) scaleY(0.92);
-  }
-  84% {
-    transform: translateY(-4px) rotate(2deg);
-  }
-  100% {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-@keyframes reset-mascot-spark-in {
-  from {
-    opacity: 0;
-    transform: rotate(45deg) scale(0);
-  }
-  to {
-    opacity: 0.7;
-    transform: rotate(45deg) scale(1);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .reset-mascot-sprite,
-  .reset-mascot-spark {
-    animation: none !important;
-  }
-}
-
 /* Centered modals: lift the content inside the stationary glass frame. */
 @keyframes modal-backdrop-in {
   from {
@@ -3919,79 +2181,6 @@ html.theme-light .btw-burst {
   .modal-backdrop,
   .modal-panel {
     animation: none;
-  }
-}
-
-/* Status-bar mark for a running terminal: three orange bars that light
-   one after another. */
-.terminal-live {
-  display: inline-flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 10px;
-}
-
-.terminal-live-bar {
-  display: block;
-  width: 4px;
-  height: 8px;
-  border-radius: 0;
-  background: var(--warning);
-  opacity: 0.4;
-}
-
-.terminal-live-bar:nth-child(1) {
-  animation: terminal-live-bar-1 3.2s linear infinite;
-}
-
-.terminal-live-bar:nth-child(2) {
-  animation: terminal-live-bar-2 3.2s linear infinite;
-}
-
-.terminal-live-bar:nth-child(3) {
-  animation: terminal-live-bar-3 3.2s linear infinite;
-}
-
-@keyframes terminal-live-bar-1 {
-  0%,
-  24.99%,
-  100% {
-    opacity: 0.4;
-  }
-  25%,
-  99.99% {
-    opacity: 0.85;
-  }
-}
-
-@keyframes terminal-live-bar-2 {
-  0%,
-  49.99%,
-  100% {
-    opacity: 0.4;
-  }
-  50%,
-  99.99% {
-    opacity: 0.85;
-  }
-}
-
-@keyframes terminal-live-bar-3 {
-  0%,
-  74.99%,
-  100% {
-    opacity: 0.4;
-  }
-  75%,
-  99.99% {
-    opacity: 0.85;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .terminal-live-bar {
-    animation: none;
-    opacity: 0.7;
   }
 }
 

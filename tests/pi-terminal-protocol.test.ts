@@ -18,6 +18,10 @@ describe("Pi program resume", () => {
     expect(await readPiResumeReport(report(args), token, project)).toEqual(args);
   });
 
+  test("matches Windows backslash and drive-letter casing between Pi cwd and normalized project path", async () => {
+    expect(await readPiResumeReport(report(args, "d:\\adny\\orbit\\"), token, "D:/adny/orbit")).toEqual(args);
+  });
+
   test("rejects reports from another terminal, another project or another program", async () => {
     expect(await readPiResumeReport(report(args), "2".repeat(64), project)).toBeUndefined();
     expect(await readPiResumeReport(report(args, "/tmp/another"), token, project)).toBeUndefined();

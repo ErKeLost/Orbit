@@ -1,5 +1,6 @@
 import type { RpcCommand } from "@earendil-works/pi-coding-agent";
 import { invoke } from "./native";
+import { sessionPathKey } from "./projects";
 import { currentPanelRevision, isSessionBusy, useWorkspace } from "./store";
 import { findBranchEntry, type BranchEntry } from "./session-branch";
 import { reduceEvent, transcriptLoading, type PiMessage, type UiRequest } from "./protocol";
@@ -94,7 +95,7 @@ export async function listSessions(project: string) {
   const rows = mobileRuntime()
    ? await runRemoteHostOperation<Rows>({name:'session.list',cwd:project})
    : native ? await invoke<Rows>('list_sessions',{cwd:project}) : []
-  return removed.size ? rows.filter(row => !removed.has(row.path)) : rows
+  return removed.size ? rows.filter(row => !removed.has(sessionPathKey(row.path))) : rows
  } finally {
   inFlightSessionLists.delete(removed)
  }
@@ -122,7 +123,7 @@ export async function renameSession(sessionPath:string,name:string,connectionId?
  if(!clean)throw new Error('标题不能为空')
  if(mobileRuntime()){await runRemoteHostOperation<null>({name:'session.rename',sessionPath,title:clean})}
  else{
-  const owner=(connectionId&&connections.has(connectionId)?connectionId:undefined)??sessionOwners.get(sessionPath)
+  const owner=(connectionId&&connections.has(connectionId)?connectionId:undefined)??sessionOwners.get(sessionPathKey(sessionPath))
   if(owner&&connections.has(owner)){
    await request({type:'set_session_name',name:clean} as RpcCommand,30000,owner)
    // 连接自己的快照里也存着这个名字（抬头、标签页读它），顺手对齐。
@@ -138,29 +139,30 @@ const sessionDeletes = new Map<string, Promise<void>>();
 
 /** Retire the writer before removing its file, then prune all lists from one place. */
 export function retireSession(sessionPath: string): Promise<void> {
- const pending = sessionDeletes.get(sessionPath)
+ const key = sessionPathKey(sessionPath)
+ const pending = sessionDeletes.get(key)
  if (pending) return pending
  const task = (async () => {
   if (mobileRuntime()) {
-   if (useWorkspace.getState().state?.sessionFile === sessionPath) await changeSession({ type: 'new_session' })
+   if (sessionPathKey(useWorkspace.getState().state?.sessionFile ?? '') === key) await changeSession({ type: 'new_session' })
   } else {
-   const writers = [...connections.keys()].filter(id => current(id).state?.sessionFile === sessionPath)
+   const writers = [...connections.keys()].filter(id => sessionPathKey(current(id).state?.sessionFile ?? '') === key)
    await Promise.all(writers.map(id => closeConnection(id, '会话已关闭')))
   }
   await deleteSession(sessionPath)
-  sessionOwners.delete(sessionPath)
+  sessionOwners.delete(key)
   forgetCachedTranscript(sessionPath)
   forgetPersistedSession(sessionPath)
   // A response captured before deletion must not write the deleted row back.
-  for (const removed of inFlightSessionLists) removed.add(sessionPath)
+  for (const removed of inFlightSessionLists) removed.add(key)
   type Rows = import('./protocol').Session[]
-  const containsSession = (rows: unknown) => Array.isArray(rows) && rows.some(row => row?.path === sessionPath)
+  const containsSession = (rows: unknown) => Array.isArray(rows) && rows.some(row => row?.path && sessionPathKey(row.path) === key)
   queryClient.setQueriesData<Rows>({
    queryKey: ['pi', 'sessions'],
    predicate: query => containsSession(query.state.data),
-  }, rows => rows?.filter(row => row.path !== sessionPath))
- })().finally(() => sessionDeletes.delete(sessionPath))
- sessionDeletes.set(sessionPath, task)
+  }, rows => rows?.filter(row => sessionPathKey(row.path) !== key))
+ })().finally(() => sessionDeletes.delete(key))
+ sessionDeletes.set(key, task)
  return task
 }
 export async function getSessionTurnDurations(sessionPath:string):Promise<Record<string,number>> { if(mobileRuntime())return runRemoteHostOperation<Record<string,number>>({name:'session.turnDurations',sessionPath});if(!native) return {}; return invoke<Record<string,number>>('session_turn_durations',{sessionPath}) }
@@ -266,8 +268,9 @@ async function changeSessionOnce(command:RpcCommand, keepPanel: boolean | undefi
  // 当成空闲去原地切，掐断的就是用户刚发出的一轮。等审批、压缩中也一样换连接。
  const busy=isSessionBusy({transcript:current(active).transcript})
  if(command.type==='switch_session'){
-  if(useWorkspace.getState().state?.sessionFile===command.sessionPath){if(mayOpenChat())useWorkspace.getState().set({panel:'chat'});return}
-  const owner=sessionOwners.get(command.sessionPath)
+  const targetKey=sessionPathKey(command.sessionPath)
+  if(sessionPathKey(useWorkspace.getState().state?.sessionFile??'')===targetKey){if(mayOpenChat())useWorkspace.getState().set({panel:'chat'});return}
+  const owner=sessionOwners.get(targetKey)
   // 这个会话的遥接已经活着（快照里有消息），切过去是瞬时的，不上骨架屏。
   if(owner&&connections.has(owner)){activateConnection(owner,cwd);if(mayOpenChat())useWorkspace.getState().set({panel:'chat'});await syncConfiguredProjectRoots(cwd,owner);await invalidateCheckoutSessions(cwd);return}
  }

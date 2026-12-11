@@ -90,6 +90,7 @@
       "resources/question.ts",
       "resources/workspace.ts",
       "resources/session-guard.ts",
+      "resources/git-archaeology.ts",
       "resources/channel-context.ts",
       "resources/subagents",
       "resources/browser-use",

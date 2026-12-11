@@ -26,6 +26,7 @@ export const TurnChangesCard = memo(function TurnChangesCard({ running }: { runn
     const shell = useShell.getState();
     shell.setSessionSidebarOpen(true);
     shell.setSidebarTab("changes");
+    shell.openWorkbenchPanel("inspector", { inspectorTab: "history" });
   };
 
   return (

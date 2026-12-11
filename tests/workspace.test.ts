@@ -8,6 +8,10 @@ import { extraRootsFromStatus, shortenPath } from "../src/lib/workspace-roots"
 describe("session extra roots", () => {
   test("drops the session home and duplicate paths", () => {
     expect(extraRoots("/work/app/", ["/work/app", "/work/api/", "/work/api", "/work/web"])).toEqual(["/work/api", "/work/web"])
+    expect(extraRoots("D:\\work\\app\\", ["d:/work/app", "D:\\work\\api\\", "d:/work/api", "D:\\work\\web"])).toEqual([
+      "D:\\work\\api",
+      "D:\\work\\web",
+    ])
   })
 
   test("reads the latest workspace entry", () => {

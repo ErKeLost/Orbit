@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { githubWorkItem, gitlabWorkItem, type WorkItem } from "../../../lib/inbox";
+import { sessionPathKey } from "../../../lib/projects";
 import { queryClient } from "../../../lib/rpc-core";
 import { useWorkspace } from "../../../lib/store";
 import { subscribeInboxLinks } from "../model/inboxLinks";
@@ -40,9 +41,10 @@ export function useLinkedSessionActivityPoller() {
     });
     const onSettled = (event: Event) => {
       const detail = (event as CustomEvent<{ cwd?: string; sessionFile?: string }>).detail;
-      if (!detail?.sessionFile || !getLinkedSessionActivity().sessions.some((session) => session.id === detail.sessionFile)) return;
-      noteSessionContinued(detail.sessionFile);
-      if (detail.cwd) void queryClient.invalidateQueries({ queryKey: ["pi", "sessions", detail.cwd] });
+      const settledKey = detail?.sessionFile ? sessionPathKey(detail.sessionFile) : "";
+      if (!settledKey || !getLinkedSessionActivity().sessions.some((session) => sessionPathKey(session.id) === settledKey)) return;
+      noteSessionContinued(detail!.sessionFile!);
+      if (detail?.cwd) void queryClient.invalidateQueries({ queryKey: ["pi", "sessions", detail.cwd] });
     };
     window.addEventListener("orbit-turn-settled", onSettled);
     rebuildLinkedSessions();
@@ -72,7 +74,8 @@ export function useLinkedSessionActivityPoller() {
       inFlight = true;
       try {
         const all = linkedTargets();
-        const current = getLinkedSessionActivity().sessions.find((session) => session.id === activeFile);
+        const activeKey = activeFile ? sessionPathKey(activeFile) : "";
+        const current = activeKey ? getLinkedSessionActivity().sessions.find((session) => sessionPathKey(session.id) === activeKey) : undefined;
         const currentKey = current && linkedWorkItemUpdateKey(current.linkedWorkItem);
         const active = all.find((target) => target.key === currentKey);
         const others = all.filter((target) => target !== active);

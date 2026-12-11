@@ -54,12 +54,15 @@ function mediaKindOf(value: string): MediaKind | null {
 }
 
 function decodeFilePath(url: string) {
-  const raw = url.replace(/^file:\/\//i, "");
-  try {
-    return decodeURIComponent(raw);
-  } catch {
-    return raw;
-  }
+  const raw = url.replace(/^file:\/\/(?:localhost)?/i, "");
+  const decoded = (() => {
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  })();
+  return decoded.replace(/^\/(?=[a-zA-Z]:)/, "");
 }
 
 /** 把作者写的地址落到一个可渲染的来源上；分不清的一律不猜。 */
@@ -83,7 +86,7 @@ function resolveMediaSource(raw: string, cwd: string): ResolvedSource {
       return source;
     }
   })();
-  if (decoded.startsWith("/") || /^[a-zA-Z]:[\\/]/.test(decoded)) {
+  if (decoded.startsWith("/") || decoded.startsWith("\\") || /^[a-zA-Z]:[\\/]/.test(decoded)) {
     return { kind: "file", path: decoded, media };
   }
   const separator = cwd.includes("\\") ? "\\" : "/";

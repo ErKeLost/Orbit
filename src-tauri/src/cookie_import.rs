@@ -121,6 +121,7 @@ struct ChromiumRoot {
 /// Chrome itself is here even though the staged-copy path already handles it:
 /// the copy is better (it also carries `Device Bound Sessions`), so the caller
 /// prefers that and uses these entries for everything else.
+#[cfg(not(target_os = "windows"))]
 const CHROMIUM_ROOTS: &[ChromiumRoot] = &[
     ChromiumRoot { browser: "Google Chrome", relative: "Google/Chrome", service: "Chrome Safe Storage" },
     ChromiumRoot { browser: "Google Chrome Beta", relative: "Google/Chrome Beta", service: "Chrome Safe Storage" },
@@ -131,6 +132,20 @@ const CHROMIUM_ROOTS: &[ChromiumRoot] = &[
     ChromiumRoot { browser: "Microsoft Edge", relative: "Microsoft Edge", service: "Microsoft Edge Safe Storage" },
     ChromiumRoot { browser: "Microsoft Edge Beta", relative: "Microsoft Edge Beta", service: "Microsoft Edge Safe Storage" },
     ChromiumRoot { browser: "Vivaldi", relative: "Vivaldi", service: "Vivaldi Safe Storage" },
+    ChromiumRoot { browser: "Arc", relative: "Arc/User Data", service: "Arc Safe Storage" },
+];
+
+#[cfg(target_os = "windows")]
+const CHROMIUM_ROOTS: &[ChromiumRoot] = &[
+    ChromiumRoot { browser: "Google Chrome", relative: "Google/Chrome/User Data", service: "Chrome Safe Storage" },
+    ChromiumRoot { browser: "Google Chrome Beta", relative: "Google/Chrome Beta/User Data", service: "Chrome Safe Storage" },
+    ChromiumRoot { browser: "Google Chrome Dev", relative: "Google/Chrome Dev/User Data", service: "Chrome Safe Storage" },
+    ChromiumRoot { browser: "Google Chrome Canary", relative: "Google/Chrome SxS/User Data", service: "Chrome Safe Storage" },
+    ChromiumRoot { browser: "Chromium", relative: "Chromium/User Data", service: "Chromium Safe Storage" },
+    ChromiumRoot { browser: "Brave", relative: "BraveSoftware/Brave-Browser/User Data", service: "Brave Safe Storage" },
+    ChromiumRoot { browser: "Microsoft Edge", relative: "Microsoft/Edge/User Data", service: "Microsoft Edge Safe Storage" },
+    ChromiumRoot { browser: "Microsoft Edge Beta", relative: "Microsoft/Edge Beta/User Data", service: "Microsoft Edge Safe Storage" },
+    ChromiumRoot { browser: "Vivaldi", relative: "Vivaldi/User Data", service: "Vivaldi Safe Storage" },
     ChromiumRoot { browser: "Arc", relative: "Arc/User Data", service: "Arc Safe Storage" },
 ];
 
@@ -337,9 +352,33 @@ pub fn cookie_count(source: &Source) -> Option<u64> {
     count_rows(&database, table)
 }
 
+fn sqlite_ro_uri(database: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let normalized = crate::bridge::native_path(database)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace('%', "%25")
+            .replace('#', "%23")
+            .replace('?', "%3F");
+        let prefixed = if normalized.starts_with('/') {
+            normalized
+        } else {
+            format!("/{normalized}")
+        };
+        format!("file:{prefixed}?mode=ro")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("file:{}?mode=ro", database.display())
+    }
+}
+
 fn count_rows(database: &Path, table: &str) -> Option<u64> {
-    let output = Command::new(SQLITE3)
-        .arg(format!("file:{}?mode=ro", database.display()))
+    let mut cmd = Command::new(SQLITE3);
+    crate::hide_window_console(&mut cmd);
+    let output = cmd
+        .arg(sqlite_ro_uri(database))
         .arg(format!("select count(*) from {table};"))
         .output()
         .ok()?;
@@ -355,12 +394,20 @@ fn count_rows(database: &Path, table: &str) -> Option<u64> {
 /// journal can be mid-write; a failed read is reported rather than retried with
 /// a writable handle, because importing is not worth risking the user's profile.
 fn query_json(database: &Path, sql: &str) -> Result<Vec<Value>, String> {
-    let output = Command::new(SQLITE3)
+    let mut cmd = Command::new(SQLITE3);
+    crate::hide_window_console(&mut cmd);
+    let output = cmd
         .arg("-json")
-        .arg(format!("file:{}?mode=ro", database.display()))
+        .arg(sqlite_ro_uri(database))
         .arg(sql)
         .output()
-        .map_err(|error| format!("无法运行 sqlite3：{error}"))?;
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                "系统未安装 sqlite3，无法读取浏览器 Cookie 数据库；可在右侧内置浏览器面板直接登录一次即可持久保存会话".to_string()
+            } else {
+                format!("无法运行 sqlite3：{error}")
+            }
+        })?;
     if !output.status.success() {
         return Err(format!(
             "读取 {} 失败：{}",
@@ -411,7 +458,9 @@ pub fn read_cookies(source: &Source, keychain_password: Option<&str>) -> Result<
     let snapshot = CookieSnapshot::create(&database)?;
     match source.kind {
         Kind::Firefox => firefox_cookies(&snapshot.database),
-        Kind::Chromium { service } => chromium_source_cookies(&snapshot.database, service, keychain_password),
+        Kind::Chromium { service } => {
+            chromium_source_cookies(&snapshot.database, &source.path, service, keychain_password)
+        }
     }
 }
 
@@ -424,28 +473,60 @@ impl CookieSnapshot {
         #[cfg(not(unix))]
         std::fs::create_dir(&directory).map_err(|e| e.to_string())?;
         let snapshot = Self { database: directory.join("Cookies"), directory };
-        let output = Command::new(SQLITE3).arg("-cmd").arg(".timeout 5000")
-            .arg(format!("file:{}?mode=ro", source.display()))
-            .arg(format!(".backup '{}'", snapshot.database.display().to_string().replace('\'', "''")))
-            .output().map_err(|e| format!("无法快照 Cookie 数据库：{e}"))?;
-        if !output.status.success() { return Err(format!("无法读取 Cookie 数据库：{}", String::from_utf8_lossy(&output.stderr).trim())); }
-        Ok(snapshot)
+        #[cfg(windows)]
+        {
+            std::fs::copy(source, &snapshot.database).map_err(|error| {
+                if error.raw_os_error() == Some(32) {
+                    "浏览器正在运行并独占锁定了 Cookie 数据库，请先关闭该浏览器后重试，或直接在右侧内置浏览器面板登录".to_string()
+                } else {
+                    format!("无法复制 Cookie 数据库：{error}")
+                }
+            })?;
+            for suffix in ["-wal", "-shm"] {
+                let mut sidecar = source.as_os_str().to_os_string();
+                sidecar.push(suffix);
+                let sidecar = PathBuf::from(sidecar);
+                if sidecar.is_file() {
+                    let mut target = snapshot.database.as_os_str().to_os_string();
+                    target.push(suffix);
+                    let _ = std::fs::copy(&sidecar, PathBuf::from(target));
+                }
+            }
+            return Ok(snapshot);
+        }
+        #[cfg(not(windows))]
+        {
+            let mut cmd = Command::new(SQLITE3);
+            crate::hide_window_console(&mut cmd);
+            let output = cmd.arg("-cmd").arg(".timeout 5000")
+                .arg(sqlite_ro_uri(source))
+                .arg(format!(".backup '{}'", snapshot.database.display().to_string().replace('\'', "''")))
+                .output().map_err(|e| format!("无法快照 Cookie 数据库：{e}"))?;
+            if !output.status.success() { return Err(format!("无法读取 Cookie 数据库：{}", String::from_utf8_lossy(&output.stderr).trim())); }
+            Ok(snapshot)
+        }
     }
 }
 impl Drop for CookieSnapshot { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.directory); } }
 
 /// A Chromium profile needs that browser's own Safe Storage key, which only a
 /// desktop build can ask the OS for.
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn chromium_source_cookies(database: &Path, service: &str, keychain_password: Option<&str>) -> Result<CookieRead, String> {
+#[cfg(all(not(any(target_os = "android", target_os = "ios")), not(windows)))]
+fn chromium_source_cookies(database: &Path, _profile: &Path, service: &str, keychain_password: Option<&str>) -> Result<CookieRead, String> {
     let password = safe_storage_password(service, keychain_password)?;
-    chromium_cookies(database, &password)
+    chromium_cookies(database, &ChromiumKey::Password(password))
+}
+
+#[cfg(windows)]
+fn chromium_source_cookies(database: &Path, profile: &Path, _service: &str, _keychain_password: Option<&str>) -> Result<CookieRead, String> {
+    let key = windows_local_state_key(profile)?;
+    chromium_cookies(database, &ChromiumKey::Aes256Gcm(key))
 }
 
 /// Mobile has neither a keychain lookup nor OpenSSL. Firefox's plaintext store
 /// still works, which is why enumeration stays compiled there.
 #[cfg(any(target_os = "android", target_os = "ios"))]
-fn chromium_source_cookies(_profile: &Path, _service: &str, _keychain_password: Option<&str>) -> Result<CookieRead, String> {
+fn chromium_source_cookies(_database: &Path, _profile: &Path, _service: &str, _keychain_password: Option<&str>) -> Result<CookieRead, String> {
     Err("从 Chromium 浏览器导入登录只在桌面端可用".to_string())
 }
 
@@ -476,10 +557,63 @@ fn firefox_cookies(database: &Path) -> Result<CookieRead, String> {
     Ok(read)
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+enum ChromiumKey {
+    #[cfg_attr(windows, allow(dead_code))]
+    Password(String),
+    #[cfg(windows)]
+    Aes256Gcm([u8; 32]),
+}
+
+#[cfg(windows)]
+fn windows_local_state_key(profile: &Path) -> Result<[u8; 32], String> {
+    use base64::Engine;
+    let local_state = profile.parent().unwrap_or(profile).join("Local State");
+    let text = std::fs::read_to_string(&local_state)
+        .map_err(|error| format!("无法读取浏览器 Local State：{error}"))?;
+    let state: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("解析浏览器 Local State 失败：{error}"))?;
+    let encoded = state
+        .pointer("/os_crypt/encrypted_key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "浏览器 Local State 缺少 os_crypt.encrypted_key".to_string())?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .map_err(|error| format!("解码浏览器密钥失败：{error}"))?;
+    let dpapi_blob = decoded
+        .strip_prefix(b"DPAPI")
+        .ok_or_else(|| "不支持的 Windows 浏览器密钥格式".to_string())?;
+    let raw = crate::windows::dpapi_unprotect(dpapi_blob)?;
+    <[u8; 32]>::try_from(raw.as_slice())
+        .map_err(|_| format!("DPAPI 解密出的密钥长度异常（{} 字节）", raw.len()))
+}
+
+#[cfg(windows)]
+fn decrypt_windows_v10(blob: &[u8], key: &[u8; 32], host: &str, schema_version: u32) -> Result<String, String> {
+    use aes_gcm::{aead::Aead, Aes256Gcm, KeyInit, Nonce};
+    let (version, rest) = blob.split_at(blob.len().min(3));
+    if version == b"v20" {
+        return Err("检测到 Chrome/Edge v20 应用绑定加密，建议直接在右侧内置浏览器面板登录一次即可持久保存会话".to_string());
+    }
+    if version != b"v10" && version != b"v11" {
+        return Err(format!("不支持的 Windows Cookie 加密版本：{}", String::from_utf8_lossy(version).trim()));
+    }
+    if rest.len() < 12 + 16 {
+        return Err("Windows Cookie 密文长度不足".to_string());
+    }
+    let (nonce_bytes, ciphertext) = rest.split_at(12);
+    let cipher = Aes256Gcm::new(key.into());
+    let mut plaintext = cipher
+        .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
+        .map_err(|_| "AES-GCM 解密失败".to_string())?;
+    strip_chromium_host_hash(&mut plaintext, host, schema_version)?;
+    String::from_utf8(plaintext).map_err(|_| "解密结果不是文本".to_string())
+}
+
 /// Chromium-family cookies: plaintext rows are taken as-is, encrypted ones are
 /// decrypted with the source browser's own key.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn chromium_cookies(database: &Path, password: &str) -> Result<CookieRead, String> {
+fn chromium_cookies(database: &Path, key: &ChromiumKey) -> Result<CookieRead, String> {
     // Columns that have been there since the format existed, plus the optional
     // one handled below.
     const COLUMNS: &str = "host_key, name, value, hex(encrypted_value) as encrypted, path, \
@@ -497,6 +631,7 @@ fn chromium_cookies(database: &Path, password: &str) -> Result<CookieRead, Strin
     };
     let mut read = CookieRead::default();
     let mut undecryptable = 0usize;
+    let mut app_bound_v20 = 0usize;
     for row in &rows {
         let Some(host) = row.get("host_key").and_then(Value::as_str) else {
             continue;
@@ -527,7 +662,19 @@ fn chromium_cookies(database: &Path, password: &str) -> Result<CookieRead, Strin
                 read.skip(host);
                 continue;
             };
-            match if blob.is_empty() { Ok(String::new()) } else { decrypt_value_version(&blob, password, host, schema_version) } {
+            if blob.starts_with(b"v20") {
+                app_bound_v20 += 1;
+            }
+            let decrypted = if blob.is_empty() {
+                Ok(String::new())
+            } else {
+                match key {
+                    ChromiumKey::Password(password) => decrypt_value_version(&blob, password, host, schema_version),
+                    #[cfg(windows)]
+                    ChromiumKey::Aes256Gcm(raw_key) => decrypt_windows_v10(&blob, raw_key, host, schema_version),
+                }
+            };
+            match decrypted {
                 Ok(value) => value,
                 Err(_) => {
                     undecryptable += 1;
@@ -553,6 +700,11 @@ fn chromium_cookies(database: &Path, password: &str) -> Result<CookieRead, Strin
     // Every encrypted row failing is a wrong key, not a few stale rows: saying so
     // is what keeps "0 imported" from looking like an empty browser.
     if read.cookies.is_empty() && undecryptable > 0 {
+        if app_bound_v20 > 0 {
+            return Err(format!(
+                "检测到 {app_bound_v20} 个 Chrome/Edge v20 应用绑定加密 Cookie，Windows 不允许外部进程解密；建议在右侧内置浏览器面板直接登录一次即可持久保存会话"
+            ));
+        }
         return Err(format!(
             "{undecryptable} 个 Cookie 无法解密，未导入。请核对来源浏览器与资料；可能是密钥不匹配或加密格式不支持"
         ));
@@ -614,6 +766,23 @@ pub fn decrypt_value(blob: &[u8], password: &str, host: &str) -> Result<String, 
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
+fn strip_chromium_host_hash(plaintext: &mut Vec<u8>, host: &str, schema_version: u32) -> Result<(), String> {
+    if schema_version >= 24 {
+        if plaintext.len() < CHROMIUM_HOST_HASH_LEN { return Err("Cookie 缺少域名绑定摘要".into()); }
+        let digest = hash(MessageDigest::sha256(), host.as_bytes()).map_err(|e| e.to_string())?;
+        if digest.as_ref() != &plaintext[..CHROMIUM_HOST_HASH_LEN] { return Err("Cookie 的域名绑定摘要不匹配".into()); }
+        plaintext.drain(..CHROMIUM_HOST_HASH_LEN);
+    } else if plaintext.len() > CHROMIUM_HOST_HASH_LEN {
+        let digest = hash(MessageDigest::sha256(), host.as_bytes())
+            .map_err(|error| format!("无法计算 host 摘要：{error}"))?;
+        if digest.as_ref() == &plaintext[..CHROMIUM_HOST_HASH_LEN] {
+            plaintext.drain(..CHROMIUM_HOST_HASH_LEN);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 fn decrypt_value_version(blob: &[u8], password: &str, host: &str, schema_version: u32) -> Result<String, String> {
     let (version, ciphertext) = blob.split_at(blob.len().min(3));
     if ciphertext.is_empty() {
@@ -631,24 +800,14 @@ fn decrypt_value_version(blob: &[u8], password: &str, host: &str, schema_version
     let key = chromium_key(password);
     let mut plaintext = decrypt(Cipher::aes_128_cbc(), &key, Some(&CHROMIUM_IV), ciphertext)
         .map_err(|_| "解密失败：钥匙串里的密钥和这个浏览器的 cookie 不匹配".to_string())?;
-    if schema_version >= 24 {
-        if plaintext.len() < CHROMIUM_HOST_HASH_LEN { return Err("Cookie 缺少域名绑定摘要".into()); }
-        let digest = hash(MessageDigest::sha256(), host.as_bytes()).map_err(|e| e.to_string())?;
-        if digest.as_ref() != &plaintext[..CHROMIUM_HOST_HASH_LEN] { return Err("Cookie 的域名绑定摘要不匹配".into()); }
-        plaintext.drain(..CHROMIUM_HOST_HASH_LEN);
-    } else if plaintext.len() > CHROMIUM_HOST_HASH_LEN {
-        let digest = hash(MessageDigest::sha256(), host.as_bytes())
-            .map_err(|error| format!("无法计算 host 摘要：{error}"))?;
-        if digest.as_ref() == &plaintext[..CHROMIUM_HOST_HASH_LEN] {
-            plaintext.drain(..CHROMIUM_HOST_HASH_LEN);
-        }
-    }
+    strip_chromium_host_hash(&mut plaintext, host, schema_version)?;
     String::from_utf8(plaintext).map_err(|_| "解密结果不是文本".to_string())
 }
 
 /// Stable token the UI treats as "ask for the login password", not a failure.
 pub const KEYCHAIN_PASSWORD_REQUIRED: &str = "KEYCHAIN_PASSWORD_REQUIRED";
 
+#[cfg(target_os = "macos")]
 fn keychain_account(service: &str) -> &str {
     service.strip_suffix(" Safe Storage").unwrap_or(service)
 }
@@ -830,7 +989,7 @@ mod tests {
     fn chromium_partitioned_cookies_are_counted_and_never_widened() {
         let (root,db)=fixture_database("create table meta (key text,value text);insert into meta values ('version','24');create table cookies (host_key text,name text,value text,encrypted_value blob,path text,expires_utc integer,is_secure integer,is_httponly integer,samesite integer,top_frame_site_key text);insert into cookies values ('.example.test','session','ok',X'','/',0,1,1,1,'');insert into cookies values ('.example.test','partition','other',X'','/',0,1,1,1,'https://other.test');");
         let snapshot=CookieSnapshot::create(&db).unwrap();
-        let read=chromium_cookies(&snapshot.database,PASSWORD).unwrap();
+        let read=chromium_cookies(&snapshot.database,&ChromiumKey::Password(PASSWORD.to_string())).unwrap();
         assert_eq!(read.cookies.len(),1);assert_eq!(read.cookies[0]["value"],"ok");assert_eq!(read.skipped,1);
         let temporary=snapshot.directory.clone();drop(snapshot);assert!(!temporary.exists());
         std::fs::remove_dir_all(root).unwrap();

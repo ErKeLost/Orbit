@@ -62,6 +62,9 @@ pub struct Schedule {
     /// 0 = 不限。
     pub limit: u32,
     pub until: Option<i64>,
+    /// 定时计划跑完后是否允许经由出站过滤与限流闸门自动发送到群里（默认 false，需人工确认）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_send: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -199,6 +202,9 @@ pub struct Assignment {
     pub planning_from: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stages: Option<Vec<usize>>,
+    /// 由勾选「自动发送」的定时计划发起时为 true，流程完成后允许经发送闸自动投递。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_send: bool,
 }
 
 impl Assignment {
@@ -340,7 +346,7 @@ mod tests {
 
     #[test]
     fn schedules_fire_once_per_slot() {
-        let plan = Schedule { id: "p".into(), flow: "评审".into(), input: "x".into(), enabled: true, start_at: 1_000_000, interval_minutes: 10, limit: 2, until: None };
+        let plan = Schedule { id: "p".into(), flow: "评审".into(), input: "x".into(), enabled: true, auto_send: false, start_at: 1_000_000, interval_minutes: 10, limit: 2, until: None };
         assert_eq!(plan.due(999_999, None), None);
         assert_eq!(plan.due(1_500_000, None), Some(1_000_000));
         assert_eq!(plan.due(1_500_000, Some(&Clock { slot: 1_000_000, count: 1 })), None, "the same slot is not launched twice");

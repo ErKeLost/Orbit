@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useWorkspace } from "../../lib/store";
-import { useProjects } from "../../lib/projects";
+import { normalizeProjectPath, useProjects } from "../../lib/projects";
 import { report } from "../../lib/rpc";
 import {
   AUTOMATION_WEEKDAYS,
@@ -131,7 +131,7 @@ export function AutomationsView() {
   const [history, setHistory] = useState<AutomationRun[]>([]);
   const lockOverscroll = useLockOverscroll<HTMLDivElement>();
 
-  const project = workspaceMode === "project" && cwd && cwd !== homeDir ? cwd : "";
+  const project = workspaceMode === "project" && cwd && (!homeDir || normalizeProjectPath(cwd) !== normalizeProjectPath(homeDir)) ? cwd : "";
   const automations = useQuery({ queryKey: ["automations"], queryFn: automationsList, refetchInterval: 30_000 });
   const items = automations.data ?? [];
 

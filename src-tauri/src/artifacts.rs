@@ -10,6 +10,10 @@
 //! 所以页面跑在 opaque origin 里，够不到应用，也发不出请求。
 
 use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -91,12 +95,28 @@ fn read_artifact_file(path: &Path) -> Option<Artifact> {
     serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
 }
 
+static ARTIFACT_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static ARTIFACT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn write_artifact_file(dir: &Path, artifact: &Artifact) -> Result<(), String> {
     let raw = serde_json::to_string_pretty(artifact).map_err(|error| error.to_string())?;
     let path = artifact_file(dir, &artifact.id);
-    let tmp = dir.join(format!("{}.tmp", artifact.id));
+    let seq = ARTIFACT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(
+        ".{}.{}.{}.tmp",
+        artifact.id,
+        std::process::id(),
+        seq
+    ));
+    let _guard = ARTIFACT_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     std::fs::write(&tmp, raw).map_err(|error| error.to_string())?;
-    std::fs::rename(&tmp, path).map_err(|error| error.to_string())
+    if let Err(error) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 fn stored_artifact<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) -> Option<Artifact> {
@@ -344,5 +364,35 @@ mod tests {
         assert!(validate_id("pr-review", "artifact").is_ok());
         assert!(validate_id("../escape", "artifact").is_err());
         assert!(validate_id("", "artifact").is_err());
+    }
+
+    #[test]
+    fn concurrent_artifact_writes_do_not_collide() {
+        let dir = std::env::temp_dir().join(format!(
+            "orbit-artifacts-write-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let dir = &dir;
+                scope.spawn(move || {
+                    let artifact = Artifact {
+                        id: "doc-1".into(),
+                        kind: ArtifactKind::Document,
+                        title: format!("Doc {i}"),
+                        body: format!("Body {i}"),
+                        source_session_id: None,
+                        source_cwd: None,
+                        created_at: 1,
+                        updated_at: i,
+                    };
+                    write_artifact_file(dir, &artifact).unwrap();
+                });
+            }
+        });
+        assert!(read_artifact_file(&artifact_file(&dir, "doc-1")).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
