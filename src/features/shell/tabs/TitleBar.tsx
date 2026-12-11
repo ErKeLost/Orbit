@@ -291,7 +291,7 @@ export function TitleBar({ railsHidden }: { railsHidden: boolean }) {
                 shell.openWorkbenchPanel("inspector", { inspectorTab: "members" });
               }
             }}
-            className="mr-1 inline-flex h-6.5 items-center gap-1.5 rounded-md border border-[var(--team-border)] bg-[var(--team-canvas)] px-2 text-xs font-medium text-[var(--team-ink)] transition-colors hover:border-[var(--team-border-strong)]"
+            className="mr-1 inline-flex h-6.5 items-center gap-1.5 rounded-control border border-line bg-fill-weak px-2 text-xs font-medium text-ink-1 transition-colors hover:border-line-strong hover:bg-fill"
           >
             <AgentAvatarStack
               seeds={activeTeamRoom.participants

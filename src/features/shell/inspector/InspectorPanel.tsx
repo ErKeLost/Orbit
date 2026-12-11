@@ -183,8 +183,8 @@ export function InspectorPanel({
       hidden={embedded ? !shown : undefined}
       className={
         embedded
-          ? `relative flex h-full w-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${teamRoom ? "bg-[var(--team-sidebar)]" : "body-glass"}`
-          : `relative flex h-full min-h-0 shrink-0 flex-col border-l border-stroke ${teamRoom ? "bg-[var(--team-sidebar)]" : "body-glass"}`
+          ? "body-glass relative flex h-full w-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
+          : "body-glass relative flex h-full min-h-0 shrink-0 flex-col border-l border-stroke"
       }
     >
       {embedded ? null : (
@@ -200,9 +200,7 @@ export function InspectorPanel({
         role="tablist"
         aria-label="项目"
         data-window-controls-pad={!embedded ? "" : undefined}
-        className={`flex h-9 shrink-0 select-none items-center gap-1 border-b px-2 ${
-          teamRoom ? "border-[var(--team-border)] bg-[var(--team-sidebar)]" : "border-stroke"
-        } ${onPaneDragStart ? "cursor-grab touch-none active:cursor-grabbing" : ""}`}
+        className={`flex h-9 shrink-0 select-none items-center gap-1 border-b border-stroke px-2 ${onPaneDragStart ? "cursor-grab touch-none active:cursor-grabbing" : ""}`}
         onPointerDown={(event) => {
           if (event.button !== 0 || !onPaneDragStart) return;
           if ((event.target as HTMLElement | null)?.closest("[data-no-drag]")) return;
@@ -235,11 +233,9 @@ export function InspectorPanel({
                   setTab(item.id);
                 }
               }}
-              className={`flex h-6 min-w-0 flex-1 items-center justify-center gap-1 self-center rounded-md px-2 text-xs leading-none ${
+              className={`flex h-6 min-w-0 flex-1 items-center justify-center gap-1 self-center rounded-md px-2 text-xs leading-none transition-colors ${
                 active
-                  ? teamRoom
-                    ? "bg-[var(--team-canvas)] font-semibold text-[var(--team-ink)] ring-1 ring-[var(--team-border)]"
-                    : "bg-selection text-ink-1"
+                  ? "bg-selection font-medium text-ink-1"
                   : "text-ink-3 hover:bg-fill hover:text-ink-1"
               }`}
             >
@@ -256,9 +252,9 @@ export function InspectorPanel({
             data-no-drag
             data-tauri-drag-region="false"
             onClick={() => useShell.getState().toggleWorkbenchPanel("terminal")}
-            className={`flex h-6 min-w-0 flex-1 items-center justify-center rounded-md px-2 text-xs leading-none ${
+            className={`flex h-6 min-w-0 flex-1 items-center justify-center rounded-md px-2 text-xs leading-none transition-colors ${
               terminalOpen
-                ? "bg-[var(--team-canvas)] font-semibold text-[var(--team-ink)] ring-1 ring-[var(--team-border)]"
+                ? "bg-selection font-medium text-ink-1"
                 : "text-ink-3 hover:bg-fill hover:text-ink-1"
             }`}
           >
@@ -286,14 +282,14 @@ export function InspectorPanel({
       ) : null}
 
       {teamRoom && (effectiveTab === "explorer" || effectiveTab === "history") ? (
-        <div className="flex shrink-0 items-center gap-1 border-b border-[var(--team-border)] px-2.5 py-1.5">
+        <div className="flex shrink-0 items-center gap-1 border-b border-line px-2.5 py-1.5">
           <button
             type="button"
             onClick={() => setTab("explorer")}
-            className={`rounded-[5px] px-2 py-0.5 text-[11px] font-medium ${
+            className={`rounded-keycap px-2 py-0.5 text-2xs font-medium transition-colors ${
               effectiveTab === "explorer"
-                ? "bg-[var(--team-canvas)] text-[var(--team-ink)] ring-1 ring-[var(--team-border)]"
-                : "text-[var(--team-muted)]"
+                ? "bg-selection text-ink-1"
+                : "text-ink-3 hover:bg-fill hover:text-ink-1"
             }`}
           >
             文件树
@@ -301,10 +297,10 @@ export function InspectorPanel({
           <button
             type="button"
             onClick={() => setTab("history")}
-            className={`rounded-[5px] px-2 py-0.5 text-[11px] font-medium ${
+            className={`rounded-keycap px-2 py-0.5 text-2xs font-medium transition-colors ${
               effectiveTab === "history"
-                ? "bg-[var(--team-canvas)] text-[var(--team-ink)] ring-1 ring-[var(--team-border)]"
-                : "text-[var(--team-muted)]"
+                ? "bg-selection text-ink-1"
+                : "text-ink-3 hover:bg-fill hover:text-ink-1"
             }`}
           >
             Git 变更与历史

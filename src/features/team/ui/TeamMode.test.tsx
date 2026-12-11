@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -35,7 +36,9 @@ vi.mock("../../../lib/native", () => ({
 
 import { useTeamStore } from "../teamStore";
 import { TeamChatPane } from "./TeamChatPane";
+import { TeamInspectModal } from "./TeamInspectModal";
 import { TeamMembersPanel } from "./TeamMembersPanel";
+import { TeamModals } from "./TeamModals";
 import { TeamRailSection } from "./TeamRailSection";
 import { TeamArtifactsPanel, TeamTasksPanel } from "./TeamTasksPanel";
 
@@ -43,14 +46,16 @@ let activeUnmount: (() => Promise<void>) | null = null;
 
 async function mount(node: React.ReactNode) {
   const host = document.body.appendChild(document.createElement("div"));
+  const queries = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const root = createRoot(host);
   await act(async () => {
-    root.render(node);
+    root.render(<QueryClientProvider client={queries}>{node}</QueryClientProvider>);
   });
   const unmount = async () => {
     await act(async () => {
       root.unmount();
     });
+    queries.clear();
     host.remove();
   };
   activeUnmount = unmount;
@@ -320,6 +325,8 @@ describe("Team Mode Eta-grade UI Surfaces", () => {
         <TeamMembersPanel room={room} />
         <TeamTasksPanel room={room} />
         <TeamArtifactsPanel projectCwd={room.projectCwd} />
+        <TeamInspectModal />
+        <TeamModals />
       </div>,
     );
 
@@ -352,7 +359,11 @@ describe("Team Mode Eta-grade UI Surfaces", () => {
     expect(text).toContain("orbit/task-811");
     expect(text).toContain("Eta 概念重设计：瑞士国际主义 × 张小龙减法");
 
-    // Typing `@Hydrogen` dynamically updates the composer wake routing strip
+    // Shared Composer shell & WorkspaceRoots mount inside TeamComposer
+    expect(host.querySelector("[data-session-composer] [data-composer-box]")).not.toBeNull();
+    expect(host.querySelector("[data-workspace-roots]")).not.toBeNull();
+
+    // Typing `@Hydrogen` dynamically updates the composer wake routing strip & highlight mirror
     const textarea = host.querySelector("textarea") as HTMLTextAreaElement | null;
     expect(textarea).not.toBeNull();
     await act(async () => {
@@ -360,5 +371,20 @@ describe("Team Mode Eta-grade UI Surfaces", () => {
     });
     expect(host.textContent).toContain("发送后将唤醒");
     expect(host.textContent).toContain("Hydrogen");
+    expect(host.querySelector(".composer-highlight .text-mention")?.textContent).toBe("@Hydrogen");
+
+    // Modals & inspect drawer mount cleanly using shared Orbit Modal/GlassBackdrop primitives
+    await act(async () => {
+      useTeamStore.getState().setInviteModal({ open: true, roomId: room.id });
+    });
+    expect(document.body.textContent).toContain("管理群聊成员");
+    await act(async () => {
+      useTeamStore.getState().setInviteModal(null);
+      useTeamStore.getState().setInspectTarget({ roomId: room.id, taskId: "task-811" });
+    });
+    expect(document.body.textContent).toContain("验收通过并结项");
+    await act(async () => {
+      useTeamStore.getState().setInspectTarget(null);
+    });
   });
 });

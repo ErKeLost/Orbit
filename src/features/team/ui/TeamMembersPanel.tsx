@@ -1,6 +1,8 @@
-import { memo, useEffect, useState } from "react";
 import { ArrowUpRight, MoreHorizontal, Plus } from "lucide-react";
+import { memo, useEffect, useState } from "react";
 import { report } from "../../../lib/rpc";
+import { MenuItem, MenuSeparator } from "../../../shared/ui/controls";
+import { Popover } from "../../../shared/ui/Popover";
 import { useWorkspaceTabs } from "../../shell/use-workspace-tabs";
 import type { TeamMember, TeamRoom, TeamStep, TeamTask } from "../model/types";
 import { apiTeamRoomUpdate } from "../model/types";
@@ -21,19 +23,19 @@ function formatElapsedMinutes(startedAt?: number, now = Date.now()): string {
   return `${Math.floor(mins / 60)}h`;
 }
 
-function taskDotColor(status: TeamTask["status"]): string {
+function taskDotClass(status: TeamTask["status"]): string {
   switch (status) {
     case "in_progress":
     case "todo":
-      return "var(--team-green)";
+      return "bg-positive";
     case "in_review":
-      return "var(--team-blue)";
+      return "bg-accent";
     case "wait_external":
-      return "var(--team-amber)";
+      return "bg-warning";
     case "blocked":
-      return "var(--team-red)";
+      return "bg-negative";
     default:
-      return "var(--team-faint)";
+      return "bg-ink-3";
   }
 }
 
@@ -50,7 +52,10 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
   const tabs = useWorkspaceTabs();
 
   const [expandedStepsMember, setExpandedStepsMember] = useState<string | null>(null);
-  const [openMenuMember, setOpenMenuMember] = useState<string | null>(null);
+  const [openMenu, setOpenMenu] = useState<{
+    memberId: string;
+    anchor: HTMLElement;
+  } | null>(null);
   const [clockNow, setClockNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -69,7 +74,7 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
     );
 
   const setSteward = async (memberId: string | null) => {
-    setOpenMenuMember(null);
+    setOpenMenu(null);
     try {
       const updated = await apiTeamRoomUpdate({
         roomId: room.id,
@@ -83,7 +88,7 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
   };
 
   const removeMember = async (memberId: string) => {
-    setOpenMenuMember(null);
+    setOpenMenu(null);
     if (room.participants.length <= 1) return;
     try {
       const updated = await apiTeamRoomUpdate({
@@ -98,10 +103,7 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
   };
 
   return (
-    <div
-      onClick={() => openMenuMember && setOpenMenuMember(null)}
-      className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto bg-[var(--team-sidebar)] p-3"
-    >
+    <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto p-3">
       {roomParticipants.map(({ part, member }) => {
         const tele = liveTelemetry[memberTelemetryKey(room.id, member.id)];
         const chatStatus = tele?.chatStatus ?? "idle";
@@ -138,7 +140,7 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
         return (
           <div
             key={member.id}
-            className="relative rounded-[10px] border border-[var(--team-border)] bg-[var(--team-canvas)] p-3 transition-colors duration-75 hover:border-[var(--team-border-strong)]"
+            className="relative rounded-card border border-line bg-surface-card p-3 transition-colors hover:border-line-strong"
           >
             {/* 第 1 行：上下文圆环头像 + 名字 + 状态胶囊 + 后台 N + 速率 t/s + 查看/... */}
             <div className="flex items-center gap-2.5">
@@ -156,61 +158,40 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
               </ContextRing>
 
               <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-                <span className="truncate text-[13.5px] font-semibold text-[var(--team-ink)]">
+                <span className="truncate text-ui font-semibold text-ink-1">
                   {member.name}
                 </span>
 
                 {compacting ? (
-                  <span
-                    className="inline-flex items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium"
-                    style={{
-                      backgroundColor: "var(--team-blue-fill)",
-                      color: "var(--team-blue)",
-                    }}
-                  >
-                    <span className="size-[5px] animate-pulse rounded-[1px] bg-current" />
+                  <span className="inline-flex items-center gap-1 rounded-keycap bg-accent-soft px-1.5 py-0.5 text-2xs font-medium text-accent-ink">
+                    <span className="size-1.5 animate-pulse rounded-full bg-current" />
                     <span>压缩中</span>
                   </span>
                 ) : working ? (
-                  <span
-                    className="inline-flex items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium"
-                    style={{
-                      backgroundColor: "var(--team-blue-fill)",
-                      color: "var(--team-blue)",
-                    }}
-                  >
-                    <span className="size-[5px] rounded-[1px] bg-current" />
+                  <span className="inline-flex items-center gap-1 rounded-keycap bg-accent-soft px-1.5 py-0.5 text-2xs font-medium text-accent-ink">
+                    <span className="size-1.5 rounded-full bg-current" />
                     <span>工作中</span>
                   </span>
                 ) : (
-                  <span className="rounded-[5px] bg-[var(--team-chip)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--team-muted)]">
+                  <span className="rounded-keycap bg-fill px-1.5 py-0.5 text-2xs font-medium text-ink-2">
                     空闲
                   </span>
                 )}
 
                 {runningBgCount > 0 ? (
-                  <span
-                    className="team-tabular rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium"
-                    style={{
-                      backgroundColor: "var(--team-blue-fill)",
-                      color: "var(--team-blue)",
-                    }}
-                  >
+                  <span className="tabular-nums rounded-keycap bg-accent-soft px-1.5 py-0.5 text-2xs font-medium text-accent-ink">
                     后台 {runningBgCount}
                   </span>
                 ) : null}
 
                 {displayRate != null ? (
-                  <span
-                    className="team-tabular text-[11.5px] font-medium"
-                    style={{ color: "var(--team-blue)" }}
-                  >
+                  <span className="tabular-nums text-2xs font-medium text-accent-ink">
                     {displayRate} t/s
                   </span>
                 ) : null}
               </div>
 
-              <div className="flex shrink-0 items-center gap-0.5 text-[12px] text-[var(--team-muted)]">
+              <div className="flex shrink-0 items-center gap-0.5 text-xs text-ink-3">
                 <button
                   type="button"
                   onClick={() =>
@@ -219,7 +200,7 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
                       memberId: member.id,
                     })
                   }
-                  className="rounded-[5px] px-1.5 py-0.5 transition-colors hover:bg-[var(--team-hover)] hover:text-[var(--team-ink)]"
+                  className="rounded-keycap px-1.5 py-0.5 transition-colors hover:bg-fill-strong hover:text-ink-1"
                 >
                   查看
                 </button>
@@ -227,72 +208,84 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
                   <button
                     type="button"
                     aria-label={`${member.name} 操作菜单`}
+                    aria-expanded={openMenu?.memberId === member.id}
+                    aria-haspopup="menu"
                     onClick={(e) => {
                       e.stopPropagation();
-                      setOpenMenuMember((cur) => (cur === member.id ? null : member.id));
+                      const button = e.currentTarget;
+                      setOpenMenu((cur) =>
+                        cur?.memberId === member.id
+                          ? null
+                          : { memberId: member.id, anchor: button },
+                      );
                     }}
-                    className="grid size-6 place-items-center rounded-[5px] transition-colors hover:bg-[var(--team-hover)] hover:text-[var(--team-ink)]"
+                    className="grid size-6 place-items-center rounded-keycap transition-colors hover:bg-fill-strong hover:text-ink-1"
                   >
                     <MoreHorizontal className="size-3.5" />
                   </button>
 
-                  {openMenuMember === member.id ? (
-                    <div
-                      onClick={(e) => e.stopPropagation()}
-                      className="absolute right-0 top-full z-40 mt-1 w-44 overflow-hidden rounded-[8px] border border-[var(--team-border-strong)] bg-[var(--team-canvas)] p-1 shadow-lg"
+                  {openMenu?.memberId === member.id ? (
+                    <Popover
+                      anchor={openMenu.anchor}
+                      side="bottom"
+                      align="end"
+                      width={184}
+                      constrainHeight={false}
+                      onDismiss={() => setOpenMenu(null)}
+                      role="menu"
+                      aria-label={`${member.name} 操作菜单`}
+                      className="p-1"
                     >
                       {room.kind === "group" ? (
-                        <button
-                          type="button"
-                          onClick={() => void setSteward(isSteward ? null : member.id)}
-                          className="flex w-full items-center justify-between rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--team-ink)] hover:bg-[var(--team-hover)]"
+                        <MenuItem
+                          onClick={() =>
+                            void setSteward(isSteward ? null : member.id)
+                          }
                         >
-                          <span>{isSteward ? "取消群主理人" : "设为群主理人"}</span>
-                        </button>
+                          {isSteward ? "取消群主理人" : "设为群主理人"}
+                        </MenuItem>
                       ) : null}
-                      <button
-                        type="button"
+                      <MenuItem
                         disabled={working || compacting || !part.piSessionPath}
                         onClick={() => {
-                          setOpenMenuMember(null);
+                          setOpenMenu(null);
                           void compactTeamMemberContext(room.id, member.id);
                         }}
-                        className="flex w-full items-center justify-between rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--team-ink)] hover:bg-[var(--team-hover)] disabled:opacity-40"
                       >
-                        <span>压缩上下文</span>
-                      </button>
+                        压缩上下文
+                      </MenuItem>
                       {part.piSessionPath ? (
-                        <button
-                          type="button"
+                        <MenuItem
                           onClick={() => {
-                            setOpenMenuMember(null);
-                            void tabs.openSession({ path: part.piSessionPath! }).catch(report);
+                            setOpenMenu(null);
+                            void tabs
+                              .openSession({ path: part.piSessionPath! })
+                              .catch(report);
                           }}
-                          className="flex w-full items-center justify-between rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--team-ink)] hover:bg-[var(--team-hover)]"
                         >
-                          <span>打开原始 Pi 会话</span>
-                        </button>
+                          打开原始 Pi 会话
+                        </MenuItem>
                       ) : null}
-                      <button
-                        type="button"
+                      <MenuItem
                         onClick={() => {
-                          setOpenMenuMember(null);
+                          setOpenMenu(null);
                           useTeamStore.getState().setEditingMember(member);
                         }}
-                        className="flex w-full items-center justify-between rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--team-ink)] hover:bg-[var(--team-hover)]"
                       >
-                        <span>编辑角色与模型</span>
-                      </button>
+                        编辑角色与模型
+                      </MenuItem>
                       {room.kind === "group" && room.participants.length > 1 ? (
-                        <button
-                          type="button"
-                          onClick={() => void removeMember(member.id)}
-                          className="flex w-full items-center justify-between rounded-[5px] px-2.5 py-1.5 text-left text-[12px] text-[var(--team-red)] hover:bg-[var(--team-hover)]"
-                        >
-                          <span>移出当前群聊</span>
-                        </button>
+                        <>
+                          <MenuSeparator />
+                          <MenuItem
+                            danger
+                            onClick={() => void removeMember(member.id)}
+                          >
+                            移出当前群聊
+                          </MenuItem>
+                        </>
                       ) : null}
-                    </div>
+                    </Popover>
                   ) : null}
                 </div>
               </div>
@@ -300,7 +293,7 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
 
             {/* 第 2 行：步骤 X/Y ▾ + 群主理人/活跃任务数 + ctx 42% */}
             {steps.length > 0 || isSteward || memberTasks.length > 0 || ctxFraction != null ? (
-              <div className="mt-2 flex items-center justify-between gap-2 text-[11.5px] text-[var(--team-muted)]">
+              <div className="mt-2 flex items-center justify-between gap-2 text-2xs text-ink-2">
                 <div className="flex min-w-0 items-center gap-2">
                   {steps.length > 0 ? (
                     <button
@@ -308,12 +301,12 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
                       onClick={() =>
                         setExpandedStepsMember((cur) => (cur === member.id ? null : member.id))
                       }
-                      className="team-tabular shrink-0 font-medium hover:text-[var(--team-ink)]"
+                      className="tabular-nums shrink-0 font-medium transition-colors hover:text-ink-1"
                     >
                       步骤 {completedSteps}/{steps.length} ▾
                     </button>
                   ) : null}
-                  <span className="truncate">
+                  <span className="truncate text-ink-3">
                     {isSteward
                       ? "群主理人"
                       : memberTasks.length > 0
@@ -323,29 +316,27 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
                 </div>
 
                 {ctxFraction != null ? (
-                  <span className="team-tabular shrink-0 text-[var(--team-faint)]">
+                  <span className="tabular-nums shrink-0 text-ink-3">
                     ctx {Math.round(ctxFraction * 100)}%
                   </span>
                 ) : null}
               </div>
             ) : null}
 
-            {/* 第 3 行：三段式彩色进度条 */}
+            {/* 第 3 行：三段式进度条 */}
             {steps.length > 0 ? (
               <div className="mt-1.5 flex gap-1">
                 {steps.map((step) => (
                   <div
                     key={step.id}
                     title={`${step.title} (${step.status})`}
-                    className="h-[3px] flex-1 rounded-full transition-colors"
-                    style={{
-                      backgroundColor:
-                        step.status === "completed"
-                          ? "var(--team-green)"
-                          : step.status === "in_progress"
-                            ? "var(--team-blue)"
-                            : "var(--team-border)",
-                    }}
+                    className={`h-[3px] flex-1 rounded-full transition-colors ${
+                      step.status === "completed"
+                        ? "bg-positive"
+                        : step.status === "in_progress"
+                          ? "bg-accent"
+                          : "bg-fill-strong"
+                    }`}
                   />
                 ))}
               </div>
@@ -353,19 +344,17 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
 
             {/* 展开的步骤明细账本 */}
             {stepsOpen && steps.length > 0 ? (
-              <div className="mt-2 flex flex-col gap-1 rounded-[7px] bg-[var(--team-sidebar)] px-2.5 py-2 text-[11.5px]">
+              <div className="mt-2 flex flex-col gap-1 rounded-control bg-fill-weak px-2.5 py-2 text-2xs">
                 {steps.map((step) => (
                   <div key={step.id} className="flex items-center gap-2">
                     <span
-                      className="font-mono text-[11px]"
-                      style={{
-                        color:
-                          step.status === "completed"
-                            ? "var(--team-green)"
-                            : step.status === "in_progress"
-                              ? "var(--team-blue)"
-                              : "var(--team-faint)",
-                      }}
+                      className={`font-mono text-2xs ${
+                        step.status === "completed"
+                          ? "text-positive"
+                          : step.status === "in_progress"
+                            ? "text-accent-ink"
+                            : "text-ink-3"
+                      }`}
                     >
                       {step.status === "completed"
                         ? "✓"
@@ -373,7 +362,7 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
                           ? "▸"
                           : "·"}
                     </span>
-                    <span className="truncate text-[var(--team-ink-secondary)]">
+                    <span className="truncate text-ink-2">
                       {step.title}
                     </span>
                   </div>
@@ -381,9 +370,9 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
               </div>
             ) : null}
 
-            {/* 第 4 行：成员名下挂载的任务行 (#803, #811, #810, #808) */}
+            {/* 第 4 行：成员名下挂载的任务行 */}
             {memberTasks.length > 0 ? (
-              <div className="mt-2.5 flex flex-col gap-0.5 border-t border-[var(--team-border)] pt-2">
+              <div className="mt-2.5 flex flex-col gap-0.5 border-t border-line pt-2">
                 {memberTasks.map((task) => (
                   <button
                     key={task.id}
@@ -394,17 +383,16 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
                         taskId: task.id,
                       })
                     }
-                    className="flex items-center justify-between gap-2 rounded-[6px] px-1.5 py-1 text-left text-[12px] transition-colors hover:bg-[var(--team-hover)]"
+                    className="flex items-center justify-between gap-2 rounded-sm px-1.5 py-1 text-left text-xs transition-colors hover:bg-fill"
                   >
                     <div className="flex min-w-0 items-center gap-1.5">
                       <span
-                        className="inline-block size-[6px] shrink-0 rounded-[1.5px]"
-                        style={{ backgroundColor: taskDotColor(task.status) }}
+                        className={`inline-block size-1.5 shrink-0 rounded-full ${taskDotClass(task.status)}`}
                       />
-                      <span className="team-tabular shrink-0 font-mono text-[11.5px] text-[var(--team-faint)]">
+                      <span className="tabular-nums shrink-0 font-mono text-2xs text-ink-3">
                         #{task.number}
                       </span>
-                      <span className="truncate text-[var(--team-ink-secondary)]">
+                      <span className="truncate text-ink-2">
                         {task.title}
                       </span>
                     </div>
@@ -418,24 +406,18 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
         );
       })}
 
-      {/* 底部常驻 Captain 舰队总控巡检卡 (1:1 复刻截图第 4 张卡!) */}
+      {/* 底部常驻 Captain 舰队总控巡检卡 */}
       {captainMember && room.kind !== "captain" ? (
-        <div className="rounded-[10px] border border-[var(--team-border)] bg-[var(--team-canvas)] p-3 transition-colors duration-75 hover:border-[var(--team-border-strong)]">
+        <div className="rounded-card border border-line bg-surface-card p-3 transition-colors hover:border-line-strong">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2.5">
-              <div className="grid size-[36px] shrink-0 place-items-center">
+              <div className="grid size-9 shrink-0 place-items-center">
                 <AgentFace seed={captainMember.avatarSeed} size={26} />
               </div>
-              <span className="truncate text-[13.5px] font-semibold text-[var(--team-ink)]">
+              <span className="truncate text-ui font-semibold text-ink-1">
                 {captainMember.name}
               </span>
-              <span
-                className="rounded-[5px] px-1.5 py-0.5 text-[11px] font-medium"
-                style={{
-                  backgroundColor: "var(--team-teal-fill)",
-                  color: "var(--team-teal)",
-                }}
-              >
+              <span className="rounded-keycap bg-positive/12 px-1.5 py-0.5 text-2xs font-medium text-positive">
                 巡检
               </span>
             </div>
@@ -443,36 +425,30 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
             <button
               type="button"
               onClick={() => {
-                void runCaptainPatrolSweep(room.projectCwd);
+                void runCaptainPatrolSweep(room.projectCwd).catch(() => undefined);
                 void createAndOpenTeamRoom({
                   projectCwd: room.projectCwd,
                   name: "Captain 全局巡检",
                   kind: "captain",
                 });
               }}
-              className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] px-1.5 py-0.5 text-[12px] text-[var(--team-muted)] transition-colors hover:bg-[var(--team-hover)] hover:text-[var(--team-ink)]"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded-keycap px-1.5 py-0.5 text-xs text-ink-3 transition-colors hover:bg-fill-strong hover:text-ink-1"
             >
               <span>打开</span>
               <ArrowUpRight className="size-3.5" />
             </button>
           </div>
 
-          <div className="mt-2 flex items-center justify-between gap-2 text-[11.5px] text-[var(--team-faint)]">
-            <span className="team-tabular truncate">
+          <div className="mt-2 flex items-center justify-between gap-2 text-2xs text-ink-3">
+            <span className="tabular-nums truncate">
               刚归档 {captainState.archivedCount} 项 · 盯守 {captainState.watchedPrCount} PR
             </span>
             {captainState.pendingApprovalCount > 0 ? (
-              <span
-                className="team-tabular shrink-0 rounded-[4px] px-1.5 py-0.5 text-[11px] font-medium"
-                style={{
-                  backgroundColor: "var(--team-red-fill)",
-                  color: "var(--team-red)",
-                }}
-              >
+              <span className="tabular-nums shrink-0 rounded-xs bg-negative/12 px-1.5 py-0.5 text-2xs font-medium text-negative">
                 {captainState.pendingApprovalCount} 待批
               </span>
             ) : (
-              <span className="text-[11px] text-[var(--team-green)]">无待批</span>
+              <span className="text-2xs text-positive">无待批</span>
             )}
           </div>
         </div>
@@ -485,7 +461,7 @@ export const TeamMembersPanel = memo(function TeamMembersPanel({
           onClick={() =>
             useTeamStore.getState().setInviteModal({ open: true, roomId: room.id })
           }
-          className="mt-0.5 inline-flex h-9 w-full shrink-0 items-center justify-center gap-1.5 rounded-[9px] border border-[var(--team-border)] bg-[var(--team-canvas)] text-[12.5px] font-medium text-[var(--team-muted)] transition-colors hover:border-[var(--team-border-strong)] hover:text-[var(--team-ink)]"
+          className="mt-0.5 inline-flex h-9 w-full shrink-0 items-center justify-center gap-1.5 rounded-control border border-line bg-fill-weak text-xs font-medium text-ink-2 transition-colors hover:border-line-strong hover:bg-fill hover:text-ink-1"
         >
           <Plus className="size-3.5" />
           <span>邀请成员</span>
@@ -500,37 +476,25 @@ function TaskTrailingStatus({ task, now }: { task: TeamTask; now: number }) {
     case "in_progress":
     case "todo":
       return (
-        <span
-          className="team-tabular shrink-0 text-[11.5px] font-medium"
-          style={{ color: "var(--team-green)" }}
-        >
+        <span className="tabular-nums shrink-0 text-2xs font-medium text-positive">
           {formatElapsedMinutes(task.startedAt, now)}
         </span>
       );
     case "in_review":
       return (
-        <span
-          className="shrink-0 text-[11.5px] font-medium"
-          style={{ color: "var(--team-blue)" }}
-        >
+        <span className="shrink-0 text-2xs font-medium text-accent-ink">
           待审
         </span>
       );
     case "wait_external":
       return (
-        <span
-          className="shrink-0 text-[11.5px] font-medium"
-          style={{ color: "var(--team-amber)" }}
-        >
+        <span className="shrink-0 text-2xs font-medium text-warning">
           等待外部
         </span>
       );
     case "blocked":
       return (
-        <span
-          className="shrink-0 text-[11.5px] font-medium"
-          style={{ color: "var(--team-red)" }}
-        >
+        <span className="shrink-0 text-2xs font-medium text-negative">
           阻塞
         </span>
       );

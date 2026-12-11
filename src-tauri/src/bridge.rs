@@ -771,6 +771,10 @@ fn required_resources(
             "Channel context helper",
         ),
         (
+            resources_dir.join("team-extension.ts"),
+            "Team mode extension",
+        ),
+        (
             resources_dir.join("subagents/index.ts"),
             "Subagent extension",
         ),

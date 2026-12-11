@@ -206,6 +206,8 @@ export function useWorkspaceBootstrap() {
     startup.current ??= Promise.all([detectRuntimeEnvironment(), restorePersistentState()]);
     void startup.current.then(([environment]) => {
       if (!mounted) return;
+      // 耐久存储刚刚恢复完：标题栏已关闭会话列表可能比 localStorage 里的新。
+      useShell.getState().reloadClosedTitleSessions();
       const workspace = useWorkspace.getState();
       const firstDesktopLaunch = workspace.runtimeTarget === "unknown" && environment.target === "desktop";
       workspace.set({

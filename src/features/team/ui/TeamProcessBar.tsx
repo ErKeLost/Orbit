@@ -30,19 +30,19 @@ export const TeamProcessBar = memo(function TeamProcessBar({
   const tools = summary?.tools ?? [];
 
   return (
-    <div className="mb-2.5 rounded-[8px] border border-[var(--team-border)] bg-[var(--team-sidebar)]">
-      <div className="flex min-h-[32px] items-center justify-between gap-2 px-3 py-1 text-[12px] text-[var(--team-muted)]">
+    <div className="mb-2.5 rounded-control border border-line bg-fill-weak">
+      <div className="flex min-h-8 items-center justify-between gap-2 px-3 py-1 text-xs text-ink-2">
         <button
           type="button"
           onClick={() => tools.length > 0 && setExpanded((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left hover:text-[var(--team-ink)]"
+          className="flex min-w-0 flex-1 items-center gap-1.5 text-left transition-colors hover:text-ink-1"
         >
           {running ? (
-            <span className="inline-block size-[6px] shrink-0 animate-pulse rounded-[1.5px] bg-[var(--team-blue)]" />
+            <span className="inline-block size-1.5 shrink-0 animate-pulse rounded-full bg-accent" />
           ) : (
-            <Check className="size-3.5 shrink-0 text-[var(--team-green)]" strokeWidth={2.2} />
+            <Check className="size-3.5 shrink-0 text-positive" strokeWidth={2.2} />
           )}
-          <span className="team-tabular truncate">
+          <span className="tabular-nums truncate">
             {running ? "处理中" : "过程"}
             {steps > 0 ? ` · ${steps} 步` : ""}
             {headline ? ` · ${headline}` : ""}
@@ -59,7 +59,7 @@ export const TeamProcessBar = memo(function TeamProcessBar({
           <button
             type="button"
             onClick={onOpenLog}
-            className="inline-flex shrink-0 items-center gap-1 rounded-[5px] px-1.5 py-0.5 text-[11.5px] text-[var(--team-muted)] transition-colors hover:bg-[var(--team-selected)] hover:text-[var(--team-ink)]"
+            className="inline-flex shrink-0 items-center gap-1 rounded-keycap px-1.5 py-0.5 text-2xs text-ink-3 transition-colors hover:bg-fill-strong hover:text-ink-1"
           >
             <ExternalLink className="size-3 opacity-75" />
             <span>日志</span>
@@ -68,23 +68,22 @@ export const TeamProcessBar = memo(function TeamProcessBar({
       </div>
 
       {expanded && tools.length > 0 ? (
-        <div className="flex flex-col gap-1 border-t border-[var(--team-border)] px-3 py-2 text-[11.5px]">
+        <div className="flex flex-col gap-1 border-t border-line px-3 py-2 text-2xs">
           {tools.map((tool, index) => (
-            <div key={`${tool.id}-${index}`} className="flex items-center justify-between gap-2 text-[var(--team-muted)]">
+            <div key={`${tool.id}-${index}`} className="flex items-center justify-between gap-2 text-ink-2">
               <div className="flex min-w-0 items-center gap-2">
                 <span
-                  className="inline-block size-[5px] shrink-0 rounded-[1px]"
-                  style={{
-                    backgroundColor: tool.isError ? "var(--team-red)" : "var(--team-green)",
-                  }}
+                  className={`inline-block size-1.5 shrink-0 rounded-full ${
+                    tool.isError ? "bg-negative" : "bg-positive"
+                  }`}
                 />
-                <span className="font-mono text-[11px] font-medium text-[var(--team-ink-secondary)]">
+                <span className="font-mono text-2xs font-medium text-ink-2">
                   {tool.name}
                 </span>
-                <span className="truncate text-[var(--team-faint)]">{tool.summary}</span>
+                <span className="truncate text-ink-3">{tool.summary}</span>
               </div>
               {tool.durationMs != null ? (
-                <span className="team-tabular shrink-0 text-[11px] text-[var(--team-faint)]">
+                <span className="tabular-nums shrink-0 text-2xs text-ink-3">
                   {formatSec(tool.durationMs)}
                 </span>
               ) : null}

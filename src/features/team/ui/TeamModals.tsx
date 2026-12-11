@@ -1,8 +1,18 @@
+import { Dices } from "lucide-react";
 import { memo, useEffect, useState } from "react";
-import { Check, Dices, Plus, Trash2, X } from "lucide-react";
 import { pathFolderName } from "../../../lib/projects";
 import { connectionSnapshot, report } from "../../../lib/rpc";
 import { useWorkspace } from "../../../lib/store";
+import {
+  Button,
+  Input,
+  PrimaryButton,
+  SecondaryButton,
+  Select,
+  TextArea,
+} from "../../../shared/ui/controls";
+import { Check, Plus, Trash } from "../../../shared/ui/icons";
+import { Modal } from "../../../shared/ui/Modal";
 import { useShell } from "../../shell/shellStore";
 import { randomAvatarSeed } from "../model/agent-avatar";
 import type { TeamMember } from "../model/types";
@@ -18,13 +28,20 @@ import {
 import { useTeamStore } from "../teamStore";
 import { AgentFace } from "./AgentFace";
 
+const THINKING_OPTIONS = [
+  { value: "", label: "默认" },
+  { value: "low", label: "low" },
+  { value: "medium", label: "medium" },
+  { value: "high", label: "high" },
+];
+
 export const TeamModals = memo(function TeamModals() {
   const inviteModal = useTeamStore((s) => s.inviteModal);
   const editingMember = useTeamStore((s) => s.editingMember);
 
   return (
     <>
-      {inviteModal?.open ? (
+      {inviteModal?.open && !editingMember ? (
         <InviteOrUpgradeModal
           roomId={inviteModal.roomId}
           upgradeWorkspaceId={inviteModal.upgradeWorkspaceId}
@@ -54,11 +71,13 @@ function InviteOrUpgradeModal({
     room ? room.participants.map((p) => p.memberId) : null,
   );
   const selectedIds = customSelection ?? ordinaryMembers.map((m) => m.id);
-  const [customStewardId, setCustomStewardId] = useState<string | null>(() =>
-    room?.stewardMemberId ?? null,
+  const [customStewardId, setCustomStewardId] = useState<string | null>(
+    () => room?.stewardMemberId ?? null,
   );
   const stewardId =
-    (customStewardId && selectedIds.includes(customStewardId) ? customStewardId : null) ??
+    (customStewardId && selectedIds.includes(customStewardId)
+      ? customStewardId
+      : null) ??
     selectedIds[0] ??
     "neon";
   const [roomName, setRoomName] = useState(() => {
@@ -67,7 +86,10 @@ function InviteOrUpgradeModal({
       ? useShell.getState().workspaces.find((w) => w.id === upgradeWorkspaceId)
       : undefined;
     const cwd = ws?.cwd || globalCwd;
-    return ws?.title?.trim() || (cwd && cwd !== homeDir ? pathFolderName(cwd) : "团队协作");
+    return (
+      ws?.title?.trim() ||
+      (cwd && cwd !== homeDir ? pathFolderName(cwd) : "团队协作")
+    );
   });
   const [saving, setSaving] = useState(false);
 
@@ -96,13 +118,17 @@ function InviteOrUpgradeModal({
       if (room) {
         const existing = new Set(room.participants.map((p) => p.memberId));
         const addMemberIds = selectedIds.filter((id) => !existing.has(id));
-        const removeMemberIds = [...existing].filter((id) => !selectedIds.includes(id));
+        const removeMemberIds = [...existing].filter(
+          (id) => !selectedIds.includes(id),
+        );
         const updated = await apiTeamRoomUpdate({
           roomId: room.id,
           name: roomName.trim() || room.name,
           addMemberIds,
           removeMemberIds,
-          stewardMemberId: selectedIds.includes(stewardId) ? stewardId : selectedIds[0] ?? null,
+          stewardMemberId: selectedIds.includes(stewardId)
+            ? stewardId
+            : (selectedIds[0] ?? null),
         });
         useTeamStore.getState().upsertRoomLocal(updated);
         await loadTeamRoomDetail(room.id);
@@ -112,16 +138,24 @@ function InviteOrUpgradeModal({
 
       // Case 2: Upgrading an existing single-session WorkspaceTab in-place!
       if (upgradeWorkspaceId) {
-        const ws = useShell.getState().workspaces.find((w) => w.id === upgradeWorkspaceId);
-        const snap = ws?.connectionId ? connectionSnapshot(ws.connectionId) : null;
+        const ws = useShell
+          .getState()
+          .workspaces.find((w) => w.id === upgradeWorkspaceId);
+        const snap = ws?.connectionId
+          ? connectionSnapshot(ws.connectionId)
+          : null;
         const globalState = useWorkspace.getState();
         const sessionPath =
           snap?.state?.sessionFile ??
           ws?.sessionPath ??
-          (ws?.connectionId === globalState.connectionId ? globalState.state?.sessionFile : undefined);
+          (ws?.connectionId === globalState.connectionId
+            ? globalState.state?.sessionFile
+            : undefined);
         const messages =
           snap?.transcript.messages ??
-          (ws?.connectionId === globalState.connectionId ? globalState.transcript.messages : []);
+          (ws?.connectionId === globalState.connectionId
+            ? globalState.transcript.messages
+            : []);
         const projectCwd = ws?.cwd || globalCwd || homeDir;
 
         await upgradeWorkspaceSessionToTeam({
@@ -129,7 +163,9 @@ function InviteOrUpgradeModal({
           projectCwd,
           sessionPath,
           name: roomName.trim() || "团队协作",
-          stewardMemberId: selectedIds.includes(stewardId) ? stewardId : selectedIds[0]!,
+          stewardMemberId: selectedIds.includes(stewardId)
+            ? stewardId
+            : selectedIds[0]!,
           memberIds: selectedIds,
           transcriptMessages: messages,
         });
@@ -142,7 +178,9 @@ function InviteOrUpgradeModal({
         projectCwd: globalCwd || homeDir,
         name: roomName.trim() || "团队协作",
         kind: "group",
-        stewardMemberId: selectedIds.includes(stewardId) ? stewardId : selectedIds[0],
+        stewardMemberId: selectedIds.includes(stewardId)
+          ? stewardId
+          : selectedIds[0],
         memberIds: selectedIds,
       });
       close();
@@ -154,159 +192,141 @@ function InviteOrUpgradeModal({
   };
 
   return (
-    <div
-      onClick={close}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/30 p-4 backdrop-blur-[1px]"
+    <Modal
+      onClose={close}
+      size="sm"
+      fitViewport
+      title={
+        room
+          ? "管理群聊成员"
+          : upgradeWorkspaceId
+            ? "开启当前会话团队模式"
+            : "新建团队协同群聊"
+      }
+      description={
+        upgradeWorkspaceId
+          ? "当前 Pi 会话将原地接任群主理人，已有上下文完整保留"
+          : "选择驻留本项目的 Pi 专职角色成员与默认群主理人"
+      }
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md overflow-hidden rounded-[12px] border border-[var(--team-border-strong)] bg-[var(--team-canvas)] text-[var(--team-ink)] shadow-2xl"
-      >
-        <div className="flex items-center justify-between border-b border-[var(--team-border)] px-5 py-3.5">
-          <div>
-            <h2 className="text-[15px] font-semibold">
-              {room
-                ? "管理群聊成员"
-                : upgradeWorkspaceId
-                  ? "开启当前会话团队模式"
-                  : "新建团队协同群聊"}
-            </h2>
-            <p className="mt-0.5 text-[11.5px] text-[var(--team-muted)]">
-              {upgradeWorkspaceId
-                ? "当前 Pi 会话将原地接任群主理人，已有上下文完整保留"
-                : "选择驻留本项目的 Pi 专职角色成员与默认群主理人"}
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={close}
-            className="grid size-7 place-items-center rounded-[6px] text-[var(--team-muted)] hover:bg-[var(--team-hover)] hover:text-[var(--team-ink)]"
-          >
-            <X className="size-4" />
-          </button>
+      <div className="flex flex-col gap-3.5 px-4 pb-4 pt-3">
+        <div>
+          <label className="mb-1.5 block text-2xs font-medium text-ink-2">
+            团队群名称
+          </label>
+          <Input
+            value={roomName}
+            onChange={(e) => setRoomName(e.target.value)}
+            placeholder="例如：orbit / 前端重构组"
+            className="h-8 bg-fill-weak px-2.5 text-ui"
+          />
         </div>
 
-        <div className="flex flex-col gap-3.5 p-5">
-          <div>
-            <label className="mb-1 block text-[11.5px] font-medium text-[var(--team-muted)]">
-              团队群名称
-            </label>
-            <input
-              value={roomName}
-              onChange={(e) => setRoomName(e.target.value)}
-              placeholder="例如：orbit / 前端重构组"
-              className="h-8.5 w-full rounded-[7px] border border-[var(--team-border)] bg-[var(--team-sidebar)] px-3 text-[13px] text-[var(--team-ink)] outline-none focus:border-[var(--team-border-strong)]"
-            />
+        <div>
+          <div className="mb-1.5 flex items-center justify-between">
+            <span className="text-2xs font-medium text-ink-2">
+              勾选入群成员（点击右侧可指定群主理人）
+            </span>
+            <button
+              type="button"
+              onClick={() => useTeamStore.getState().setEditingMember("new")}
+              className="inline-flex items-center gap-0.5 text-2xs font-medium text-accent-ink hover:underline"
+            >
+              <Plus className="size-3" strokeWidth={2} />
+              <span>新建角色</span>
+            </button>
           </div>
 
-          <div>
-            <div className="mb-1.5 flex items-center justify-between">
-              <span className="text-[11.5px] font-medium text-[var(--team-muted)]">
-                勾选入群成员（点击右侧可指定群主理人）
-              </span>
-              <button
-                type="button"
-                onClick={() => useTeamStore.getState().setEditingMember("new")}
-                className="inline-flex items-center gap-0.5 text-[11.5px] font-medium text-[var(--team-blue)] hover:underline"
-              >
-                <Plus className="size-3" />
-                <span>新建角色</span>
-              </button>
-            </div>
-
-            <div className="flex max-h-64 flex-col gap-1.5 overflow-y-auto">
-              {ordinaryMembers.map((m) => {
-                const checked = selectedIds.includes(m.id);
-                const isSteward = checked && stewardId === m.id;
-                return (
-                  <div
-                    key={m.id}
-                    onClick={() => toggleMember(m.id)}
-                    className={`flex cursor-pointer items-center justify-between gap-2.5 rounded-[9px] border px-3 py-2 transition-colors ${
-                      checked
-                        ? "border-[var(--team-border-strong)] bg-[var(--team-sidebar)]"
-                        : "border-[var(--team-border)] bg-[var(--team-canvas)] opacity-70 hover:opacity-100"
-                    }`}
-                  >
-                    <div className="flex min-w-0 items-center gap-2.5">
-                      <span
-                        className={`grid size-4 shrink-0 place-items-center rounded-[4px] border ${
-                          checked
-                            ? "border-[var(--team-primary-btn)] bg-[var(--team-primary-btn)] text-[var(--team-primary-btn-ink)]"
-                            : "border-[var(--team-border-strong)]"
-                        }`}
-                      >
-                        {checked ? <Check className="size-3" strokeWidth={2.5} /> : null}
-                      </span>
-                      <AgentFace seed={m.avatarSeed} size={26} />
-                      <div className="min-w-0">
-                        <div className="truncate text-[13px] font-semibold">{m.name}</div>
-                        <div className="truncate text-[11px] text-[var(--team-muted)]">
-                          {m.roleTitle || "Pi 成员"}
-                        </div>
+          <div className="flex max-h-64 flex-col gap-1.5 overflow-y-auto">
+            {ordinaryMembers.map((m) => {
+              const checked = selectedIds.includes(m.id);
+              const isSteward = checked && stewardId === m.id;
+              return (
+                <div
+                  key={m.id}
+                  onClick={() => toggleMember(m.id)}
+                  className={`flex cursor-pointer items-center justify-between gap-2.5 rounded-control border px-3 py-2 transition-colors ${
+                    checked
+                      ? "border-line-strong bg-fill-weak"
+                      : "border-line bg-surface-card opacity-70 hover:border-line-strong hover:opacity-100"
+                  }`}
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <span
+                      className={`grid size-4 shrink-0 place-items-center rounded-xs border ${
+                        checked
+                          ? "border-ink-1 bg-ink-1 text-surface-canvas"
+                          : "border-line-strong"
+                      }`}
+                    >
+                      {checked ? (
+                        <Check className="size-3" strokeWidth={2.5} />
+                      ) : null}
+                    </span>
+                    <AgentFace seed={m.avatarSeed} size={26} />
+                    <div className="min-w-0">
+                      <div className="truncate text-ui font-semibold text-ink-1">
+                        {m.name}
+                      </div>
+                      <div className="truncate text-2xs text-ink-3">
+                        {m.roleTitle || "Pi 成员"}
                       </div>
                     </div>
+                  </div>
 
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {checked ? (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setCustomStewardId(m.id);
-                          }}
-                          className={`rounded-[5px] px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                            isSteward
-                              ? "bg-[var(--team-primary-btn)] text-[var(--team-primary-btn-ink)]"
-                              : "bg-[var(--team-chip)] text-[var(--team-muted)] hover:text-[var(--team-ink)]"
-                          }`}
-                        >
-                          {isSteward ? "群主理人" : "设为主理人"}
-                        </button>
-                      ) : null}
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    {checked ? (
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          useTeamStore.getState().setEditingMember(m);
+                          setCustomStewardId(m.id);
                         }}
-                        className="rounded-[5px] px-1.5 py-0.5 text-[11px] text-[var(--team-faint)] hover:bg-[var(--team-hover)] hover:text-[var(--team-ink)]"
+                        className={`rounded-keycap px-2 py-0.5 text-2xs font-medium transition-colors ${
+                          isSteward
+                            ? "primary-action"
+                            : "bg-fill text-ink-2 hover:bg-fill-strong hover:text-ink-1"
+                        }`}
                       >
-                        编辑
+                        {isSteward ? "群主理人" : "设为主理人"}
                       </button>
-                    </div>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        useTeamStore.getState().setEditingMember(m);
+                      }}
+                      className="rounded-keycap px-1.5 py-0.5 text-2xs text-ink-3 transition-colors hover:bg-fill-strong hover:text-ink-1"
+                    >
+                      编辑
+                    </button>
                   </div>
-                );
-              })}
-            </div>
+                </div>
+              );
+            })}
           </div>
         </div>
-
-        <div className="flex items-center justify-end gap-2 border-t border-[var(--team-border)] bg-[var(--team-sidebar)] px-5 py-3">
-          <button
-            type="button"
-            onClick={close}
-            className="rounded-[7px] px-3 py-1.5 text-[12.5px] text-[var(--team-muted)] hover:bg-[var(--team-hover)] hover:text-[var(--team-ink)]"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            disabled={saving || selectedIds.length === 0}
-            onClick={() => void handleConfirm()}
-            className="rounded-[7px] bg-[var(--team-primary-btn)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--team-primary-btn-ink)] disabled:opacity-40"
-          >
-            {saving
-              ? "保存中…"
-              : room
-                ? "保存成员配置"
-                : upgradeWorkspaceId
-                  ? "立即开启团队模式"
-                  : "创建团队群聊"}
-          </button>
-        </div>
       </div>
-    </div>
+
+      <div className="flex items-center justify-end gap-2 border-t border-stroke px-4 py-3">
+        <Button variant="ghost" onClick={close}>
+          取消
+        </Button>
+        <PrimaryButton
+          disabled={saving || selectedIds.length === 0}
+          onClick={() => void handleConfirm()}
+        >
+          {saving
+            ? "保存中…"
+            : room
+              ? "保存成员配置"
+              : upgradeWorkspaceId
+                ? "立即开启团队模式"
+                : "创建团队群聊"}
+        </PrimaryButton>
+      </div>
+    </Modal>
   );
 }
 
@@ -324,7 +344,9 @@ function MemberEditorModal({ target }: { target: TeamMember | "new" }) {
   );
   const [provider, setProvider] = useState(initial?.provider ?? "");
   const [modelId, setModelId] = useState(initial?.modelId ?? "");
-  const [thinkingLevel, setThinkingLevel] = useState(initial?.thinkingLevel ?? "medium");
+  const [thinkingLevel, setThinkingLevel] = useState(
+    initial?.thinkingLevel ?? "medium",
+  );
   const [instructions, setInstructions] = useState(
     initial?.instructions ??
       "你是团队中的专职研发成员。回答准确精炼，涉及多文件修改时通过 Worktree 任务独立验证并给出清晰证据。",
@@ -375,172 +397,138 @@ function MemberEditorModal({ target }: { target: TeamMember | "new" }) {
   };
 
   return (
-    <div
-      onClick={close}
-      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/35 p-4 backdrop-blur-[1px]"
+    <Modal
+      onClose={close}
+      size="sm"
+      fitViewport
+      title={isNew ? "新建 Pi 团队角色" : `编辑角色 · ${initial?.name}`}
     >
-      <div
-        onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md overflow-hidden rounded-[12px] border border-[var(--team-border-strong)] bg-[var(--team-canvas)] text-[var(--team-ink)] shadow-2xl"
-      >
-        <div className="flex items-center justify-between border-b border-[var(--team-border)] px-5 py-3.5">
-          <h2 className="text-[15px] font-semibold">
-            {isNew ? "新建 Pi 团队角色" : `编辑角色 · ${initial?.name}`}
-          </h2>
-          <button
-            type="button"
-            onClick={close}
-            className="grid size-7 place-items-center rounded-[6px] text-[var(--team-muted)] hover:bg-[var(--team-hover)] hover:text-[var(--team-ink)]"
-          >
-            <X className="size-4" />
-          </button>
+      <div className="flex flex-col gap-3.5 px-4 pb-4 pt-3">
+        {/* Avatar Roller */}
+        <div className="flex items-center gap-3.5 rounded-card border border-line bg-fill-weak p-3">
+          <AgentFace seed={avatarSeed} size={44} />
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <SecondaryButton onClick={rollAvatar}>
+                <Dices className="size-3.5" />
+                <span>随机换脸</span>
+              </SecondaryButton>
+            </div>
+            {history.length > 1 ? (
+              <div className="mt-2 flex items-center gap-1.5">
+                {history.map((seed) => (
+                  <button
+                    key={seed}
+                    type="button"
+                    onClick={() => setAvatarSeed(seed)}
+                    className={`rounded-full p-0.5 transition-opacity ${
+                      seed === avatarSeed
+                        ? "ring-2 ring-accent"
+                        : "opacity-65 hover:opacity-100"
+                    }`}
+                  >
+                    <AgentFace seed={seed} size={18} />
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
         </div>
 
-        <div className="flex flex-col gap-3.5 p-5">
-          {/* Avatar Roller */}
-          <div className="flex items-center gap-3.5 rounded-[10px] border border-[var(--team-border)] bg-[var(--team-sidebar)] p-3">
-            <AgentFace seed={avatarSeed} size={44} />
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={rollAvatar}
-                  className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--team-border-strong)] bg-[var(--team-canvas)] px-2.5 py-1 text-[12px] font-medium text-[var(--team-ink)] hover:bg-[var(--team-hover)]"
-                >
-                  <Dices className="size-3.5" />
-                  <span>随机换脸</span>
-                </button>
-              </div>
-              {history.length > 1 ? (
-                <div className="mt-2 flex items-center gap-1.5">
-                  {history.map((seed) => (
-                    <button
-                      key={seed}
-                      type="button"
-                      onClick={() => setAvatarSeed(seed)}
-                      className={`rounded-full p-0.5 ${
-                        seed === avatarSeed ? "ring-2 ring-[var(--team-blue)]" : "opacity-65 hover:opacity-100"
-                      }`}
-                    >
-                      <AgentFace seed={seed} size={18} />
-                    </button>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2.5">
-            <div>
-              <label className="mb-1 block text-[11.5px] text-[var(--team-muted)]">
-                成员名称（用于 @ 点名）
-              </label>
-              <input
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="如：Carbon / 审查员"
-                className="h-8 w-full rounded-[7px] border border-[var(--team-border)] bg-transparent px-2.5 text-[12.5px] outline-none focus:border-[var(--team-border-strong)]"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11.5px] text-[var(--team-muted)]">
-                职能短标签
-              </label>
-              <input
-                value={roleTitle}
-                onChange={(e) => setRoleTitle(e.target.value)}
-                placeholder="如：前端与交互专家"
-                className="h-8 w-full rounded-[7px] border border-[var(--team-border)] bg-transparent px-2.5 text-[12.5px] outline-none focus:border-[var(--team-border-strong)]"
-              />
-            </div>
-          </div>
-
-          <div className="grid grid-cols-3 gap-2">
-            <div>
-              <label className="mb-1 block text-[11.5px] text-[var(--team-muted)]">
-                Provider（选填）
-              </label>
-              <input
-                value={provider}
-                onChange={(e) => setProvider(e.target.value)}
-                placeholder="默认跟随全局"
-                className="h-8 w-full rounded-[7px] border border-[var(--team-border)] bg-transparent px-2.5 text-[12px] outline-none focus:border-[var(--team-border-strong)]"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11.5px] text-[var(--team-muted)]">
-                Model ID（选填）
-              </label>
-              <input
-                value={modelId}
-                onChange={(e) => setModelId(e.target.value)}
-                placeholder="默认跟随全局"
-                className="h-8 w-full rounded-[7px] border border-[var(--team-border)] bg-transparent px-2.5 text-[12px] outline-none focus:border-[var(--team-border-strong)]"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-[11.5px] text-[var(--team-muted)]">
-                思考强度
-              </label>
-              <select
-                value={thinkingLevel}
-                onChange={(e) => setThinkingLevel(e.target.value)}
-                className="h-8 w-full rounded-[7px] border border-[var(--team-border)] bg-[var(--team-sidebar)] px-2 text-[12px] text-[var(--team-ink)] outline-none"
-              >
-                <option value="">默认</option>
-                <option value="low">low</option>
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-              </select>
-            </div>
-          </div>
-
+        <div className="grid grid-cols-2 gap-2.5">
           <div>
-            <label className="mb-1 block text-[11.5px] text-[var(--team-muted)]">
-              专属岗位人设与系统提示词
+            <label className="mb-1 block text-2xs text-ink-2">
+              成员名称（用于 @ 点名）
             </label>
-            <textarea
-              rows={4}
-              value={instructions}
-              onChange={(e) => setInstructions(e.target.value)}
-              className="w-full resize-none rounded-[7px] border border-[var(--team-border)] bg-transparent p-2.5 text-[12.5px] leading-relaxed outline-none focus:border-[var(--team-border-strong)]"
+            <Input
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder="如：Carbon / 审查员"
+              className="h-8 px-2.5"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-2xs text-ink-2">职能短标签</label>
+            <Input
+              value={roleTitle}
+              onChange={(e) => setRoleTitle(e.target.value)}
+              placeholder="如：前端与交互专家"
+              className="h-8 px-2.5"
             />
           </div>
         </div>
 
-        <div className="flex items-center justify-between border-t border-[var(--team-border)] bg-[var(--team-sidebar)] px-5 py-3">
-          {!isNew && initial?.systemRole !== "captain" ? (
-            <button
-              type="button"
-              onClick={() => void handleDelete()}
-              className="inline-flex items-center gap-1 rounded-[6px] px-2.5 py-1.5 text-[12px] text-[var(--team-red)] hover:bg-[var(--team-hover)]"
-            >
-              <Trash2 className="size-3.5" />
-              <span>删除角色</span>
-            </button>
-          ) : (
-            <div />
-          )}
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={close}
-              className="rounded-[7px] px-3 py-1.5 text-[12.5px] text-[var(--team-muted)] hover:bg-[var(--team-hover)] hover:text-[var(--team-ink)]"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              disabled={!name.trim() || saving}
-              onClick={() => void handleSave()}
-              className="rounded-[7px] bg-[var(--team-primary-btn)] px-4 py-1.5 text-[12.5px] font-medium text-[var(--team-primary-btn-ink)] disabled:opacity-40"
-            >
-              保存角色
-            </button>
+        <div className="grid grid-cols-3 gap-2">
+          <div>
+            <label className="mb-1 block text-2xs text-ink-2">
+              Provider（选填）
+            </label>
+            <Input
+              value={provider}
+              onChange={(e) => setProvider(e.target.value)}
+              placeholder="默认跟随全局"
+              className="h-8 px-2.5"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-2xs text-ink-2">
+              Model ID（选填）
+            </label>
+            <Input
+              value={modelId}
+              onChange={(e) => setModelId(e.target.value)}
+              placeholder="默认跟随全局"
+              className="h-8 px-2.5"
+            />
+          </div>
+          <div>
+            <label className="mb-1 block text-2xs text-ink-2">思考强度</label>
+            <Select
+              label="思考强度"
+              value={thinkingLevel}
+              options={THINKING_OPTIONS}
+              onChange={setThinkingLevel}
+              width={140}
+              className="w-full"
+            />
           </div>
         </div>
+
+        <div>
+          <label className="mb-1 block text-2xs text-ink-2">
+            专属岗位人设与系统提示词
+          </label>
+          <TextArea
+            rows={4}
+            value={instructions}
+            onChange={(e) => setInstructions(e.target.value)}
+            className="resize-none leading-relaxed"
+          />
+        </div>
       </div>
-    </div>
+
+      <div className="flex items-center justify-between border-t border-stroke px-4 py-3">
+        {!isNew && initial?.systemRole !== "captain" ? (
+          <Button variant="destructive" onClick={() => void handleDelete()}>
+            <Trash className="size-3.5" strokeWidth={1.75} />
+            <span>删除角色</span>
+          </Button>
+        ) : (
+          <div />
+        )}
+
+        <div className="flex items-center gap-2">
+          <Button variant="ghost" onClick={close}>
+            取消
+          </Button>
+          <PrimaryButton
+            disabled={!name.trim() || saving}
+            onClick={() => void handleSave()}
+          >
+            保存角色
+          </PrimaryButton>
+        </div>
+      </div>
+    </Modal>
   );
 }

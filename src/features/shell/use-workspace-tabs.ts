@@ -13,6 +13,7 @@ import {
   connectionOwningSession,
   connectionSnapshot,
   focusWorkspaceConnection,
+  forgetPersistedSession,
   hasWorkspaceConnection,
   isConnectionHandoff,
   isClosingConnection,
@@ -466,12 +467,149 @@ async function close(id: string, keepRunning = false) {
   }
 }
 
-async function closeTitleTab(id: string | undefined, sessionPath: string | undefined) {
-  const shell = useShell.getState();
-  if (sessionPath) shell.setTitleSessionClosed(sessionPath, true);
+type TitleTabCloseTarget = {
+  workspaceId?: string;
+  sessionPath?: string;
+  cwd?: string;
+};
+
+function collectWorkspaceSessionPaths(workspace: WorkspaceTab, sink: Set<string>) {
+  if (workspace.sessionPath) sink.add(workspace.sessionPath);
+  const mainFile = workspace.connectionId ? connectionSnapshot(workspace.connectionId)?.state?.sessionFile : undefined;
+  if (mainFile) sink.add(mainFile);
+  for (const session of Object.values(workspace.sessions)) {
+    const file = session.connectionId ? connectionSnapshot(session.connectionId)?.state?.sessionFile : undefined;
+    if (file) sink.add(file);
+  }
+}
+
+function connectionUsedOutsideClosing(workspaces: readonly WorkspaceTab[], connectionId: string, closingIds: ReadonlySet<string>): boolean {
+  if (!connectionId) return false;
+  return workspaces.some(
+    (workspace) =>
+      !closingIds.has(workspace.id) &&
+      (workspace.connectionId === connectionId ||
+        Object.values(workspace.sessions).some((session) => session.connectionId === connectionId)),
+  );
+}
+
+/**
+ * 批量关闭标题栏标签页（关闭其他 / 左侧 / 右侧 / 全部）。和逐个 `close` 的区别：
+ * 先一次性算好要关的全部会话与连接，只切一次面；逐个关会先激活相邻会话再关它，
+ * 顺手把那一页的 pi 进程拉起来又关掉。
+ *
+ * `keep` 指定关完后停在哪一页；`keepSelected` 表示那一页本来就是当前页，不用再切。
+ */
+async function closeTitleTabs(
+  targets: readonly TitleTabCloseTarget[],
+  options?: { keep?: TitleTabCloseTarget; keepSelected?: boolean },
+) {
+  if (targets.length === 0) return;
+  let shell = useShell.getState();
+  let promotedId: string | null = null;
   // A conversation can appear in the title bar just before its home tab is promoted.
-  const workspaceId = id === HOME_WORKSPACE_ID ? shell.promoteHomeWorkspace() : id;
-  if (workspaceId) await close(workspaceId, Boolean(sessionPath));
+  if (
+    shell.activeWorkspaceId === HOME_WORKSPACE_ID &&
+    (targets.some((item) => item.workspaceId === HOME_WORKSPACE_ID) || options?.keep?.workspaceId === HOME_WORKSPACE_ID)
+  ) {
+    promotedId = shell.promoteHomeWorkspace();
+    shell = useShell.getState();
+  }
+
+  const resolveId = (id: string | undefined) => (id === HOME_WORKSPACE_ID ? (promotedId ?? undefined) : id);
+  const closedPaths = new Set<string>();
+  const closingIds = new Set<string>();
+  const targetHadSessionPath = new Set<string>();
+
+  for (const target of targets) {
+    if (target.sessionPath) closedPaths.add(target.sessionPath);
+    const id = resolveId(target.workspaceId);
+    if (!id || id === HOME_WORKSPACE_ID) continue;
+    const workspace = shell.workspaces.find((item) => item.id === id);
+    if (!workspace || isHomeWorkspace(workspace)) continue;
+    closingIds.add(workspace.id);
+    if (target.sessionPath) targetHadSessionPath.add(workspace.id);
+    collectWorkspaceSessionPaths(workspace, closedPaths);
+  }
+
+  if (closedPaths.size > 0) {
+    shell.setTitleSessionsClosed(closedPaths, true);
+    // 恢复锚点也一起摘掉：否则重开后「上次会话」又把它带回来。
+    for (const path of closedPaths) forgetPersistedSession(path);
+  }
+
+  const keep = options?.keep ? { ...options.keep, workspaceId: resolveId(options.keep.workspaceId) } : undefined;
+
+  if (closingIds.size === 0) {
+    if (keep && !options?.keepSelected) {
+      if (keep.workspaceId && keep.workspaceId !== HOME_WORKSPACE_ID) await show(keep.workspaceId);
+      else if (keep.sessionPath) await openSession({ path: keep.sessionPath, cwd: keep.cwd });
+    }
+    return;
+  }
+
+  const wasActive = closingIds.has(shell.activeWorkspaceId);
+  const activeClosing = wasActive ? shell.workspaces.find((item) => item.id === shell.activeWorkspaceId) : undefined;
+  const closedCwd = activeClosing?.cwd || targets.find((item) => item.cwd)?.cwd || useWorkspace.getState().cwd;
+  const closedMode: WorkspaceMode = closedCwd && closedCwd === useWorkspace.getState().homeDir ? "home" : "project";
+
+  let fallback: string = HOME_WORKSPACE_ID;
+  if (wasActive && activeClosing && !keep) {
+    const visibleTabs = projectWorkspaceTabs(shell.workspaces, activeClosing.cwd).filter(
+      (item) => closingIds.has(item.id) || !isArchivedWorkspace(item),
+    );
+    const index = visibleTabs.findIndex((item) => item.id === activeClosing.id);
+    const left = index > 0 ? visibleTabs.slice(0, index).reverse().find((item) => !closingIds.has(item.id)) : undefined;
+    const right = index >= 0 ? visibleTabs.slice(index + 1).find((item) => !closingIds.has(item.id)) : undefined;
+    fallback = (left ?? right)?.id ?? HOME_WORKSPACE_ID;
+  }
+
+  // 标题栏关闭的是视图。还在处理的会话留在后台，空闲连接按原有流程回收。
+  const retiringConnections = new Set<string>();
+  for (const id of closingIds) {
+    const workspace = shell.workspaces.find((item) => item.id === id);
+    if (!workspace) continue;
+    const candidateConnections = new Set<string>();
+    if (workspace.connectionId) candidateConnections.add(workspace.connectionId);
+    for (const session of Object.values(workspace.sessions)) {
+      if (session.connectionId) candidateConnections.add(session.connectionId);
+    }
+    const keepRunning = Boolean(
+      targetHadSessionPath.has(id) ||
+        workspace.sessionPath ||
+        (workspace.connectionId && connectionSnapshot(workspace.connectionId)?.state?.sessionFile),
+    );
+    for (const connId of candidateConnections) {
+      const snapshot = keepRunning ? connectionSnapshot(connId) : null;
+      const leaveRunning = Boolean(snapshot && (isSessionBusy(snapshot) || snapshot.dialogs.length > 0));
+      if (!leaveRunning && !connectionUsedOutsideClosing(shell.workspaces, connId, closingIds)) {
+        retiringConnections.add(connId);
+      }
+    }
+  }
+
+  // 先标记再切面：对账不能把正在关闭的连接当成孤儿收养回来。
+  for (const connId of retiringConnections) transitions.markClosing(connId);
+  shell.closeWorkspaces([...closingIds]);
+
+  try {
+    if (keep) {
+      if (!options?.keepSelected) {
+        if (keep.workspaceId && keep.workspaceId !== HOME_WORKSPACE_ID) await show(keep.workspaceId);
+        else if (keep.sessionPath) await openSession({ path: keep.sessionPath, cwd: keep.cwd });
+      }
+      return;
+    }
+    if (!wasActive) return;
+    if (fallback === HOME_WORKSPACE_ID && closedCwd) await showHomeScope(closedCwd, closedMode);
+    else await show(fallback);
+  } finally {
+    await Promise.all([...retiringConnections].map((connId) => retireConnection(connId, "工作区已关闭")));
+  }
+}
+
+async function closeTitleTab(id: string | undefined, sessionPath: string | undefined) {
+  await closeTitleTabs([{ workspaceId: id, sessionPath }]);
 }
 
 const deletingSessions = new Map<string, Promise<void>>();
@@ -836,7 +974,7 @@ function navigate<Args extends unknown[]>(action: (...args: Args) => Promise<voi
 const controller = {
   show: navigate(show), create: navigate(create), openScope: navigate(openScope),
   selectProject: navigate(selectProject), openSession: navigate(openSession),
-  close, closeTitleTab, closeSessionPane, deleteSession, promoteHome, splitSession, openBackground, reconcile: reconcileOrphans,
+  close, closeTitleTab, closeTitleTabs, closeSessionPane, deleteSession, promoteHome, splitSession, openBackground, reconcile: reconcileOrphans,
 };
 
 /** 供非组件作用域（调度器、事件处理）使用的同一份控制器：它不是 hook，只是纯对象。 */
@@ -857,8 +995,16 @@ export function useWorkspaceTabsEffects() {
   // 首页是否还有会话面板。关掉/恢复它时要重跑首页那条 effect。
   const homeHasSession = useShell((state) => Boolean(state.workspaces.find((item) => item.id === HOME_WORKSPACE_ID)?.sessions[CHAT_PANE_ID]));
 
-  // Archiving the focused conversation leaves its worker available in the background.
+  // Archiving the focused conversation leaves its worker available in the background;
+  // restoring an archived conversation brings it back into the title bar.
   useEffect(() => useArchivedSessionPaths.subscribe((next, previous) => {
+    const restored: string[] = [];
+    for (const item of previous) {
+      if (!next.has(item)) restored.push(item);
+    }
+    if (restored.length > 0) {
+      useShell.getState().setTitleSessionsClosed(restored, false);
+    }
     const shell = useShell.getState();
     const active = shell.workspaces.find(workspace => workspace.id === shell.activeWorkspaceId);
     if (!active) return;

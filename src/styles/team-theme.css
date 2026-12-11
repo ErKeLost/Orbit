@@ -1,66 +1,10 @@
 /*
- * Eta-inspired Swiss International Style × Minimalist Team Mode tokens.
+ * Team Mode motion primitives.
  *
- * Light mode reproduces the exact crisp white canvas (#FFFFFF), soft neutral
- * rail/inspector (#FAFAFA), 1px structural hairlines (#E5E5E7), and restrained
- * signal palette from Eta's redesign; dark mode adapts the exact same contrast
- * hierarchy onto Orbit's dark workspace.
+ * All Team Mode surfaces, inks, borders, fills, radii, and status colours come
+ * from `src/styles/tokens.css` and `src/styles/orbit-theme.css` so they follow
+ * light/dark mode, workspace themes, and Appearance sliders without drift.
  */
-:root {
-  --team-canvas: #111114;
-  --team-sidebar: #0c0c0f;
-  --team-selected: #1b1b20;
-  --team-hover: #17171c;
-  --team-chip: #1c1c22;
-  --team-border: #26262c;
-  --team-border-strong: #3e3e47;
-  --team-ink: #f5f5f7;
-  --team-ink-secondary: #d4d4d8;
-  --team-muted: #9ca3af;
-  --team-faint: #71717a;
-  --team-primary-btn: #f4f4f5;
-  --team-primary-btn-ink: #111113;
-  --team-user-bubble: #1e1e24;
-
-  --team-blue: #58a6ff;
-  --team-blue-fill: rgba(56, 139, 253, 0.16);
-  --team-green: #3fb950;
-  --team-green-fill: rgba(46, 160, 67, 0.16);
-  --team-amber: #e3b341;
-  --team-amber-fill: rgba(187, 128, 9, 0.18);
-  --team-red: #f85149;
-  --team-red-fill: rgba(248, 81, 73, 0.16);
-  --team-teal: #2dd4bf;
-  --team-teal-fill: rgba(45, 212, 191, 0.15);
-}
-
-html.theme-light {
-  --team-canvas: #ffffff;
-  --team-sidebar: #fafafa;
-  --team-selected: #f2f2f3;
-  --team-hover: #f5f5f6;
-  --team-chip: #f3f4f6;
-  --team-border: #e5e5e7;
-  --team-border-strong: #cccccc;
-  --team-ink: #111113;
-  --team-ink-secondary: #37373d;
-  --team-muted: #6e6e73;
-  --team-faint: #8e8e93;
-  --team-primary-btn: #171717;
-  --team-primary-btn-ink: #ffffff;
-  --team-user-bubble: #f4f4f5;
-
-  --team-blue: #006cb5;
-  --team-blue-fill: #e6f2fa;
-  --team-green: #008035;
-  --team-green-fill: #e8f5ec;
-  --team-amber: #a46700;
-  --team-amber-fill: #fdf3e1;
-  --team-red: #c61623;
-  --team-red-fill: #fce9eb;
-  --team-teal: #0f766e;
-  --team-teal-fill: #e6f7f5;
-}
 
 @keyframes team-face-breathe {
   0%,
@@ -73,9 +17,11 @@ html.theme-light {
 }
 
 .team-face-working {
-  animation: team-face-breathe 2.2s ease-in-out infinite;
+  animation: team-face-breathe 2.2s var(--ease) infinite;
 }
 
-.team-tabular {
-  font-variant-numeric: tabular-nums;
+@media (prefers-reduced-motion: reduce) {
+  .team-face-working {
+    animation: none;
+  }
 }
