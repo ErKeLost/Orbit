@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.116
+
+- **Windows 安装包恢复**：v1.0.115 的 Windows 构建卡在一个只在 Windows 上编译的类型错误（系统根证书注入 OpenSSL 信任库时，传入的是 `cert_store_mut()` 的引用类型 `X509StoreBuilderRef`，而函数签名写成了拥有型 `X509StoreBuilder`），macOS / Linux 看不到；本版修复后四个平台的包一起发布。v1.0.115 没有发出去，它的全部内容（Team Mode、可拖拽工作台布局、全链路性能优化、安全边界收紧）都在本版里。
+- **发版门禁修平**：Rust 单测与 clippy 现在在 macOS、Linux、Windows 三平台全绿。修掉了一批从未真正执行过的测试（多任务拆单测试按旧 API 编写、写盘临时文件改名后三个「写失败」用例失效、Windows 大小写 / PATH 合并用例在任何平台都过不了），并补齐了分支重命名后同步台账字段、死代码与 clippy 告警。
+
 ## v1.0.115
 
 - **Team Mode 与工作台布局升级**：新增基于纯 Pi 的多成员协作房间（共享时间线、任务看板、工作树任务绑定、Captain 巡检）、可拖拽工作台多面板布局、钉钉结构化团队动态事实与术语词典（Team Facts），以及沙盒只读 `git_archaeology` 考古工具；同步补齐 Windows 端运行时、ConPTY 与 CI 门禁兼容。
