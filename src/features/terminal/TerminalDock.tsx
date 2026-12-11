@@ -176,9 +176,19 @@ export const TerminalDock = memo(function TerminalDock({
     });
   };
 
+  // React StrictMode 会把挂载 effect 跑两遍，第二遍读到的还是更新前的 `tabs`：没有这个
+  // 标记，一次「打开终端」就是两个 `pi` 标签、两个 PTY。
+  const spawning = useRef(false);
+
   // 换项目、或者某颗 root 从工作区里被删掉时，指向那个目录的 shell 才退休。
   // 同一项目的其它 root 上的终端要活着——多 root 的意思就是它们在同时被用。
+  //
+  // roots 一个都没有 ≠ root 全被删了：⌘R 重载后 `terminalOpen` 从 localStorage 立刻
+  // 读回 true，而 cwd 要等 discovery 回来才填上，这中间 roots 是空的。以前这里把
+  // 刚开的 shell 当成孤儿杀掉，下面的 open effect 又因为 `spawning` 已经置位不再开新的，
+  // 终端面板就一直白着，直到手动收起再展开。
   useEffect(() => {
+    if (roots.length === 0) return;
     const alive = new Set(roots);
     const stale = tabs.filter((tab) => !alive.has(tab.cwd));
     if (stale.length === 0) return;
@@ -186,6 +196,8 @@ export const TerminalDock = memo(function TerminalDock({
       updateStatus(tab.id);
       void invoke("pty_kill", { id: tab.id }).catch(() => undefined);
     }
+    // 退休的是最后一个 shell（换项目）：open effect 要能替新项目再开一个。
+    if (stale.length === tabs.length) spawning.current = false;
     setTabs((current) => current.filter((tab) => alive.has(tab.cwd)));
   }, [roots, tabs, updateStatus]);
 
@@ -193,9 +205,9 @@ export const TerminalDock = memo(function TerminalDock({
   // idempotent: React's StrictMode runs mount effects twice in development, and
   // the second run still reads the pre-update `tabs` closure — which is how one
   // click on "open terminal" produced two `pi` tabs and two PTYs.
-  const spawning = useRef(false);
+  // 目录还不知道时不开：空 cwd 的 shell 没有意义，等 cwd 到了再开。
   useEffect(() => {
-    if (!open) {
+    if (!open || !targetRoot) {
       spawning.current = false;
       return;
     }
