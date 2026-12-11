@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.117
+
+- **修复安装包启动 Pi 扩展加载失败（`Cannot find module './team-extension.ts'`）**：将 `resources/team-extension.ts` 补入 Tauri 打包资源清单与启动必需资源校验，并将打包回归测试升级为自动扫描 `gui-extension.ts` 所有同级 `.ts` 静态依赖；同时为前端 `useTeamLifecycle` 增加 `runtimeTarget` 就绪守卫与巡检异常保护，避免启动过早触发报错。
+- **团队模式接入主界面语义 Token 与共享 Composer**：移除独立 `--team-*` 变量体系，团队聊天室、侧栏、成员/任务/产物面板与弹窗抽屉（`TeamModals`、`TeamInspectModal`）全部统一到 Orbit 语义 token 与共享 `Modal` / `Popover` / 控件；从主会话 `Composer` 抽出共享原语与 I/O，`TeamComposer` 直接复用 `ComposerBox`、`WorkspaceRoots`、附件卡片/拖放/粘贴、`@` 成员高亮、`SpeechInput` 语音输入与 `ComposerAction`。
+- **标题栏关闭状态持久化与批量关闭底层**：用户主动关闭的标题栏会话持久化写入本地与原生耐久存储（`orbit.closedTitleSessions.v1`）并摘除恢复锚点，重启不再整排冒出；新增批量关闭标签页逻辑（单次切换活动页、统一回收空闲连接），并为会话级独立终端预埋数据结构。
+
 ## v1.0.116
 
 - **Windows 安装包恢复**：v1.0.115 的 Windows 构建卡在一个只在 Windows 上编译的类型错误（系统根证书注入 OpenSSL 信任库时，传入的是 `cert_store_mut()` 的引用类型 `X509StoreBuilderRef`，而函数签名写成了拥有型 `X509StoreBuilder`），macOS / Linux 看不到；本版修复后四个平台的包一起发布。v1.0.115 没有发出去，它的全部内容（Team Mode、可拖拽工作台布局、全链路性能优化、安全边界收紧）都在本版里。
