@@ -1,4 +1,4 @@
-import { useCallback, useMemo, type PointerEvent as ReactPointerEvent } from "react";
+import { memo, useCallback, useMemo, type PointerEvent as ReactPointerEvent } from "react";
 import { useDragResize } from "../../shared/hooks/useDragResize";
 import { useAnimatedReorder } from "../../shared/hooks/useAnimatedReorder";
 import { Globe, GripVertical, Plus, X } from "../../shared/ui/icons";
@@ -27,6 +27,9 @@ import { reportMenuFailure, showBrowserTabMenu } from "./browser-tab-menu";
  * mounted and their views stay alive — hidden, never destroyed (`BrowserTab`
  * hides a zero-sized stage, and only a closed tab reaches
  * `browser_view_reconcile`).
+ *
+ * memo：壳层画拖拽落点时重渲；`gutter` 由 `WorkbenchLayout` 按值缓存，同一贴边
+ * 同一引用，props 没变就不进这棵标签栏。
  */
 
 const WIDTH_DEFAULT = 520;
@@ -44,7 +47,7 @@ function tabName(url: string, title?: string) {
   }
 }
 
-export function BrowserDock({
+export const BrowserDock = memo(function BrowserDock({
   embedded = false,
   showGrip = false,
   onPaneDragStart,
@@ -261,4 +264,4 @@ export function BrowserDock({
       </div>
     </section>
   );
-}
+});

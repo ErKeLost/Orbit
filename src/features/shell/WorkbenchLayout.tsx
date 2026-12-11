@@ -34,13 +34,17 @@ function rectStyle(rect: LayoutRect) {
   };
 }
 
+/** 八种组合各留一个对象：同样的边贴合同一个引用，memo 过的 `BrowserDock` 不白重渲。 */
+const GUTTERS: BrowserSashGutter[] = [];
+
 function browserGutterFor(rect: LayoutRect | undefined): BrowserSashGutter {
-  if (!rect) return { left: false, right: false, bottom: false };
-  return {
-    left: rect.x > 0.001,
-    right: rect.x + rect.w < 0.999,
-    bottom: rect.y + rect.h < 0.999,
-  };
+  // 收起的面板没有矩形：也走同一张表（key 0），别每次 new 一个。
+  const key = rect ? (rect.x > 0.001 ? 1 : 0) | (rect.x + rect.w < 0.999 ? 2 : 0) | (rect.y + rect.h < 0.999 ? 4 : 0) : 0;
+  return (GUTTERS[key] ??= {
+    left: (key & 1) !== 0,
+    right: (key & 2) !== 0,
+    bottom: (key & 4) !== 0,
+  });
 }
 
 const ORDERED_PANELS: WorkbenchPanelId[] = [

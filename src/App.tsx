@@ -1,4 +1,4 @@
-import { Suspense, useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { MetricsSync } from "./lib/metrics";
 import { useWorkspace } from "./lib/store";
@@ -38,7 +38,7 @@ import { WorkbenchLayout } from "./features/shell/WorkbenchLayout";
 import { WorkspaceSurface } from "./features/shell/WorkspaceSurface";
 import { paneDropFromPoint, setTitleTabDrop, titleTabDropFromPoint, useTabDrop, type PaneDrop } from "./features/shell/paneDrop";
 import { useWorkspaceTabs, useWorkspaceTabsEffects } from "./features/shell/use-workspace-tabs";
-import { setGrabbing, suppressTextSelection } from "./shared/lib/drag";
+import { setGrabbing, stableHandlerFor, suppressTextSelection } from "./shared/lib/drag";
 import { useTeamLifecycle } from "./features/team/useActiveTeamRoom";
 import { TeamInspectModal } from "./features/team/ui/TeamInspectModal";
 import { TeamModals } from "./features/team/ui/TeamModals";
@@ -132,7 +132,7 @@ function WorkArea() {
   // Orbit's `PaneTree` drag: track the pointer, hit-test the live panes and
   // resolve the target edge when the pointer is released.
   // monocode 的 DRAG_THRESHOLD：移动超过 5px 才算拖拽，避免点击把手就闪提示。
-  const paneDragStart = useCallback((fromId: string) => (event: ReactPointerEvent<HTMLElement>) => {
+  const startPaneDrag = useCallback((fromId: string) => (event: ReactPointerEvent<HTMLElement>) => {
     if (event.button !== 0 || event.isPrimary === false) return;
     const shellSnapshot = useShell.getState();
     const owner = shellSnapshot.activeWorkspaceId;
@@ -217,6 +217,9 @@ function WorkArea() {
     window.addEventListener("pointercancel", cancel);
     window.addEventListener("keydown", onKey);
   }, [movePane, tabs]);
+  // 落点变化时 `paneDrag` 换的是整个 WorkArea 的 state：能不跟着跑的内容都不该跑。
+  // 同一个面板每次拿到同一个 handler，memo 过的船坞/检视栏/会话面才真的能跳过。
+  const paneDragStart = useMemo(() => stableHandlerFor(startPaneDrag), [startPaneDrag]);
 
   // Switching connections catches the newly visible stream up at once.
   useEffect(() => {
