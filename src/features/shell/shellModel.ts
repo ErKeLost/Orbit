@@ -27,6 +27,11 @@ export type OpenFile = { path: string; name: string; preview: boolean; /** Set o
    * Set on a commit review tab: one historical commit's files and diffs.
    * The path is synthetic (`commit:<sha>`).
    */ commit?: { sha: string; shortSha: string; subject: string }; /**
+ * Set on a turn-diff tab: what one conversation turn did to this (real) file.
+ * The key looks up a snapshot taken when the tab was opened
+ * (`features/chat/turnDiffTab`), so the tab keeps showing that turn even after
+ * the conversation moves on or the change is committed.
+ */ turn?: string; /**
    * Known on a folder opened from the tree or a listing, so the pane does not
    * have to ask the disk before it knows not to read a directory as text.
    * `lib/path-meta` stays the authority; this only avoids the first round trip.

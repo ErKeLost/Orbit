@@ -252,7 +252,7 @@ export function SurfaceTabs({
                 }`}
               >
                 <span className="grid shrink-0 place-items-center">
-                  {file.diff ? (
+                  {file.diff || file.turn ? (
                     <FileDiff className="size-3.5 text-ink-2" strokeWidth={1.75} />
                   ) : (
                     <FileTypeIcon name={file.name} isDir={file.isDir === true} size={14} />
