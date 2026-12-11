@@ -45,7 +45,7 @@ export const AgentAvatarStack = memo(function AgentAvatarStack({
       {visible.map((seed, index) => (
         <span
           key={`${seed}-${index}`}
-          className="inline-flex rounded-full ring-[1.5px] ring-[var(--team-sidebar)]"
+          className="inline-flex rounded-full ring-[1.5px] ring-surface-canvas"
           style={{ zIndex: visible.length - index }}
         >
           <AgentFace seed={seed} size={size} />
@@ -53,7 +53,7 @@ export const AgentAvatarStack = memo(function AgentAvatarStack({
       ))}
       {extra > 0 ? (
         <span
-          className="team-tabular inline-flex items-center justify-center rounded-full bg-[var(--team-chip)] px-1 text-[9.5px] font-medium text-[var(--team-muted)] ring-[1.5px] ring-[var(--team-sidebar)]"
+          className="tabular-nums inline-flex items-center justify-center rounded-full bg-fill-strong px-1 text-2xs font-medium text-ink-2 ring-[1.5px] ring-surface-canvas"
           style={{ height: size, minWidth: size }}
         >
           +{extra}

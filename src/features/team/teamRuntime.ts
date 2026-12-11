@@ -75,7 +75,9 @@ const taskChains = new Map<string, Promise<void>>();
 const idleTimers = new Map<string, number>();
 const artifactVersions = new Map<string, number>();
 
-let bootstrapPromise: Promise<void> | null = null;
+type TeamPromptImage = { type: "image"; data: string; mimeType: string };
+
+let bootstrapPromise: Promise<boolean> | null = null;
 
 /** Estimate streamed tokens from text/thinking deltas for live `54 t/s` display. */
 function estimateDeltaTokens(delta: string): number {
@@ -110,17 +112,19 @@ function clearIdleRelease(connectionId: string) {
 }
 
 /** Load roster, rooms, tasks, and Captain status once at startup. */
-export async function ensureTeamBootstrapped(): Promise<void> {
-  if (useTeamStore.getState().loaded) return;
+export async function ensureTeamBootstrapped(): Promise<boolean> {
+  if (useTeamStore.getState().loaded) return true;
   if (bootstrapPromise) return bootstrapPromise;
   useTeamStore.setState({ loading: true });
   bootstrapPromise = apiTeamBootstrap()
     .then((boot) => {
       useTeamStore.getState().applyBootstrap(boot);
+      return true;
     })
     .catch((err) => {
       useTeamStore.setState({ loading: false });
       report(err);
+      return false;
     })
     .finally(() => {
       bootstrapPromise = null;
@@ -385,12 +389,15 @@ function enqueueMemberWake(
   trigger: TeamTimelineEntry,
   replyEntry: TeamTimelineEntry,
   isLastBudgetWake = false,
+  images?: TeamPromptImage[],
 ): void {
   const chainKey = memberTelemetryKey(roomId, memberId);
   const prev = memberChains.get(chainKey) ?? Promise.resolve();
   const next = prev
     .catch(() => undefined)
-    .then(() => executeMemberChatWake(roomId, memberId, trigger, replyEntry, isLastBudgetWake));
+    .then(() =>
+      executeMemberChatWake(roomId, memberId, trigger, replyEntry, isLastBudgetWake, images),
+    );
   memberChains.set(chainKey, next);
   const cleanup = () => {
     if (memberChains.get(chainKey) === next) memberChains.delete(chainKey);
@@ -404,6 +411,7 @@ async function executeMemberChatWake(
   trigger: TeamTimelineEntry,
   replyEntry: TeamTimelineEntry,
   isLastBudgetWake: boolean,
+  images?: TeamPromptImage[],
 ): Promise<void> {
   const store = useTeamStore.getState();
   const room = store.rooms.find((r) => r.id === roomId);
@@ -604,7 +612,15 @@ async function executeMemberChatWake(
         }
       });
 
-      void sendPrompt({ type: "prompt", message: briefing.promptText }, connectionId, false).catch(
+      void sendPrompt(
+        {
+          type: "prompt",
+          message: briefing.promptText,
+          ...(images?.length ? { images } : {}),
+        },
+        connectionId,
+        false,
+      ).catch(
         (err) => {
           unsub();
           reject(err);
@@ -837,9 +853,12 @@ export async function sendTeamUserMessage(input: {
   text: string;
   explicitMentions?: string[];
   steerIfBusy?: boolean;
+  images?: TeamPromptImage[];
 }): Promise<void> {
   const clean = input.text.trim();
-  if (!clean) return;
+  const images = input.images?.length ? input.images : undefined;
+  if (!clean && !images?.length) return;
+  const displayText = clean || (images ? `[图片 × ${images.length}]` : "");
   const store = useTeamStore.getState();
   const room = store.rooms.find((r) => r.id === input.roomId);
   if (!room) return;
@@ -848,7 +867,7 @@ export async function sendTeamUserMessage(input: {
     .map((p) => store.members.find((m) => m.id === p.memberId))
     .filter((m): m is TeamMember => Boolean(m));
 
-  const inlineMentions = extractMentionedMembers(clean, roomMembers);
+  const inlineMentions = extractMentionedMembers(displayText, roomMembers);
   const allMentions = [...new Set([...(input.explicitMentions ?? []), ...inlineMentions])];
   const routing = routeTeamUserMessage({
     kind: room.kind,
@@ -862,7 +881,7 @@ export async function sendTeamUserMessage(input: {
     kind: "user",
     authorKind: "user",
     status: "done",
-    text: clean,
+    text: displayText,
     mentions: routing.named,
     data: { woke: routing.targets },
   });
@@ -891,7 +910,11 @@ export async function sendTeamUserMessage(input: {
       tele.connectionId &&
       hasWorkspaceConnection(tele.connectionId)
     ) {
-      await request({ type: "steer", message: clean }, 30_000, tele.connectionId).catch(report);
+      await request(
+        { type: "steer", message: displayText, ...(images ? { images } : {}) },
+        30_000,
+        tele.connectionId,
+      ).catch(report);
       continue;
     }
 
@@ -906,7 +929,7 @@ export async function sendTeamUserMessage(input: {
     });
     useTeamStore.getState().upsertTimelineEntryLocal(room.id, queuedReply);
     useTeamStore.getState().patchMemberTelemetry(room.id, targetId, { chatStatus: "queued" });
-    enqueueMemberWake(room.id, targetId, userRow, queuedReply, false);
+    enqueueMemberWake(room.id, targetId, userRow, queuedReply, false, images);
   }
 }
 

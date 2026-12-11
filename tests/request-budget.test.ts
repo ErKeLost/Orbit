@@ -216,12 +216,16 @@ describe("applyRequestBudget", () => {
 describe("packaging", () => {
   test("gui-extension 的每个同级依赖都在 tauri 的 resources 清单里", () => {
     // 少一个文件不是“功能少一半”，是扩展整个加载失败 —— 而本地 dev 与打包都从这份清单
-    // 拷资源，所以在清单上钉住它。
+    // 拷资源，所以在清单上钉住所有静态相对依赖（含同级 .ts 与子目录入口）。
     const config = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
-    expect(config.bundle.resources).toContain("resources/gui-extension.ts");
-    expect(config.bundle.resources).toContain("resources/request-budget.ts");
+    const resources: string[] = config.bundle.resources;
+    expect(resources).toContain("resources/gui-extension.ts");
     const extension = readFileSync(new URL("../src-tauri/resources/gui-extension.ts", import.meta.url), "utf8");
-    expect(extension).toContain("from './request-budget.ts'");
+    const siblings = [...extension.matchAll(/from '\.\/([\w.-]+\.ts)'/g)].map(match => match[1]!);
+    expect(siblings).toContain("request-budget.ts");
+    expect(siblings).toContain("team-extension.ts");
+    const missingFromBundle = siblings.filter(name => !resources.includes(`resources/${name}`));
+    expect(missingFromBundle).toEqual([]);
   });
 
   test("每个隔离运行时脚本都带上了 gui-extension 的静态依赖", () => {

@@ -1,5 +1,6 @@
 import { owningProject } from "../../lib/worktree-projects";
-import { readLocalState } from "../../lib/local-state";
+import { readLocalState, writeLocalState } from "../../lib/local-state";
+import { persistState } from "../../lib/persistent";
 import { CAPTION_HEIGHT, captionControls } from "../../lib/platform";
 import { create } from "zustand";
 import { normalizeProjectPath } from "../../lib/projects";
@@ -49,6 +50,7 @@ import {
   type BrowserTabInfo,
   type OpenFile,
   type SidebarTab,
+  type TerminalTabInfo,
   type WorkbenchPanelKind,
   type WorkspaceTab,
 } from "./shellModel";
@@ -81,6 +83,7 @@ export type {
   OpenFile,
   PaneState,
   SidebarTab,
+  TerminalTabInfo,
   WorkbenchPanelId,
   WorkbenchPanelKind,
   WorkspaceTab,
@@ -107,6 +110,34 @@ const INSPECTOR_WIDTH_KEY = "orbit.shell.inspectorWidth";
 const ARTIFACT_PREVIEW_WIDTH_KEY = "orbit.shell.artifactPreviewWidth";
 const WORKBENCH_LAYOUT_KEY = "orbit.shell.workbenchLayout.v1";
 export const ARTIFACT_PREVIEW_DEFAULT_WIDTH = 460;
+const CLOSED_TITLE_SESSIONS_KEY = "orbit.closedTitleSessions.v1";
+const CLOSED_TITLE_SESSIONS_LIMIT = 2000;
+
+/** 用户在标题栏主动关掉的会话；从本地和原生存储里读回来，重开后不再整排冒出来。 */
+function readClosedTitleSessions(): Set<string> {
+  const raw = readLocalState(CLOSED_TITLE_SESSIONS_KEY);
+  if (!raw) return new Set<string>();
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set<string>();
+    return new Set(
+      parsed
+        .filter((item): item is string => typeof item === "string" && item.length > 0)
+        .map((item) => normalizeProjectPath(item)),
+    );
+  } catch {
+    return new Set<string>();
+  }
+}
+
+function persistClosedTitleSessions(paths: ReadonlySet<string>) {
+  const items = [...paths];
+  // 只留最近关掉的这些，避免无限增长。
+  const bounded = items.length > CLOSED_TITLE_SESSIONS_LIMIT ? items.slice(-CLOSED_TITLE_SESSIONS_LIMIT) : items;
+  const serialized = JSON.stringify(bounded);
+  writeLocalState(CLOSED_TITLE_SESSIONS_KEY, serialized);
+  persistState(CLOSED_TITLE_SESSIONS_KEY, serialized);
+}
 
 function readRaw(key: string): string | null {
   try {
@@ -173,9 +204,16 @@ function viewport() {
 
 type ShellState = {
   workspaces: WorkspaceTab[];
-  /** History entries the user closed in the title bar during this window's lifetime. */
+  /**
+   * History entries the user closed in the title bar. Persisted (localStorage +
+   * the native durable store) so a reload or a WebView storage sweep does not
+   * bring the closed tabs back; `setTitleSessionsClosed` writes a batch at once.
+   */
   closedTitleSessions: ReadonlySet<string>;
   setTitleSessionClosed: (path: string, closed: boolean) => void;
+  setTitleSessionsClosed: (paths: Iterable<string>, closed: boolean) => void;
+  /** 启动时原生耐久存储恢复完之后重读一次（`restorePersistentState` 是异步的）。 */
+  reloadClosedTitleSessions: () => void;
   activeWorkspaceId: string;
   /**
    * 每个项目（cwd）最后一次激活的会话标签页。header 上的会话是挂项目的：
@@ -302,6 +340,10 @@ type ShellState = {
   activateWorkspace: (id: string) => void;
   newWorkspace: (cwd?: string, connectionId?: string, options?: { background?: boolean }) => WorkspaceTab;
   closeWorkspace: (id: string) => void;
+  /** 一次关掉一批标签页：只切一次面，不会逐个激活相邻会话、拉起多余的 pi 进程。 */
+  closeWorkspaces: (ids: readonly string[]) => void;
+  /** 写某个会话自己的终端列表（`terminalTabs` / `activeTerminalId`）。 */
+  setWorkspaceTerminals: (workspaceId: string, terminalTabs: TerminalTabInfo[], activeTerminalId: string | null) => void;
   /** 首页工作区发出第一条消息后，把它升格成一个真正的会话标签页。返回新标签的 id。 */
   promoteHomeWorkspace: () => string | null;
   /** Split a session pane and open a new session in it (Orbit ⌘D / ⌘⇧D). */
@@ -451,15 +493,35 @@ export const useShell = create<ShellState>((set, get) => {
 
   return {
     ...initial,
-    closedTitleSessions: new Set<string>(),
+    closedTitleSessions: readClosedTitleSessions(),
     setTitleSessionClosed: (path, closed) => {
       const key = normalizeProjectPath(path);
+      if (!key) return;
       const current = get().closedTitleSessions;
       if (current.has(key) === closed) return;
       const closedTitleSessions = new Set(current);
       if (closed) closedTitleSessions.add(key);
       else closedTitleSessions.delete(key);
+      persistClosedTitleSessions(closedTitleSessions);
       set({ closedTitleSessions });
+    },
+    setTitleSessionsClosed: (paths, closed) => {
+      const current = get().closedTitleSessions;
+      let next: Set<string> | null = null;
+      for (const raw of paths) {
+        if (!raw) continue;
+        const key = normalizeProjectPath(raw);
+        if (!key || (next ?? current).has(key) === closed) continue;
+        if (!next) next = new Set(current);
+        if (closed) next.add(key);
+        else next.delete(key);
+      }
+      if (!next) return;
+      persistClosedTitleSessions(next);
+      set({ closedTitleSessions: next });
+    },
+    reloadClosedTitleSessions: () => {
+      set({ closedTitleSessions: readClosedTitleSessions() });
     },
     entering: {},
     fileOpenSeq: 0,
@@ -721,32 +783,69 @@ export const useShell = create<ShellState>((set, get) => {
     },
 
     closeWorkspace: (id) => {
+      get().closeWorkspaces([id]);
+    },
+
+    closeWorkspaces: (ids) => {
       const state = get();
       // 首页不是标签页，关不掉：最后一个标签页关掉后就落到它。
-      if (id === HOME_WORKSPACE_ID) return;
-      const index = state.workspaces.findIndex((workspace) => workspace.id === id);
-      if (index < 0) return;
-      const closing = state.workspaces[index];
-      // header 上的标签是挂项目的。相邻页只在**同一个项目**里找：关掉这个项目的最
-      // 后一页时要落回这个项目的新会话面，而不是被顺手丢进另一个项目还开着的标签页。
-      const projectTabs = projectWorkspaceTabs(state.workspaces, closing.cwd);
-      const removedAt = projectTabs.findIndex((workspace) => workspace.id === id);
-      const neighbours = projectTabs.filter((workspace) => workspace.id !== id);
-      const neighbour = neighbours[removedAt - 1] ?? neighbours[0];
-      const workspaces = state.workspaces.filter((workspace) => workspace.id !== id);
-      const nextId = state.activeWorkspaceId === id
-        ? neighbour?.id ?? HOME_WORKSPACE_ID
-        : state.activeWorkspaceId;
+      const closingSet = new Set<string>();
+      for (const id of ids) {
+        if (id !== HOME_WORKSPACE_ID && state.workspaces.some((workspace) => workspace.id === id)) closingSet.add(id);
+      }
+      if (closingSet.size === 0) return;
+
+      let nextId = state.activeWorkspaceId;
+      if (closingSet.has(state.activeWorkspaceId)) {
+        const closing = state.workspaces.find((workspace) => workspace.id === state.activeWorkspaceId)!;
+        // header 上的标签是挂项目的。相邻页只在**同一个项目**里找：关掉这个项目的最
+        // 后一页时要落回这个项目的新会话面，而不是被顺手丢进另一个项目还开着的标签页。
+        // 批量关闭时跳过同批里正在关的邻居，否则切过去的那一页马上又没了。
+        const projectTabs = projectWorkspaceTabs(state.workspaces, closing.cwd);
+        const removedAt = projectTabs.findIndex((workspace) => workspace.id === closing.id);
+        const leftNeighbour = removedAt > 0
+          ? projectTabs.slice(0, removedAt).reverse().find((workspace) => !closingSet.has(workspace.id))
+          : undefined;
+        const rightNeighbour = removedAt >= 0
+          ? projectTabs.slice(removedAt + 1).find((workspace) => !closingSet.has(workspace.id))
+          : undefined;
+        nextId = (leftNeighbour ?? rightNeighbour)?.id ?? HOME_WORKSPACE_ID;
+      }
+
+      const workspaces = state.workspaces.filter((workspace) => !closingSet.has(workspace.id));
       // 被关掉的会话不再能被切项目带回来。
       const activeByProject = Object.fromEntries(
-        Object.entries(state.activeByProject).filter(([, workspaceId]) => workspaceId !== id),
+        Object.entries(state.activeByProject).filter(([, workspaceId]) => !closingSet.has(workspaceId)),
       );
       // 页面跟着会话走：关掉这个标签页就关掉它的页面。原生视图由 `use-browser-views`
       // 按名单收掉——它们属于一个没人再看得到的列了。
-      const browserTabs = state.browserTabs.filter((tab) => tab.session !== id);
-      const { [id]: _inFront, ...browserActiveBySession } = state.browserActiveBySession;
-      const browserPip = state.browserPip && state.browserTabs.some((tab) => tab.path === state.browserPip?.tab && tab.session === id) ? null : state.browserPip;
-      set({ workspaces, activeWorkspaceId: nextId, activeByProject, browserTabs, browserActiveBySession, browserPip, recentWorkspaces: state.recentWorkspaces.filter((item) => item !== id) });
+      const browserTabs = state.browserTabs.filter((tab) => !tab.session || !closingSet.has(tab.session));
+      const browserActiveBySession = Object.fromEntries(
+        Object.entries(state.browserActiveBySession).filter(([sessionId]) => !closingSet.has(sessionId)),
+      );
+      const browserPip =
+        state.browserPip &&
+        state.browserTabs.some((tab) => tab.path === state.browserPip?.tab && tab.session && closingSet.has(tab.session))
+          ? null
+          : state.browserPip;
+      set({
+        workspaces,
+        activeWorkspaceId: nextId,
+        activeByProject,
+        browserTabs,
+        browserActiveBySession,
+        browserPip,
+        recentWorkspaces: state.recentWorkspaces.filter((item) => !closingSet.has(item)),
+      });
+    },
+
+    setWorkspaceTerminals: (workspaceId, terminalTabs, activeTerminalId) => {
+      const state = get();
+      const index = state.workspaces.findIndex((item) => item.id === workspaceId);
+      if (index < 0) return;
+      const workspaces = [...state.workspaces];
+      workspaces[index] = { ...workspaces[index], terminalTabs, activeTerminalId };
+      set({ workspaces });
     },
 
     promoteHomeWorkspace: () => {
@@ -1347,4 +1446,13 @@ export const useShell = create<ShellState>((set, get) => {
 /** The workspace the shell is showing. */
 export function useActiveWorkspace<T>(selector: (workspace: WorkspaceTab) => T): T {
   return useShell((state) => selector(state.workspaces[activeIndex(state)]));
+}
+
+if (typeof window !== "undefined") {
+  // 另一个窗口（或 WebView 存储被清理后）改了已关闭会话列表：跟着重读。
+  window.addEventListener("storage", (event) => {
+    if (!event.key || event.key === CLOSED_TITLE_SESSIONS_KEY) {
+      useShell.setState({ closedTitleSessions: readClosedTitleSessions() });
+    }
+  });
 }

@@ -54,8 +54,8 @@ export const ContextRing = memo(function ContextRing({
           cy={center}
           r={radius}
           fill="none"
-          stroke="var(--team-ink)"
-          strokeOpacity={working ? 0.1 : 0.06}
+          stroke="var(--ink-1)"
+          strokeOpacity={working ? 0.14 : 0.08}
           strokeWidth={stroke}
         />
         {clamped > 0 ? (
@@ -64,14 +64,14 @@ export const ContextRing = memo(function ContextRing({
             cy={center}
             r={radius}
             fill="none"
-            stroke="var(--team-blue)"
+            stroke="var(--accent)"
             strokeOpacity={compacting ? 0.32 : 0.92}
             strokeWidth={stroke}
             strokeLinecap="round"
             strokeDasharray={circumference}
             strokeDashoffset={dashOffset}
             transform={`rotate(-90 ${center} ${center})`}
-            style={{ transition: "stroke-dashoffset 240ms cubic-bezier(0.2, 0, 0, 1)" }}
+            style={{ transition: "stroke-dashoffset var(--dur-2) var(--ease)" }}
           />
         ) : null}
         {compacting ? (
@@ -80,7 +80,7 @@ export const ContextRing = memo(function ContextRing({
             cy={center}
             r={radius}
             fill="none"
-            stroke="var(--team-blue)"
+            stroke="var(--accent)"
             strokeWidth={stroke}
             strokeLinecap="round"
             strokeDasharray={sweepDash}

@@ -63,6 +63,8 @@ const DURABLE_KEYS = [
   // 引导模式：运行中回车是插进当前回合还是排队。改错了会让每一轮的手感都不对，
   // 所以它和别的偏好一样要能挺过一次 WebView 存储清理。
   "orbit.steerMode",
+  // 用户在顶部标签栏主动关掉的会话：不能因为窗口重载或 WebView 存储被清又整排冒出来。
+  "orbit.closedTitleSessions.v1",
 ] as const
 
 const STORE_FILE = "orbit-state.json"

@@ -321,6 +321,14 @@ export function moveUnifiedLayout(
   };
 }
 
+/** 一个终端标签的持久部分：PTY 进程本身不持久，重开后重新起。 */
+export type TerminalTabInfo = {
+  id: string;
+  label: string;
+  cwd: string;
+  pi?: { resumeArgs?: string[] };
+};
+
 export type WorkspaceTab = {
   id: string;
   cwd: string;
@@ -338,6 +346,9 @@ export type WorkspaceTab = {
   /** Session panes: leaf id → the connection that pane shows (Orbit leaves). */
   sessions: Record<string, { connectionId: string }>;
   activePane: string;
+  /** 本会话自己的终端列表；切走再切回，PTY 还在。缺省视为空列表。 */
+  terminalTabs?: TerminalTabInfo[];
+  activeTerminalId?: string | null;
 };
 
 /** Index into `workspaces` of the active surface; 0 when it is missing. */
