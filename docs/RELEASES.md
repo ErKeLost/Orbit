@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.118
+
+- **全平台发版与构建链路提速**：放开 Release 并行代码生成（`codegen-units = 16`），桌面端发版构建跳过无用的移动端 `staticlib`/`cdylib` 双倍 ThinLTO 链接；修复 macOS `sync-worker.mjs` 环境变量名错误，将 `orbit` 与 `ax_control` 合并为单次 Cargo 构建。
+- **Linux 包瘦身与超时根治**：将 CEF / `browser_cdp` 条件编译收窄至 macOS / Windows，Linux 桌面切回标准 `@tauri-apps/cli` + `lld` 链接器并采用 `gzip` 快速 RPM 压缩，不再编译与打包 ~200 MB 无用 CEF；移除阻塞 20 分钟且连续超时的 AppImage 打包步骤。
+- **Windows 压缩与跨版本缓存修复**：Windows NSIS 安装包切换为 `zlib` 快速压缩并停止低效的 Windows Bun 缓存上传；发版工作流支持从 `main` 作用域触发与单平台按需构建、修复 Android NDK 缓存顺序，并内置可选 Cloudflare R2 `sccache` 远程编译缓存支持。
+
 ## v1.0.117
 
 - **修复安装包启动 Pi 扩展加载失败（`Cannot find module './team-extension.ts'`）**：将 `resources/team-extension.ts` 补入 Tauri 打包资源清单与启动必需资源校验，并将打包回归测试升级为自动扫描 `gui-extension.ts` 所有同级 `.ts` 静态依赖；同时为前端 `useTeamLifecycle` 增加 `runtimeTarget` 就绪守卫与巡检异常保护，避免启动过早触发报错。
