@@ -27,6 +27,7 @@ import { DirectoryView } from "./DirectoryView";
 import { usePathMeta } from "../../../lib/path-meta";
 import { GitFileDiffView } from "../../source-control/ui/GitFileDiffView";
 import { CommitDiffView } from "../../source-control/ui/CommitDiffView";
+import { TurnDiffView } from "./TurnDiffView";
 import { WorkingTreeDiffView } from "../../source-control/ui/WorkingTreeDiffView";
 
 /** CodeMirror 全家桶只在真的打开文件编辑时才加载，不进首屏 chunk。 */
@@ -216,7 +217,7 @@ export const FileView = memo(function FileView({
   const lockOverscroll = useLockOverscroll<HTMLDivElement>();
   // 审阅标签页（单文件 diff、整版变更、历史提交）都是合成路径，后面没有
   // 真实文件，磁盘相关的 stat / 读取 / 监听全部跳过。
-  const review = file != null && (file.diff != null || file.changes != null || file.commit != null);
+  const review = file != null && (file.diff != null || file.changes != null || file.commit != null || file.turn != null);
   // A diff tab is a read-only view of a working-tree comparison, not a file.
   const diff = file?.diff;
   const kind = file && !review ? mediaKind(file.path) : null;
@@ -295,6 +296,8 @@ export const FileView = memo(function FileView({
       <SurfaceTabs paneId={paneId} showGrip={showGrip} onPaneDragStart={onPaneDragStart} />
       {file?.commit ? (
         <CommitDiffView cwd={repoCwd} sha={file.commit.sha} />
+      ) : file?.turn ? (
+        <TurnDiffView path={file.path} relative={relative} turn={file.turn} />
       ) : file?.changes && file.diff ? (
         <WorkingTreeDiffView cwd={repoCwd} focusKind={file.diff} />
       ) : diff ? (

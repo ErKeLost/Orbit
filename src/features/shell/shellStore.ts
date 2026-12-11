@@ -359,7 +359,7 @@ type ShellState = {
   /** Open a file in the focused editor pane, splitting one off when there is none.
    * `diff` opens the tab as a working-tree diff instead of an editable file;
    * `changes`/`commit` open the review tabs (synthetic paths, no real file). */
-  openFile: (path: string, options?: { pin?: boolean; pane?: string; diff?: "staged" | "unstaged"; isDir?: boolean; changes?: true; commit?: { sha: string; shortSha: string; subject: string }; name?: string }) => void;
+  openFile: (path: string, options?: { pin?: boolean; pane?: string; diff?: "staged" | "unstaged"; isDir?: boolean; changes?: true; commit?: { sha: string; shortSha: string; subject: string }; name?: string; turn?: string }) => void;
   /** Open a browser tab (a real web view) for a session, and return its tab path. */
   openBrowser: (url: string, options?: { path?: string; /** The session tab whose column gets the page; the tab in front when unnamed. */ session?: string; /** The Pi session the page was opened under, when the opener knows it. */ scope?: string }) => string;
   closeBrowserTabs: (path: string, mode: "current" | "others" | "right" | "all") => void;
@@ -975,7 +975,7 @@ export const useShell = create<ShellState>((set, get) => {
           const existingPath = pane.files[found.index]?.path ?? path;
           const files = pane.files.map((file) =>
             normalizeFileTabPath(file.path) === path
-              ? { ...file, path: existingPath, preview: options?.pin ? false : file.preview, diff: options?.diff, ...(options?.isDir ? { isDir: true } : {}), ...(options?.name ? { name: options.name } : {}), ...review }
+              ? { ...file, path: existingPath, preview: options?.pin ? false : file.preview, diff: options?.diff, turn: options?.turn, ...(options?.isDir ? { isDir: true } : {}), ...(options?.name ? { name: options.name } : {}), ...review }
               : file,
           );
           return { ...current, panes: { ...current.panes, [found.paneId]: { files, activeFile: existingPath } }, activePane: found.paneId };
@@ -984,7 +984,7 @@ export const useShell = create<ShellState>((set, get) => {
       }
       const requested = options?.pane && workspace.panes[options.pane] ? options.pane : null;
       const target = requested ?? (workspace.panes[workspace.activePane] ? workspace.activePane : Object.keys(workspace.panes)[0] ?? null);
-      const entry: OpenFile = { path, name: options?.name ?? fileName(path), preview: !options?.pin, ...(options?.diff ? { diff: options.diff } : {}), ...(options?.isDir ? { isDir: true } : {}), ...review };
+      const entry: OpenFile = { path, name: options?.name ?? fileName(path), preview: !options?.pin, ...(options?.diff ? { diff: options.diff } : {}), ...(options?.turn ? { turn: options.turn } : {}), ...(options?.isDir ? { isDir: true } : {}), ...review };
       if (target) {
         patchActive((current) => {
           const pane = current.panes[target];
