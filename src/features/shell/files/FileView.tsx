@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, memo, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
 import { readTextFile } from "../../../lib/git";
 import { onFilesInvalidated, watchFilePath } from "../../files/model/fileWatch";
@@ -194,8 +194,9 @@ function MarkdownDocumentPreview({ text }: { text: string }) {
   );
 }
 
-/** One editor pane: its tab strip (`SurfaceTabs`) above the focused file. */
-export function FileView({
+/** One editor pane: its tab strip (`SurfaceTabs`) above the focused file.
+ * memo：会话面为画拖拽落点 / 换焦点重渲时，这里的 props 没变就不碰编辑器这棵树。 */
+export const FileView = memo(function FileView({
   paneId,
   cwd,
   showGrip,
@@ -366,4 +367,4 @@ export function FileView({
       </div>
     </section>
   );
-}
+});

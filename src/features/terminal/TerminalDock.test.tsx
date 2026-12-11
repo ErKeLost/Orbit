@@ -95,6 +95,28 @@ test("single root keeps the strip minimal: no root dropdown, no root suffix", as
   expect(terminalCwds()).toEqual(["/work/app"]);
 });
 
+test("⌘R reload: the dock opens before the workspace knows its cwd, and still ends up with a shell", async () => {
+  // 重载后 `terminalOpen` 从 localStorage 立刻读回 true，而 cwd 要等 discovery 回来。
+  // 这中间船坞已经挂上、并且是打开的：不能把这时开的 shell 当成孤儿杀掉，
+  // 也不能在目录还空着的时候就开一个没有 cwd 的。
+  await act(async () => root.render(<TerminalDock cwd="" open />));
+  expect(terminalCwds()).toEqual([]);
+  expect(native).not.toHaveBeenCalledWith("pty_kill", expect.anything());
+
+  await act(async () => root.render(<TerminalDock cwd="/work/app" open />));
+  expect(terminalCwds()).toEqual(["/work/app"]);
+});
+
+test("switching project retires the old shell and opens one in the new project", async () => {
+  await render();
+  expect(terminalCwds()).toEqual(["/work/app"]);
+
+  await act(async () => root.render(<TerminalDock cwd="/work/other" open />));
+  const killed = native.mock.calls.filter(([command]) => command === "pty_kill").map(([, args]) => (args as { id: string }).id);
+  expect(killed).toHaveLength(1);
+  expect(terminalCwds()).toEqual(["/work/other"]);
+});
+
 test("an extra root announced by the session status also gets a shell", async () => {
   useProjects.setState({ projects: [] });
   const { useWorkspace } = await import("../../lib/store");
