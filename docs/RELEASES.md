@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.121
+
+- **团队默认角色改名**：Neon / Hydrogen / 金渐层 / Captain 改为 **天枢 / 天璇 / 天玑 / 天权**（北斗主题）。只改展示名，成员 id 和绑定关系不变；已有安装启动时自动迁移旧默认名，用户自己改过的名字不会被覆盖。
+- **角色头像换成小动物**：接入 DiceBear v11 的 Bears / Cats / Dogs（CC0，本地离线生成，按 seed 稳定）。天枢是小熊、天璇是小狗、天玑是金渐层小猫、天权是浅色小熊，各自保留原来的粉彩配色；猫狗关掉场景与玩具，小尺寸下更干净。角色编辑里新增小熊 / 小猫 / 小狗切换，「随机换脸」保持当前物种。
+
 ## v1.0.120
 
 - **本轮改动挂在助手的回复下面**：以前它是会话末尾单独一块（看起来像系统弹出来的面板）。现在它是这条 assistant 消息的一部分，正文和脚注之后；这一轮还在跑就出现（「本轮仍在进行」，行数随每次编辑增长），结束后数字定格。没改动就整块不渲染；历史里每一轮只显示自己那一轮的改动。
