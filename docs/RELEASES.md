@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.122
+
+- **移除团队模式（Team Mode）**：彻底移除团队群聊、Captain 全局巡检、成员/任务/产物侧栏分段、`team-extension.ts` 与相关前后端命令和 DiceBear 依赖，顶栏标签页、默认新会话与右侧检视栏（文件 / 历史）恢复纯粹简洁。
+- **修复拖拽面板分隔条后鼠标保持小手（`grabbing`）的问题**：`PaneSash` 拖拽时先记录 `body` 原有 `cursor` 再切换为 `col-resize` / `row-resize`，松手或按 `Esc` 取消时还原原值，不再在整窗残留 `grabbing` 光标。
+
 ## v1.0.121
 
 - **团队默认角色改名**：Neon / Hydrogen / 金渐层 / Captain 改为 **天枢 / 天璇 / 天玑 / 天权**（北斗主题）。只改展示名，成员 id 和绑定关系不变；已有安装启动时自动迁移旧默认名，用户自己改过的名字不会被覆盖。
