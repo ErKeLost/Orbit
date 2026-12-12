@@ -4,7 +4,7 @@ import { renameSession, report } from "../../lib/rpc";
 import { compactTitle } from "../../lib/session-visual";
 import { useWorkspace } from "../../lib/store";
 import { useProjectSession } from "../../hooks/use-project-sessions";
-import { setGrabbing, suppressTextSelection } from "../../shared/lib/drag";
+import { suppressTextSelection } from "../../shared/lib/drag";
 import { GripVertical, X } from "../../shared/ui/icons";
 import { TerminalSpinner } from "./TerminalSpinner";
 import { SessionTitleField } from "./sessions/SessionTitleField";
@@ -87,10 +87,11 @@ export function PaneSash({
           const pointerId = event.pointerId;
           handle.setPointerCapture(pointerId);
           const restoreSelection = suppressTextSelection();
-          setGrabbing(true);
-          setDragging(true);
+          // 先记下 body 上原有的 cursor 再改。cursor 是继承属性，松手时如果还回去的
+          // 是我们自己写进去的值，整个窗口就会一直顶着它（之前是 grabbing 小手）。
           const previousCursor = document.body.style.cursor;
           document.body.style.cursor = row ? "col-resize" : "row-resize";
+          setDragging(true);
 
           const rect = parent.getBoundingClientRect();
           const origin = row
@@ -124,9 +125,8 @@ export function PaneSash({
             window.removeEventListener("keydown", onKey);
             if (handle.hasPointerCapture(pointerId)) handle.releasePointerCapture(pointerId);
             restoreSelection();
-            setGrabbing(false);
-            setDragging(false);
             document.body.style.cursor = previousCursor;
+            setDragging(false);
             if (commit) onCommit(nextBoundary);
             else onCancel();
             notifyLayoutChange();
