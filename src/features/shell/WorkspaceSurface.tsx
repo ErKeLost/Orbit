@@ -6,8 +6,6 @@ import { PaneDropHint, PaneSash, SessionPaneHeader } from "./PaneChrome";
 import type { PaneDrop } from "./paneDrop";
 import { SessionScope } from "./session-scope";
 import { ChatPane } from "../chat/ChatPane";
-import { TeamChatPane } from "../team/ui/TeamChatPane";
-import { useWorkspaceTeamRoom } from "../team/useActiveTeamRoom";
 import { ScopedLinkedWorkItemNotice } from "../inbox/ui/LinkedWorkItemUpdateNotice";
 import { FileView } from "./lazySurfaces";
 import { ErrorBoundary } from "../../shared/ui/ErrorBoundary";
@@ -63,7 +61,6 @@ function SurfaceInner({
   const globalCwd = useWorkspace((state) => state.cwd);
   const tabs = useWorkspaceTabs();
   const { layout, panes, sessions, connectionId: workspaceConnectionId, activePane: focusedPane, cwd } = workspace;
-  const teamRoom = useWorkspaceTeamRoom(workspace);
   const homeWorkspace = isHomeWorkspace(workspace);
   const [preview, setPreview] = useState<LayoutNode | null>(null);
   if (!visible && preview) setPreview(null);
@@ -121,14 +118,8 @@ function SurfaceInner({
                     onPaneDragStart={active ? onPaneDragStart(CHAT_PANE_ID) : undefined}
                   />
                 ) : null}
-                {teamRoom ? (
-                  <TeamChatPane roomId={teamRoom.id} visible={visible} />
-                ) : (
-                  <>
-                    <ChatPane visible={visible} onSubmitted={homeWorkspace ? tabs.promoteHome : undefined} paneId={CHAT_PANE_ID} />
-                    <ScopedLinkedWorkItemNotice visible={visible} />
-                  </>
-                )}
+                <ChatPane visible={visible} onSubmitted={homeWorkspace ? tabs.promoteHome : undefined} paneId={CHAT_PANE_ID} />
+                <ScopedLinkedWorkItemNotice visible={visible} />
               </div>
             </SessionScope>
           </ErrorBoundary>
@@ -173,20 +164,14 @@ function SurfaceInner({
                             onPaneDragStart={active ? onPaneDragStart(entry.id) : undefined}
                           />
                         ) : null}
-                        {teamRoom && entry.id === CHAT_PANE_ID ? (
-                          <TeamChatPane roomId={teamRoom.id} visible={visible} />
-                        ) : (
-                          <>
-                            <ChatPane
-                              key={session.connectionId || workspaceConnectionId || cwd}
-                              visible={visible}
-                              onSubmitted={homeWorkspace ? tabs.promoteHome : undefined}
-                              paneId={entry.id}
-                            />
-                            {/* "The item this conversation is about moved" — only on the pane being read. */}
-                            <ScopedLinkedWorkItemNotice visible={visible && (!split || focusedPane === entry.id)} />
-                          </>
-                        )}
+                        <ChatPane
+                          key={session.connectionId || workspaceConnectionId || cwd}
+                          visible={visible}
+                          onSubmitted={homeWorkspace ? tabs.promoteHome : undefined}
+                          paneId={entry.id}
+                        />
+                        {/* "The item this conversation is about moved" — only on the pane being read. */}
+                        <ScopedLinkedWorkItemNotice visible={visible && (!split || focusedPane === entry.id)} />
                       </div>
                     </SessionScope>
                   </ErrorBoundary>

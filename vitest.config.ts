@@ -32,8 +32,6 @@ export default defineConfig({
       "src/features/voice/**/*.test.ts",
       "src/features/providers/**/*.test.ts",
       "src/features/providers/**/*.test.tsx",
-      "src/features/team/**/*.test.ts",
-      "src/features/team/**/*.test.tsx",
       "src/components/**/*.test.tsx",
     ],
     environment: "happy-dom",

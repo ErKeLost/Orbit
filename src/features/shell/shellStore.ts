@@ -73,8 +73,8 @@ export {
   newWorkspaceTab,
 } from "./shellModel";
 
-/** 右侧检视栏的分段：单人会话下为 文件树 / 提交历史；团队模式下扩展为 成员 / 任务 / 产物 / 文件 / 历史。 */
-export type InspectorTab = "members" | "tasks" | "artifacts" | "explorer" | "history";
+/** 右侧检视栏的分段：文件树 / 提交历史。 */
+export type InspectorTab = "explorer" | "history";
 
 export type {
   BrowserPipState,
@@ -538,11 +538,7 @@ export const useShell = create<ShellState>((set, get) => {
     inspectorOpen: readBool(INSPECTOR_OPEN_KEY, false),
     inspectorTab: (() => {
       try {
-        const saved = localStorage.getItem(INSPECTOR_TAB_KEY);
-        if (saved === "members" || saved === "tasks" || saved === "artifacts" || saved === "history" || saved === "explorer") {
-          return saved;
-        }
-        return "explorer";
+        return localStorage.getItem(INSPECTOR_TAB_KEY) === "history" ? "history" : "explorer";
       } catch { return "explorer"; }
     })(),
     setInspectorOpen: (open) => { write(INSPECTOR_OPEN_KEY, String(open)); set({ inspectorOpen: open }); },

@@ -73,7 +73,6 @@ mod artifacts;
 mod notes;
 mod quick_composer;
 mod automations;
-mod team;
 // 频道（钉钉 / 抖音）：以用户本人身份在消息平台上收话回话。依赖桌面专属的进程与窗口生命周期。
 #[cfg(desktop)]
 mod channels;
@@ -700,18 +699,6 @@ pub fn run() {
             automations::automation_run_now,
             automations::automations_claim_due,
             automations::automation_run_update,
-            team::team_bootstrap,
-            team::team_member_upsert,
-            team::team_member_delete,
-            team::team_room_get,
-            team::team_room_create_or_upgrade,
-            team::team_room_update,
-            team::team_timeline_append,
-            team::team_timeline_patch,
-            team::team_task_create_or_confirm,
-            team::team_draft_discard,
-            team::team_task_patch,
-            team::team_captain_patrol,
             #[cfg(desktop)]
             dingtalk::dingtalk_status,
             #[cfg(desktop)]

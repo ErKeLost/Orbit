@@ -27,7 +27,6 @@ cpSync(resolve(root,'src-tauri/resources/workspace.ts'),resolve(resources,'works
 cpSync(resolve(root,'src-tauri/resources/session-guard.ts'),resolve(resources,'session-guard.ts'))
 cpSync(resolve(root,'src-tauri/resources/git-archaeology.ts'),resolve(resources,'git-archaeology.ts'))
 cpSync(resolve(root,'src-tauri/resources/channel-context.ts'),resolve(resources,'channel-context.ts'))
-cpSync(resolve(root,'src-tauri/resources/team-extension.ts'),resolve(resources,'team-extension.ts'))
 const cli=resolve(resources,'pi-runtime/cli.js'),extension=resolve(resources,'gui-extension.ts'),runtimeNode=resolve(resources,'node-runtime',process.platform==='win32'?'node.exe':'node'),runtimeModules=resolve(resources,'node_modules')
 const live=process.argv.includes('--live')
 const runtimeEnv={...process.env,NODE_PATH:runtimeModules,ORBIT_PI_CLI_PATH:cli,ORBIT_PI_NODE_PATH:runtimeNode,JITI_FS_CACHE:'false'}

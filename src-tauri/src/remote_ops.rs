@@ -42,7 +42,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::{
     automations, bridge, computer_use, git, github_inbox, gitlab, gui_settings, image_config, mcp,
-    media, notes, pi_session, preview, providers, pty_term, search, sessions_cmd, team, text_gen,
+    media, notes, pi_session, preview, providers, pty_term, search, sessions_cmd, text_gen,
     web_search,
 };
 // Speech Engine and Rime talk to desktop-only crates. The phone asks the
@@ -175,19 +175,6 @@ pub const REMOTE_COMMANDS: &[&str] = &[
     "automation_run_now",
     "automations_claim_due",
     "automation_run_update",
-    // --- team --------------------------------------------------------------
-    "team_bootstrap",
-    "team_member_upsert",
-    "team_member_delete",
-    "team_room_get",
-    "team_room_create_or_upgrade",
-    "team_room_update",
-    "team_timeline_append",
-    "team_timeline_patch",
-    "team_task_create_or_confirm",
-    "team_draft_discard",
-    "team_task_patch",
-    "team_captain_patrol",
     // --- 钉钉 ---------------------------------------------------------------
     // 收件箱和发送是「同一个用户在同一台机器上」的事：手机可确认草稿，也可切换某个群的回复方式。
     // 登录、安装和整份配置是这台机器的账号与环境设置。
@@ -736,51 +723,6 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
                 integer(&args, "now")?,
             )
             .await?,
-        ),
-        // --- team --------------------------------------------------------------
-        "team_bootstrap" => json(team::team_bootstrap(app.clone()).await?),
-        "team_member_upsert" => {
-            json(team::team_member_upsert(app.clone(), required(&args, "member")?).await?)
-        }
-        "team_member_delete" => {
-            json(team::team_member_delete(app.clone(), text(&args, "memberId")?).await?)
-        }
-        "team_room_get" => json(team::team_room_get(app.clone(), text(&args, "roomId")?).await?),
-        "team_room_create_or_upgrade" => {
-            json(team::team_room_create_or_upgrade(app.clone(), required(&args, "input")?).await?)
-        }
-        "team_room_update" => {
-            json(team::team_room_update(app.clone(), required(&args, "input")?).await?)
-        }
-        "team_timeline_append" => {
-            json(team::team_timeline_append(app.clone(), required(&args, "entry")?).await?)
-        }
-        "team_timeline_patch" => json(
-            team::team_timeline_patch(
-                app.clone(),
-                text(&args, "roomId")?,
-                text(&args, "entryId")?,
-                required(&args, "patch")?,
-            )
-            .await?,
-        ),
-        "team_task_create_or_confirm" => {
-            json(team::team_task_create_or_confirm(app.clone(), required(&args, "input")?).await?)
-        }
-        "team_draft_discard" => json(
-            team::team_draft_discard(app.clone(), text(&args, "roomId")?, text(&args, "entryId")?)
-                .await?,
-        ),
-        "team_task_patch" => json(
-            team::team_task_patch(
-                app.clone(),
-                text(&args, "taskId")?,
-                required(&args, "patch")?,
-            )
-            .await?,
-        ),
-        "team_captain_patrol" => json(
-            team::team_captain_patrol(app.clone(), opt::<usize>(&args, "watchedPrCount")?).await?,
         ),
         // --- 钉钉 ---------------------------------------------------------------
         #[cfg(desktop)]

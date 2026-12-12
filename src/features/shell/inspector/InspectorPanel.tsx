@@ -12,9 +12,6 @@ import { ArtifactReader } from "../../artifacts/ui/ArtifactReader";
 import { useRootScope } from "../../../lib/active-root";
 import { useGitHead } from "../../source-control/hooks/useGitHead";
 import { GitHistoryGraph } from "../../source-control/ui/GitHistoryGraph";
-import { useActiveTeamRoom } from "../../team/useActiveTeamRoom";
-import { TeamMembersPanel } from "../../team/ui/TeamMembersPanel";
-import { TeamArtifactsPanel, TeamTasksPanel } from "../../team/ui/TeamTasksPanel";
 
 const WIDTH_MIN = 200;
 const WIDTH_MAX = 420;
@@ -123,8 +120,6 @@ export const InspectorPanel = memo(function InspectorPanel({
   const openFile = useShell((state) => state.openFile);
   const readingArtifact = useShell((state) => state.inspectorArtifact);
   const setReadingArtifact = useShell((state) => state.setInspectorArtifact);
-  const terminalOpen = useShell((state) => state.terminalOpen);
-  const teamRoom = useActiveTeamRoom();
   // 历史里正在看的那个 commit：它可能是在别处（左栏「变更」、搜索、命令面板）
   // 打开的，所以从打开的文件反推，而不是各自记一份选中状态。
   const activeFile = useActiveWorkspace((workspace) => {
@@ -159,23 +154,12 @@ export const InspectorPanel = memo(function InspectorPanel({
     if (readingArtifact) return <ArtifactPreview id={readingArtifact} onClose={() => setReadingArtifact(null)} />;
   }
 
-  const effectiveTab: InspectorTab = teamRoom
-    ? tab
-    : tab === "history"
-      ? "history"
-      : "explorer";
+  const effectiveTab: InspectorTab = tab === "history" ? "history" : "explorer";
 
-  const items: { id: InspectorTab; label: string }[] = teamRoom
-    ? [
-        { id: "members", label: "成员" },
-        { id: "tasks", label: "任务" },
-        { id: "artifacts", label: "产物" },
-        { id: "explorer", label: "文件" },
-      ]
-    : [
-        { id: "explorer", label: "文件" },
-        { id: "history", label: "历史" },
-      ];
+  const items: { id: InspectorTab; label: string }[] = [
+    { id: "explorer", label: "文件" },
+    { id: "history", label: "历史" },
+  ];
 
   return (
     <aside
@@ -213,10 +197,7 @@ export const InspectorPanel = memo(function InspectorPanel({
           <GripVertical className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} />
         ) : null}
         {items.map((item) => {
-          const active =
-            item.id === "explorer" && teamRoom
-              ? effectiveTab === "explorer" || effectiveTab === "history"
-              : effectiveTab === item.id;
+          const active = effectiveTab === item.id;
           const badge = item.id === "explorer" && changed > 0 ? changed : 0;
           return (
             <button
@@ -229,11 +210,8 @@ export const InspectorPanel = memo(function InspectorPanel({
               title={item.id === "explorer" && changed > 0 ? `${changed} 个文件有变更` : undefined}
               onClick={() => {
                 // 再点一次当前分段就收起这一栏，和侧栏的开关手感一致。
-                if (active && !(item.id === "explorer" && teamRoom && effectiveTab === "history")) {
-                  setOpen(false);
-                } else {
-                  setTab(item.id);
-                }
+                if (active) setOpen(false);
+                else setTab(item.id);
               }}
               className={`flex h-6 min-w-0 flex-1 items-center justify-center gap-1 self-center rounded-md px-2 text-xs leading-none transition-colors ${
                 active
@@ -248,21 +226,6 @@ export const InspectorPanel = memo(function InspectorPanel({
             </button>
           );
         })}
-        {teamRoom ? (
-          <button
-            type="button"
-            data-no-drag
-            data-tauri-drag-region="false"
-            onClick={() => useShell.getState().toggleWorkbenchPanel("terminal")}
-            className={`flex h-6 min-w-0 flex-1 items-center justify-center rounded-md px-2 text-xs leading-none transition-colors ${
-              terminalOpen
-                ? "bg-selection font-medium text-ink-1"
-                : "text-ink-3 hover:bg-fill hover:text-ink-1"
-            }`}
-          >
-            <span className="block truncate leading-label">终端</span>
-          </button>
-        ) : null}
         {embedded ? (
           <button
             type="button"
@@ -276,39 +239,6 @@ export const InspectorPanel = memo(function InspectorPanel({
           </button>
         ) : null}
       </div>
-
-      {teamRoom && effectiveTab === "members" ? <TeamMembersPanel room={teamRoom} /> : null}
-      {teamRoom && effectiveTab === "tasks" ? <TeamTasksPanel room={teamRoom} /> : null}
-      {teamRoom && effectiveTab === "artifacts" ? (
-        <TeamArtifactsPanel projectCwd={teamRoom.projectCwd} />
-      ) : null}
-
-      {teamRoom && (effectiveTab === "explorer" || effectiveTab === "history") ? (
-        <div className="flex shrink-0 items-center gap-1 border-b border-line px-2.5 py-1.5">
-          <button
-            type="button"
-            onClick={() => setTab("explorer")}
-            className={`rounded-keycap px-2 py-0.5 text-2xs font-medium transition-colors ${
-              effectiveTab === "explorer"
-                ? "bg-selection text-ink-1"
-                : "text-ink-3 hover:bg-fill hover:text-ink-1"
-            }`}
-          >
-            文件树
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab("history")}
-            className={`rounded-keycap px-2 py-0.5 text-2xs font-medium transition-colors ${
-              effectiveTab === "history"
-                ? "bg-selection text-ink-1"
-                : "text-ink-3 hover:bg-fill hover:text-ink-1"
-            }`}
-          >
-            Git 变更与历史
-          </button>
-        </div>
-      ) : null}
 
       <div className={`flex min-h-0 flex-1 flex-col overflow-hidden ${effectiveTab === "explorer" ? "" : "hidden"}`}>
         {root ? (

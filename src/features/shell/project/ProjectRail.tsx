@@ -63,7 +63,6 @@ import { useShell } from "../shellStore";
 import { ProjectEditorDialog } from "./ProjectEditorDialog";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { SettingsNav } from "../../settings/SettingsNav";
-import { TeamRailSection } from "../../team/ui/TeamRailSection";
 
 const RAIL_MIN = 200;
 const RAIL_MAX = 360;
@@ -575,7 +574,6 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
           </div>
 
           <div ref={lockOverscroll} className="sidebar-scroll flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-none pb-2">
-            <TeamRailSection />
             {/* 项目段：切项目的唯一入口。 */}
             <ProjectsSection
               projects={visibleProjects}
