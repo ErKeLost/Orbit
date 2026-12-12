@@ -883,7 +883,7 @@ function reconcileOrphans() {
   for (const id of workspaceConnectionIds()) {
     // 正在关的连接不是孤儿：它有主，只是主人刚走。正在把屏幕交给新连接的也不是：它的标签页
     // 会跟着投影改绑过去，起进程期间只是暂时没人持有。
-    if (id.includes("#team:") || held.has(id) || transitions.isClosing(id) || isConnectionHandoff(id) || isClosingConnection(id)) continue;
+    if (held.has(id) || transitions.isClosing(id) || isConnectionHandoff(id) || isClosingConnection(id)) continue;
     const cwd = connectionCwd(id);
     if (!cwd) continue;
     adoptConnection(id, cwd);

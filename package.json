@@ -41,8 +41,6 @@
     "@codemirror/search": "^6.7.2",
     "@codemirror/state": "^6.5.2",
     "@codemirror/view": "^6.43.13",
-    "@dicebear/core": "11.2.0",
-    "@dicebear/styles": "11.2.0",
     "@earendil-works/pi-coding-agent": "1.9.0",
     "@hugeicons/core-free-icons": "4.3.0",
     "@hugeicons/react": "1.1.10",

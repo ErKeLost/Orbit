@@ -223,7 +223,6 @@ describe("packaging", () => {
     const extension = readFileSync(new URL("../src-tauri/resources/gui-extension.ts", import.meta.url), "utf8");
     const siblings = [...extension.matchAll(/from '\.\/([\w.-]+\.ts)'/g)].map(match => match[1]!);
     expect(siblings).toContain("request-budget.ts");
-    expect(siblings).toContain("team-extension.ts");
     const missingFromBundle = siblings.filter(name => !resources.includes(`resources/${name}`));
     expect(missingFromBundle).toEqual([]);
   });

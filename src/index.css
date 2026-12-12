@@ -11,7 +11,6 @@
 /* 聊天 markdown 的外观，必须排在 orbit.css 之后：它按 t3code 的 .chat-markdown
    覆盖同优先级的 .agent-markdown 规则。 */
 @import "./styles/markdown.css";
-@import "./styles/team-theme.css";
 
 /*
  * 全局滚动条：不画出来，滚动照旧。

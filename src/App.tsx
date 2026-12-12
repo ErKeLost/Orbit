@@ -39,9 +39,6 @@ import { WorkspaceSurface } from "./features/shell/WorkspaceSurface";
 import { paneDropFromPoint, setTitleTabDrop, titleTabDropFromPoint, useTabDrop, type PaneDrop } from "./features/shell/paneDrop";
 import { useWorkspaceTabs, useWorkspaceTabsEffects } from "./features/shell/use-workspace-tabs";
 import { setGrabbing, stableHandlerFor, suppressTextSelection } from "./shared/lib/drag";
-import { useTeamLifecycle } from "./features/team/useActiveTeamRoom";
-import { TeamInspectModal } from "./features/team/ui/TeamInspectModal";
-import { TeamModals } from "./features/team/ui/TeamModals";
 
 /** Phone-sized windows and the Android app use the stacked MobileShell. */
 const MOBILE_QUERY = "(max-width: 760px)";
@@ -340,7 +337,6 @@ export default function App() {
   useWorkspaceTabsEffects();
   const projectRailOpen = useShell((state) => state.projectRailOpen);
   useAutomationScheduler();
-  useTeamLifecycle();
   // 钉钉桥接的网页端那一半：收下的 @ 消息在群绑定的项目里起会话起草，草稿写回收件箱。
   useDingtalkBridge();
   // 抖音频道同一套：评论在作品绑定的项目（或工作目录）里起草。
@@ -389,8 +385,6 @@ export default function App() {
         <div className="relative z-10 flex h-full min-h-0 flex-col">
           <MobileShell onSearch={openSearch} />
         </div>
-        <TeamInspectModal />
-        <TeamModals />
         <ScreenOverlay />
         <PerfHud />
       </>
@@ -414,8 +408,6 @@ export default function App() {
         <BrowserPip />
         <QuickOpen />
       </div>
-      <TeamInspectModal />
-      <TeamModals />
       <ScreenOverlay />
       {/* Windows 没有系统标题栏，窗口按钮浮在右上角；其他平台渲染为空。 */}
       <WindowControls />

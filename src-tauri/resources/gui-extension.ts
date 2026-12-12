@@ -9,7 +9,6 @@ import {registerWorkspace} from './workspace.ts'
 import {registerSessionGuard} from './session-guard.ts'
 import {registerGitArchaeology} from './git-archaeology.ts'
 import {registerChannelContext} from './channel-context.ts'
-import {registerTeamExtension,TEAM_TOOL_NAMES} from './team-extension.ts'
 import {COMPUTER_USE_TOOL_NAMES,registerComputerUseMode} from './computer-use/mode.ts'
 import {BROWSER_USE_TOOL_NAMES,registerBrowserUseMode} from './browser-use/mode.ts'
 import {providerToolChars} from './context-payload.ts'
@@ -24,8 +23,8 @@ import {QUESTION_DESCRIPTION,QUESTION_DISMISSED,QUESTION_TITLE,answersFromValue,
 // ExtensionCommandContext.navigateTree and setLabel. Loaded only by this GUI.
 export const SESSION_META_TYPE='pi-gui-session-meta'
 export const SESSION_ICONS=['file-script','bug','palette','search','file','terminal','globe','image-plus','film-strip','music-note','database','internet','list-checks','calendar','rocket','bulb','message-multiple','message-square'] as const
-// Both modes and team lanes own their own gating commands, so none belongs in the generic tool list.
-const COMPUTER_USE_TOOLS=new Set<string>([...COMPUTER_USE_TOOL_NAMES,...BROWSER_USE_TOOL_NAMES,...TEAM_TOOL_NAMES])
+// Both modes own their own gating commands, so neither belongs in the generic tool list.
+const COMPUTER_USE_TOOLS=new Set<string>([...COMPUTER_USE_TOOL_NAMES,...BROWSER_USE_TOOL_NAMES])
 type SessionIcon=(typeof SESSION_ICONS)[number]
 export function parseSessionMetadata(raw:string):{title:string;icon:SessionIcon}|null{
   const match=raw.match(/\{[\s\S]*\}/)
@@ -1155,7 +1154,6 @@ export default async function (pi: ExtensionAPI) {
   registerSessionGuard(pi)
   registerGitArchaeology(pi)
   registerChannelContext(pi)
-  registerTeamExtension(pi)
   registerImages(pi)
   registerWebSearch(pi,{readConfig:readWebSearchSettings,authPath:AUTH_CONFIG_PATH})
   pi.on('before_provider_request',event=>{latestProviderToolChars=providerToolChars(event.payload)})

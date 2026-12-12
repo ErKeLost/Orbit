@@ -16,10 +16,6 @@ import { useRailSessions, type RailSession } from "../sessions/use-rail-sessions
 import { connectionSnapshot, firstUserTitle, report, subscribeSnapshot } from "../../../lib/rpc";
 import type { Snapshot } from "../../../lib/rpc";
 import { MenuItem, MenuSeparator, PointMenu } from "../../../shared/ui/controls";
-import { Users } from "lucide-react";
-import { AgentAvatarStack } from "../../team/ui/AgentFace";
-import { useTeamStore } from "../../team/teamStore";
-import { useActiveTeamRoom } from "../../team/useActiveTeamRoom";
 
 /** Tab label: the project's folder name, like Orbit's workspace tabs. */
 function workspaceLabel(cwd: string, homeDir: string) {
@@ -160,8 +156,6 @@ export const TitleBar = memo(function TitleBar({ railsHidden }: { railsHidden: b
   const allWorkspaces = useShell((state) => state.workspaces);
   const closedTitleSessions = useShell((state) => state.closedTitleSessions);
   const activeWorkspaceId = useShell((state) => state.activeWorkspaceId);
-  const activeTeamRoom = useActiveTeamRoom();
-  const teamMembers = useTeamStore((state) => state.members);
   const { projectCwd, railSessions, liveSessions, openSession } = useRailSessions();
   const archived = useArchivedSessionPaths();
   const focusedPath = useWorkspace(state => state.state?.sessionFile);
@@ -278,49 +272,6 @@ export const TitleBar = memo(function TitleBar({ railsHidden }: { railsHidden: b
         </button>
       </div>
       <div className="flex shrink-0 items-center gap-0.5 self-center px-2" data-tauri-drag-region="false">
-        {activeTeamRoom ? (
-          <button
-            type="button"
-            data-no-drag
-            data-tauri-drag-region="false"
-            title="查看团队成员面板"
-            onClick={() => {
-              const shell = useShell.getState();
-              if (shell.inspectorOpen && shell.inspectorTab === "members") {
-                shell.closeWorkbenchPanel("inspector");
-              } else {
-                shell.openWorkbenchPanel("inspector", { inspectorTab: "members" });
-              }
-            }}
-            className="mr-1 inline-flex h-6.5 items-center gap-1.5 rounded-control border border-line bg-fill-weak px-2 text-xs font-medium text-ink-1 transition-colors hover:border-line-strong hover:bg-fill"
-          >
-            <AgentAvatarStack
-              seeds={activeTeamRoom.participants
-                .map((p) => teamMembers.find((m) => m.id === p.memberId)?.avatarSeed)
-                .filter((s): s is string => Boolean(s))}
-              size={14}
-              max={3}
-            />
-            <span>团队</span>
-          </button>
-        ) : (
-          <button
-            type="button"
-            data-no-drag
-            data-tauri-drag-region="false"
-            title="为当前会话开启多成员团队协同模式（当前会话原地担任群主理人）"
-            onClick={() =>
-              useTeamStore.getState().setInviteModal({
-                open: true,
-                upgradeWorkspaceId: activeWorkspaceId,
-              })
-            }
-            className="mr-1 inline-flex h-6.5 items-center gap-1 rounded-md px-2 text-xs text-ink-3 transition-colors hover:bg-fill-strong hover:text-ink-1"
-          >
-            <Users className="size-3.5" strokeWidth={1.75} />
-            <span>开启团队</span>
-          </button>
-        )}
         {artifactOpen ? (
           <TitleIconButton
             label="关闭产物面板"
@@ -385,15 +336,6 @@ export const TitleBar = memo(function TitleBar({ railsHidden }: { railsHidden: b
       {menu && menuTab ? (
         <PointMenu x={menu.x} y={menu.y} label="标签页操作" onClose={() => setMenu(null)}>
           <MenuItem onClick={() => { setMenu(null); void tabs.create(menuTab.cwd).catch(report); }}>新建会话</MenuItem>
-          <MenuItem
-            onClick={() => {
-              const wsId = menuTab.workspace?.id ?? activeWorkspaceId;
-              setMenu(null);
-              useTeamStore.getState().setInviteModal({ open: true, upgradeWorkspaceId: wsId });
-            }}
-          >
-            开启团队模式…
-          </MenuItem>
           <MenuSeparator />
           <MenuItem disabled={titleTabs.length < 2} onClick={() => void closeOtherTabs(menuTab, false).catch(report)}>关闭其他标签页</MenuItem>
           <MenuItem disabled={menuIndex >= titleTabs.length - 1} onClick={() => void closeOtherTabs(menuTab, true).catch(report)}>关闭右侧标签页</MenuItem>
