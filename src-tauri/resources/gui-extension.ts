@@ -5,6 +5,12 @@ import {homedir} from 'node:os'
 import {fileURLToPath,pathToFileURL} from 'node:url'
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext, McpServerConfig, ModelRouteRequest, ToolInfo } from '@earendil-works/pi-coding-agent'
 import {registerSubagentTools,SUBAGENT_TOOL_NAMES} from './subagents/index.ts'
+import {registerLifecycleHooks} from './lifecycle-hooks.ts'
+import {registerGoalMode} from './goal-mode.ts'
+import {registerWorkflowRunner} from './workflow-runner.ts'
+import {registerOrchestratorRouter} from './orchestrator-router.ts'
+import {registerWorkspaceLearn} from './workspace-learn.ts'
+import {registerPlanMode} from './plan-mode.ts'
 import {registerWorkspace} from './workspace.ts'
 import {registerSessionGuard} from './session-guard.ts'
 import {registerGitArchaeology} from './git-archaeology.ts'
@@ -1149,7 +1155,13 @@ function dropReason(settings:RequestBudgetSettings,result:{droppedByCount:number
 
 export default async function (pi: ExtensionAPI) {
   let latestProviderToolChars: number | undefined
-  registerSubagentTools(pi)
+  const subagents = registerSubagentTools(pi)
+  registerLifecycleHooks(pi)
+  registerGoalMode(pi, { hasRunningSubagents: subagents.hasRunning })
+  registerWorkflowRunner(pi, subagents.getRuntime)
+  registerOrchestratorRouter(pi)
+  registerWorkspaceLearn(pi)
+  registerPlanMode(pi)
   registerWorkspace(pi)
   registerSessionGuard(pi)
   registerGitArchaeology(pi)

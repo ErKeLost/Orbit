@@ -971,9 +971,39 @@ function navigate<Args extends unknown[]>(action: (...args: Args) => Promise<voi
   };
 }
 
+/** 在右侧分屏中直接打开一条已有会话（用于 Forked from 左右对照）。 */
+async function openSessionInSplit(paneId: string, sessionPath: string, sessionCwd?: string) {
+  const shell = useShell.getState();
+  const workspace = shell.workspaces.find((item) => item.id === shell.activeWorkspaceId);
+  if (!workspace || isHomeWorkspace(workspace)) {
+    await openSession({ path: sessionPath, cwd: sessionCwd });
+    return;
+  }
+  const newPaneId = shell.splitSessionPane(paneId, "right");
+  if (!newPaneId) {
+    await openSession({ path: sessionPath, cwd: sessionCwd });
+    return;
+  }
+  const cwd = sessionCwd || workspace.cwd;
+  const target = `${cwd}#${crypto.randomUUID()}`;
+  shell.bindSessionConnection(workspace.id, newPaneId, target);
+  const actual = await openWorkspaceConnection(cwd, target, { sessionPath }, () => {
+    const state = useShell.getState();
+    const active = state.workspaces.find((item) => item.id === state.activeWorkspaceId);
+    return active?.id === workspace.id && active.activePane === newPaneId && active.sessions[newPaneId]?.connectionId === target;
+  });
+  const current = useShell.getState();
+  const owner = current.workspaces.find((item) => item.id === workspace.id);
+  if (owner?.sessions[newPaneId]?.connectionId !== target) return;
+  if (actual && actual !== target) {
+    primeConnectionSnapshot(actual);
+    current.bindSessionConnection(workspace.id, newPaneId, actual);
+  }
+}
+
 const controller = {
   show: navigate(show), create: navigate(create), openScope: navigate(openScope),
-  selectProject: navigate(selectProject), openSession: navigate(openSession),
+  selectProject: navigate(selectProject), openSession: navigate(openSession), openSessionInSplit: navigate(openSessionInSplit),
   close, closeTitleTab, closeTitleTabs, closeSessionPane, deleteSession, promoteHome, splitSession, openBackground, reconcile: reconcileOrphans,
 };
 

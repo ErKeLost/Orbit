@@ -23,7 +23,13 @@ export function paletteRequest(value: string, caret: number): PaletteRequest | n
   return null;
 }
 
-const SOURCE_LABEL: Record<string, string> = { skill: "技能", extension: "扩展", prompt: "模板" };
+const SOURCE_LABEL: Record<string, string> = { skill: "技能", extension: "扩展", prompt: "模板", builtin: "内置" };
+
+const CLIENT_SLASH_COMMANDS: Array<{ name: string; description: string; insertText?: string }> = [
+  { name: "btw", description: "在不打断主回合、不污染上下文的只读分叉里旁路提问" },
+  { name: "fork", description: "从当前对话分叉出新标签页（可加 worktree 在独立工作树分叉）" },
+  { name: "fork worktree", description: "在独立 Git Worktree 中分叉当前对话并复制未提交改动", insertText: "/fork worktree" },
+];
 
 type Row = {
   id: string;
@@ -59,10 +65,20 @@ export function ComposerPalette({
   const rows = useMemo<Row[]>(() => {
     const needle = pending.query.toLowerCase();
     if (pending.kind === "slash") {
-      return tokens.commands
+      const clientRows: Row[] = CLIENT_SLASH_COMMANDS
+        .filter((cmd) => !needle || cmd.name.toLowerCase().includes(needle))
+        .map((cmd) => ({
+          id: `/client-${cmd.name}`,
+          pick: { text: cmd.insertText ?? `/${cmd.name} ` },
+          title: `/${cmd.name}`,
+          note: SOURCE_LABEL.builtin,
+          description: cmd.description,
+          file: null,
+          positions: [],
+        }));
+      const piRows: Row[] = tokens.commands
         .filter((command) => !command.name.startsWith("gui-"))
         .filter((command) => !needle || command.name.toLowerCase().includes(needle))
-        .slice(0, 24)
         .map((command) => ({
           id: `/add-${command.name}`,
           pick: { text: `/${command.name} ` },
@@ -73,6 +89,7 @@ export function ComposerPalette({
           file: null,
           positions: [],
         }));
+      return [...clientRows, ...piRows].slice(0, 24);
     }
     return rankMentionFiles(tokens.files, pending.query).map((file) => {
       const label = mentionLabel(file, tokens.index);

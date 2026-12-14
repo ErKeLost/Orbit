@@ -771,6 +771,24 @@ fn required_resources(
             "Channel context helper",
         ),
         (
+            resources_dir.join("lifecycle-hooks.ts"),
+            "Lifecycle hooks engine",
+        ),
+        (resources_dir.join("goal-mode.ts"), "Goal mode extension"),
+        (
+            resources_dir.join("workflow-runner.ts"),
+            "Workflow runner extension",
+        ),
+        (
+            resources_dir.join("orchestrator-router.ts"),
+            "Orchestrator model router",
+        ),
+        (
+            resources_dir.join("workspace-learn.ts"),
+            "Source-anchored learning extension",
+        ),
+        (resources_dir.join("plan-mode.ts"), "Plan gate extension"),
+        (
             resources_dir.join("subagents/index.ts"),
             "Subagent extension",
         ),

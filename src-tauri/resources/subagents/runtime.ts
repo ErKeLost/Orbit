@@ -7,10 +7,22 @@ import type { AgentToolUpdateCallback } from "@earendil-works/pi-agent-core"
 import { filterForkSession } from "./fork.ts"
 import { modelReference, type WorkerModel } from "./model-ref.ts"
 import { joinAgentPath, resolveAgentPath, ROOT_PATH, validateAgentName } from "./paths.ts"
+import { discoverRoles, normalizeRoleName, resolveRole, validateRoleName, type SubagentRole } from "./roles.ts"
 import { TreeSlots } from "./tree-slots.ts"
-import type { AgentNode, AgentResult, AgentSnapshot, AgentStatus } from "./types.ts"
+import { createSubagentWorktree, removeSubagentWorktree, summarizeWorktreeChanges, type SubagentWorktree } from "./worktree.ts"
+import type { AgentLiveEntry, AgentLiveStream, AgentNode, AgentResult, AgentSnapshot, AgentStatus } from "./types.ts"
 
 type PublishSnapshot = (snapshot: AgentSnapshot) => void
+type PublishLiveStream = (stream: AgentLiveStream) => void
+
+export const MAX_AGENT_DEPTH = 10
+const MAX_LIVE_ENTRIES = 200
+
+export function agentDepth(path: string): number {
+  const parts = path.split("/").filter(Boolean)
+  // `/root` has depth 0; `/root/a` has depth 1.
+  return Math.max(0, parts.length - 1)
+}
 
 /**
  * Pushes a finished worker's result back into the supervisor's own context.
@@ -24,6 +36,8 @@ export type DeliverResult = (node: AgentNode, output: string) => void
 
 export interface RuntimeOptions {
   deliver?: DeliverResult
+  /** Called whenever the currently watched child agent emits live stream updates. */
+  onStreamUpdate?: PublishLiveStream
   /**
    * Whether to strip tool payloads from the inherited history. Codex forks only
    * the conversation and drops tool calls/results; set false to inherit the raw
@@ -56,6 +70,22 @@ export interface TaskInput {
   model?: WorkerModel
   thinking?: string
   context?: AgentContextMode
+  /** Named role (`research`, `verifier`, `self`, custom `.agents/agents/*.md`, or runtime-defined). */
+  role?: string
+  /** `inherit` shares cwd; `branch` creates an isolated Git worktree for concurrent edits. */
+  workspace?: "inherit" | "branch"
+  /** Optional existing worker id/path whose session file to fork from instead of the parent session. */
+  forkFrom?: string
+  /** Optional inline system prompt override/addition for this worker. */
+  systemPrompt?: string
+  /** Optional explicit tool allowlist for this worker. */
+  tools?: string[]
+  /** Enforce read-only tool guard on this worker. */
+  readonly?: boolean
+  /** Extra skill directories to expose to this worker. */
+  skills?: string[]
+  /** Additional workspace roots inherited from the parent multi-root project. */
+  extraRoots?: string[]
   /**
    * 头像图标，Iconify 名字，由派活的模型自己写（见 `tools.ts` 的 schema）。
    * runtime 不校验也不映射：它只是把名字带到 GUI，由渲染层决定能不能画。
@@ -100,6 +130,12 @@ interface ChildHandle {
   usage?: Record<string, unknown>
   /** Whether this worker inherited the supervisor's history through a fork. */
   inherited: boolean
+  /** Whether the inherited fork was filtered (tool calls/results stripped). */
+  filteredFork: boolean
+  /** Isolated Git worktree allocated when `workspace === "branch"`. */
+  worktree?: SubagentWorktree
+  /** Live stream ring buffer for real-time inspection & direct user takeover. */
+  liveEntries: AgentLiveEntry[]
   /** Messages sent while the worker was idle; flushed into its next prompt. */
   queued: string[]
   /** Tail of the worker's stderr, kept so a failure can be explained. */
@@ -242,20 +278,24 @@ function resolveSpawnInvocation(command: string, args: string[]): {
   }
 }
 
-function makeTaskPrompt(task: TaskInput, node: AgentNode, selfPath: string, inherited: boolean): string {
+function makeTaskPrompt(task: TaskInput, node: AgentNode, selfPath: string, inherited: boolean, filtered: boolean): string {
   // Codex delivers the initial task in the same envelope a finished worker uses
   // for its answer, so one format covers both directions of the tree.
   const header = [
     "Message Type: NEW_TASK",
     `Task name: ${node.path}`,
     `Sender: ${selfPath}`,
+    ...(node.role ? [`Role: ${node.role}`] : []),
+    ...(node.worktreeBranch ? [`Worktree: ${node.worktreePath} (branch ${node.worktreeBranch})`] : []),
     "Payload:",
   ].join("\n")
   // The inherited history is delivered by Pi as real messages, not as text in
-  // this prompt, so the worker only needs to be told that it can rely on it.
-  const lineage = inherited
-    ? "\n你已继承父 agent 的完整对话上下文（含工具调用与结果）。直接基于它完成委派任务，不要重复父已经做过的工作。"
-    : ""
+  // this prompt, so the worker only needs to be told accurately what it received.
+  const lineage = !inherited
+    ? ""
+    : filtered
+      ? "\n你已继承父 agent 的对话上下文摘要（工具调用与工具输出已过滤以节省上下文）。如需查看具体文件内容、diff 或命令输出，请使用工具自行读取。"
+      : "\n你已继承父 agent 的完整对话上下文（含工具调用与结果）。直接基于它完成委派任务，不要重复父已经做过的工作。"
   return `${header}\n${task.task.trim()}${lineage}`
 }
 
@@ -285,9 +325,15 @@ export class SubagentRuntime {
   private readonly slots = new Map<string, string>()
   private readonly nodes = new Map<string, AgentNode>()
   private readonly children = new Map<string, ChildHandle>()
+  private readonly worktrees = new Map<string, SubagentWorktree>()
+  private readonly runtimeRoles = new Map<string, SubagentRole>()
   private readonly publish: PublishSnapshot
   private readonly deliver?: DeliverResult
+  private readonly onStreamUpdate?: PublishLiveStream
   private readonly filterFork: boolean
+  private watchedAgentId: string | null = null
+  private streamTimer?: ReturnType<typeof setTimeout>
+  private lastStreamAt = 0
   /** Workers that reached a terminal state since the last `waitForUpdate`. */
   private readonly updates: AgentNode[] = []
   /**
@@ -311,6 +357,7 @@ export class SubagentRuntime {
     this.parentSessionFile = parentSessionFile
     this.publish = publish
     this.deliver = options.deliver
+    this.onStreamUpdate = options.onStreamUpdate
     this.filterFork = options.filterFork ?? true
     this.sessionBaseDir = parentSessionFile ? join(dirname(parentSessionFile), "subagents") : undefined
     // A worker's own session dir is nested inside the supervisor's, so the tree
@@ -385,6 +432,76 @@ export class SubagentRuntime {
     this.nodes.set(parentId, { ...parent, childrenIds: [...parent.childrenIds, childId] })
   }
 
+  defineRole(spec: Omit<SubagentRole, "source">): SubagentRole {
+    const invalid = validateRoleName(spec.name)
+    if (invalid) throw new Error(invalid)
+    const name = normalizeRoleName(spec.name)
+    if (name === "self") throw new Error('角色名 "self" 为内置保留名')
+    const role: SubagentRole = { ...spec, name, source: "runtime" }
+    this.runtimeRoles.set(name, role)
+    return role
+  }
+
+  listRoles(cwd?: string, extraRoots: readonly string[] = []): SubagentRole[] {
+    return discoverRoles(cwd, extraRoots, this.runtimeRoles)
+  }
+
+  watchStream(agentId: string | null): AgentLiveStream | null {
+    this.watchedAgentId = agentId
+    if (!agentId) return null
+    const stream = this.getLiveStream(agentId)
+    if (stream) this.onStreamUpdate?.(stream)
+    return stream
+  }
+
+  getLiveStream(agentId: string): AgentLiveStream | null {
+    const node = this.nodes.get(agentId)
+    if (!node) return null
+    const handle = this.children.get(agentId)
+    return {
+      agentId: node.id,
+      path: node.path,
+      name: node.name,
+      status: node.status,
+      ...(node.role ? { role: node.role } : {}),
+      ...(node.model ? { model: node.model } : {}),
+      ...(node.worktreePath ? { worktreePath: node.worktreePath } : {}),
+      ...(node.worktreeBranch ? { worktreeBranch: node.worktreeBranch } : {}),
+      entries: handle ? [...handle.liveEntries] : [],
+      ...(handle?.streamingText ? { streamingText: handle.streamingText } : {}),
+      ...(handle?.streamingThinking ? { streamingThinking: handle.streamingThinking } : {}),
+      updatedAt: Date.now(),
+    }
+  }
+
+  private pushLiveEntry(nodeId: string, handle: ChildHandle, entry: AgentLiveEntry, forceEmit = false): void {
+    handle.liveEntries.push(entry)
+    if (handle.liveEntries.length > MAX_LIVE_ENTRIES) {
+      handle.liveEntries.splice(0, handle.liveEntries.length - MAX_LIVE_ENTRIES)
+    }
+    this.emitStream(nodeId, forceEmit)
+  }
+
+  private emitStream(nodeId: string, force = false): void {
+    if (!this.onStreamUpdate || this.watchedAgentId !== nodeId) return
+    const now = Date.now()
+    const delay = 80 - (now - this.lastStreamAt)
+    if (!force && delay > 0) {
+      if (!this.streamTimer) {
+        this.streamTimer = setTimeout(() => {
+          this.streamTimer = undefined
+          this.emitStream(nodeId, true)
+        }, delay)
+      }
+      return
+    }
+    if (this.streamTimer) clearTimeout(this.streamTimer)
+    this.streamTimer = undefined
+    this.lastStreamAt = now
+    const stream = this.getLiveStream(nodeId)
+    if (stream) this.onStreamUpdate(stream)
+  }
+
   private createNode(options: SpawnOptions): AgentNode {
     const id = randomUUID()
     const parentId = this.parentId(options.parentId)
@@ -404,6 +521,8 @@ export class SubagentRuntime {
       turn: this.turn,
       childrenIds: [],
       ...(options.model ? { model: modelReference(options.model) } : {}),
+      ...(options.role ? { role: options.role } : {}),
+      ...(options.workspace ? { workspaceMode: options.workspace } : {}),
       ...(options.logo ? { logo: options.logo } : {}),
     }
     this.nodes.set(id, node)
@@ -444,6 +563,7 @@ export class SubagentRuntime {
         handle.lastProgress = safeSummary(text)
         this.update(node.id, { status: "running", summary: handle.lastProgress })
       }
+      this.emitStream(node.id)
       return
     }
     if (type === "tool_execution_start" || type === "tool_execution_update") {
@@ -451,6 +571,26 @@ export class SubagentRuntime {
       const args = event.args && typeof event.args === "object" ? event.args as Record<string, unknown> : {}
       const target = Object.values(args).find((value): value is string => typeof value === "string" && value.trim().length > 0)
       this.update(node.id, { status: "running", summary: safeSummary(`${toolName}${target ? `: ${target}` : ""}`) })
+      if (type === "tool_execution_start") {
+        this.pushLiveEntry(node.id, handle, {
+          kind: "tool_start",
+          timestamp: Date.now(),
+          toolName,
+          text: target ? `${toolName}(${safeSummary(target, 120)})` : toolName,
+        }, true)
+      }
+      return
+    }
+    if (type === "tool_execution_end") {
+      const toolName = typeof event.toolName === "string" ? event.toolName : "工具"
+      const isError = event.isError === true
+      this.pushLiveEntry(node.id, handle, {
+        kind: "tool_end",
+        timestamp: Date.now(),
+        toolName,
+        isError,
+        text: isError ? `${toolName} 失败` : `${toolName} 完成`,
+      }, true)
       return
     }
     if (type === "message_end" || type === "tool_result_end") {
@@ -463,6 +603,15 @@ export class SubagentRuntime {
         handle.output = text
         handle.lastProgress = safeSummary(text)
         this.update(node.id, { summary: handle.lastProgress })
+        if (type === "message_end") {
+          handle.streamingText = ""
+          handle.streamingThinking = ""
+          this.pushLiveEntry(node.id, handle, {
+            kind: "text",
+            timestamp: Date.now(),
+            text: text.slice(0, 4000),
+          }, true)
+        }
       }
       if (event.message && typeof event.message === "object") {
         const usage = (event.message as { usage?: unknown }).usage
@@ -538,20 +687,49 @@ export class SubagentRuntime {
    * The rewritten file lives in the worker's own session dir and is only a fork
    * source, never the worker's session.
    */
-  private forkSource(options: SpawnOptions, sessionDir: string | undefined): string | undefined {
-    if ((options.context ?? "inherit") !== "inherit") return undefined
-    const file = this.parentSessionFile
-    if (!file || !existsSync(file)) return undefined
-    if (!this.filterFork || !sessionDir) return file
+  private resolveForkSourcePath(options: SpawnOptions): string | undefined {
+    const forkFrom = options.forkFrom?.trim()
+    if (forkFrom && forkFrom !== "parent" && forkFrom !== "self" && forkFrom !== this.selfPath) {
+      const targetId = this.resolveAgentIdAllowSettled(forkFrom)
+      const targetNode = this.nodes.get(targetId)
+      if (!targetNode?.sessionPath || !existsSync(targetNode.sessionPath)) {
+        throw new Error(`目标 agent "${forkFrom}" 还没有可分叉的会话文件`)
+      }
+      return targetNode.sessionPath
+    }
+    if ((options.context ?? "inherit") !== "inherit" && !forkFrom) return undefined
+    return this.parentSessionFile
+  }
+
+  private resolveAgentIdAllowSettled(target: string): string {
+    const value = target.trim()
+    if (!value) throw new Error("目标 agent 不能为空")
+    if (this.nodes.has(value)) return value
+    const path = resolveAgentPath(this.selfPath, value)
+    if (path) {
+      const matches = [...this.nodes.values()].filter((node) => node.path === path)
+      if (matches.length === 1) return matches[0].id
+      if (matches.length > 1) throw new Error(`agent 路径不唯一: ${value}`)
+    }
+    const byName = [...this.nodes.values()].filter((node) => node.name === value)
+    if (byName.length === 1) return byName[0].id
+    if (byName.length > 1) throw new Error(`agent 名称不唯一，请改用规范路径: ${value}`)
+    throw new Error(`找不到 agent: ${value}`)
+  }
+
+  private forkSource(options: SpawnOptions, sessionDir: string | undefined): { path?: string; filtered: boolean } {
+    const file = this.resolveForkSourcePath(options)
+    if (!file || !existsSync(file)) return { path: undefined, filtered: false }
+    if (!this.filterFork || !sessionDir) return { path: file, filtered: false }
     try {
       const { content } = filterForkSession(readFileSync(file, "utf8"))
-      if (!content) return file
+      if (!content) return { path: file, filtered: false }
       const target = join(sessionDir, "fork-source.jsonl")
       writeFileSync(target, content)
-      return target
+      return { path: target, filtered: true }
     } catch {
       // A filter failure must never block delegation; inherit verbatim instead.
-      return file
+      return { path: file, filtered: false }
     }
   }
 
@@ -585,7 +763,13 @@ export class SubagentRuntime {
     const node = this.nodes.get(nodeId)
     if (!node || !TERMINAL_STATUSES.has(node.status)) return
     const handle = this.children.get(nodeId)
-    const output = handle?.output.trim() || node.summary || ""
+    let output = handle?.output.trim() || node.summary || ""
+    if (handle?.worktree) {
+      const wtSummary = summarizeWorktreeChanges(handle.worktree)
+      if (wtSummary) {
+        output = `${output}\n\n[Worktree ${handle.worktree.branch} @ ${handle.worktree.path}]\n${wtSummary}`.trim()
+      }
+    }
     this.updates.push(node)
     if (this.updates.length > MAX_PENDING_UPDATES) this.updates.splice(0, this.updates.length - MAX_PENDING_UPDATES)
     // Wake every waiter, not just the newest one.
@@ -595,6 +779,7 @@ export class SubagentRuntime {
     // warm for follow-up work.
     this.releaseSlot(nodeId)
     if (handle) this.armIdleTimer(nodeId, handle)
+    this.emitStream(nodeId, true)
     this.deliver?.(node, output)
   }
 
@@ -633,10 +818,15 @@ export class SubagentRuntime {
     this.treeSlots?.release(slot)
   }
 
-  private createChild(node: AgentNode, options: SpawnOptions, signal: AbortSignal | undefined): ChildHandle {
+  private createChild(
+    node: AgentNode,
+    options: SpawnOptions,
+    signal: AbortSignal | undefined,
+    worktree?: SubagentWorktree,
+  ): ChildHandle {
     // Keep the child extension but disable discovered user/project extensions;
     // this prevents the GUI extension from recursively registering itself while
-    // still loading the small, explicit child control surface.
+    // still loading the explicit child control surface.
     const args = [
       "--mode", "rpc", "--offline", "--no-extensions",
       ...CHILD_BUILTIN_EXTENSIONS.flatMap((name) => ["--extension", name]),
@@ -651,10 +841,29 @@ export class SubagentRuntime {
     // Pi copies the fork source's entries into a fresh session inside the
     // worker's own session dir and keeps the parent link in the header, so
     // lineage and isolation both survive.
-    const forkFrom = this.forkSource(options, sessionDir)
-    if (forkFrom) args.push("--fork", forkFrom)
+    const fork = this.forkSource(options, sessionDir)
+    if (fork.path) args.push("--fork", fork.path)
     if (options.model) args.push("--provider", options.model.provider, "--model", options.model.id)
     if (options.thinking) args.push("--thinking", options.thinking)
+
+    const childConfig: Record<string, unknown> = {}
+    if (options.role) childConfig.role = options.role
+    if (options.systemPrompt) childConfig.systemPrompt = options.systemPrompt
+    if (options.tools?.length) childConfig.allowedTools = options.tools
+    if (options.readonly) childConfig.readonly = true
+    if (options.extraRoots?.length) childConfig.extraRoots = options.extraRoots
+    if (options.skills?.length) childConfig.skills = options.skills
+    if (worktree) {
+      childConfig.worktreeBranch = worktree.branch
+      childConfig.worktreePath = worktree.path
+    }
+    let configFile: string | undefined
+    const hasConfig = Object.keys(childConfig).length > 0
+    if (hasConfig && sessionDir) {
+      configFile = join(sessionDir, "agent-config.json")
+      writeFileSync(configFile, JSON.stringify(childConfig))
+    }
+
     const invocation = resolveSpawnInvocation(
       ...(() => {
         const raw = currentPiInvocation(args)
@@ -662,13 +871,14 @@ export class SubagentRuntime {
       })(),
     )
     const child = spawn(invocation.command, invocation.args, {
-      cwd: options.cwd || process.cwd(),
+      cwd: worktree?.cwd || options.cwd || process.cwd(),
       env: {
         ...process.env,
         PI_GUI_SUBAGENT: "1",
         PI_GUI_AGENT_ID: node.id,
         PI_GUI_AGENT_PATH: node.path,
         PI_GUI_AGENT_PARENT_ID: node.parentId || "",
+        ...(configFile ? { PI_GUI_AGENT_CONFIG_FILE: configFile } : hasConfig ? { PI_GUI_AGENT_CONFIG: JSON.stringify(childConfig) } : {}),
         ...(this.treeSlots ? { [TREE_DIR_ENV]: this.treeSlots.dir, [TREE_LIMIT_ENV]: String(this.treeSlots.budget) } : {}),
       },
       shell: false,
@@ -696,7 +906,10 @@ export class SubagentRuntime {
       pending: new Map(),
       buffer: "",
       output: "",
-      inherited: Boolean(forkFrom),
+      inherited: Boolean(fork.path),
+      filteredFork: fork.filtered,
+      ...(worktree ? { worktree } : {}),
+      liveEntries: [{ kind: "user", timestamp: Date.now(), text: options.task.trim() }],
       queued: [],
       stderr: "",
       streamingText: "",
@@ -845,22 +1058,60 @@ export class SubagentRuntime {
   async spawn(options: SpawnOptions, signal?: AbortSignal, onUpdate?: AgentToolUpdateCallback<AgentSnapshot>): Promise<AgentResult> {
     if (this.disposed) throw new Error("sub-agent runtime 已关闭")
     if (!options.task?.trim()) throw new Error("子 agent 任务不能为空")
+    // Enforce recursion depth limit (AGY-style 10-level cap) to prevent runaway nesting.
+    if (agentDepth(this.selfPath) + 1 > MAX_AGENT_DEPTH) {
+      throw new Error(`子 agent 嵌套深度不能超过 ${MAX_AGENT_DEPTH} 层（当前路径：${this.selfPath}）`)
+    }
     // Rejecting beats rewriting: a name the model can predict is worth more than
     // one it has to notice was changed. Mirrors Codex's `validate_agent_name`.
     const requested = options.name?.trim() || `agent_${this.nodes.size + 1}`
     const invalid = validateAgentName(requested)
     if (invalid) throw new Error(invalid)
     if (this.snapshot().active.length >= MAX_ACTIVE_CHILDREN) throw new Error(`子 agent 并发数不能超过 ${MAX_ACTIVE_CHILDREN}`)
+
+    // Resolve declared role (built-in, workspace `.agents/agents/*.md`, global, or runtime-defined).
+    let resolvedOptions: SpawnOptions = { ...options }
+    if (options.role?.trim()) {
+      const role = resolveRole(options.role, options.cwd, options.extraRoots, this.runtimeRoles)
+      if (!role) {
+        const known = this.listRoles(options.cwd, options.extraRoots).map((r) => r.name).join(", ")
+        throw new Error(`找不到子 agent 角色 "${options.role}"（可用：${known}）`)
+      }
+      resolvedOptions = {
+        ...resolvedOptions,
+        role: role.name,
+        systemPrompt: [role.systemPrompt, options.systemPrompt].filter(Boolean).join("\n\n") || undefined,
+        tools: options.tools?.length ? options.tools : role.tools,
+        readonly: options.readonly ?? role.readonly,
+        workspace: options.workspace ?? role.workspace,
+        context: options.context ?? (options.forkFrom ? "inherit" : role.context),
+        skills: [...(role.skills ?? []), ...(options.skills ?? [])],
+        logo: options.logo ?? role.logo,
+        thinking: options.thinking ?? role.thinking,
+      }
+    }
+
     this.evictSettledWorkers()
     // The tree budget is charged before the process exists, so a fan-out cannot
     // briefly overshoot the limit while children are starting.
     const slot = this.treeSlots?.acquire()
-    const node = this.createNode(options)
+    const node = this.createNode(resolvedOptions)
     if (slot) this.slots.set(node.id, slot)
     this.update(node.id, { status: "running", summary: "正在启动" })
+    let worktree: SubagentWorktree | undefined
     let handle: ChildHandle | undefined
     try {
-      handle = this.createChild(node, options, signal)
+      if (resolvedOptions.workspace === "branch") {
+        worktree = createSubagentWorktree(resolvedOptions.cwd || process.cwd(), requested, node.id)
+        this.worktrees.set(node.id, worktree)
+        this.update(node.id, {
+          workspaceMode: "branch",
+          worktreePath: worktree.path,
+          worktreeBranch: worktree.branch,
+        })
+      }
+      const updatedNode = this.nodes.get(node.id) || node
+      handle = this.createChild(updatedNode, resolvedOptions, signal, worktree)
       this.children.set(node.id, handle)
       const emitUpdate = () => {
         const current = this.nodes.get(node.id)
@@ -881,7 +1132,7 @@ export class SubagentRuntime {
         // context away. An isolated worker starts empty anyway.
         const state = await this.request(handle, { type: "get_state" }, 30_000)
         if (state.success === false) throw new Error(state.error || "Pi 子 agent 状态读取失败")
-        const prompt = makeTaskPrompt(options, node, this.selfPath, handle.inherited)
+        const prompt = makeTaskPrompt(resolvedOptions, this.nodes.get(node.id) || node, this.selfPath, handle.inherited, handle.filteredFork)
         // Messages queued while the worker was idle ride along with its next task.
         const queued = handle.queued.splice(0)
         const accepted = await this.request(handle, { type: "prompt", message: queued.length > 0 ? `${queued.join("\n")}\n\n${prompt}` : prompt }, 30_000)
@@ -902,6 +1153,10 @@ export class SubagentRuntime {
       emitUpdate()
       return { agent: current, output: "", snapshot: this.snapshot() }
     } catch (error) {
+      if (worktree && !handle) {
+        removeSubagentWorktree(worktree)
+        this.worktrees.delete(node.id)
+      }
       const message = errorText(error)
       const current = this.nodes.get(node.id)
       if (current && !TERMINAL_STATUSES.has(current.status)) this.update(node.id, { status: signal?.aborted ? "aborted" : "failed", summary: message, error: message, endedAt: Date.now() })
@@ -1007,6 +1262,7 @@ export class SubagentRuntime {
     // work has to claim one again — a follow-up is as much a running turn as a
     // fresh spawn.
     if (wasTerminal && this.treeSlots) this.slots.set(agentId, this.treeSlots.acquire())
+    this.pushLiveEntry(agentId, handle, { kind: "user", timestamp: Date.now(), text: message }, true)
     this.update(agentId, { status: "running", summary: "正在处理补充消息", endedAt: undefined, error: undefined })
     try {
       const queued = handle.queued.splice(0)
@@ -1117,6 +1373,9 @@ export class SubagentRuntime {
     this.disposed = true
     if (this.publishTimer) clearTimeout(this.publishTimer)
     this.publishTimer = undefined
+    if (this.streamTimer) clearTimeout(this.streamTimer)
+    this.streamTimer = undefined
+    this.watchedAgentId = null
     for (const handle of this.children.values()) this.clearIdleTimer(handle)
     this.waiters.clear()
     this.slots.clear()
@@ -1128,6 +1387,10 @@ export class SubagentRuntime {
     while (this.stopping.size > 0) {
       await Promise.all([...this.stopping])
     }
+    for (const worktree of this.worktrees.values()) {
+      removeSubagentWorktree(worktree, { deleteBranchIfEmpty: true })
+    }
+    this.worktrees.clear()
     this.children.clear()
     this.emit(true)
   }

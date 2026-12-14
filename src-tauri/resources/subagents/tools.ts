@@ -1,21 +1,21 @@
 import type { AgentToolResult } from "@earendil-works/pi-agent-core"
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
 import { parseModelReference, type WorkerModel } from "./model-ref.ts"
-import { MAX_ACTIVE_CHILDREN, modelVisibleOutput, SubagentRuntime, type AgentContextMode, type TaskInput } from "./runtime.ts"
+import { MAX_ACTIVE_CHILDREN, MAX_AGENT_DEPTH, modelVisibleOutput, SubagentRuntime, type AgentContextMode, type TaskInput } from "./runtime.ts"
 import { ROOT_PATH } from "./paths.ts"
+import { discoverRoles, formatRoleCatalog, resolveRole } from "./roles.ts"
+import { storedRoots } from "../workspace.ts"
 import type { AgentNode, AgentSnapshot } from "./types.ts"
 
 type RuntimeContext = Pick<ExtensionContext, "cwd" | "model" | "thinkingLevel" | "sessionManager" | "ui">
 type ToolResult = AgentToolResult<AgentSnapshot & { agent?: AgentNode; output?: string }>
 
-/**
- * The collaboration surface. This mirrors Codex's V2 multi-agent tool set
- * exactly: there is deliberately no batch `spawn_agents`, because spawning is
- * asynchronous, so N independent workers are requested by emitting N
- * `spawn_agent` calls rather than by a batch primitive.
- */
+export const AGENT_STREAM_STATUS = "gui-agent-stream"
+export const AGENT_ROLES_STATUS = "gui-agent-roles"
+
 export const SUBAGENT_TOOL_NAMES = [
   "spawn_agent",
+  "define_subagent",
   "send_message",
   "followup_task",
   "wait_agent",
@@ -39,15 +39,16 @@ const MAX_WAIT_TIMEOUT_MS = 600_000
  * tool defaults to `direct` exposure, so codemode can in fact reach them.
  */
 export const SHARED_AGENT_NOTES = `
-All agents share the same directory. In detail:
-- All agents have access to the same filesystem as you.
-- All agents use the same current working directory.
+All agents share the same directory by default (unless spawned with workspace: "branch"). In detail:
+- All agents with workspace: "inherit" have access to the same filesystem as you.
+- All agents with workspace: "inherit" use the same current working directory.
 - As a result, edits made by one agent are immediately visible to all other agents.
 - Do not revert or rewrite another agent's changes without saying so.
+- When multiple workers need to edit code in parallel without clobbering each other, spawn them with workspace: "branch" to give each one an isolated Git worktree and branch.
 
-When calling wait_agent, prefer longer waits (minutes) over frequent short polls: each call blocks until a worker reports, and returns only a signal, never results.
+When calling wait_agent, prefer longer waits (minutes) over frequent short polls: each call blocks until a worker reports, and returns only a signal, never results. You can also end your turn after delegating and results will arrive asynchronously and wake you automatically.
 
-There are ${MAX_ACTIVE_CHILDREN} concurrency slots, so up to ${MAX_ACTIVE_CHILDREN} workers can be active at once.`
+There are ${MAX_ACTIVE_CHILDREN} concurrency slots (max nesting depth ${MAX_AGENT_DEPTH}), so up to ${MAX_ACTIVE_CHILDREN} workers can be active at once.`
 
 export const ROOT_ORCHESTRATION_INSTRUCTIONS = `
 <multi_agent_mode>
@@ -84,10 +85,29 @@ const TaskSchema = {
         "Stable task name for the new agent: lowercase letters, digits and underscores only. The agent's canonical path becomes <your path>/<task_name>.",
     },
     message: { type: "string", description: "Complete task delegated to the new agent" },
+    role: {
+      type: "string",
+      description:
+        'Optional specialist role: built-in ("research" read-only explorer, "verifier" test/diff checker, "self" full clone), workspace `.agents/agents/*.md`, or a role registered via define_subagent.',
+    },
+    workspace: {
+      type: "string",
+      enum: ["inherit", "branch"],
+      description:
+        'Workspace isolation mode: "inherit" (default) shares the parent directory; "branch" creates an isolated Git worktree and branch so concurrent workers can edit safely.',
+    },
+    fork_from: {
+      type: "string",
+      description:
+        "Optional existing worker id or canonical path to fork conversation context from instead of the parent session.",
+    },
     cwd: { type: "string", description: "子 agent 工作目录，默认当前项目" },
     model: { type: "string", description: "可选模型，格式 provider/model" },
     thinking: ThinkingSchema,
     context: ContextSchema,
+    readonly: { type: "boolean", description: "Force read-only tool guard (read/grep/find/ls/git_archaeology only)" },
+    tools: { type: "array", items: { type: "string" }, description: "Optional explicit tool allowlist for this worker" },
+    system_prompt: { type: "string", description: "Optional extra instructions appended to the worker's system prompt" },
     logo: {
       type: "string",
       maxLength: 64,
@@ -96,6 +116,24 @@ const TaskSchema = {
     },
   },
   required: ["task_name", "message"],
+  additionalProperties: false,
+} as const
+const DefineRoleSchema = {
+  type: "object",
+  properties: {
+    name: { type: "string", description: "Unique lowercase role identifier (letters, digits, hyphens, underscores)" },
+    description: { type: "string", description: "When and why to delegate to this specialist role" },
+    system_prompt: { type: "string", description: "System prompt instructions for this specialist" },
+    tools: { type: "array", items: { type: "string" }, description: "Explicit tool allowlist (omit to inherit default tools, or set readonly: true)" },
+    readonly: { type: "boolean", description: "Restrict this role to read-only tools (read/grep/find/ls/git_archaeology)" },
+    model: { type: "string", description: "Default model override (provider/model or model id)" },
+    thinking: ThinkingSchema,
+    workspace: { type: "string", enum: ["inherit", "branch"], description: "Default workspace mode" },
+    context: ContextSchema,
+    skills: { type: "array", items: { type: "string" }, description: "Extra skill directories to expose" },
+    logo: { type: "string", maxLength: 64, description: "Default Iconify avatar for this role" },
+  },
+  required: ["name", "description", "system_prompt"],
   additionalProperties: false,
 } as const
 const TargetSchema = {
@@ -108,9 +146,35 @@ const TargetSchema = {
   additionalProperties: false,
 } as const
 
-// The tool surface takes the model as one `provider/model` string (that is what
-// the model itself will type), while the runtime wants the two halves.
-type SpawnInput = Omit<TaskInput, "name" | "task" | "model"> & { task_name: string; message: string; model?: string; context?: AgentContextMode }
+type SpawnInput = {
+  task_name: string
+  message: string
+  role?: string
+  workspace?: "inherit" | "branch"
+  fork_from?: string
+  cwd?: string
+  model?: string
+  thinking?: string
+  context?: AgentContextMode
+  readonly?: boolean
+  tools?: string[]
+  system_prompt?: string
+  logo?: string
+}
+
+type DefineRoleInput = {
+  name: string
+  description: string
+  system_prompt: string
+  tools?: string[]
+  readonly?: boolean
+  model?: string
+  thinking?: string
+  workspace?: "inherit" | "branch"
+  context?: AgentContextMode
+  skills?: string[]
+  logo?: string
+}
 
 function toolResult(text: string, snapshot: AgentSnapshot, agent?: AgentNode, output?: string): ToolResult {
   return {
@@ -119,28 +183,40 @@ function toolResult(text: string, snapshot: AgentSnapshot, agent?: AgentNode, ou
   }
 }
 
-function workerModel(input: SpawnInput, ctx: RuntimeContext): WorkerModel | undefined {
-  // The parent's own pair is already resolved, so it travels as two values:
-  // joining them into `provider/id` makes Pi re-parse the prefix, and a name
-  // that only differs in case from a built-in catalog provider resolves to that
-  // catalog entry instead of the authenticated one.
-  const requested = input.model?.trim()
+function workerModel(requestedModel: string | undefined, ctx: RuntimeContext): WorkerModel | undefined {
+  const requested = requestedModel?.trim()
   if (!requested) return ctx.model ? { provider: ctx.model.provider, id: ctx.model.id } : undefined
-  // An explicit override stays `provider/model` on the tool surface. A bare id
-  // inherits the supervisor's provider rather than silently dropping the wish.
   return parseModelReference(requested) ?? (ctx.model ? { provider: ctx.model.provider, id: requested } : undefined)
 }
 
-function taskOptions(input: SpawnInput, ctx: RuntimeContext): TaskInput {
-  // The supervisor conversation is delivered by Pi through a filtered session
-  // fork, not by re-serializing it here.
+function sessionExtraRoots(ctx: RuntimeContext): string[] {
+  try {
+    const entries = ctx.sessionManager?.getEntries?.()
+    if (!Array.isArray(entries)) return []
+    return storedRoots(entries as { type: string; customType?: string; data?: { roots?: string[] } }[], ctx.cwd)
+  } catch {
+    return []
+  }
+}
+
+function taskOptions(input: SpawnInput, ctx: RuntimeContext, runtime: SubagentRuntime): TaskInput {
+  const extras = sessionExtraRoots(ctx)
+  const roleDef = input.role ? resolveRole(input.role, input.cwd || ctx.cwd, extras, new Map(runtime.listRoles(input.cwd || ctx.cwd, extras).filter((r) => r.source === "runtime").map((r) => [r.name, r]))) : undefined
+  const modelSpec = input.model?.trim() || roleDef?.model
   return {
     name: input.task_name,
     task: input.message,
     cwd: input.cwd || ctx.cwd,
-    model: workerModel(input, ctx),
-    thinking: input.thinking || ctx.thinkingLevel,
-    context: input.context ?? "inherit",
+    model: workerModel(modelSpec, ctx),
+    thinking: input.thinking || roleDef?.thinking || ctx.thinkingLevel,
+    context: input.context ?? (input.fork_from ? "inherit" : roleDef?.context ?? "inherit"),
+    ...(input.role ? { role: input.role } : {}),
+    ...(input.workspace ? { workspace: input.workspace } : {}),
+    ...(input.fork_from ? { forkFrom: input.fork_from } : {}),
+    ...(input.readonly !== undefined ? { readonly: input.readonly } : {}),
+    ...(input.tools?.length ? { tools: input.tools } : {}),
+    ...(input.system_prompt ? { systemPrompt: input.system_prompt } : {}),
+    ...(extras.length ? { extraRoots: extras } : {}),
     logo: input.logo,
   }
 }
@@ -173,6 +249,13 @@ function runtimeFor(ctx: RuntimeContext, current: { runtime?: SubagentRuntime },
     ctx.sessionManager.getSessionFile(),
     {
       selfPath,
+      onStreamUpdate: (stream) => {
+        try {
+          ctx.ui.setStatus(AGENT_STREAM_STATUS, JSON.stringify(stream))
+        } catch {
+          // Ignore stale ui ctx.
+        }
+      },
       // The asynchronous half of the collaboration model. While the supervisor
       // is running this steers into its next request; when it is idle it starts
       // a turn, so a result is never stranded.
@@ -200,17 +283,23 @@ function resolveTarget(runtime: SubagentRuntime, target: string): string {
   return runtime.resolveAgentId(target)
 }
 
-export function registerSubagentTools(pi: ExtensionAPI): void {
+export interface SubagentController {
+  hasRunning: () => boolean
+  getRuntime: () => SubagentRuntime | undefined
+}
+
+export function registerSubagentTools(pi: ExtensionAPI): SubagentController {
   const state: { runtime?: SubagentRuntime } = {}
 
   pi.registerTool({
     name: "spawn_agent",
     label: "Spawn agent",
     description:
-      "Spawn a new agent to work on the specified task. Returns as soon as the agent has started; its final answer is delivered to you later as a separate message, not as this tool's result. The spawned agent gets the same tools as you and can spawn its own workers.",
+      "Spawn a new agent to work on the specified task. Returns as soon as the agent has started; its final answer is delivered to you later as a separate message, not as this tool's result. Supports specialist roles (`research`, `verifier`, `self`, custom `.agents/agents/*.md`, or roles defined via `define_subagent`) and isolated Git worktrees (`workspace: \"branch\"`).",
     promptGuidelines: [
       "Use spawn_agent for one specialized task. It returns immediately; emit several calls when independent work should run in parallel.",
-      "The worker already sees this conversation unless you pass context: \"isolated\", so describe the task itself instead of re-summarizing prior work.",
+      "Prefer role: \"research\" for read-only codebase exploration, role: \"verifier\" for independent test/diff checks, and workspace: \"branch\" when parallel workers edit files.",
+      "The worker inherits filtered conversation narrative (without tool outputs) unless you pass context: \"isolated\" or fork_from.",
       "Give each worker a `logo` that says what it is doing, and vary it: a column of identical glyphs cannot be read at a glance. The GUI bundles the `fluent-color` set, so a bare name like \"shield-checkmark-24\" is enough.",
       "Never assume a worker's answer is in the spawn_agent result; it arrives as a later FINAL_ANSWER message.",
     ],
@@ -219,12 +308,41 @@ export function registerSubagentTools(pi: ExtensionAPI): void {
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const input = params as SpawnInput
       const runtime = runtimeFor(ctx, state, pi)
-      const result = await runtime.spawn(taskOptions(input, ctx), signal, onUpdate)
+      const result = await runtime.spawn(taskOptions(input, ctx, runtime), signal, onUpdate)
+      const wtNote = result.agent.worktreeBranch
+        ? ` [worktree: ${result.agent.worktreePath}, branch: ${result.agent.worktreeBranch}]`
+        : ""
       return toolResult(
-        `${result.agent.path} (agent_id: ${result.agent.id}) started. Its result will arrive as a separate FINAL_ANSWER message sent by ${result.agent.path}.`,
+        `${result.agent.path} (agent_id: ${result.agent.id}${result.agent.role ? `, role: ${result.agent.role}` : ""})${wtNote} started. Its result will arrive as a separate FINAL_ANSWER message sent by ${result.agent.path}.`,
         result.snapshot,
         result.agent,
       )
+    },
+  })
+
+  pi.registerTool({
+    name: "define_subagent",
+    label: "Define subagent role",
+    description:
+      "Define a reusable specialist subagent role for this session (custom instructions, tool allowlist, readonly guard, model, or worktree mode) that can then be invoked repeatedly via spawn_agent(role=...).",
+    parameters: DefineRoleSchema,
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      const input = params as DefineRoleInput
+      const runtime = runtimeFor(ctx, state, pi)
+      const role = runtime.defineRole({
+        name: input.name,
+        description: input.description,
+        systemPrompt: input.system_prompt,
+        ...(input.tools?.length ? { tools: input.tools } : {}),
+        ...(input.readonly !== undefined ? { readonly: input.readonly } : {}),
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.thinking ? { thinking: input.thinking } : {}),
+        ...(input.workspace ? { workspace: input.workspace } : {}),
+        ...(input.context ? { context: input.context } : {}),
+        ...(input.skills?.length ? { skills: input.skills } : {}),
+        ...(input.logo ? { logo: input.logo } : {}),
+      })
+      return toolResult(`已注册子 agent 角色 "${role.name}"。之后可通过 spawn_agent(role: "${role.name}", ...) 调用。`, runtime.snapshot())
     },
   })
 
@@ -339,14 +457,73 @@ export function registerSubagentTools(pi: ExtensionAPI): void {
     state.runtime?.beginUserTurn()
   })
 
-  pi.on("before_agent_start", async (event) => {
+  // GUI live inspection & direct user takeover commands (main session only).
+  if (typeof pi.registerCommand === "function" && process.env.PI_GUI_SUBAGENT !== "1") {
+    pi.registerCommand("gui-agent-inspect", {
+      description: "GUI: watch or fetch live stream of a child agent",
+      handler: async (args, ctx) => {
+        const input = JSON.parse(args || "{}") as { target?: string | null }
+        const runtime = state.runtime
+        if (!runtime || !input.target) {
+          runtime?.watchStream(null)
+          ctx.ui.setStatus(AGENT_STREAM_STATUS, "")
+          return
+        }
+        const stream = runtime.watchStream(input.target)
+        ctx.ui.setStatus(AGENT_STREAM_STATUS, stream ? JSON.stringify(stream) : "")
+      },
+    })
+    pi.registerCommand("gui-agent-message", {
+      description: "GUI: send a direct user message to a running or idle child agent",
+      handler: async (args, ctx) => {
+        const input = JSON.parse(args || "{}") as { target?: string; message?: string; mode?: "steer" | "followUp" }
+        if (!input.target || !input.message?.trim()) throw new Error("需要 target 和 message")
+        const runtime = runtimeFor(ctx, state, pi)
+        const id = resolveTarget(runtime, input.target)
+        const node = runtime.snapshot().active.find((a) => a.id === id)
+        const mode = input.mode ?? (node ? "steer" : "followUp")
+        await runtime.send(id, input.message.trim(), mode)
+        const stream = runtime.getLiveStream(id)
+        if (stream) ctx.ui.setStatus(AGENT_STREAM_STATUS, JSON.stringify(stream))
+      },
+    })
+    pi.registerCommand("gui-agent-interrupt", {
+      description: "GUI: interrupt a running child agent",
+      handler: async (args, ctx) => {
+        const input = JSON.parse(args || "{}") as { target?: string }
+        if (!input.target || !state.runtime) return
+        const id = resolveTarget(state.runtime, input.target)
+        await state.runtime.interrupt(id)
+        const stream = state.runtime.getLiveStream(id)
+        if (stream) ctx.ui.setStatus(AGENT_STREAM_STATUS, JSON.stringify(stream))
+      },
+    })
+    pi.registerCommand("gui-agent-roles", {
+      description: "GUI: list available subagent roles",
+      handler: async (_args, ctx) => {
+        const runtime = runtimeFor(ctx, state, pi)
+        const roles = runtime.listRoles(ctx.cwd, sessionExtraRoots(ctx))
+        ctx.ui.setStatus(AGENT_ROLES_STATUS, JSON.stringify({ roles }))
+      },
+    })
+  }
+
+  pi.on("before_agent_start", async (event, ctx) => {
     if (!SUBAGENT_TOOL_NAMES.some((name) => pi.getActiveTools().includes(name))) return
     const instructions = process.env.PI_GUI_SUBAGENT === "1" ? CHILD_ORCHESTRATION_INSTRUCTIONS : ROOT_ORCHESTRATION_INSTRUCTIONS
-    return { systemPrompt: `${event.systemPrompt}\n\n${instructions}` }
+    const extras = ctx ? sessionExtraRoots(ctx) : []
+    const roles = state.runtime ? state.runtime.listRoles(ctx?.cwd, extras) : discoverRoles(ctx?.cwd, extras)
+    const catalog = roles.length > 0 ? `\n\n${formatRoleCatalog(roles)}` : ""
+    return { systemPrompt: `${event.systemPrompt}\n\n${instructions}${catalog}` }
   })
 
   pi.on("session_shutdown", async () => {
     if (state.runtime) await state.runtime.dispose()
     state.runtime = undefined
   })
+
+  return {
+    hasRunning: () => Boolean(state.runtime && state.runtime.snapshot().active.length > 0),
+    getRuntime: () => state.runtime,
+  }
 }
