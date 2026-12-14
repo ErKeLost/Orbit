@@ -43,7 +43,7 @@ afterEach(async () => {
 /** 卡片拿的是「这一轮自己的消息」，和 AssistantTurn 传进来的一样。 */
 const items = () => workspaceStore.getState().transcript.messages.filter((item) => item.message.role !== "user");
 const tools = () => workspaceStore.getState().transcript.tools;
-const show = async (running = false) => act(async () => root.render(<TurnChangesCard items={items()} tools={tools()} running={running} />));
+const show = async () => act(async () => root.render(<TurnChangesCard items={items()} tools={tools()} />));
 const header = () => host.querySelector<HTMLButtonElement>("[data-turn-changes] button[aria-expanded]");
 const rows = () => [...host.querySelectorAll<HTMLButtonElement>("[data-turn-changes] li button")];
 const openedTabs = () => {
@@ -52,12 +52,14 @@ const openedTabs = () => {
 };
 
 describe("本轮改动卡", () => {
-  test("默认收起：只有「N 个文件改动 +A −D」一行，文件列表点了才出来", async () => {
+  test("默认收起：居中紧凑单行，不带「本轮仍在进行」等冗余文案，文件列表点了向上展开", async () => {
     await show();
     const card = host.querySelector("[data-turn-changes]");
+    expect(card?.className).toContain("justify-center");
     expect(card?.textContent).toContain("1 个文件改动");
     expect(card?.textContent).toContain("+1");
     expect(card?.textContent).toContain("−1");
+    expect(card?.textContent).not.toContain("本轮仍在进行");
     expect(header()?.getAttribute("aria-expanded")).toBe("false");
     expect(rows()).toHaveLength(0);
     expect(card?.textContent).not.toContain("src/a.ts");
@@ -65,6 +67,9 @@ describe("本轮改动卡", () => {
     await act(async () => header()?.click());
     expect(header()?.getAttribute("aria-expanded")).toBe("true");
     expect(rows()).toHaveLength(1);
+    // 文件列表在切换栏上方展开，保持底部操作条位置不跳动。
+    const inner = card?.firstElementChild;
+    expect(inner?.firstElementChild?.tagName).toBe("UL");
     // 路径相对项目目录显示，别把 /work/app 前缀重复十几遍。
     expect(rows()[0]?.textContent).toContain("src/a.ts");
     expect(rows()[0]?.textContent).not.toContain("/work/app/");
@@ -116,8 +121,8 @@ describe("本轮改动卡", () => {
         tools: { ...workspaceStore.getState().transcript.tools, "call-2": { name: "edit", details: undefined } },
       },
     } as never);
-    // 真实聊天里每一轮都是列表里一个带 key 的子节点，换轮 = 新实例。
-    await act(async () => root.render(<TurnChangesCard key="next-turn" items={nextTurn as never} tools={tools()} running={false} />));
+    // 换轮时通过 key 重建实例：不继承上一轮展开的文件列表。
+    await act(async () => root.render(<TurnChangesCard key="next-turn" items={nextTurn as never} tools={tools()} />));
     expect(header()?.getAttribute("aria-expanded")).toBe("false");
     expect(rows()).toHaveLength(0);
     await act(async () => header()?.click());

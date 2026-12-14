@@ -52,13 +52,7 @@ export function ComposerTasks({ plan }: { plan: TaskPlan }) {
   const current = currentTodo(plan.todos);
   const expandable = plan.todos.length > 1;
 
-  if (!total) {
-    return (
-      <div className="flex h-8 items-center border-b border-stroke px-3 text-ui text-ink-3" data-composer-tasks>
-        正在写下…
-      </div>
-    );
-  }
+  if (!total) return null;
 
   if (!open) {
     const row = (

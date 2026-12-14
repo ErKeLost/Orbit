@@ -274,10 +274,6 @@ export function BtwDrawer({ btw, onClose }: Props) {
               )}
             </div>
           ))}
-          {status === "starting" ? <div className="text-2xs text-ink-3">正在创建只读分叉上下文…</div> : null}
-          {status === "running" && !messages.some((m) => m.role === "assistant") ? (
-            <div className="text-2xs text-ink-3">正在检查代码并回答…</div>
-          ) : null}
           {error ? <div className="rounded-md bg-negative/10 px-2.5 py-1.5 text-negative">{error}</div> : null}
         </div>
 

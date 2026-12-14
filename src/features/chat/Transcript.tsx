@@ -15,7 +15,6 @@ import {
 import { useWorkspace } from "../../lib/store";
 import { Markdown } from "../../components/Markdown";
 import { CodeChange } from "../../components/LazyCodeChange";
-import { TurnChangesCard } from "./TurnChanges";
 import { WorkflowToolRow } from "./WorkflowCard";
 import { InlineArtifact } from "../artifacts/ui/InlineArtifact";
 import { GridReveal } from "../../shared/ui/GridReveal";
@@ -971,7 +970,7 @@ const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }
 });
 
 function BashExecution({ message }: { message: PiMessage }) {
-  const status = message.cancelled ? "已取消" : message.exitCode === 0 ? "完成" : message.exitCode == null ? "运行中" : `退出 ${message.exitCode}`;
+  const status = message.cancelled ? "已取消" : message.exitCode === 0 ? "完成" : message.exitCode == null ? "" : `退出 ${message.exitCode}`;
   const command = message.command ?? "";
   const output = message.output ?? "";
   return (
@@ -1016,7 +1015,7 @@ function BashExecution({ message }: { message: PiMessage }) {
         <div className="flex h-8 items-center gap-2 border-b border-stroke px-2.5 font-mono text-xs">
           <Terminal className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} />
           <code className="min-w-0 flex-1 truncate text-ink-1">{command}</code>
-          <span className="shrink-0 text-2xs text-ink-3">{status}</span>
+          {status ? <span className="shrink-0 text-2xs text-ink-3">{status}</span> : null}
         </div>
         <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words px-2.5 py-2 font-mono text-xs leading-5 text-ink-2">{output}</pre>
       </div>
@@ -1235,8 +1234,6 @@ const AssistantTurn = memo(
             completedAt={lastTime}
           />
         ) : null}
-        {/* 这一轮改了什么：属于这条消息，行数随改动实时更新，没改动就整块不渲染。 */}
-        <TurnChangesCard items={items} tools={tools} running={streaming} />
       </div>
     );
   },
@@ -1353,13 +1350,12 @@ export const TranscriptGroupView = memo(
 );
 
 /** "Working…" before the first token arrives (Orbit `InitialThinking`). */
-export function InitialWorking({ label, startedAt, compacting }: {
-  label: string;
+export function InitialWorking({ startedAt, compacting }: {
   startedAt?: number | null;
   compacting: boolean;
 }) {
   const elapsed = useElapsed(startedAt ?? undefined, !compacting && startedAt != null);
-  const status = compacting ? "正在压缩上下文" : elapsed != null && elapsed > 1000 ? `${label} ${Math.round(elapsed / 1000)}s` : label;
+  const status = compacting ? "正在压缩上下文" : formatWorkingDuration(elapsed, undefined, false);
   return (
     <div
       className="flex w-full min-w-0 items-center gap-1.5 px-4 py-1"

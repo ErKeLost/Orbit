@@ -4,7 +4,7 @@ import { useWorkspace } from "../../lib/store";
 import { getSessionTurnDurations, persistedSessionFile, report } from "../../lib/rpc";
 import { useWorkspaceTabs } from "../shell/use-workspace-tabs";
 import type { AgentNode } from "../../lib/agents";
-import { transcriptLayout } from "../../lib/protocol";
+import { isQueuedPreview, transcriptLayout } from "../../lib/protocol";
 import { readTurnDurations, saveTurnDurations, turnDurationId } from "../../lib/turn-duration";
 import { normalizeProjectPath, pathFolderName, useProjects } from "../../lib/projects";
 import { riseIntoAnchor, useConversationScroll } from "../../hooks/use-conversation-scroll";
@@ -25,6 +25,7 @@ import { TerminalDock } from "../terminal/TerminalDock";
 import { CHAT_PANE_ID, useShell } from "../shell/shellStore";
 import { useAppearance } from "../../lib/appearance";
 import { ErrorRow, InitialWorking, TranscriptGroupView, TranscriptSkeleton } from "./Transcript";
+import { TurnChangesCard } from "./TurnChanges";
 import { Composer } from "./Composer";
 import { DevelopmentSessionBar } from "../dingtalk/DevelopmentSessionBar";
 import { isDevelopmentSession } from "../dingtalk/model/development";
@@ -283,9 +284,22 @@ export const ChatPane = memo(function ChatPane({
     // Only a new prompt starts the motion; later renders must not replay it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [lastUserId]);
-  const runningLabel = transcript.phase && transcript.phase !== "就绪" ? transcript.phase : "Working…";
+  const latestTurn = useMemo(() => {
+    let start = 0;
+    let key = "turn-0";
+    for (let i = transcript.messages.length - 1; i >= 0; i -= 1) {
+      const item = transcript.messages[i];
+      if (item.message.role === "user" && !isQueuedPreview(item)) {
+        start = i + 1;
+        key = item.id;
+        break;
+      }
+    }
+    return { key, items: transcript.messages.slice(start) };
+  }, [transcript.messages]);
+
   const waitingStatus = waiting ? (
-    <InitialWorking label={runningLabel} startedAt={transcript.turnStartedAt} compacting={transcript.compacting} />
+    <InitialWorking startedAt={transcript.turnStartedAt} compacting={transcript.compacting} />
   ) : null;
   // 手机端（`MobileShell`）没有 pane 网格，一屏就是聊天 + 终端，所以 `withTerminal`
   // 由它打开；桌面端的 dock 挂在工作区（`App.tsx` 的 `WorkArea`）上，这里拿不到。
@@ -428,6 +442,7 @@ export const ChatPane = memo(function ChatPane({
         />
       ) : null}
       {extensionStatusRows(extensionStatuses).map(([key, value]) => <div key={key} className="extension-status">{key}: {value}</div>)}
+      <TurnChangesCard key={`${sessionFile}:${latestTurn.key}`} items={latestTurn.items} tools={transcript.tools} />
       {/* Sending anchors the turn to the top instead of pinning to the bottom. */}
       <Composer onSubmitted={onSubmitted ?? noop} paneId={paneId} visible={visible} />
     </>,
