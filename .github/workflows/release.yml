@@ -591,10 +591,13 @@ jobs:
               # api.github.com 匿名只有 60 次/小时/IP，共享出口（VPN、公司 NAT）上几乎
               # 永远是 0，更新器就会拿到 403 API rate limit exceeded。这个链接走的是
               # release-assets 的 CDN，没有那个配额。
+              #
+              # 不能直接用资产自带的 browser_download_url：草稿阶段上传的资产（比如
+              # MSI）它给的是 .../releases/download/untagged-<hash>/<file>，发布后
+              # 不一定稳；按 tag + 文件名自己拼，是发布后唯一确定的地址。
               platforms[platform] = {
                   'signature': open(signature_file).read(),
-                  'url': binary.get('browser_download_url')
-                         or f'https://github.com/{repo}/releases/download/{release["tag_name"]}/{binary_name}',
+                  'url': f'https://github.com/{repo}/releases/download/{release["tag_name"]}/{binary_name}',
               }
           manifest['platforms'] = {key: platforms[key] for key in sorted(platforms)}
           json.dump(manifest, open(manifest_path, 'w'), ensure_ascii=False, indent=2)
