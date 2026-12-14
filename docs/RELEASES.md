@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.128
+
+- **钉钉技能有了专属目录，不再混进写代码的会话**：群绑定能勾选的技能新增扫描 `<agent dir>/dingtalk/skills`（默认 `~/.pi/agent/dingtalk/skills`），这个目录 Pi 的默认会话不加载。以前放在 `~/.agents/skills` 或 `~/.pi/agent/skills` 里的技能（比如 `dws` 装的 `dingtalk-*`）会进每个会话的系统提示，每轮多带几千 token；挪到新目录后只有钉钉群绑定能选，写代码的会话看不到。同名时新目录优先。
+
 ## v1.0.127
 
 - **多阶段编排（`run_workflow`）直接融入调用链，且每个子 Agent 可点击打开独立会话**：取消此前浮在输入框上方的独立白底卡片，将 Phase → Task 树直接嵌进 `Worked for …` 调用链轨道中；后端流式回传并持久化每个任务的真实 `.jsonl` 会话路径与工作目录，点击任意任务即可直接打开该子 Agent 自己的完整对话会话（右键支持右侧分屏打开与复制路径），普通已结束的子 Agent 行点击也会直达独立会话。
