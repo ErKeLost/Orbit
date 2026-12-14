@@ -24,6 +24,13 @@ export interface AgentNode {
   turn?: number
   endedAt?: number
   model?: string
+  /** 角色名称（内置 research / verifier / self，或自定义角色名）。 */
+  role?: string
+  /** 隔离模式（inherit 共享工作区 / branch 独立 Git worktree）。 */
+  workspaceMode?: "inherit" | "branch"
+  /** 当 workspaceMode === "branch" 时的独立工作树路径与分支名。 */
+  worktreePath?: string
+  worktreeBranch?: string
   /** 头像图标（Iconify 名字），模型在 spawn 时给的；不存在就回落中性图标。 */
   logo?: string
   pid?: number
@@ -32,6 +39,29 @@ export interface AgentNode {
   childrenIds: string[]
   children?: AgentNode[]
   error?: string
+}
+
+export interface AgentLiveEntry {
+  kind: "thinking" | "text" | "tool_start" | "tool_end" | "user" | "status" | "error"
+  timestamp: number
+  text: string
+  toolName?: string
+  isError?: boolean
+}
+
+export interface AgentLiveStream {
+  agentId: string
+  path: string
+  name: string
+  status: AgentStatus
+  role?: string
+  model?: string
+  worktreePath?: string
+  worktreeBranch?: string
+  entries: AgentLiveEntry[]
+  streamingText?: string
+  streamingThinking?: string
+  updatedAt: number
 }
 
 export interface AgentSnapshot {

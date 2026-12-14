@@ -1,6 +1,9 @@
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
 import { useWorkspace, useWorkspaceStore, workspaceStore } from "../../lib/store";
+import { forkSession } from "../../lib/fork";
+import { workspaceTabs } from "../shell/use-workspace-tabs";
+import { useBtwStore } from "./btwStore";
 import { perfMarkSend } from "../../lib/perf-log";
 import { applyLocalEvent, connect, ensureSessionModes, isSessionReplacing, recallQueue, report, request, sendPrompt, setBrowserUseMode, setComputerUseMode, setMultiAgentMode, steerFollowUp, stop } from "../../lib/rpc";
 import { useSessionTarget } from "../shell/use-session-target";
@@ -326,6 +329,46 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
     async (streamingBehavior: "steer" | "followUp") => {
       const { text: draftText, attachments: attachmentsAtSend } = readComposerDraft(owner.key);
       if (!canSubmitPrompt(draftText, attachmentsAtSend.length)) return;
+      // `/btw <问题>`：不打断主回合、不污染主上下文，直接开独立只读分叉面板回答。
+      const btwMatch = /^\/btw(?:\s+([\s\S]+))?$/i.exec(draftText.trim());
+      if (btwMatch && attachmentsAtSend.length === 0) {
+        const question = (btwMatch[1] ?? "").trim();
+        if (!question) {
+          toast.info("用法：/btw <你的旁路问题>");
+          return;
+        }
+        const currentSession = workspace.getState().state?.sessionFile ?? "";
+        if (!scopeCwd) return;
+        updateComposerDraft(owner.key, () => ({ text: "", attachments: [] }));
+        useBtwStore.getState().openBtw(paneId, {
+          question,
+          sourceSessionPath: currentSession,
+          cwd: scopeCwd,
+        });
+        return;
+      }
+      // `/fork [worktree]`：直接从当前进度分叉出新标签页（支持运行中分叉）。
+      const forkMatch = /^\/(?:fork|branch)(?:\s+(worktree|wt))?$/i.exec(draftText.trim());
+      if (forkMatch && attachmentsAtSend.length === 0 && runtimeTarget === "desktop") {
+        const currentSession = workspace.getState().state?.sessionFile ?? "";
+        if (!currentSession || !scopeCwd) {
+          toast.info("当前还没有可分叉的会话历史");
+          return;
+        }
+        updateComposerDraft(owner.key, () => ({ text: "", attachments: [] }));
+        try {
+          const result = await forkSession({
+            sourcePath: currentSession,
+            cwd: scopeCwd,
+            mode: forkMatch[1] ? "worktree" : "same_cwd",
+            copyUncommitted: true,
+          });
+          await workspaceTabs.openSession({ path: result.sessionPath, cwd: result.cwd });
+        } catch (error) {
+          report(error);
+        }
+        return;
+      }
       // 空会话面：按下发送才起 pi（页面本身不预先挂 runtime）。草稿先不动——起失败
       // 的话它还得留在框里。连上之后 `owner.key` 会被搬到这条会话名下，所以下面
       // 一律用它，而不是这次渲染时抓到的旧 key。

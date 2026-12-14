@@ -61,6 +61,9 @@ function dispatchedCommands(): string[] {
  */
 const EXCLUDED: Record<string, string> = {
   create_session_worktree: "session checkout management is available in the desktop branch picker",
+  fork_session: "forks local desktop session JSONL files and optional Git worktrees",
+  session_fork_lineage: "reads local desktop session JSONL parent lineage metadata",
+  promote_btw_session: "promotes a desktop /btw side-question JSONL into a workspace session or worktree",
   list_session_worktree_refs: "offers baseline revisions in the desktop-only independent session dialog",
   list_session_worktrees: "session checkout management is available in the desktop branch picker",
   remove_session_worktree: "session checkout management is available in the desktop branch picker",

@@ -14,6 +14,13 @@ import { useTranscriptSelection } from "./useTranscriptSelection";
 import { TranscriptSelectionMenu } from "./TranscriptSelectionMenu";
 import { useLockOverscroll } from "../../shared/hooks/useLockOverscroll";
 import { AgentActivityFeed } from "../../components/agents/AgentActivityFeed";
+import { AgentLiveDrawer } from "../../components/agents/AgentLiveDrawer";
+import { ForkBanner } from "./ForkBanner";
+import { BtwDrawer } from "./BtwDrawer";
+import { GoalBanner } from "./GoalBanner";
+import { WorkflowCard } from "./WorkflowCard";
+import { PlanGateBanner } from "./PlanGateBanner";
+import { useBtwStore } from "./btwStore";
 import { GalaxyDotBackground } from "../background/GalaxyDotBackground";
 import { TerminalDock } from "../terminal/TerminalDock";
 import { CHAT_PANE_ID, useShell } from "../shell/shellStore";
@@ -106,6 +113,10 @@ export const ChatPane = memo(function ChatPane({
   // 会话面（transcript + composer）白重渲一遍。
   const extensionStatuses = useWorkspace((state) => extensionStatusLine(state.statuses));
   const connection = useWorkspace((state) => state.connection);
+  const connectionId = useWorkspace((state) => state.connectionId);
+  const [inspectedAgent, setInspectedAgent] = useState<AgentNode | null>(null);
+  const activeBtw = useBtwStore((state) => state.byPane[paneId]);
+  const closeBtw = useCallback(() => useBtwStore.getState().closeBtw(paneId), [paneId]);
   const { transcript, sessionFile: liveSessionFile } = useFrameStream(visible);
   const busy = transcript.running || transcript.submitted;
   // Orbit 的 `lastUserBlockId`：换了一条新提示就重新跟随、贴底。用户消息条数
@@ -175,9 +186,24 @@ export const ChatPane = memo(function ChatPane({
 
   const tabs = useWorkspaceTabs();
   const openAgent = useCallback((agent: AgentNode) => {
-    // 子 agent 会话开成独立标签页：当前会话（可能正在跑）不受影响。
-    if (agent.sessionPath) void tabs.openSession({ path: agent.sessionPath }).catch(report);
+    // 优先在当前会话面内打开实时监控与直接接管面板（不另起冲突 Pi 进程）。
+    setInspectedAgent(agent);
+  }, []);
+  const openAgentSession = useCallback((path: string) => {
+    void tabs.openSession({ path }).catch(report);
   }, [tabs]);
+  const liveInspectedAgent = useMemo(() => {
+    if (!inspectedAgent || !agents) return inspectedAgent;
+    const find = (nodes: AgentNode[]): AgentNode | null => {
+      for (const node of nodes) {
+        if (node.id === inspectedAgent.id) return node;
+        const nested = find(node.children);
+        if (nested) return nested;
+      }
+      return null;
+    };
+    return find([...agents.active, ...agents.recent]) ?? inspectedAgent;
+  }, [agents, inspectedAgent]);
   const activity = useMemo(
     () => (agents && (agents.active.length > 0 || agents.recent.length > 0) ? <AgentActivityFeed snapshot={agents} onOpenAgent={openAgent} /> : undefined),
     [agents, openAgent],
@@ -326,6 +352,7 @@ export const ChatPane = memo(function ChatPane({
 
   return sheet(
     <>
+      <ForkBanner sessionFile={sessionFile} paneId={paneId} />
       {/* Kept content during a reconnect: the screen is still the session the
           user left, and saying so is the difference between "it is thinking"
           and "it is lying to me". */}
@@ -368,8 +395,35 @@ export const ChatPane = memo(function ChatPane({
         </div>
         <PromptOutline scope={ref} />
         <TranscriptJumpToBottom visibility={jumpVisibility} onJump={jumpToBottom} />
-        <TranscriptSelectionMenu selection={textSelection} onDismiss={dismissTextSelection} />
+        <TranscriptSelectionMenu
+          selection={textSelection}
+          onDismiss={dismissTextSelection}
+          onAskBtw={
+            runtimeTarget === "desktop" && project
+              ? (quotedText) => {
+                  useBtwStore.getState().openBtw(paneId, {
+                    question: "请结合当前代码和上下文解释这段内容并给出关键位置。",
+                    quotedText,
+                    sourceSessionPath: sessionFile,
+                    cwd: project,
+                  });
+                }
+              : undefined
+          }
+        />
       </div>
+      {activeBtw ? <BtwDrawer key={activeBtw.id} btw={activeBtw} onClose={closeBtw} /> : null}
+      <WorkflowCard />
+      <PlanGateBanner />
+      <GoalBanner />
+      {liveInspectedAgent ? (
+        <AgentLiveDrawer
+          agent={liveInspectedAgent}
+          connectionId={connectionId}
+          onClose={() => setInspectedAgent(null)}
+          onOpenSession={openAgentSession}
+        />
+      ) : null}
       {extensionStatusRows(extensionStatuses).map(([key, value]) => <div key={key} className="extension-status">{key}: {value}</div>)}
       {/* Sending anchors the turn to the top instead of pinning to the bottom. */}
       <Composer onSubmitted={onSubmitted ?? noop} paneId={paneId} visible={visible} />

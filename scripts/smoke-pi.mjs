@@ -27,6 +27,12 @@ cpSync(resolve(root,'src-tauri/resources/workspace.ts'),resolve(resources,'works
 cpSync(resolve(root,'src-tauri/resources/session-guard.ts'),resolve(resources,'session-guard.ts'))
 cpSync(resolve(root,'src-tauri/resources/git-archaeology.ts'),resolve(resources,'git-archaeology.ts'))
 cpSync(resolve(root,'src-tauri/resources/channel-context.ts'),resolve(resources,'channel-context.ts'))
+cpSync(resolve(root,'src-tauri/resources/lifecycle-hooks.ts'),resolve(resources,'lifecycle-hooks.ts'))
+cpSync(resolve(root,'src-tauri/resources/goal-mode.ts'),resolve(resources,'goal-mode.ts'))
+cpSync(resolve(root,'src-tauri/resources/workflow-runner.ts'),resolve(resources,'workflow-runner.ts'))
+cpSync(resolve(root,'src-tauri/resources/orchestrator-router.ts'),resolve(resources,'orchestrator-router.ts'))
+cpSync(resolve(root,'src-tauri/resources/workspace-learn.ts'),resolve(resources,'workspace-learn.ts'))
+cpSync(resolve(root,'src-tauri/resources/plan-mode.ts'),resolve(resources,'plan-mode.ts'))
 const cli=resolve(resources,'pi-runtime/cli.js'),extension=resolve(resources,'gui-extension.ts'),runtimeNode=resolve(resources,'node-runtime',process.platform==='win32'?'node.exe':'node'),runtimeModules=resolve(resources,'node_modules')
 const live=process.argv.includes('--live')
 const runtimeEnv={...process.env,NODE_PATH:runtimeModules,ORBIT_PI_CLI_PATH:cli,ORBIT_PI_NODE_PATH:runtimeNode,JITI_FS_CACHE:'false'}
@@ -40,7 +46,7 @@ assert.equal(clipboard.status,0,'bundled native clipboard dependency loads')
 const child=spawn(runtimeNode,[cli,'--mode','rpc',...(live?[]:['--offline','--provider','anthropic','--model','claude-haiku-4-5']),'--no-session','--extension',extension],{cwd,stdio:['pipe','pipe','pipe'],env:runtimeEnv})
 let buffer='',sequence=0,errors='',toolState,runtimeInfo,capabilities,media,virtualModels,mcpServers
 const pending=new Map(),results=[]
-const collaborationTools=['spawn_agent','send_message','followup_task','wait_agent','interrupt_agent','list_agents']
+const collaborationTools=['spawn_agent','define_subagent','send_message','followup_task','wait_agent','interrupt_agent','list_agents']
 // Mode-owned tools (computer-use / browser-use) are deliberately outside the
 // generic tool list: each has its own gating command, and Browser Use is on by
 // default. `/gui-tools-set` therefore leaves whichever are active in place.

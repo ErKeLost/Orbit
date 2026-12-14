@@ -3,6 +3,7 @@ export type AgentStatus = "queued" | "running" | "completed" | "failed" | "abort
 export type AgentNode = {
   id: string;
   parentId: string | null;
+  path?: string;
   name: string;
   task: string;
   status: AgentStatus;
@@ -11,6 +12,10 @@ export type AgentNode = {
   summary?: string;
   error?: string;
   model?: string;
+  role?: string;
+  workspaceMode?: "inherit" | "branch";
+  worktreePath?: string;
+  worktreeBranch?: string;
   /** 头像图标（Iconify 名字），spawn 时由模型给；不存在时渲染层回落。 */
   logo?: string;
   pid?: number;
@@ -18,6 +23,29 @@ export type AgentNode = {
   children: AgentNode[];
   sessionId?: string;
   sessionPath?: string;
+};
+
+export type AgentLiveEntry = {
+  kind: "thinking" | "text" | "tool_start" | "tool_end" | "user" | "status" | "error";
+  timestamp: number;
+  text: string;
+  toolName?: string;
+  isError?: boolean;
+};
+
+export type AgentLiveStream = {
+  agentId: string;
+  path: string;
+  name: string;
+  status: AgentStatus;
+  role?: string;
+  model?: string;
+  worktreePath?: string;
+  worktreeBranch?: string;
+  entries: AgentLiveEntry[];
+  streamingText?: string;
+  streamingThinking?: string;
+  updatedAt: number;
 };
 
 export type AgentSnapshot = {
@@ -59,12 +87,18 @@ function parseNode(value: unknown, inheritedParentId: string | null = null): Age
   const summary = optionalString(source.summary);
   const error = optionalString(source.error);
   const model = optionalString(source.model);
+  const path = optionalString(source.path);
+  const role = optionalString(source.role);
+  const workspaceMode = source.workspaceMode === "inherit" || source.workspaceMode === "branch" ? source.workspaceMode : undefined;
+  const worktreePath = optionalString(source.worktreePath);
+  const worktreeBranch = optionalString(source.worktreeBranch);
   const logo = optionalString(source.logo);
   const sessionId = optionalString(source.sessionId);
   const sessionPath = optionalString(source.sessionPath);
   return {
     id: nodeId,
     parentId: typeof source.parentId === "string" ? source.parentId : inheritedParentId,
+    ...(path ? { path } : {}),
     name: source.name,
     task: source.task,
     status,
@@ -73,6 +107,10 @@ function parseNode(value: unknown, inheritedParentId: string | null = null): Age
     ...(summary ? { summary } : {}),
     ...(error ? { error } : {}),
     ...(model ? { model } : {}),
+    ...(role ? { role } : {}),
+    ...(workspaceMode ? { workspaceMode } : {}),
+    ...(worktreePath ? { worktreePath } : {}),
+    ...(worktreeBranch ? { worktreeBranch } : {}),
     ...(logo ? { logo } : {}),
     ...(pid === undefined ? {} : { pid }),
     childrenIds: [...new Set([...referencedChildren, ...children.map(child => child.id)])],
@@ -125,6 +163,47 @@ export function hasRunningAgents(snapshot: AgentSnapshot | null): boolean {
 
 export function elapsedMs(agent: AgentNode, now = Date.now()): number | undefined {
   return agent.startedAt === undefined ? undefined : Math.max(0, (agent.endedAt ?? now) - agent.startedAt);
+}
+
+const liveKinds = new Set<AgentLiveEntry["kind"]>(["thinking", "text", "tool_start", "tool_end", "user", "status", "error"]);
+
+export function parseAgentLiveStream(input: unknown): AgentLiveStream | null {
+  if (input == null || input === "") return null;
+  let decoded: unknown = input;
+  if (typeof input === "string") {
+    try { decoded = JSON.parse(input) as unknown; }
+    catch { return null; }
+  }
+  const source = object(decoded);
+  if (!source || typeof source.agentId !== "string" || typeof source.name !== "string") return null;
+  const status = typeof source.status === "string" && statuses.has(source.status as AgentStatus) ? source.status as AgentStatus : "unknown";
+  const entries: AgentLiveEntry[] = Array.isArray(source.entries)
+    ? source.entries.flatMap((raw) => {
+        const item = object(raw);
+        if (!item || typeof item.text !== "string" || typeof item.kind !== "string" || !liveKinds.has(item.kind as AgentLiveEntry["kind"])) return [];
+        return [{
+          kind: item.kind as AgentLiveEntry["kind"],
+          timestamp: optionalNumber(item.timestamp) ?? 0,
+          text: item.text,
+          ...(optionalString(item.toolName) ? { toolName: optionalString(item.toolName) } : {}),
+          ...(item.isError === true ? { isError: true } : {}),
+        }];
+      })
+    : [];
+  return {
+    agentId: source.agentId,
+    path: optionalString(source.path) ?? `/root/${source.name}`,
+    name: source.name,
+    status,
+    ...(optionalString(source.role) ? { role: optionalString(source.role) } : {}),
+    ...(optionalString(source.model) ? { model: optionalString(source.model) } : {}),
+    ...(optionalString(source.worktreePath) ? { worktreePath: optionalString(source.worktreePath) } : {}),
+    ...(optionalString(source.worktreeBranch) ? { worktreeBranch: optionalString(source.worktreeBranch) } : {}),
+    entries,
+    ...(optionalString(source.streamingText) ? { streamingText: optionalString(source.streamingText) } : {}),
+    ...(optionalString(source.streamingThinking) ? { streamingThinking: optionalString(source.streamingThinking) } : {}),
+    updatedAt: optionalNumber(source.updatedAt) ?? Date.now(),
+  };
 }
 
 export function formatAgentElapsed(milliseconds: number | undefined): string {

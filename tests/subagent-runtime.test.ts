@@ -152,9 +152,10 @@ describe("collaboration surface", () => {
       sendMessage: () => {},
     }
     registerSubagentTools(pi as never)
-    // Codex V2 has exactly these six; there is deliberately no batch spawner.
+    // Collaboration tool surface: Codex V2 six + runtime define_subagent (still no batch spawn_agents).
     expect(tools).toEqual([...SUBAGENT_TOOL_NAMES])
-    expect([...SUBAGENT_TOOL_NAMES]).toHaveLength(6)
+    expect([...SUBAGENT_TOOL_NAMES]).toHaveLength(7)
+    expect(tools).toContain("define_subagent")
     expect(tools).not.toContain("spawn_agents")
     expect(spawnExecutionMode).toBe("sequential")
 
@@ -406,7 +407,8 @@ describe("context inheritance", () => {
     expect(content).not.toContain("toolResult")
 
     const prompt = await spawnedPrompts(paths.root, started.agent.id)
-    expect(prompt).toContain("你已继承父 agent 的完整对话上下文")
+    expect(prompt).toContain("你已继承父 agent 的对话上下文摘要")
+    expect(prompt).not.toContain("含工具调用与结果")
     expect(prompt).not.toContain("父 Agent 上下文")
   })
 

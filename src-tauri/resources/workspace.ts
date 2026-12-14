@@ -6,7 +6,13 @@ export const WORKSPACE_TYPE = "pi-gui-workspace"
 export const WORKSPACE_STATUS = "gui-workspace"
 const CONTEXT_FILES = ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"]
 
-type WorkspaceEntry = { type: string; customType?: string; data?: { roots?: string[] } }
+type WorkspaceEntry = { type: string; customType?: string; data?: unknown }
+
+function rootsFromData(data: unknown): string[] {
+  if (!data || typeof data !== "object") return []
+  const roots = (data as { roots?: unknown }).roots
+  return Array.isArray(roots) ? roots.filter((item): item is string => typeof item === "string") : []
+}
 
 function rootKey(value: string): string {
   const normalized = value.replace(/\\/g, "/").replace(/\/+$/, "") || "/"
@@ -33,7 +39,7 @@ export function extraRoots(cwd: string, roots: string[]): string[] {
 
 export function storedRoots(entries: WorkspaceEntry[], cwd: string): string[] {
   const entry = entries.findLast((item) => item.type === "custom" && item.customType === WORKSPACE_TYPE)
-  return extraRoots(cwd, entry?.data?.roots ?? [])
+  return extraRoots(cwd, rootsFromData(entry?.data))
 }
 
 export function readRootContext(root: string): string | undefined {

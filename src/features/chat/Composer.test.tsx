@@ -235,15 +235,19 @@ test("a send waiting on a connection switch restores the attachment to its origi
 test("mode toggles work while Pi is still starting; sending still waits", async () => {
   patchConnectionSnapshot("starting", { connection: "connecting", draft: "", state: null });
   await render({ id: "starting-pane", connection: "starting" });
-  const toggle = pane("starting-pane").querySelector<HTMLButtonElement>('button[aria-label="开启多 agent 协作"]')!;
-  expect(toggle.disabled).toBe(false);
-  await act(async () => toggle.click());
-  // 开关值先落在本地（连上后 `ensureSessionModes` 推给 Pi），chip 立刻就是开着的。
+  const toggleOn = pane("starting-pane").querySelector<HTMLButtonElement>('button[aria-label="多 agent 协作（已开启）"]')!;
+  expect(toggleOn.disabled).toBe(false);
+  await act(async () => toggleOn.click());
+  // 开关值先落在本地（连上后 `ensureSessionModes` 推给 Pi），chip 立刻切换状态。
+  expect(workspaceStore.getState().multiAgentEnabled).toBe(false);
+  const toggleOff = pane("starting-pane").querySelector<HTMLButtonElement>('button[aria-label="开启多 agent 协作"]')!;
+  expect(toggleOff).not.toBeNull();
+  await act(async () => toggleOff.click());
   expect(workspaceStore.getState().multiAgentEnabled).toBe(true);
   expect(pane("starting-pane").querySelector('button[aria-label="多 agent 协作（已开启）"]')).not.toBeNull();
   expect(pane("starting-pane").querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.disabled).toBe(true);
   localStorage.removeItem("pi-gui.multiAgentEnabled");
-  workspaceStore.setState({ multiAgentEnabled: false });
+  workspaceStore.setState({ multiAgentEnabled: true });
 });
 
 /** 敲一句进去（走 textarea 的 input，和真人打字同一条路径）。 */

@@ -506,6 +506,9 @@ const multiAgentModeCommand=(enabled=useWorkspace.getState().multiAgentEnabled)=
 const computerUseModeCommand=(enabled=useWorkspace.getState().computerUseEnabled)=>({type:'prompt' as const,message:`/gui-computer-use-mode ${JSON.stringify({enabled})}`})
 const browserUseModeCommand=(enabled=useWorkspace.getState().browserUseEnabled)=>({type:'prompt' as const,message:`/gui-browser-use-mode ${JSON.stringify({enabled})}`})
 export const syncMultiAgentMode=(target:string,enabled=useWorkspace.getState().multiAgentEnabled)=>request(multiAgentModeCommand(enabled),30000,target)
+export const inspectSubagent=(targetAgent:string|null,connection=activeTarget())=>request({type:'prompt',message:`/gui-agent-inspect ${JSON.stringify({target:targetAgent})}`},15000,connection)
+export const messageSubagent=(targetAgent:string,message:string,mode?:'steer'|'followUp',connection=activeTarget())=>request({type:'prompt',message:`/gui-agent-message ${JSON.stringify({target:targetAgent,message,...(mode?{mode}:{})})}`},30000,connection)
+export const interruptSubagent=(targetAgent:string,connection=activeTarget())=>request({type:'prompt',message:`/gui-agent-interrupt ${JSON.stringify({target:targetAgent})}`},15000,connection)
 export const syncComputerUseMode=(target:string,enabled=useWorkspace.getState().computerUseEnabled)=>request(computerUseModeCommand(enabled),30000,target)
 export const syncBrowserUseMode=(target:string,enabled=useWorkspace.getState().browserUseEnabled)=>request(browserUseModeCommand(enabled),30000,target)
 // 模式开关记在 Pi 进程内，会话文件和开关值不变时没必要在每次发送前再往返两次。

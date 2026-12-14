@@ -38,6 +38,7 @@ mod pi_runtime_settings;
 mod magpie;
 mod sessions;
 mod sessions_cmd;
+mod session_fork;
 #[cfg(desktop)]
 mod session_worktrees;
 #[cfg(desktop)]
@@ -559,6 +560,9 @@ pub fn run() {
             #[cfg(desktop)]
             pi_packages::update_pi_packages,
             sessions_cmd::session_project,
+            session_fork::fork_session,
+            session_fork::session_fork_lineage,
+            session_fork::promote_btw_session,
             sessions_cmd::session_image,
             sessions_cmd::session_image_file,
             pi_session::open_pi_terminal,
