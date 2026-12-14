@@ -43,7 +43,6 @@ export function SurfaceTabs({
   trailing?: ReactNode;
 }) {
   const pane = useActiveWorkspace((workspace) => workspace.panes[paneId]);
-  const focusPane = useShell((state) => state.focusPane);
   const focusFile = useShell((state) => state.focusFile);
   const pinFile = useShell((state) => state.pinFile);
   const closeFile = useShell((state) => state.closeFile);
@@ -221,7 +220,6 @@ export function SurfaceTabs({
               onPointerDown={(event) => {
                 if (closing || event.button !== 0) return;
                 if ((event.target as HTMLElement | null)?.closest("[data-no-drag]")) return;
-                focusPane(paneId);
                 focusFile(file.path, paneId);
                 sortable.onItemPointerDown(file.path, event);
               }}
@@ -246,7 +244,7 @@ export function SurfaceTabs({
                 title={file.subagent ? (file.subagent.sessionPath ?? file.name) : file.path}
                 onClick={() => {
                   if (sortable.consumeClick()) return;
-                  focusFile(file.path, paneId);
+                  if (file.path !== pane?.activeFile) focusFile(file.path, paneId);
                 }}
                 onDoubleClick={() => pinFile(file.path, paneId)}
                 className={`relative flex h-full min-w-0 flex-1 cursor-default items-center gap-1.5 rounded-t-control border-x border-t px-2.5 text-left text-ui ${dirty ? "pr-10" : "pr-8"} ${

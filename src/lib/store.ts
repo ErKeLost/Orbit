@@ -34,11 +34,17 @@ const initialBrowserUseMode=()=>readLocalState('pi-gui.browserUseEnabled')!=='fa
 let panelRevision = 0
 export const currentPanelRevision = () => panelRevision
 
-export const workspaceStore=create<Workspace>((set)=>({
+export const workspaceStore=create<Workspace>((set,get)=>({
   telemetry:emptyTelemetry(),inspector:false,transcript:emptyTranscript(),state:null,connection:'offline',runtimeTarget:'unknown',runtimePlatform:'',remoteTheme:null,remoteMachineName:'',cwd:'',connectionId:'',homeDir:'',workspaceMode:'project',piVersion:'',panel:'chat',settingsPage:'general',error:null,draft:'',dialogs:[],notices:[],statuses:{},widgets:{},liveSessions:[],agents:null,multiAgentEnabled:initialMultiAgentMode(),computerUseEnabled:initialComputerUseMode(),browserUseEnabled:initialBrowserUseMode(),screenPip:false,screenExpanded:false,
   set:(patch)=>{
     if(patch.panel !== undefined) panelRevision += 1
-    set(patch)
+    const current = get()
+    for (const key of Object.keys(patch) as (keyof typeof patch)[]) {
+      if (!Object.is(current[key], patch[key])) {
+        set(patch)
+        return
+      }
+    }
   },
   updateAgentSnapshot:(input)=>set(current=>{
     if(input==null||input==='')return {agents:null}

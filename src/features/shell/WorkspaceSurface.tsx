@@ -165,7 +165,7 @@ function SurfaceInner({
                           />
                         ) : null}
                         <ChatPane
-                          key={session.connectionId || workspaceConnectionId || cwd}
+                          key={homeWorkspace ? cwd : entry.id}
                           visible={visible}
                           onSubmitted={homeWorkspace ? tabs.promoteHome : undefined}
                           paneId={entry.id}

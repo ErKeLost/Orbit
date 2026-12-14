@@ -486,7 +486,10 @@ export const useShell = create<ShellState>((set, get) => {
     const index = activeIndex(state);
     const previous = state.workspaces[index];
     const updated = update(previous);
-    if (updated === previous && !extra) return previous;
+    if (updated === previous) {
+      if (extra) set(extra);
+      return previous;
+    }
     const workspaces = [...state.workspaces];
     workspaces[index] = updated;
     set({ workspaces, ...extra });
@@ -959,7 +962,7 @@ export const useShell = create<ShellState>((set, get) => {
     openFile: (rawPath, options) => {
       const path = normalizeFileTabPath(rawPath);
       const state = get();
-      set({ fileOpenSeq: state.fileOpenSeq + 1 });
+      const nextSeq = state.fileOpenSeq + 1;
       const index = activeIndex(state);
       const workspace = state.workspaces[index];
       const found = findFile(workspace, path);
@@ -970,24 +973,62 @@ export const useShell = create<ShellState>((set, get) => {
       if (found) {
         patchActive((current) => {
           const pane = current.panes[found.paneId];
-          const existingPath = pane.files[found.index]?.path ?? path;
-          const files = pane.files.map((file) =>
-            normalizeFileTabPath(file.path) === path
-              ? {
-                  ...file,
-                  path: existingPath,
-                  preview: options?.pin ? false : file.preview,
-                  diff: options?.diff,
-                  turn: options?.turn,
-                  ...(options?.isDir ? { isDir: true } : {}),
-                  ...(options?.name ? { name: options.name } : {}),
-                  ...(options?.subagent ? { subagent: { ...file.subagent, ...options.subagent } } : {}),
-                  ...review,
-                }
-              : file,
-          );
+          const existing = pane.files[found.index];
+          const existingPath = existing?.path ?? path;
+          const nextPreview = options?.pin ? false : (existing?.preview ?? false);
+          const nextName = options?.name ?? existing?.name ?? fileName(path);
+          const nextIsDir = options?.isDir ? true : existing?.isDir;
+          const nextChanges = options?.changes ? true : existing?.changes;
+          const nextCommit = options?.commit ?? existing?.commit;
+          let nextSubagent = existing?.subagent;
+          let subagentChanged = false;
+          if (options?.subagent) {
+            const merged = { ...existing?.subagent, ...options.subagent };
+            const prevSub = existing?.subagent;
+            const keys = new Set([
+              ...(prevSub ? Object.keys(prevSub) : []),
+              ...Object.keys(merged),
+            ]) as Set<keyof SubagentTabInfo>;
+            for (const key of keys) {
+              if (!Object.is(prevSub?.[key], merged[key])) {
+                subagentChanged = true;
+                break;
+              }
+            }
+            if (subagentChanged) nextSubagent = merged;
+          }
+          const entryChanged =
+            !existing ||
+            existing.preview !== nextPreview ||
+            existing.diff !== options?.diff ||
+            existing.turn !== options?.turn ||
+            existing.isDir !== nextIsDir ||
+            existing.name !== nextName ||
+            existing.changes !== nextChanges ||
+            existing.commit !== nextCommit ||
+            subagentChanged;
+          if (!entryChanged && pane.activeFile === existingPath && current.activePane === found.paneId) {
+            return current;
+          }
+          const files = entryChanged
+            ? pane.files.map((file) =>
+                normalizeFileTabPath(file.path) === path
+                  ? {
+                      ...file,
+                      path: existingPath,
+                      preview: nextPreview,
+                      diff: options?.diff,
+                      turn: options?.turn,
+                      ...(nextIsDir ? { isDir: true } : {}),
+                      name: nextName,
+                      ...(nextSubagent ? { subagent: nextSubagent } : {}),
+                      ...review,
+                    }
+                  : file,
+              )
+            : pane.files;
           return { ...current, panes: { ...current.panes, [found.paneId]: { files, activeFile: existingPath } }, activePane: found.paneId };
-        });
+        }, { fileOpenSeq: nextSeq });
         return;
       }
       const requested = options?.pane && workspace.panes[options.pane] ? options.pane : null;
@@ -1007,7 +1048,7 @@ export const useShell = create<ShellState>((set, get) => {
           const pane = current.panes[target];
           const files = options?.pin ? pane.files : pane.files.filter((file) => !file.preview);
           return { ...current, panes: { ...current.panes, [target]: { files: [...files, entry], activeFile: path } }, activePane: target };
-        });
+        }, { fileOpenSeq: nextSeq });
         return;
       }
       // No editor pane yet: Orbit opens one beside the focused pane.
@@ -1019,7 +1060,7 @@ export const useShell = create<ShellState>((set, get) => {
           panes: { ...current.panes, [paneId]: { files: [entry], activeFile: path } },
           activePane: paneId,
         }),
-        { entering: { ...state.entering, [paneId]: "right" as PaneEdge } },
+        { fileOpenSeq: nextSeq, entering: { ...state.entering, [paneId]: "right" as PaneEdge } },
       );
     },
 
@@ -1279,17 +1320,23 @@ export const useShell = create<ShellState>((set, get) => {
       const found = path ? findFile(workspace, path) : null;
       const target = paneId && workspace.panes[paneId] ? paneId : (found?.paneId ?? (!path ? workspace.activePane : null));
       if (!target || !workspace.panes[target]) {
-        if (target === CHAT_PANE_ID) patchActive((current) => ({ ...current, activePane: CHAT_PANE_ID }));
+        if (target === CHAT_PANE_ID) {
+          patchActive((current) => (current.activePane === CHAT_PANE_ID ? current : { ...current, activePane: CHAT_PANE_ID }));
+        }
         return;
       }
       const resolvedActive = path
         ? (workspace.panes[target].files.find((file) => normalizeFileTabPath(file.path) === path)?.path ?? path)
         : null;
-      patchActive((current) => ({
-        ...current,
-        panes: { ...current.panes, [target]: { ...current.panes[target], activeFile: resolvedActive } },
-        activePane: target,
-      }));
+      patchActive((current) => {
+        const pane = current.panes[target];
+        if (!pane || (current.activePane === target && pane.activeFile === resolvedActive)) return current;
+        return {
+          ...current,
+          panes: { ...current.panes, [target]: { ...pane, activeFile: resolvedActive } },
+          activePane: target,
+        };
+      });
     },
 
     reorderFiles: (paneId, ids) => {

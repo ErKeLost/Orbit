@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { parseAgentLiveStream, type AgentNode, type AgentSnapshot } from "../../../lib/agents";
 import { normalizeProjectPath } from "../../../lib/projects";
 import { hydrate, transcriptLayout, type Transcript, type WorkflowSnapshot } from "../../../lib/protocol";
@@ -95,29 +95,26 @@ export function isSubagentTabRunning(
  * - 直接经 Rust `session_project` 零开销读取真实 `.jsonl` 历史并用 Orbit 原生 `TranscriptGroupView` 渲染，不另起冲突 Pi 进程、不切走当前主会话；
  * - 运行中自动增量刷新与计时，支持直接插话纠偏与中止；也可以随时按需一键在顶栏打开为独立主会话。
  */
-export function SubagentSessionView({ info }: { info: SubagentTabInfo }) {
+export const SubagentSessionView = memo(function SubagentSessionView({ info }: { info: SubagentTabInfo }) {
   const activeConnectionId = useWorkspace((state) => state.connectionId);
   const workspaceCwd = useWorkspace((state) => state.cwd);
-  const parentAgents = useWorkspace((state) => state.agents);
+  const liveAgent = useWorkspace((state) => findAgentNode(state.agents, info.agentId, info.sessionPath));
   const liveWorkflowRaw = useWorkspace((state) => state.statuses["gui-workflow"]);
   const liveStreamRaw = useWorkspace((state) => state.statuses["gui-agent-stream"]);
-  const parentTools = useWorkspace((state) => state.transcript.tools);
-
-  const liveAgent = useMemo(
-    () => findAgentNode(parentAgents, info.agentId, info.sessionPath),
-    [parentAgents, info.agentId, info.sessionPath],
-  );
-  const liveWorkflowTask = useMemo(() => {
-    const liveWf = parseWorkflowSnapshot(liveWorkflowRaw);
-    const fromLive = findWorkflowTask(liveWf, info);
-    if (fromLive) return fromLive;
-    for (const tool of Object.values(parentTools)) {
+  const persistedWorkflowTask = useWorkspace((state) => {
+    for (const tool of Object.values(state.transcript.tools)) {
       if (!tool?.details?.workflow) continue;
       const found = findWorkflowTask(tool.details.workflow, info);
       if (found) return found;
     }
     return null;
-  }, [liveWorkflowRaw, parentTools, info]);
+  });
+
+  const liveWorkflowTask = useMemo(() => {
+    const liveWf = parseWorkflowSnapshot(liveWorkflowRaw);
+    const fromLive = findWorkflowTask(liveWf, info);
+    return fromLive ?? persistedWorkflowTask;
+  }, [liveWorkflowRaw, persistedWorkflowTask, info]);
 
   const effectiveAgentId = liveAgent?.id ?? liveWorkflowTask?.agentId ?? info.agentId;
   const effectiveSessionPath = liveAgent?.sessionPath ?? liveWorkflowTask?.sessionPath ?? info.sessionPath;
@@ -163,23 +160,27 @@ export function SubagentSessionView({ info }: { info: SubagentTabInfo }) {
   // 直接经 Rust `session_project` 读真实 `.jsonl` 历史；运行中按 mtime/size 变更轻量轮询。
   const [projected, setProjected] = useState<{ path: string; transcript: Transcript } | null>(null);
   const [loadingHistory, setLoadingHistory] = useState(false);
-  const stampRef = useRef<string>("");
+  const loadedKeyRef = useRef<string>("");
+  const wasRunningRef = useRef(running);
 
   useEffect(() => {
+    const justSettled = wasRunningRef.current && !running;
+    wasRunningRef.current = running;
     if (!effectiveSessionPath) return;
     let cancelled = false;
-    stampRef.current = "";
 
     const load = async (initial: boolean) => {
-      if (initial) setLoadingHistory(true);
       try {
         const stamp = await sessionStamp(effectiveSessionPath).catch(() => undefined);
-        const key = stamp ? `${stamp.mtimeMs}:${stamp.size}` : "";
-        if (!initial && key && key === stampRef.current) return;
+        const stampKey = stamp ? `${effectiveSessionPath}:${stamp.mtimeMs}:${stamp.size}` : "";
+        if (stampKey && stampKey === loadedKeyRef.current) return;
+        if (initial && !loadedKeyRef.current) setLoadingHistory(true);
         const result = await sessionProject(effectiveSessionPath).catch(() => undefined);
         if (cancelled) return;
         if (result && Array.isArray(result.messages)) {
-          if (key) stampRef.current = key;
+          const contentKey = stampKey || `${effectiveSessionPath}:count:${result.count}:${result.leaf ?? ""}`;
+          if (contentKey === loadedKeyRef.current) return;
+          loadedKeyRef.current = contentKey;
           setProjected({ path: effectiveSessionPath, transcript: hydrate(result.messages) });
         }
       } finally {
@@ -189,6 +190,11 @@ export function SubagentSessionView({ info }: { info: SubagentTabInfo }) {
 
     void load(true);
     if (!running) {
+      if (!justSettled) {
+        return () => {
+          cancelled = true;
+        };
+      }
       // 刚完成时 Pi 可能还有尾部一行落盘延迟，300ms 后补拉一次确保不丢尾。
       const tail = window.setTimeout(() => void load(false), 300);
       return () => {
@@ -473,4 +479,4 @@ export function SubagentSessionView({ info }: { info: SubagentTabInfo }) {
       ) : null}
     </div>
   );
-}
+});

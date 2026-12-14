@@ -266,7 +266,11 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   if(options?.signal?.aborted){await invoke('pi_disconnect',{project:id}).catch(()=>{});throw new DOMException("Aborted","AbortError")}
   const state=await request<RpcSessionState>({type:'get_state'},45000,id)
   if(connections.get(id)?.token!==token)return
-  patch(id,{state})
+  const previousFile = !options?.sessionPath && options?.restoreLast ? (persistedSessionFile(cwd) || undefined) : undefined
+  const targetSessionPath = options?.sessionPath ?? (previousFile && sessionPathKey(previousFile) !== sessionPathKey(state.sessionFile ?? '') ? previousFile : undefined)
+  // 即将立刻 switch_session 到目标会话时，跳过把启动临时空会话 state 先写进快照：
+  // 否则 `rpc-core` 会把预加载的目标正文判成 orphaned 并清成骨架屏，随后 switch_session 完再整屏重渲第二次。
+  if(!targetSessionPath)patch(id,{state})
   const deferred = !options?.background && deferredModels.has(projectKey(id))
   // 不把新会话的默认模型应用到从历史打开的会话。
   if (defaultModel && !deferred && !options?.sessionPath && !(options?.restoreLast && persistedSessionFile(cwd)) && !sameModel(defaultModel, state.model)) {
@@ -284,8 +288,10 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   void ensureSessionModes(id).catch(()=>{})
   // switch_session 成功才有资格把路径当作投影预告：否则先画的会是别人的历史。
   let switchedTo:string|undefined
-  if(options?.sessionPath){try{await request({type:'switch_session',sessionPath:options.sessionPath},45000,id);switchedTo=options.sessionPath}catch{patch(id,{notices:['会话无法读取，已打开新会话']})}}
-  else if(options?.restoreLast){const previousFile=persistedSessionFile(cwd)||undefined;if(previousFile&&sessionPathKey(previousFile)!==sessionPathKey(state.sessionFile??'')){try{await request({type:'switch_session',sessionPath:previousFile},45000,id);switchedTo=previousFile}catch{patch(id,{notices:['上次会话无法读取，已打开新会话']})}}}
+  if(targetSessionPath){
+   try{await request({type:'switch_session',sessionPath:targetSessionPath},45000,id);switchedTo=targetSessionPath}
+   catch{patch(id,{notices:[options?.sessionPath?'会话无法读取，已打开新会话':'上次会话无法读取，已打开新会话']})}
+  }
   await loadMessages(id,switchedTo)
   if(connections.get(id)?.token!==token)return
   patch(id,{connection:'online'})
