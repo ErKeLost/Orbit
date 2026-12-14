@@ -1,6 +1,8 @@
 import { formatRelativeTime } from "../../../lib/time";
 import { notePreview, noteSourceProject, type Note } from "../notes";
 import { projectName } from "../../../shared/lib/paths";
+import { copyText, openContextMenu, type ContextMenuEntry } from "../../../shared/ui/contextMenu";
+import { Copy, File, MessageSquare, Trash } from "../../../shared/ui/icons";
 
 function NoteProjectMark({ cwd }: { cwd: string }) {
   return (
@@ -14,10 +16,14 @@ export function NoteCard({
   note,
   active,
   onSelect,
+  onAddToChat,
+  onDelete,
 }: {
   note: Note;
   active: boolean;
   onSelect: () => void;
+  onAddToChat?: () => void;
+  onDelete?: () => void;
 }) {
   const preview = notePreview(note.body, note.title);
   const project = noteSourceProject(note.sourceCwd);
@@ -29,6 +35,36 @@ export function NoteCard({
       title={hint}
       aria-current={active ? "true" : undefined}
       onClick={onSelect}
+      onContextMenu={(event) => {
+        const items: ContextMenuEntry[] = [
+          { label: "打开笔记", icon: <File strokeWidth={1.75} />, onSelect },
+        ];
+        if (onAddToChat) {
+          items.push({
+            label: "发送到对话",
+            icon: <MessageSquare strokeWidth={1.75} />,
+            onSelect: onAddToChat,
+          });
+        }
+        items.push(
+          { type: "separator" },
+          { label: "复制标题", icon: <Copy strokeWidth={1.75} />, onSelect: () => copyText(note.title, "已复制标题") },
+        );
+        if (note.body.trim()) {
+          items.push({
+            label: "复制正文",
+            icon: <Copy strokeWidth={1.75} />,
+            onSelect: () => copyText(note.body, "已复制正文"),
+          });
+        }
+        if (onDelete) {
+          items.push(
+            { type: "separator" },
+            { label: "删除笔记", icon: <Trash strokeWidth={1.75} />, danger: true, onSelect: onDelete },
+          );
+        }
+        openContextMenu(event, { label: "笔记操作", width: 210, items });
+      }}
       className={`flex w-full flex-col rounded-md border px-2.5 py-2 text-left ${
         active
           ? "border-transparent bg-selection text-ink-1"

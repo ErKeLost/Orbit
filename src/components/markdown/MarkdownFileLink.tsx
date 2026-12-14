@@ -102,6 +102,9 @@ export function MarkdownFileLink({ href, children }: { href: string | undefined;
       className="md-file-chip"
       href={href}
       dir="ltr"
+      data-file-path={target}
+      data-file-dir={isDir ? "true" : undefined}
+      data-file-line={line}
       title={line !== undefined ? `${target}:${String(line).split("-")[0]}` : target}
       onClick={(event) => {
         event.preventDefault();

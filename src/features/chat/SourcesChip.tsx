@@ -3,6 +3,7 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { useShell } from "../shell/shellStore";
 import { Popover } from "../../shared/ui/Popover";
 import { ExternalLink } from "../../shared/ui/icons";
+import { buildLinkMenuItems, openContextMenu } from "../../shared/ui/contextMenu";
 import { SiteLogo } from "./site-logo";
 import { sourceSites, type TurnSource } from "./turn-sources";
 
@@ -26,6 +27,13 @@ function SourceRow({ source }: { source: TurnSource }) {
           return;
         }
         useShell.getState().openLink(url);
+      }}
+      onContextMenu={(event) => {
+        openContextMenu(event, {
+          label: "来源链接操作",
+          width: 224,
+          items: buildLinkMenuItems({ href: source.url, label: title || source.host }),
+        });
       }}
     >
       <SiteLogo origin={`https://${source.host}`} />

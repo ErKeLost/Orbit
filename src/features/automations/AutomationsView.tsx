@@ -34,6 +34,7 @@ import {
   CircleAlert,
   Check,
   Clock,
+  Copy,
   FilePlus,
   Loader,
   Lock,
@@ -45,6 +46,7 @@ import {
   Zap,
   type IconComponent,
 } from "../../shared/ui/icons";
+import { copyText, openContextMenu } from "../../shared/ui/contextMenu";
 const TEMPLATE_ICONS: Record<string, IconComponent> = {
   search: Search,
   alert: CircleAlert,
@@ -282,6 +284,25 @@ export function AutomationsView() {
                     key={item.id}
                     type="button"
                     onClick={() => setDraft(draftFromAutomation(item))}
+                    onContextMenu={(event) => {
+                      openContextMenu(event, {
+                        label: "自动化操作",
+                        width: 212,
+                        items: [
+                          { label: "立即运行", icon: <Play strokeWidth={1.75} />, onSelect: () => void runNow(item) },
+                          {
+                            label: item.enabled ? "暂停自动化" : "启用自动化",
+                            icon: <Zap strokeWidth={1.75} />,
+                            onSelect: () => void save({ ...draftFromAutomation(item), enabled: !item.enabled }),
+                          },
+                          { type: "separator" },
+                          { label: "复制名称", icon: <Copy strokeWidth={1.75} />, onSelect: () => copyText(item.name, "已复制名称") },
+                          { label: "复制提示词", icon: <Copy strokeWidth={1.75} />, onSelect: () => copyText(item.prompt, "已复制提示词") },
+                          { type: "separator" },
+                          { label: "删除自动化", icon: <Trash strokeWidth={1.75} />, danger: true, onSelect: () => setDeleting(item) },
+                        ],
+                      });
+                    }}
                     className={`flex flex-col gap-0.5 rounded-md px-2.5 py-2 text-left ${
                       active ? "bg-selection text-ink-1" : "text-ink-1 hover:bg-fill hover:text-ink-1"
                     }`}

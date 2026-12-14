@@ -10,7 +10,7 @@ function escapeCell(text: string): string {
   return text.replace(/\r?\n+/g, " ").replace(/\|/g, "\\|").trim();
 }
 
-function serializeTableToMarkdown(table: HTMLTableElement): string {
+export function serializeTableToMarkdown(table: HTMLTableElement): string {
   const rows = Array.from(table.rows).map((row) =>
     Array.from(row.cells).map((cell) => escapeCell(cell.textContent ?? "")),
   );
@@ -21,6 +21,16 @@ function serializeTableToMarkdown(table: HTMLTableElement): string {
     `| ${header.map(() => "---").join(" | ")} |`,
     ...body.map((row) => `| ${row.join(" | ")} |`),
   ].join("\n");
+}
+
+export function serializeTableToTsv(table: HTMLTableElement): string {
+  return Array.from(table.rows)
+    .map((row) =>
+      Array.from(row.cells)
+        .map((cell) => (cell.textContent ?? "").replace(/[\t\r\n]+/g, " ").trim())
+        .join("\t"),
+    )
+    .join("\n");
 }
 
 export function MarkdownTable({ children, node: _node, ...props }: ComponentProps<"table"> & { node?: unknown }) {

@@ -16,6 +16,7 @@ import { useShell } from "../features/shell/shellStore";
 import { highlightToHtml, peekHtml } from "../lib/highlight";
 import { diffFenceLines, diffFenceStat, isDiffFence } from "../lib/diff-fence";
 import { navigatesWebview } from "../lib/link-safety";
+import { registerCodeBlockSource } from "./markdown/markdownContextMenu";
 import type { RenderOptions } from "beautiful-mermaid";
 
 /**
@@ -429,7 +430,11 @@ function CodeCopyButton({ code }: { code: string }) {
 /** Orbit's code-fence chrome (`.markdown-code-shell`) around Orbit's shiki block. */
 function CodeFrame({ language, code, children }: { language?: string; code: string; children: ReactNode }) {
   return (
-    <div className="markdown-code-shell" dir="ltr">
+    <div
+      className="markdown-code-shell"
+      dir="ltr"
+      ref={(el) => registerCodeBlockSource(el, { code, language })}
+    >
       <div className="code-block">
         <div className="code-block-header">
           <span className="grid size-4 shrink-0 place-items-center">

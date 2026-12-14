@@ -43,6 +43,9 @@ export function PathChip({ node: _node, className, children, ...rest }: Componen
         type="button"
         title={line != null ? `${hit.path}:${line}` : hit.path}
         aria-label={`打开 ${hit.path}`}
+        data-file-path={hit.path}
+        data-file-dir={hit.isDir ? "true" : undefined}
+        data-file-line={line != null ? String(line) : undefined}
         draggable={!hit.isDir}
         onDragStart={(event) => { if (!hit.isDir) applyFileDrag(event.dataTransfer, hit.path); }}
         onClick={() => openFile(hit.path, { pin: true, ...(hit.isDir ? { isDir: true } : {}) })}

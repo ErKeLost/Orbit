@@ -12,9 +12,21 @@ import {
 } from "@codemirror/view"
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands"
 import { bracketMatching } from "@codemirror/language"
-import { search, searchKeymap } from "@codemirror/search"
+import { openSearchPanel, search, searchKeymap } from "@codemirror/search"
 import type { BundledLanguage } from "shiki"
 import { languageForFileName } from "../../../components/FileHighlighter"
+import { setQuote } from "../../chat/quoteStore"
+import {
+  copyText,
+  isDesktopTauri,
+  MOD_KEY,
+  openContextMenu,
+  REVEAL_IN_FILE_MANAGER,
+  revealInFileManager,
+  toRelativePath,
+  type ContextMenuEntry,
+} from "../../../shared/ui/contextMenu"
+import { Copy, FolderOpen, PenLine, Quote, Search } from "../../../shared/ui/icons"
 import { highlightField, highlightSpans, setHighlights } from "../../../lib/editor-highlight"
 import { ORBIT_SYNTAX_THEME } from "../../../lib/highlight/theme"
 import { useColorScheme } from "../../../lib/appearance"
@@ -42,11 +54,15 @@ import { OrbitFindPanel, registerFindTarget } from "./editor-find"
 export function CodeEditor({
   value,
   fileName,
+  filePath,
+  cwd,
   onChange,
   onSave,
 }: {
   value: string
   fileName: string
+  filePath?: string
+  cwd?: string
   onChange?: (text: string) => void
   onSave?: () => void
 }) {
@@ -94,7 +110,117 @@ export function CodeEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [fileName])
 
-  return <div ref={host} className="orbit-editor" />
+  const onContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
+    const instance = view.current
+    if (!instance) return
+    const { from, to } = instance.state.selection.main
+    const selected = to > from ? instance.state.sliceDoc(from, to) : ""
+    const startLine = instance.state.doc.lineAt(from).number
+    const endLine = instance.state.doc.lineAt(to).number
+    const rel = filePath ? toRelativePath(filePath, cwd ?? "") : fileName
+    const lineRange = startLine === endLine ? `${startLine}` : `${startLine}-${endLine}`
+    const items: ContextMenuEntry[] = [
+      {
+        label: "剪切",
+        icon: <PenLine strokeWidth={1.75} />,
+        shortcut: `${MOD_KEY}X`,
+        disabled: !selected,
+        onSelect: () => {
+          if (!selected) return
+          copyText(selected)
+          instance.dispatch({ changes: { from, to, insert: "" } })
+          instance.focus()
+        },
+      },
+      {
+        label: "复制",
+        icon: <Copy strokeWidth={1.75} />,
+        shortcut: `${MOD_KEY}C`,
+        disabled: !selected,
+        onSelect: () => copyText(selected),
+      },
+      {
+        label: "粘贴",
+        icon: <Quote strokeWidth={1.75} />,
+        shortcut: `${MOD_KEY}V`,
+        onSelect: () => {
+          void navigator.clipboard
+            ?.readText()
+            .then((text) => {
+              if (!text) return
+              instance.dispatch({
+                changes: { from, to, insert: text },
+                selection: { anchor: from + text.length },
+              })
+              instance.focus()
+            })
+            .catch(() => undefined)
+        },
+      },
+      {
+        label: "全选",
+        shortcut: `${MOD_KEY}A`,
+        onSelect: () => {
+          instance.dispatch({ selection: { anchor: 0, head: instance.state.doc.length } })
+          instance.focus()
+        },
+      },
+      { type: "separator" },
+      {
+        label: "查找与替换",
+        icon: <Search strokeWidth={1.75} />,
+        shortcut: `${MOD_KEY}F`,
+        onSelect: () => {
+          openSearchPanel(instance)
+        },
+      },
+    ]
+    if (selected) {
+      items.push({
+        label: "引用选中代码到对话",
+        icon: <Quote strokeWidth={1.75} />,
+        onSelect: () => {
+          const lang = fileName.includes(".") ? fileName.split(".").pop() ?? "" : ""
+          setQuote({
+            role: "user",
+            text: `${rel}:${lineRange}\n\`\`\`${lang}\n${selected}\n\`\`\``,
+          })
+        },
+      })
+    }
+    if (filePath) {
+      items.push(
+        { type: "separator" },
+        {
+          label: `复制路径与行号 (${rel}:${lineRange})`,
+          icon: <Copy strokeWidth={1.75} />,
+          onSelect: () => copyText(`${rel}:${lineRange}`, "已复制路径与行号"),
+        },
+        {
+          label: "复制完整路径",
+          icon: <Copy strokeWidth={1.75} />,
+          onSelect: () => copyText(filePath, "已复制路径"),
+        },
+      )
+      if (rel !== filePath) {
+        items.push({
+          label: "复制相对路径",
+          icon: <Copy strokeWidth={1.75} />,
+          onSelect: () => copyText(rel, "已复制相对路径"),
+        })
+      }
+      if (isDesktopTauri()) {
+        items.push({
+          label: REVEAL_IN_FILE_MANAGER,
+          icon: <FolderOpen strokeWidth={1.75} />,
+          onSelect: () => revealInFileManager(filePath),
+        })
+      }
+    }
+    openContextMenu(event, { label: "编辑器操作", width: 248, items })
+  }
+
+  return <div ref={host} onContextMenu={onContextMenu} className="orbit-editor" />
 }
 
 function editorExtensions(

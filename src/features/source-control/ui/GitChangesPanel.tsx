@@ -5,8 +5,11 @@ import {
   ChevronDown,
   ChevronRight,
   CloudUpload,
+  Copy,
   ExternalLink,
+  File,
   FileDiff,
+  FolderOpen,
   FolderTree,
   GitBranch,
   GitPullRequest,
@@ -20,6 +23,15 @@ import {
   WandSparkles,
   X,
 } from "../../../shared/ui/icons";
+import { useShell } from "../../shell/shellStore";
+import {
+  copyText,
+  isDesktopTauri,
+  openContextMenu,
+  REVEAL_IN_FILE_MANAGER,
+  revealInFileManager,
+  type ContextMenuEntry,
+} from "../../../shared/ui/contextMenu";
 import {
   useEffect,
   useMemo,
@@ -1175,6 +1187,23 @@ function ChangeDirRow({
     <li>
       <div
         style={{ paddingLeft: 8 + depth * 12 }}
+        onContextMenu={(event) => {
+          const items: ContextMenuEntry[] = [
+            {
+              label: kind === "staged" ? "取消暂存目录内更改" : "暂存目录内更改",
+              icon: kind === "staged" ? <Minus strokeWidth={1.75} /> : <Plus strokeWidth={1.75} />,
+              disabled: rest.busy !== null,
+              onSelect: () => rest.onFolderAction(dir.path, kind === "staged" ? "unstage" : "stage"),
+            },
+            { type: "separator" },
+            {
+              label: "复制相对路径",
+              icon: <Copy strokeWidth={1.75} />,
+              onSelect: () => copyText(dir.path, "已复制目录路径"),
+            },
+          ];
+          openContextMenu(event, { label: "目录变更操作", width: 220, items });
+        }}
         className="group flex h-7 w-full items-center gap-1 pr-2 leading-none text-ink-1 hover:bg-fill"
       >
         <button
@@ -1265,6 +1294,64 @@ function ChangeRow({
     <li>
       <div
         style={tree ? { paddingLeft: 8 + depth * 12 } : undefined}
+        onContextMenu={(event) => {
+          const items: ContextMenuEntry[] = [
+            {
+              label: "查看差异 (Diff)",
+              icon: <FileDiff strokeWidth={1.75} />,
+              onSelect: () => onOpenFile(file.path, kind, true),
+            },
+          ];
+          if (file.status !== "deleted") {
+            items.push({
+              label: "打开源文件",
+              icon: <File strokeWidth={1.75} />,
+              onSelect: () => useShell.getState().openFile(file.path, { pin: true }),
+            });
+          }
+          items.push({ type: "separator" });
+          items.push({
+            label: kind === "staged" ? "取消暂存" : "暂存更改",
+            icon: kind === "staged" ? <Minus strokeWidth={1.75} /> : <Plus strokeWidth={1.75} />,
+            disabled: busy,
+            onSelect: () => onAction(file, kind === "staged" ? "unstage" : "stage"),
+          });
+          if (kind === "unstaged") {
+            items.push({
+              label: "放弃更改",
+              icon: <Undo strokeWidth={1.75} />,
+              danger: true,
+              disabled: busy,
+              onSelect: () => onAction(file, "discard"),
+            });
+          }
+          items.push(
+            { type: "separator" },
+            {
+              label: "复制相对路径",
+              icon: <Copy strokeWidth={1.75} />,
+              onSelect: () => copyText(file.relative, "已复制相对路径"),
+            },
+            {
+              label: "复制完整路径",
+              icon: <Copy strokeWidth={1.75} />,
+              onSelect: () => copyText(file.path, "已复制路径"),
+            },
+            {
+              label: "复制文件名",
+              icon: <Copy strokeWidth={1.75} />,
+              onSelect: () => copyText(name, "已复制文件名"),
+            },
+          );
+          if (isDesktopTauri() && file.status !== "deleted") {
+            items.push({
+              label: REVEAL_IN_FILE_MANAGER,
+              icon: <FolderOpen strokeWidth={1.75} />,
+              onSelect: () => revealInFileManager(file.path),
+            });
+          }
+          openContextMenu(event, { label: "变更文件操作", width: 224, items });
+        }}
         className={`group flex h-7 w-full items-center gap-1 pr-2 leading-none ${
           tree ? "" : "pl-2"
         } ${

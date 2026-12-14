@@ -2,16 +2,19 @@ import { useState } from "react";
 import { useWorkspace } from "../../../lib/store";
 import { formatRelativeTime, githubAvatarUrl, type InboxProvider, type WorkItem, type WorkItemKind } from "../../../lib/inbox";
 import {
-    CheckCircle,
+  CheckCircle,
   CircleAlert,
   CircleDot,
   CircleX,
+  Copy,
+  Eye,
   GitMerge,
   GitPullRequest,
   GitPullRequestClosed,
   GitPullRequestDraft,
   MessageMultiple,
 } from "../../../shared/ui/icons";
+import { buildLinkMenuItems, copyText, openContextMenu, type ContextMenuEntry } from "../../../shared/ui/contextMenu";
 import { inboxItemRef, stateLabel, statePillClass, type InboxRowItem } from "../model/inboxView";
 import { gitlabAttentionLabel } from "../model/inboxAttention";
 import { useInboxSeenTick } from "../model/inboxSeen";
@@ -145,6 +148,24 @@ export function InboxCard({
       aria-current={active ? "true" : undefined}
       aria-label={`${status.label} ${kindLabel(item.provider, item.kind)} ${inboxItemRef(item)}: ${item.title}${attention ? `, ${attention}` : ""}${unseen ? ", 新" : ""}`}
       onClick={onSelect}
+      onContextMenu={(event) => {
+        const ref = inboxItemRef(item);
+        const items: ContextMenuEntry[] = [
+          { label: "查看详情", icon: <Eye strokeWidth={1.75} />, onSelect },
+        ];
+        if (item.url) {
+          items.push(
+            { type: "separator" },
+            ...buildLinkMenuItems({ href: item.url, label: `${ref} ${item.title}` }),
+          );
+        }
+        items.push(
+          { type: "separator" },
+          { label: "复制标题与编号", icon: <Copy strokeWidth={1.75} />, onSelect: () => copyText(`${ref} ${item.title}`, "已复制标题与编号") },
+          { label: "复制仓库名", icon: <Copy strokeWidth={1.75} />, onSelect: () => copyText(item.repo, "已复制仓库名") },
+        );
+        openContextMenu(event, { label: "收件箱条目操作", width: 228, items });
+      }}
       className={`flex w-full flex-col rounded-md border border-transparent px-2.5 py-2 text-left ${
         active ? "bg-selection text-ink-1" : "text-ink-1 hover:bg-fill"
       }`}
