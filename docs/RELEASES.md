@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.126
+
+- **修复 Android 端 `session_fork` 编译与 Windows Hooks 单元测试兼容性**：移除 `session_fork` 对桌面专属 `time` crate 的依赖（改为复用纯 `std` 的 `sessions::ms_to_iso`），并将 Hooks 测试命令改为跨平台脚本，完整包含 `v1.0.125` 全部 Agent 运行时升级与全局右键菜单能力。
+
 ## v1.0.125
 
 - **Agent 运行时与 Subagent 委派全面升级**：内置 `research`（只读探索）、`verifier`（独立验证）、`self` 角色并支持发现 `.agents/agents/*.md` / `.pi/agents/*.md` 与运行时 `define_subagent`；支持 `workspace: "branch"` 自动创建独立 Git Worktree 隔离改动、同辈 `fork_from` 上下文分叉、嵌套深度提升至 10 及子进程扩展继承；新增子 Agent 实时流式观测与人工接管抽屉（`AgentLiveDrawer`），默认开启多 Agent 协作。
