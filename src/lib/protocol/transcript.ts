@@ -1,5 +1,5 @@
 import { emptyTranscript } from './types'
-import type { DisplayMessage, Event, Part, PendingModel, PiMessage, Tool, Transcript } from './types'
+import type { DisplayMessage, Event, Part, PendingModel, PiMessage, Tool, Transcript, WorkflowSnapshot } from './types'
 import { toolImageInfo, toolResultImages, toolResultText } from './images'
 import { copyStreamingMessages, isQueuedPreview, visibleTurnStart } from './grouping'
 import { isStaleExtensionContextError } from '../extension-errors'
@@ -38,6 +38,53 @@ export function withPendingModel<T extends { model?: { provider?: string; id?: s
   return { ...state, model: { ...state.model, provider: pending.provider, id: pending.id } } as T
 }
 const MAX_TOOL_PATCH_CHARS = 100_000
+function sanitizeWorkflowSnapshot(raw: unknown): WorkflowSnapshot | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const wf = raw as Record<string, unknown>
+  if (typeof wf.id !== 'string' || !Array.isArray(wf.phases)) return undefined
+  const status = wf.status === 'running' || wf.status === 'completed' || wf.status === 'failed' ? wf.status : 'running'
+  const phases: WorkflowSnapshot['phases'] = []
+  for (const item of wf.phases) {
+    if (!item || typeof item !== 'object') continue
+    const phase = item as Record<string, unknown>
+    if (typeof phase.name !== 'string' || !Array.isArray(phase.tasks)) continue
+    const tasks: WorkflowSnapshot['phases'][number]['tasks'] = []
+    for (const rawTask of phase.tasks) {
+      if (!rawTask || typeof rawTask !== 'object') continue
+      const t = rawTask as Record<string, unknown>
+      if (typeof t.name !== 'string') continue
+      const tStatus = t.status === 'pending' || t.status === 'running' || t.status === 'completed' || t.status === 'failed' ? t.status : 'pending'
+      tasks.push({
+        name: t.name,
+        ...(typeof t.role === 'string' ? { role: t.role } : {}),
+        status: tStatus,
+        ...(typeof t.agentId === 'string' ? { agentId: t.agentId } : {}),
+        ...(typeof t.sessionPath === 'string' ? { sessionPath: t.sessionPath } : {}),
+        ...(typeof t.cwd === 'string' ? { cwd: t.cwd } : {}),
+        ...(typeof t.startedAt === 'number' ? { startedAt: t.startedAt } : {}),
+        ...(typeof t.endedAt === 'number' ? { endedAt: t.endedAt } : {}),
+        ...(typeof t.summary === 'string' ? { summary: t.summary } : {}),
+        ...(typeof t.error === 'string' ? { error: t.error } : {}),
+        ...(typeof t.worktreeBranch === 'string' ? { worktreeBranch: t.worktreeBranch } : {}),
+      })
+    }
+    phases.push({
+      name: phase.name,
+      mode: phase.mode === 'sequential' ? 'sequential' : 'parallel',
+      status: phase.status === 'pending' || phase.status === 'running' || phase.status === 'completed' || phase.status === 'failed' ? phase.status : 'pending',
+      tasks,
+    })
+  }
+  return {
+    id: wf.id,
+    title: typeof wf.title === 'string' && wf.title.trim() ? wf.title : 'Workflow',
+    status,
+    startedAt: typeof wf.startedAt === 'number' ? wf.startedAt : 0,
+    ...(typeof wf.endedAt === 'number' ? { endedAt: wf.endedAt } : {}),
+    phases,
+  }
+}
+
 function toolCodeDetails(toolName:string,value:unknown):Tool['details']|undefined {
   if(!value||typeof value!=='object'||Array.isArray(value))return undefined
   const record=value as Record<string,unknown>
@@ -54,6 +101,10 @@ function toolCodeDetails(toolName:string,value:unknown):Tool['details']|undefine
   if(typeof details.title==='string')kept.title=details.title
   if(toolName==='question'&&Array.isArray(details.answers)){
     kept.answers=details.answers.map(row=>Array.isArray(row)?row.filter((item):item is string=>typeof item==='string'):[])
+  }
+  if(toolName==='run_workflow'){
+    const workflow=sanitizeWorkflowSnapshot(details.workflow)
+    if(workflow)kept.workflow=workflow
   }
   return Object.keys(kept).length?kept:undefined
 }
@@ -195,7 +246,11 @@ function applyToolExecution(state: Transcript, event: Event, id: string, tools: 
     : event.partialResult !== undefined ? toolResultText(event.partialResult) : tool?.result
   tools[id] = {
     ...tool, name, args: event.args ?? tool?.args, result,
-    details: event.result !== undefined ? toolCodeDetails(name, event.result) ?? tool?.details : tool?.details,
+    details: event.result !== undefined
+      ? toolCodeDetails(name, event.result) ?? tool?.details
+      : event.partialResult !== undefined
+        ? toolCodeDetails(name, event.partialResult) ?? tool?.details
+        : tool?.details,
     images: event.result !== undefined ? toolResultImages(event.result) : tool?.images,
     image: event.result !== undefined ? toolImageInfo(name, event.result) : tool?.image,
     durationMs: ended && typeof event.durationMs === 'number' ? event.durationMs : tool?.durationMs,

@@ -18,7 +18,6 @@ import { AgentLiveDrawer } from "../../components/agents/AgentLiveDrawer";
 import { ForkBanner } from "./ForkBanner";
 import { BtwDrawer } from "./BtwDrawer";
 import { GoalBanner } from "./GoalBanner";
-import { WorkflowCard } from "./WorkflowCard";
 import { PlanGateBanner } from "./PlanGateBanner";
 import { useBtwStore } from "./btwStore";
 import { GalaxyDotBackground } from "../background/GalaxyDotBackground";
@@ -186,9 +185,14 @@ export const ChatPane = memo(function ChatPane({
 
   const tabs = useWorkspaceTabs();
   const openAgent = useCallback((agent: AgentNode) => {
-    // 优先在当前会话面内打开实时监控与直接接管面板（不另起冲突 Pi 进程）。
+    // 运行中的子 agent 打开实时监控与直接接管面板（不另起冲突 Pi 进程）；
+    // 已结束且有独立 session 文件的子 agent 直接打开对应子会话标签页。
+    if (agent.status !== "running" && agent.status !== "queued" && agent.sessionPath) {
+      void tabs.openSession({ path: agent.sessionPath, cwd: agent.worktreePath || project }).catch(report);
+      return;
+    }
     setInspectedAgent(agent);
-  }, []);
+  }, [project, tabs]);
   const openAgentSession = useCallback((path: string) => {
     void tabs.openSession({ path }).catch(report);
   }, [tabs]);
@@ -413,7 +417,6 @@ export const ChatPane = memo(function ChatPane({
         />
       </div>
       {activeBtw ? <BtwDrawer key={activeBtw.id} btw={activeBtw} onClose={closeBtw} /> : null}
-      <WorkflowCard />
       <PlanGateBanner />
       <GoalBanner />
       {liveInspectedAgent ? (

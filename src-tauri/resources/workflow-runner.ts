@@ -24,6 +24,11 @@ export interface WorkflowTaskState {
   name: string
   role?: string
   status: "pending" | "running" | "completed" | "failed"
+  agentId?: string
+  sessionPath?: string
+  cwd?: string
+  startedAt?: number
+  endedAt?: number
   summary?: string
   output?: string
   error?: string
@@ -70,18 +75,66 @@ export function extractJsonResult(text: string): unknown | null {
   }
 }
 
+function compactWorkflowSnapshot(snapshot: WorkflowSnapshot): WorkflowSnapshot {
+  return {
+    id: snapshot.id,
+    title: snapshot.title,
+    status: snapshot.status,
+    startedAt: snapshot.startedAt,
+    ...(snapshot.endedAt !== undefined ? { endedAt: snapshot.endedAt } : {}),
+    phases: snapshot.phases.map((phase) => ({
+      name: phase.name,
+      mode: phase.mode,
+      status: phase.status,
+      tasks: phase.tasks.map((task) => ({
+        name: task.name,
+        ...(task.role ? { role: task.role } : {}),
+        status: task.status,
+        ...(task.agentId ? { agentId: task.agentId } : {}),
+        ...(task.sessionPath ? { sessionPath: task.sessionPath } : {}),
+        ...(task.cwd ? { cwd: task.cwd } : {}),
+        ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
+        ...(task.endedAt !== undefined ? { endedAt: task.endedAt } : {}),
+        ...(task.summary ? { summary: task.summary } : {}),
+        ...(task.error ? { error: task.error } : {}),
+        ...(task.worktreeBranch ? { worktreeBranch: task.worktreeBranch } : {}),
+      })),
+    })),
+  }
+}
+
 export function registerWorkflowRunner(
   pi: ExtensionAPI,
   getRuntime: () => SubagentRuntime | undefined,
 ): void {
   let latestWorkflow: WorkflowSnapshot | null = null
 
-  const publish = (ctx: Pick<ExtensionContext, "ui">, snapshot: WorkflowSnapshot) => {
-    latestWorkflow = snapshot
+  const publish = (
+    ctx: Pick<ExtensionContext, "ui">,
+    snapshot: WorkflowSnapshot,
+    onUpdate?: (partial: { content: Array<{ type: "text"; text: string }>; details: { workflow: WorkflowSnapshot } }) => void,
+  ) => {
+    const compact = compactWorkflowSnapshot(snapshot)
+    latestWorkflow = compact
     try {
-      ctx.ui.setStatus(WORKFLOW_STATUS_KEY, JSON.stringify(snapshot))
+      ctx.ui.setStatus(WORKFLOW_STATUS_KEY, JSON.stringify(compact))
     } catch {
       // Ignore stale ctx.
+    }
+    if (onUpdate) {
+      const total = compact.phases.reduce((sum, p) => sum + p.tasks.length, 0)
+      const done = compact.phases.reduce(
+        (sum, p) => sum + p.tasks.filter((t) => t.status === "completed" || t.status === "failed").length,
+        0,
+      )
+      try {
+        onUpdate({
+          content: [{ type: "text", text: `${compact.title} (${done}/${total})` }],
+          details: { workflow: compact },
+        })
+      } catch {
+        // Ignore stale update callback.
+      }
     }
   }
 
@@ -134,7 +187,7 @@ export function registerWorkflowRunner(
       required: ["title", "phases"],
       additionalProperties: false,
     },
-    async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+    async execute(_toolCallId, params, signal, onUpdate, ctx) {
       const input = params as { title: string; phases: WorkflowPhaseSpec[] }
       const id = `wf-${Date.now().toString(36)}`
       const snapshot: WorkflowSnapshot = {
@@ -153,13 +206,16 @@ export function registerWorkflowRunner(
           })),
         })),
       }
-      publish(ctx, snapshot)
+      publish(ctx, snapshot, onUpdate)
 
       // Use a dedicated isolated SubagentRuntime so workflow steps don't inject noisy FINAL_ANSWER envelopes into the main chat.
       const parentRuntime = getRuntime()
       const outputs: Record<string, string> = {}
       const structured: Record<string, unknown> = {}
-      const delivered = new Map<string, { status: string; output: string; error?: string; worktreeBranch?: string }>()
+      const delivered = new Map<
+        string,
+        { status: string; output: string; error?: string; worktreeBranch?: string; worktreePath?: string; sessionPath?: string }
+      >()
       const resolvers = new Map<string, () => void>()
 
       const wfRuntime = new SubagentRuntime(
@@ -173,6 +229,8 @@ export function registerWorkflowRunner(
               output,
               error: node.error,
               worktreeBranch: node.worktreeBranch,
+              worktreePath: node.worktreePath,
+              sessionPath: node.sessionPath,
             })
             resolvers.get(node.id)?.()
             resolvers.delete(node.id)
@@ -201,13 +259,14 @@ export function registerWorkflowRunner(
           const phaseSpec = input.phases[pIdx]
           const phaseState = snapshot.phases[pIdx]
           phaseState.status = "running"
-          publish(ctx, { ...snapshot })
+          publish(ctx, snapshot, onUpdate)
 
           const runOne = async (tIdx: number) => {
             const taskSpec = phaseSpec.tasks[tIdx]
             const taskState = phaseState.tasks[tIdx]
             taskState.status = "running"
-            publish(ctx, { ...snapshot })
+            taskState.startedAt = Date.now()
+            publish(ctx, snapshot, onUpdate)
 
             const renderedPrompt = interpolateOutputs(taskSpec.prompt, outputs)
             const fullPrompt = taskSpec.json_schema_hint
@@ -233,6 +292,12 @@ export function registerWorkflowRunner(
             try {
               const spawned = await wfRuntime.spawn(taskInput, signal)
               const agentId = spawned.agent.id
+              taskState.agentId = agentId
+              if (spawned.agent.sessionPath) taskState.sessionPath = spawned.agent.sessionPath
+              taskState.cwd = spawned.agent.worktreePath ?? ctx.cwd
+              if (spawned.agent.worktreeBranch) taskState.worktreeBranch = spawned.agent.worktreeBranch
+              publish(ctx, snapshot, onUpdate)
+
               if (!delivered.has(agentId)) {
                 await new Promise<void>((resolveDone) => {
                   resolvers.set(agentId, resolveDone)
@@ -240,6 +305,10 @@ export function registerWorkflowRunner(
                 })
               }
               const res = delivered.get(agentId)
+              taskState.endedAt = Date.now()
+              if (res?.sessionPath) taskState.sessionPath = res.sessionPath
+              if (res?.worktreePath) taskState.cwd = res.worktreePath
+              if (res?.worktreeBranch) taskState.worktreeBranch = res.worktreeBranch
               if (!res || res.status === "failed" || res.status === "aborted") {
                 taskState.status = "failed"
                 taskState.error = res?.error || "任务失败或被中止"
@@ -247,8 +316,7 @@ export function registerWorkflowRunner(
               } else {
                 taskState.status = "completed"
                 taskState.output = res.output
-                taskState.summary = res.output.split("\n")[0]?.slice(0, 140)
-                if (res.worktreeBranch) taskState.worktreeBranch = res.worktreeBranch
+                taskState.summary = res.output.split("\n").find((line) => line.trim())?.trim().slice(0, 140)
                 outputs[taskSpec.name] = res.output
                 if (taskSpec.json_schema_hint) {
                   const json = extractJsonResult(res.output)
@@ -256,11 +324,12 @@ export function registerWorkflowRunner(
                 }
               }
             } catch (err) {
+              taskState.endedAt = Date.now()
               taskState.status = "failed"
               taskState.error = err instanceof Error ? err.message : String(err)
               failedAny = true
             }
-            publish(ctx, { ...snapshot })
+            publish(ctx, snapshot, onUpdate)
           }
 
           if (phaseState.mode === "sequential") {
@@ -272,7 +341,7 @@ export function registerWorkflowRunner(
           }
 
           phaseState.status = phaseState.tasks.some((t) => t.status === "failed") ? "failed" : "completed"
-          publish(ctx, { ...snapshot })
+          publish(ctx, snapshot, onUpdate)
         }
       } finally {
         await wfRuntime.dispose()
@@ -280,7 +349,8 @@ export function registerWorkflowRunner(
 
       snapshot.status = failedAny ? "failed" : "completed"
       snapshot.endedAt = Date.now()
-      publish(ctx, { ...snapshot })
+      const compact = compactWorkflowSnapshot(snapshot)
+      publish(ctx, snapshot, onUpdate)
 
       const reportLines: string[] = [`Workflow "${snapshot.title}" ${snapshot.status}:`]
       for (const phase of snapshot.phases) {
@@ -297,7 +367,7 @@ export function registerWorkflowRunner(
 
       return {
         content: [{ type: "text", text: reportLines.join("\n") }],
-        details: { workflow: snapshot, outputs, structured },
+        details: { workflow: compact, outputs, structured },
       }
     },
   })

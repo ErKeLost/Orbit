@@ -16,6 +16,7 @@ import { useWorkspace } from "../../lib/store";
 import { Markdown } from "../../components/Markdown";
 import { CodeChange } from "../../components/LazyCodeChange";
 import { TurnChangesCard } from "./TurnChanges";
+import { WorkflowToolRow } from "./WorkflowCard";
 import { InlineArtifact } from "../artifacts/ui/InlineArtifact";
 import { GridReveal } from "../../shared/ui/GridReveal";
 import { ImageActionsMenu } from "../../components/chat/ImageActions";
@@ -579,6 +580,8 @@ function StepRow({ step, tools }: { step: TurnStep; tools: Record<string, Tool> 
     }
     if (toolName(step.part, tools) === "write_artifact" && tool && !tool.running && !tool.isError)
       return <ArtifactToolRow part={step.part} tool={tool} />;
+    if (toolName(step.part, tools) === "run_workflow")
+      return <WorkflowToolRow part={step.part} tools={tools} />;
     return <ToolRow part={step.part} tools={tools} />;
   }
   return null;
@@ -594,9 +597,11 @@ function StepRow({ step, tools }: { step: TurnStep; tools: Record<string, Tool> 
  */
 function PhaseGroup({ phase, tools, live, defaultOpen = false }: { phase: Phase; tools: Record<string, Tool>; live: boolean; defaultOpen?: boolean }) {
   const [override, setOverride] = useState<boolean | null>(null);
+  const hasWorkflow = phase.steps.some((step) => step.part && toolName(step.part, tools) === "run_workflow");
   // 默认只开第二层：阶段行（"正在运行 7 条命令"）一眼可见，具体每一步
-  // （Run 命令、思考原文）收在它下面，要点一下才展开。
-  const open = override ?? defaultOpen;
+  // （Run 命令、思考原文）收在它下面，要点一下才展开；多阶段编排工作流直接展开
+  // 子 Agent 列表，让用户一眼看到每个可点击的独立子会话。
+  const open = override ?? (defaultOpen || hasWorkflow);
   const title = phaseTitle(phase, tools, live);
 
   if (!phase.headline && phase.steps.length === 1) {
