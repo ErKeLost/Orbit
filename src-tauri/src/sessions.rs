@@ -213,7 +213,7 @@ pub(crate) fn iso_to_ms(text: &str) -> Option<i64> {
     )
 }
 
-fn ms_to_iso(ms: i64) -> String {
+pub(crate) fn ms_to_iso(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
     let millis = ms.rem_euclid(1000);
     let days = secs.div_euclid(86_400);

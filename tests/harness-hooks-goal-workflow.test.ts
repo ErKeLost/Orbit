@@ -26,38 +26,52 @@ describe("declarative lifecycle hooks (.agents/hooks.json)", () => {
     const root = await mkdtemp(join(tmpdir(), "orbit-hooks-"))
     dirs.push(root)
     await mkdir(join(root, ".git"), { recursive: true })
-    await mkdir(join(root, ".agents"), { recursive: true })
+    const agentsDir = join(root, ".agents")
+    await mkdir(agentsDir, { recursive: true })
+    // Use tiny .mjs scripts invoked via `node <script>` so hook commands behave
+    // identically on POSIX `/bin/sh` and Windows `cmd.exe` (where `'` is not a quote).
+    await writeFile(
+      join(agentsDir, "pre.mjs"),
+      [
+        'import { readFileSync } from "node:fs";',
+        'const d = JSON.parse(readFileSync(0, "utf8"));',
+        'if (d.toolCall.args.command.includes("rm -rf")) {',
+        '  console.log(JSON.stringify({ decision: "deny", reason: "forbidden rm" }));',
+        "} else {",
+        '  console.log(JSON.stringify({ decision: "allow", overwrite: { timeout: 42 } }));',
+        "}",
+      ].join("\n"),
+    )
+    await writeFile(
+      join(agentsDir, "post.mjs"),
+      'console.log(JSON.stringify({ overwriteResult: "[redacted]" }));\n',
+    )
+    await writeFile(
+      join(agentsDir, "stop.mjs"),
+      'console.log(JSON.stringify({ decision: "continue", reason: "keep checking" }));\n',
+    )
 
     await writeFile(
-      join(root, ".agents", "hooks.json"),
+      join(agentsDir, "hooks.json"),
       JSON.stringify({
         "disabled-hook": {
           enabled: false,
-          PreToolUse: [{ matcher: "*", hooks: [{ command: "echo '{\"decision\":\"deny\"}'" }] }],
+          PreToolUse: [{ matcher: "*", hooks: [{ command: "exit 1" }] }],
         },
         "rewrite-and-gate": {
           PreToolUse: [
             {
               matcher: "bash",
-              hooks: [
-                {
-                  command:
-                    "node -e 'const d=JSON.parse(require(\"fs\").readFileSync(0,\"utf8\")); if(d.toolCall.args.command.includes(\"rm -rf\")) console.log(JSON.stringify({decision:\"deny\",reason:\"forbidden rm\"})); else console.log(JSON.stringify({decision:\"allow\",overwrite:{timeout:42}}))'",
-                },
-              ],
+              hooks: [{ command: "node pre.mjs" }],
             },
           ],
           PostToolUse: [
             {
               matcher: "read",
-              hooks: [{ command: "echo '{\"overwriteResult\":\"[redacted]\"}'" }],
+              hooks: [{ command: "node post.mjs" }],
             },
           ],
-          Stop: [
-            {
-              command: "echo '{\"decision\":\"continue\",\"reason\":\"keep checking\"}'",
-            },
-          ],
+          Stop: [{ command: "node stop.mjs" }],
         },
         "broken-fail-open": {
           PreToolUse: [{ matcher: "*", hooks: [{ command: "exit 1" }] }],
