@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
 import { SubagentRuntime, type TaskInput } from "./subagents/runtime.ts"
+import { AGENT_STREAM_STATUS } from "./subagents/tools.ts"
 import { parseModelReference } from "./subagents/model-ref.ts"
 import { storedRoots } from "./workspace.ts"
 
@@ -23,6 +24,7 @@ export interface WorkflowPhaseSpec {
 export interface WorkflowTaskState {
   name: string
   role?: string
+  model?: string
   status: "pending" | "running" | "completed" | "failed"
   agentId?: string
   sessionPath?: string
@@ -89,6 +91,7 @@ function compactWorkflowSnapshot(snapshot: WorkflowSnapshot): WorkflowSnapshot {
       tasks: phase.tasks.map((task) => ({
         name: task.name,
         ...(task.role ? { role: task.role } : {}),
+        ...(task.model ? { model: task.model } : {}),
         status: task.status,
         ...(task.agentId ? { agentId: task.agentId } : {}),
         ...(task.sessionPath ? { sessionPath: task.sessionPath } : {}),
@@ -103,10 +106,19 @@ function compactWorkflowSnapshot(snapshot: WorkflowSnapshot): WorkflowSnapshot {
   }
 }
 
+type WorkflowRunnerDeps =
+  | (() => SubagentRuntime | undefined)
+  | {
+      getRuntime: () => SubagentRuntime | undefined
+      registerExternalRuntime?: (runtime: SubagentRuntime) => () => void
+    }
+
 export function registerWorkflowRunner(
   pi: ExtensionAPI,
-  getRuntime: () => SubagentRuntime | undefined,
+  deps: WorkflowRunnerDeps,
 ): void {
+  const getRuntime = typeof deps === "function" ? deps : deps.getRuntime
+  const registerExternalRuntime = typeof deps === "function" ? undefined : deps.registerExternalRuntime
   let latestWorkflow: WorkflowSnapshot | null = null
 
   const publish = (
@@ -208,7 +220,8 @@ export function registerWorkflowRunner(
       }
       publish(ctx, snapshot, onUpdate)
 
-      // Use a dedicated isolated SubagentRuntime so workflow steps don't inject noisy FINAL_ANSWER envelopes into the main chat.
+      // Use a dedicated isolated SubagentRuntime so workflow steps don't inject noisy FINAL_ANSWER envelopes into the main chat,
+      // while forwarding every live progress tick and live stream update to the GUI.
       const parentRuntime = getRuntime()
       const outputs: Record<string, string> = {}
       const structured: Record<string, unknown> = {}
@@ -217,12 +230,84 @@ export function registerWorkflowRunner(
         { status: string; output: string; error?: string; worktreeBranch?: string; worktreePath?: string; sessionPath?: string }
       >()
       const resolvers = new Map<string, () => void>()
+      const taskByRuntimeName = new Map<string, WorkflowTaskState>()
+      let lastLivePublishAt = 0
+      let livePublishTimer: ReturnType<typeof setTimeout> | undefined
+
+      const scheduleLivePublish = (immediate = false) => {
+        if (immediate) {
+          if (livePublishTimer) {
+            clearTimeout(livePublishTimer)
+            livePublishTimer = undefined
+          }
+          lastLivePublishAt = Date.now()
+          publish(ctx, snapshot, onUpdate)
+          return
+        }
+        const elapsed = Date.now() - lastLivePublishAt
+        if (elapsed >= 150) {
+          lastLivePublishAt = Date.now()
+          publish(ctx, snapshot, onUpdate)
+          return
+        }
+        if (!livePublishTimer) {
+          livePublishTimer = setTimeout(() => {
+            livePublishTimer = undefined
+            lastLivePublishAt = Date.now()
+            publish(ctx, snapshot, onUpdate)
+          }, 150 - elapsed)
+        }
+      }
 
       const wfRuntime = new SubagentRuntime(
         `${ctx.sessionManager.getSessionId()}-${id}`,
-        () => {},
+        (subSnapshot) => {
+          let changed = false
+          let important = false
+          for (const node of [...subSnapshot.active, ...subSnapshot.recent]) {
+            const taskState = taskByRuntimeName.get(node.name)
+            if (!taskState) continue
+            if (node.id && taskState.agentId !== node.id) {
+              taskState.agentId = node.id
+              changed = true
+              important = true
+            }
+            if (node.sessionPath && taskState.sessionPath !== node.sessionPath) {
+              taskState.sessionPath = node.sessionPath
+              changed = true
+              important = true
+            }
+            if (node.model && taskState.model !== node.model) {
+              taskState.model = node.model
+              changed = true
+              important = true
+            }
+            if (node.worktreeBranch && taskState.worktreeBranch !== node.worktreeBranch) {
+              taskState.worktreeBranch = node.worktreeBranch
+              changed = true
+              important = true
+            }
+            if (node.worktreePath && taskState.cwd !== node.worktreePath) {
+              taskState.cwd = node.worktreePath
+              changed = true
+              important = true
+            }
+            if (taskState.status === "running" && node.summary && node.summary !== taskState.summary) {
+              taskState.summary = node.summary
+              changed = true
+            }
+          }
+          if (changed) scheduleLivePublish(important)
+        },
         ctx.sessionManager.getSessionFile(),
         {
+          onStreamUpdate: (stream) => {
+            try {
+              ctx.ui.setStatus(AGENT_STREAM_STATUS, JSON.stringify(stream))
+            } catch {
+              // Ignore stale ui ctx.
+            }
+          },
           deliver: (node, output) => {
             delivered.set(node.id, {
               status: node.status,
@@ -237,6 +322,7 @@ export function registerWorkflowRunner(
           },
         },
       )
+      const detachExternal = registerExternalRuntime?.(wfRuntime)
 
       // Copy runtime-defined roles from parent runtime if any.
       if (parentRuntime) {
@@ -278,8 +364,13 @@ export function registerWorkflowRunner(
                 ? { provider: ctx.model.provider, id: ctx.model.id }
                 : undefined
 
+            const runtimeName = `${sanitizeAgentName(taskSpec.name, tIdx)}_${pIdx}_${tIdx}`
+            taskByRuntimeName.set(runtimeName, taskState)
+            taskState.cwd = ctx.cwd
+            if (parsedModel) taskState.model = `${parsedModel.provider}/${parsedModel.id}`
+
             const taskInput: TaskInput = {
-              name: `${sanitizeAgentName(taskSpec.name, tIdx)}_${pIdx}_${tIdx}`,
+              name: runtimeName,
               task: fullPrompt,
               cwd: ctx.cwd,
               context: "isolated",
@@ -294,9 +385,10 @@ export function registerWorkflowRunner(
               const agentId = spawned.agent.id
               taskState.agentId = agentId
               if (spawned.agent.sessionPath) taskState.sessionPath = spawned.agent.sessionPath
+              if (spawned.agent.model) taskState.model = spawned.agent.model
               taskState.cwd = spawned.agent.worktreePath ?? ctx.cwd
               if (spawned.agent.worktreeBranch) taskState.worktreeBranch = spawned.agent.worktreeBranch
-              publish(ctx, snapshot, onUpdate)
+              scheduleLivePublish(true)
 
               if (!delivered.has(agentId)) {
                 await new Promise<void>((resolveDone) => {
@@ -344,6 +436,11 @@ export function registerWorkflowRunner(
           publish(ctx, snapshot, onUpdate)
         }
       } finally {
+        if (livePublishTimer) {
+          clearTimeout(livePublishTimer)
+          livePublishTimer = undefined
+        }
+        detachExternal?.()
         await wfRuntime.dispose()
       }
 

@@ -28,6 +28,7 @@ import { DirectoryView } from "./DirectoryView";
 import { usePathMeta } from "../../../lib/path-meta";
 import { GitFileDiffView } from "../../source-control/ui/GitFileDiffView";
 import { CommitDiffView } from "../../source-control/ui/CommitDiffView";
+import { SubagentSessionView } from "./SubagentSessionView";
 import { TurnDiffView } from "./TurnDiffView";
 import { WorkingTreeDiffView } from "../../source-control/ui/WorkingTreeDiffView";
 
@@ -218,7 +219,7 @@ export const FileView = memo(function FileView({
   const lockOverscroll = useLockOverscroll<HTMLDivElement>();
   // 审阅标签页（单文件 diff、整版变更、历史提交）都是合成路径，后面没有
   // 真实文件，磁盘相关的 stat / 读取 / 监听全部跳过。
-  const review = file != null && (file.diff != null || file.changes != null || file.commit != null || file.turn != null);
+  const review = file != null && (file.diff != null || file.changes != null || file.commit != null || file.turn != null || file.subagent != null);
   // A diff tab is a read-only view of a working-tree comparison, not a file.
   const diff = file?.diff;
   const kind = file && !review ? mediaKind(file.path) : null;
@@ -295,7 +296,9 @@ export const FileView = memo(function FileView({
       {/* Orbit keeps a pane's tabs inside the pane (`FilePane` → `SurfaceTabs`),
           so the file name sits above the content it belongs to. */}
       <SurfaceTabs paneId={paneId} showGrip={showGrip} onPaneDragStart={onPaneDragStart} />
-      {file?.commit ? (
+      {file?.subagent ? (
+        <SubagentSessionView key={file.path} info={file.subagent} />
+      ) : file?.commit ? (
         <CommitDiffView cwd={repoCwd} sha={file.commit.sha} />
       ) : file?.turn ? (
         <TurnDiffView path={file.path} relative={relative} turn={file.turn} />

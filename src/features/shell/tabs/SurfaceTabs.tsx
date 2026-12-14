@@ -9,8 +9,9 @@ import { useTabCloseMotion } from "../../../shared/hooks/useTabCloseMotion";
 import { useLockOverscroll } from "../../../shared/hooks/useLockOverscroll";
 import { TabLabel } from "../../../shared/ui/TabLabel";
 import { MenuItem, MenuSeparator, PointMenu } from "../../../shared/ui/controls";
-import { ChevronLeft, ChevronRight, Copy, ExternalLink, File, FolderOpen, FolderTree, GripVertical, FileDiff, Square, X } from "../../../shared/ui/icons";
+import { Bot, ChevronLeft, ChevronRight, Copy, ExternalLink, File, FolderOpen, FolderTree, GripVertical, FileDiff, Loader, Square, X } from "../../../shared/ui/icons";
 import { TabWidthMotion } from "../sessions/ClosingTab";
+import { isSubagentTabRunning } from "../files/SubagentSessionView";
 import { FileTypeIcon } from "../FileTypeIcon";
 import { IS_MAC } from "../chrome";
 import { setTabDrop, tabDropFromPoint } from "../paneDrop";
@@ -62,6 +63,9 @@ export function SurfaceTabs({
   );
   const [menu, setMenu] = useState<TabMenu | null>(null);
   const files = pane?.files ?? NO_FILES;
+  const hasSubagentTabs = files.some((file) => Boolean(file.subagent));
+  const parentAgents = useWorkspace((state) => (hasSubagentTabs ? state.agents : null));
+  const liveWorkflowRaw = useWorkspace((state) => (hasSubagentTabs ? state.statuses["gui-workflow"] : undefined));
   // Which open tabs have unsaved text (`lib/drafts`), so a dot can stand where
   // the close button normally sits.
   const drafts = useDrafts((state) => state.drafts);
@@ -148,13 +152,13 @@ export function SurfaceTabs({
         for (const file of files.slice(0, files.indexOf(menuFile))) closeFile(file.path, paneId);
         return;
       case "open-default":
-        void openPath(menuFile.path).catch(report);
+        void openPath(menuFile.subagent?.sessionPath ?? menuFile.path).catch(report);
         return;
       case "reveal":
-        void revealItemInDir(menuFile.path).catch(report);
+        void revealItemInDir(menuFile.subagent?.sessionPath ?? menuFile.path).catch(report);
         return;
       case "copy-path":
-        copy(menuFile.path);
+        copy(menuFile.subagent?.sessionPath ?? menuFile.path);
         return;
       case "copy-relative-path":
         copy(relative(menuFile.path));
@@ -239,7 +243,7 @@ export function SurfaceTabs({
                 type="button"
                 role="tab"
                 aria-selected={active}
-                title={file.path}
+                title={file.subagent ? (file.subagent.sessionPath ?? file.name) : file.path}
                 onClick={() => {
                   if (sortable.consumeClick()) return;
                   focusFile(file.path, paneId);
@@ -252,7 +256,13 @@ export function SurfaceTabs({
                 }`}
               >
                 <span className="grid shrink-0 place-items-center">
-                  {file.diff || file.turn ? (
+                  {file.subagent ? (
+                    isSubagentTabRunning(file.subagent, parentAgents, liveWorkflowRaw) ? (
+                      <Loader className="size-3.5 animate-spin text-accent" strokeWidth={1.75} />
+                    ) : (
+                      <Bot className="size-3.5 text-ink-2" strokeWidth={1.75} />
+                    )
+                  ) : file.diff || file.turn ? (
                     <FileDiff className="size-3.5 text-ink-2" strokeWidth={1.75} />
                   ) : (
                     <FileTypeIcon name={file.name} isDir={file.isDir === true} size={14} />
@@ -328,8 +338,8 @@ export function SurfaceTabs({
             关闭左侧标签
           </MenuItem>
           <MenuSeparator />
-          <MenuItem icon={<ExternalLink className="size-3.5" strokeWidth={1.75} />} onClick={() => runMenuAction("open-default")}>用默认应用打开</MenuItem>
-          <MenuItem icon={<FolderOpen className="size-3.5" strokeWidth={1.75} />} onClick={() => runMenuAction("reveal")}>
+          <MenuItem disabled={Boolean(menuFile.subagent && !menuFile.subagent.sessionPath)} icon={<ExternalLink className="size-3.5" strokeWidth={1.75} />} onClick={() => runMenuAction("open-default")}>用默认应用打开</MenuItem>
+          <MenuItem disabled={Boolean(menuFile.subagent && !menuFile.subagent.sessionPath)} icon={<FolderOpen className="size-3.5" strokeWidth={1.75} />} onClick={() => runMenuAction("reveal")}>
             {IS_MAC ? "在访达中显示" : "在文件管理器中显示"}
           </MenuItem>
           <MenuSeparator />

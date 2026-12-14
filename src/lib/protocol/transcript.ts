@@ -57,6 +57,7 @@ function sanitizeWorkflowSnapshot(raw: unknown): WorkflowSnapshot | undefined {
       tasks.push({
         name: t.name,
         ...(typeof t.role === 'string' ? { role: t.role } : {}),
+        ...(typeof t.model === 'string' ? { model: t.model } : {}),
         status: tStatus,
         ...(typeof t.agentId === 'string' ? { agentId: t.agentId } : {}),
         ...(typeof t.sessionPath === 'string' ? { sessionPath: t.sessionPath } : {}),

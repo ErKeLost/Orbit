@@ -1,9 +1,9 @@
-import { useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useState, type MouseEvent as ReactMouseEvent } from "react";
 import type { Part, Tool, WorkflowSnapshot } from "../../lib/protocol";
 import { report } from "../../lib/rpc";
 import { useWorkspace } from "../../lib/store";
 import { workspaceTabs } from "../shell/use-workspace-tabs";
-import { useShell } from "../shell/shellStore";
+import { openSubagentTab } from "./subagentTab";
 import { Shimmer } from "../../shared/ui/Shimmer";
 import {
   copyText,
@@ -126,67 +126,94 @@ function TaskGlyph({ status }: { status: WorkflowTask["status"] }) {
 
 /**
  * `run_workflow` 直接嵌入 `Worked for …` 调用链中渲染：
- * 按 Phase → Task 纵向展开，每个子 Agent 都是一个真实独立的 Pi 会话，
- * 点击即可直接打开对应子会话查看完整对话与工具轨迹，无需在输入框上方另挂浮卡。
+ * - 运行中实时显示每个子任务的进行态、工具/摘要进展与跳动耗时；
+ * - 点击任意子 Agent 任务都在右侧面板打开对应子会话标签页（支持多子 Agent 并排标签切换），
+ *   不切走当前主会话。
  */
 export function WorkflowToolRow({ part, tools }: { part: Part; tools: Record<string, Tool> }) {
   const tool = tools[part.id ?? ""];
   const liveStatusRaw = useWorkspace((state) => (tool?.running ? state.statuses["gui-workflow"] : undefined));
   const cwd = useWorkspace((state) => state.cwd);
+  const connectionId = useWorkspace((state) => state.connectionId);
   const [open, setOpen] = useState(true);
 
   const liveSnapshot = tool?.running ? parseWorkflowStatus(liveStatusRaw) : null;
-  const wf = tool?.details?.workflow ?? liveSnapshot ?? workflowFromArguments(part, tool);
+  const detailSnapshot = tool?.details?.workflow;
+  // 运行中优先采用最新的 `gui-workflow` 实时状态（每个子任务进度 tick 都会推送），避免被旧的 tool.details 遮挡。
+  const wf =
+    (tool?.running && liveSnapshot && (!detailSnapshot?.id || liveSnapshot.id === detailSnapshot.id)
+      ? liveSnapshot
+      : detailSnapshot) ??
+    liveSnapshot ??
+    workflowFromArguments(part, tool);
+
+  const running = Boolean(tool?.running) || wf?.status === "running";
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!running) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [running]);
 
   if (!wf) return null;
 
-  const running = Boolean(tool?.running) || wf.status === "running";
   const failed = Boolean(tool?.isError) || wf.status === "failed";
   const totalTasks = wf.phases.reduce((sum, p) => sum + p.tasks.length, 0);
   const doneTasks = wf.phases.reduce(
     (sum, p) => sum + p.tasks.filter((t) => t.status === "completed" || t.status === "failed").length,
     0,
   );
-  const durationLabel = !running
-    ? formatDurationMs(
+  const durationLabel = running
+    ? wf.startedAt
+      ? formatDurationMs(now - wf.startedAt)
+      : ""
+    : formatDurationMs(
         typeof tool?.durationMs === "number"
           ? tool.durationMs
           : wf.endedAt && wf.startedAt
             ? wf.endedAt - wf.startedAt
             : undefined,
-      )
-    : "";
+      );
 
-  const openTaskSession = (task: WorkflowTask) => {
+  const openTaskInRightPanel = (task: WorkflowTask, phaseIndex: number) => {
+    openSubagentTab({
+      workflowId: wf.id,
+      phaseIndex,
+      agentId: task.agentId,
+      name: task.name,
+      role: task.role,
+      model: task.model,
+      sessionPath: task.sessionPath,
+      cwd: task.cwd || cwd,
+      connectionId,
+      worktreeBranch: task.worktreeBranch,
+      status: task.status,
+      summary: task.summary,
+      error: task.error,
+      startedAt: task.startedAt,
+      endedAt: task.endedAt,
+    });
+  };
+
+  const openTaskStandalone = (task: WorkflowTask) => {
     if (!task.sessionPath) return;
     void workspaceTabs.openSession({ path: task.sessionPath, cwd: task.cwd || cwd }).catch(report);
   };
 
-  const openTaskInSplit = (task: WorkflowTask) => {
-    if (!task.sessionPath) return;
-    const shell = useShell.getState();
-    const activeWs = shell.workspaces.find((w) => w.id === shell.activeWorkspaceId);
-    const paneId = activeWs?.activePane;
-    if (paneId) {
-      void workspaceTabs.openSessionInSplit(paneId, task.sessionPath, task.cwd || cwd).catch(report);
-    } else {
-      openTaskSession(task);
-    }
-  };
-
-  const onTaskContextMenu = (event: ReactMouseEvent, task: WorkflowTask) => {
-    const items: ContextMenuEntry[] = [];
+  const onTaskContextMenu = (event: ReactMouseEvent, task: WorkflowTask, phaseIndex: number) => {
+    const items: ContextMenuEntry[] = [
+      {
+        label: "在右侧面板打开",
+        icon: <PanelRight strokeWidth={1.75} />,
+        onSelect: () => openTaskInRightPanel(task, phaseIndex),
+      },
+    ];
     if (task.sessionPath) {
       items.push(
         {
-          label: "打开子会话",
+          label: "在顶栏独立会话打开",
           icon: <MessageSquare strokeWidth={1.75} />,
-          onSelect: () => openTaskSession(task),
-        },
-        {
-          label: "在右侧分屏打开",
-          icon: <PanelRight strokeWidth={1.75} />,
-          onSelect: () => openTaskInSplit(task),
+          onSelect: () => openTaskStandalone(task),
         },
         { type: "separator" },
         {
@@ -228,7 +255,7 @@ export function WorkflowToolRow({ part, tools }: { part: Part; tools: Record<str
       >
         <span className="grid size-3.5 shrink-0 place-items-center">
           {running ? (
-            <Loader className="size-3.5 shrink-0 animate-spin text-ink-3" strokeWidth={1.75} />
+            <Loader className="size-3.5 shrink-0 animate-spin text-accent" strokeWidth={1.75} />
           ) : (
             <Bot className={`size-3.5 shrink-0 ${failed ? "text-negative/80" : "text-ink-3"}`} strokeWidth={1.75} />
           )}
@@ -247,6 +274,7 @@ export function WorkflowToolRow({ part, tools }: { part: Part; tools: Record<str
           </span>
         )}
         <span className="flex shrink-0 items-center gap-2 font-sans text-2xs tabular-nums text-ink-3">
+          {running ? <span className="text-accent">运行中</span> : null}
           <span>
             {doneTasks}/{totalTasks}
           </span>
@@ -269,11 +297,23 @@ export function WorkflowToolRow({ part, tools }: { part: Part; tools: Record<str
               </div>
               <div className="flex flex-col">
                 {phase.tasks.map((task, tIdx) => {
-                  const clickable = Boolean(task.sessionPath);
-                  const taskDuration =
-                    task.startedAt && task.endedAt ? formatDurationMs(task.endedAt - task.startedAt) : "";
-                  const rowContent = (
-                    <>
+                  const taskRunning = task.status === "running";
+                  const taskDuration = taskRunning
+                    ? task.startedAt
+                      ? formatDurationMs(now - task.startedAt)
+                      : ""
+                    : task.startedAt && task.endedAt
+                      ? formatDurationMs(task.endedAt - task.startedAt)
+                      : "";
+                  return (
+                    <button
+                      key={`${task.name}-${tIdx}`}
+                      type="button"
+                      title={`在右侧面板查看子会话：${task.name}${task.role ? ` (${task.role})` : ""}`}
+                      onClick={() => openTaskInRightPanel(task, pIdx)}
+                      onContextMenu={(event) => onTaskContextMenu(event, task, pIdx)}
+                      className="group/task -mx-1.5 flex min-h-7 min-w-0 items-center gap-2 rounded-md px-1.5 text-left transition-colors duration-150 hover:bg-fill"
+                    >
                       <TaskGlyph status={task.status} />
                       <span
                         className={`shrink-0 font-sans text-xs font-medium ${
@@ -289,6 +329,10 @@ export function WorkflowToolRow({ part, tools }: { part: Part; tools: Record<str
                         <span className="min-w-0 flex-1 truncate font-sans text-2xs text-negative" title={task.error}>
                           {task.error}
                         </span>
+                      ) : taskRunning ? (
+                        <Shimmer className="min-w-0 flex-1 truncate font-sans text-2xs" duration={1.6}>
+                          {task.summary || "运行中"}
+                        </Shimmer>
                       ) : task.summary ? (
                         <span className="min-w-0 flex-1 truncate font-sans text-2xs text-ink-3" title={task.summary}>
                           {task.summary}
@@ -308,38 +352,12 @@ export function WorkflowToolRow({ part, tools }: { part: Part; tools: Record<str
                       {taskDuration ? (
                         <span className="shrink-0 font-sans text-2xs tabular-nums text-ink-3">{taskDuration}</span>
                       ) : null}
-                      {clickable ? (
-                        <ExternalLink
-                          aria-hidden
-                          className="size-3 shrink-0 text-ink-3 opacity-0 transition-opacity duration-150 group-hover/task:opacity-100"
-                          strokeWidth={1.75}
-                        />
-                      ) : null}
-                    </>
-                  );
-
-                  if (clickable) {
-                    return (
-                      <button
-                        key={`${task.name}-${tIdx}`}
-                        type="button"
-                        title={`打开子会话：${task.name}${task.role ? ` (${task.role})` : ""}`}
-                        onClick={() => openTaskSession(task)}
-                        onContextMenu={(event) => onTaskContextMenu(event, task)}
-                        className="group/task -mx-1.5 flex min-h-7 min-w-0 items-center gap-2 rounded-md px-1.5 text-left transition-colors duration-150 hover:bg-fill"
-                      >
-                        {rowContent}
-                      </button>
-                    );
-                  }
-                  return (
-                    <div
-                      key={`${task.name}-${tIdx}`}
-                      onContextMenu={(event) => onTaskContextMenu(event, task)}
-                      className="-mx-1.5 flex min-h-7 min-w-0 items-center gap-2 rounded-md px-1.5"
-                    >
-                      {rowContent}
-                    </div>
+                      <ExternalLink
+                        aria-hidden
+                        className="size-3 shrink-0 text-ink-3 opacity-0 transition-opacity duration-150 group-hover/task:opacity-100"
+                        strokeWidth={1.75}
+                      />
+                    </button>
                   );
                 })}
               </div>

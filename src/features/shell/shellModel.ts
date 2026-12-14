@@ -20,6 +20,30 @@ import {
 export type SidebarTab = "sessions" | "files" | "changes";
 export type CollapsedRailMode = "compact" | "hidden";
 export type DockPosition = "bottom" | "top" | "left" | "right";
+export type SubagentTabInfo = {
+  /** Workflow id + phase index when opened from `run_workflow` (keeps tab bound from pending -> running -> completed). */
+  workflowId?: string;
+  phaseIndex?: number;
+  /** Live runtime id for `gui-agent-stream`, steer, and interrupt. */
+  agentId?: string;
+  /** Display name (e.g. `architect`, `security_reviewer`). */
+  name: string;
+  role?: string;
+  model?: string;
+  /** Real Pi `.jsonl` session file on disk. */
+  sessionPath?: string;
+  cwd?: string;
+  /** Owning parent session connection id. */
+  connectionId?: string;
+  worktreeBranch?: string;
+  worktreePath?: string;
+  status?: "pending" | "running" | "queued" | "completed" | "failed" | "aborted" | "unknown";
+  summary?: string;
+  output?: string;
+  error?: string;
+  startedAt?: number;
+  endedAt?: number;
+};
 export type OpenFile = { path: string; name: string; preview: boolean; /** Set on a diff tab: the working-tree comparison it shows. */ diff?: "staged" | "unstaged"; /**
    * Set on an all-changes review tab: every staged/unstaged file in one view.
    * The path is synthetic (`changes:<kind>`); there is no real file behind it.
@@ -32,6 +56,10 @@ export type OpenFile = { path: string; name: string; preview: boolean; /** Set o
  * (`features/chat/turnDiffTab`), so the tab keeps showing that turn even after
  * the conversation moves on or the change is committed.
  */ turn?: string; /**
+   * Set on a subagent panel tab: displays a subagent's live stream and real Pi
+   * JSONL transcript right beside the parent session without switching tabs.
+   * The path is synthetic (`subagent:<key>`).
+   */ subagent?: SubagentTabInfo; /**
    * Known on a folder opened from the tree or a listing, so the pane does not
    * have to ask the disk before it knows not to read a directory as text.
    * `lib/path-meta` stays the authority; this only avoids the first round trip.
@@ -402,9 +430,9 @@ function sameProjectCwd(left: string, right: string): boolean {
   return normalizeProjectPath(left) === normalizeProjectPath(right);
 }
 
-/** Normalize real filesystem paths for editor tabs while leaving synthetic review/browser ids intact. */
+/** Normalize real filesystem paths for editor tabs while leaving synthetic review/browser/subagent ids intact. */
 export function normalizeFileTabPath(path: string): string {
-  if (!path || /^(?:browser|changes|commit):/.test(path)) return path;
+  if (!path || /^(?:browser|changes|commit|subagent):/.test(path)) return path;
   return normalizeProjectPath(path);
 }
 
