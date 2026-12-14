@@ -516,7 +516,7 @@ export class SubagentRuntime {
       name,
       task: options.task.trim(),
       status: "queued",
-      summary: "等待启动",
+      summary: "",
       startedAt: Date.now(),
       turn: this.turn,
       childrenIds: [],
@@ -914,7 +914,7 @@ export class SubagentRuntime {
       stderr: "",
       streamingText: "",
       streamingThinking: "",
-      lastProgress: "启动中",
+      lastProgress: "",
       settled,
       settle,
       resetSettled,
@@ -1097,7 +1097,7 @@ export class SubagentRuntime {
     const slot = this.treeSlots?.acquire()
     const node = this.createNode(resolvedOptions)
     if (slot) this.slots.set(node.id, slot)
-    this.update(node.id, { status: "running", summary: "正在启动" })
+    this.update(node.id, { status: "running" })
     let worktree: SubagentWorktree | undefined
     let handle: ChildHandle | undefined
     try {
@@ -1263,7 +1263,7 @@ export class SubagentRuntime {
     // fresh spawn.
     if (wasTerminal && this.treeSlots) this.slots.set(agentId, this.treeSlots.acquire())
     this.pushLiveEntry(agentId, handle, { kind: "user", timestamp: Date.now(), text: message }, true)
-    this.update(agentId, { status: "running", summary: "正在处理补充消息", endedAt: undefined, error: undefined })
+    this.update(agentId, { status: "running", summary: "", endedAt: undefined, error: undefined })
     try {
       const queued = handle.queued.splice(0)
       const body = queued.length > 0 ? `${queued.join("\n")}\n\n${message}` : message

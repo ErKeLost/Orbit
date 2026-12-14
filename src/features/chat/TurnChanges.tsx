@@ -16,16 +16,13 @@ function displayPath(path: string, cwd: string) {
 }
 
 /**
- * 这一轮改了什么（Codex 那种：N files changed +X −Y）。
+ * 这一轮改了什么（`N 个文件改动 +X −Y`）。
  *
- * 它是**这条 assistant 消息的一部分**，挂在正文和脚注下面——不是会话末尾另起一块，
- * 也不是浮层。运行中就在，行数随改动实时增长（「本轮仍在进行」），结束后定格；
- * 这一轮没碰文件就整块不渲染，不留空行。
- *
- * 默认只有标题一行：十几个文件的列表在会话里太占地。点标题列出文件（相对项目路径），
- * 点一行在右边编辑面板里开这个文件的「本轮改动」标签页，不在卡片里展开 diff。
+ * 居中贴在输入框正上方，默认收成紧凑单行胶囊；点开时向上展开相对路径文件列表，
+ * 底部切换栏位置不变。点文件在右侧编辑面板打开「本轮改动」标签页；这一轮没碰文件就
+ * 整块不渲染，不留空行。
  */
-export const TurnChangesCard = memo(function TurnChangesCard({ items, tools, running }: { items: readonly { message: PiMessage }[]; tools: Record<string, Tool>; running: boolean }) {
+export const TurnChangesCard = memo(function TurnChangesCard({ items, tools }: { items: readonly { message: PiMessage }[]; tools: Record<string, Tool> }) {
   const cwd = useWorkspace((state) => state.cwd);
   const files = useMemo(() => turnFileChanges(items, tools), [items, tools]);
   const totals = useMemo(() => turnChangeTotals(files), [files]);
@@ -40,40 +37,20 @@ export const TurnChangesCard = memo(function TurnChangesCard({ items, tools, run
   };
 
   return (
-    <div className="transcript-turn-changes w-full min-w-0 px-4 pb-1" data-turn-changes data-open={open ? "" : undefined}>
-      <div className="overflow-hidden rounded-lg border border-line bg-fill-weak">
-        <div className="flex min-h-9 items-center">
-          <button
-            type="button"
-            aria-expanded={open}
-            title={open ? "收起文件列表" : "展开文件列表"}
-            onClick={() => setOpen((value) => !value)}
-            className="group flex min-h-9 min-w-0 flex-1 items-center gap-2 px-2.5 text-left transition-colors duration-150 hover:bg-fill-strong"
-          >
-            <FileDiff className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} />
-            <span className="shrink-0 font-sans text-sm text-ink-1">{files.length} 个文件改动</span>
-            <span className="shrink-0 font-sans text-sm tabular-nums text-diff-add-fg">+{totals.additions}</span>
-            <span className="shrink-0 font-sans text-sm tabular-nums text-diff-del-fg">−{totals.deletions}</span>
-            {running ? <span className="truncate font-sans text-2xs text-ink-3">本轮仍在进行</span> : null}
-            <ChevronRight
-              className={`ml-auto size-3.5 shrink-0 text-ink-3 transition-transform duration-150 ${open ? "rotate-90" : ""}`}
-              strokeWidth={1.75}
-            />
-          </button>
-          <button
-            type="button"
-            onClick={review}
-            title="在源码管理的「变更」里查看"
-            className="mr-1 flex shrink-0 items-center gap-1 rounded-md px-1.5 py-1 font-sans text-xs text-ink-3 transition-colors duration-150 hover:bg-fill-strong hover:text-ink-1"
-          >
-            <Eye className="size-3.5" strokeWidth={1.75} />
-            查看改动
-          </button>
-        </div>
+    <div
+      className="transcript-turn-changes mx-auto flex w-full max-w-4xl justify-center px-1.5 pb-1.5"
+      data-turn-changes
+      data-open={open ? "" : undefined}
+    >
+      <div
+        className={`overflow-hidden rounded-lg border border-line bg-fill-weak backdrop-blur-sm ${
+          open ? "w-full max-w-[420px]" : "w-fit max-w-full"
+        }`}
+      >
         {open ? (
-          <ul className="max-h-[420px] overflow-y-auto overscroll-contain border-t border-line">
+          <ul className="max-h-52 overflow-y-auto overscroll-contain border-b border-line">
             {files.map((file) => (
-              <li key={turnFileKey(file)} className="border-b border-line last:border-b-0">
+              <li key={turnFileKey(file)} className="border-b border-line/70 last:border-b-0">
                 <button
                   type="button"
                   title={`在右侧打开 ${file.path} 的本轮改动`}
@@ -97,13 +74,13 @@ export const TurnChangesCard = memo(function TurnChangesCard({ items, tools, run
                       ],
                     });
                   }}
-                  className="group flex min-h-9 w-full min-w-0 items-center gap-2 px-2.5 text-left transition-colors duration-150 hover:bg-fill-strong"
+                  className="group flex min-h-7 w-full min-w-0 items-center gap-2 px-2.5 text-left transition-colors duration-150 hover:bg-fill-strong"
                 >
-                  <span className="min-w-0 flex-1 truncate pl-5 font-mono text-xs text-ink-2 transition-colors duration-150 group-hover:text-ink-1">
+                  <span className="min-w-0 flex-1 truncate font-mono text-2xs text-ink-2 transition-colors duration-150 group-hover:text-ink-1">
                     {displayPath(file.path, cwd)}
                   </span>
-                  <span className="shrink-0 font-mono text-xs tabular-nums text-diff-add-fg">+{file.additions}</span>
-                  <span className="shrink-0 font-mono text-xs tabular-nums text-diff-del-fg">−{file.deletions}</span>
+                  <span className="shrink-0 font-mono text-2xs tabular-nums text-diff-add-fg">+{file.additions}</span>
+                  <span className="shrink-0 font-mono text-2xs tabular-nums text-diff-del-fg">−{file.deletions}</span>
                   <ExternalLink
                     className="size-3 shrink-0 text-ink-3 opacity-0 transition-opacity duration-150 group-hover:opacity-100"
                     strokeWidth={1.75}
@@ -113,6 +90,36 @@ export const TurnChangesCard = memo(function TurnChangesCard({ items, tools, run
             ))}
           </ul>
         ) : null}
+        <div className="flex h-7 items-center">
+          <button
+            type="button"
+            aria-expanded={open}
+            title={open ? "收起文件列表" : "展开文件列表"}
+            onClick={() => setOpen((value) => !value)}
+            className={`group flex h-7 min-w-0 items-center gap-1.5 px-2.5 text-left transition-colors duration-150 hover:bg-fill-strong ${
+              open ? "flex-1" : ""
+            }`}
+          >
+            <FileDiff className="size-3 shrink-0 text-ink-3" strokeWidth={1.75} />
+            <span className="shrink-0 font-sans text-xs text-ink-1">{files.length} 个文件改动</span>
+            <span className="shrink-0 font-sans text-xs tabular-nums text-diff-add-fg">+{totals.additions}</span>
+            <span className="shrink-0 font-sans text-xs tabular-nums text-diff-del-fg">−{totals.deletions}</span>
+            <ChevronRight
+              className={`size-3 shrink-0 text-ink-3 transition-transform duration-150 ${open ? "ml-auto rotate-90" : "-rotate-90"}`}
+              strokeWidth={1.75}
+            />
+          </button>
+          <span aria-hidden className="h-3.5 w-px shrink-0 bg-line" />
+          <button
+            type="button"
+            onClick={review}
+            title="在源码管理的「变更」里查看"
+            className="flex h-7 shrink-0 items-center gap-1 px-2 font-sans text-2xs text-ink-3 transition-colors duration-150 hover:bg-fill-strong hover:text-ink-1"
+          >
+            <Eye className="size-3" strokeWidth={1.75} />
+            查看改动
+          </button>
+        </div>
       </div>
     </div>
   );

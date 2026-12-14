@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from "react";
 import { parseAgentLiveStream, type AgentNode } from "../../lib/agents";
 import { inspectSubagent, interruptSubagent, messageSubagent, report } from "../../lib/rpc";
 import { useWorkspace } from "../../lib/store";
-import { STATUS_LABELS } from "./agent-icon";
 import { ArrowUp, Check, GitBranch, Loader, Square, X } from "../../shared/ui/icons";
 
 type Props = {
@@ -92,7 +91,6 @@ export function AgentLiveDrawer({ agent, connectionId, onClose, onOpenSession }:
               {activeStream?.path ?? agent.path ?? agent.name}
             </span>
             {role ? <span className="shrink-0 font-mono text-2xs text-ink-3">{role}</span> : null}
-            <span className="shrink-0 text-2xs text-ink-3">· {STATUS_LABELS[status] ?? status}</span>
             {model ? <span className="hidden truncate font-mono text-2xs text-ink-3 sm:inline">· {model}</span> : null}
             {worktreeBranch ? (
               <span className="inline-flex shrink-0 items-center gap-0.5 font-mono text-2xs text-accent-ink" title={worktreePath}>

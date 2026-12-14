@@ -30,15 +30,14 @@ function AgentAvatar({ agent }: { agent: AgentNode }) {
   );
 }
 
-function statusText(agent: AgentNode) {
-  if (agent.status === "running") return agent.summary || "正在处理";
-  if (agent.status === "queued") return "等待启动";
-  // Codex shows a short preview of the worker's answer on the status line rather
-  // than its full output, which stays in the supervisor's context.
-  if (agent.status === "completed") return agent.summary ? `已完成 — ${agent.summary}` : "已完成";
-  if (agent.status === "aborted") return "已中止";
+const FILLER_SUMMARIES = new Set(["启动中", "等待启动", "正在启动", "正在处理", "正在处理补充消息", "状态更新"]);
+
+function statusText(agent: AgentNode): string {
   if (agent.status === "failed") return agent.error || "执行失败";
-  return agent.summary || "状态更新";
+  if (agent.status === "aborted") return "已中止";
+  const summary = agent.summary?.trim();
+  if (!summary || FILLER_SUMMARIES.has(summary)) return "";
+  return summary;
 }
 
 /**
@@ -58,6 +57,7 @@ function openHint(agent: AgentNode): string {
 function AgentLine({ agent, depth, now, onOpenAgent }: { agent: AgentNode; depth: number; now: number; onOpenAgent?: (agent: AgentNode) => void }) {
   const hint = openHint(agent);
   const interactive = Boolean(agent.sessionPath) || agent.status === "running";
+  const copy = statusText(agent);
   const content = <>
     <AgentAvatar agent={agent} />
     <span className="agent-feed-copy">
@@ -66,7 +66,7 @@ function AgentLine({ agent, depth, now, onOpenAgent }: { agent: AgentNode; depth
         {agent.role ? <span className="ml-1.5 font-mono text-2xs font-normal text-ink-3">{agent.role}</span> : null}
         {agent.worktreeBranch ? <span className="ml-1.5 font-mono text-2xs font-normal text-accent-ink" title={agent.worktreePath}>⎇ {agent.worktreeBranch}</span> : null}
       </strong>
-      <span className={agent.status === "running" ? "agent-feed-shimmer" : undefined}>{statusText(agent)}</span>
+      {copy ? <span className={agent.status === "running" ? "agent-feed-shimmer" : undefined}>{copy}</span> : null}
     </span>
     <time>{formatAgentElapsed(elapsedMs(agent, now))}</time>
   </>;
