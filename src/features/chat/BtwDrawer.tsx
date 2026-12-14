@@ -11,7 +11,7 @@ import {
 } from "../../lib/rpc";
 import type { Part, PiMessage, Tool } from "../../lib/protocol";
 import { Markdown } from "../../components/Markdown";
-import { ArrowUp, GitBranch, Square, X } from "../../shared/ui/icons";
+import { ArrowUp, Check, GitBranch, Loader, Square, X } from "../../shared/ui/icons";
 import { useWorkspaceTabs } from "../shell/use-workspace-tabs";
 import type { BtwRequest } from "./btwStore";
 
@@ -189,115 +189,123 @@ export function BtwDrawer({ btw, onClose }: Props) {
   };
 
   return (
-    <div
-      className="mx-auto mb-2 flex w-full max-w-4xl flex-col overflow-hidden rounded-xl border border-accent/40 bg-surface-card text-ui shadow-lg"
-      role="region"
-      aria-label="旁路提问 /btw"
-    >
-      <div className="flex items-center justify-between gap-2 border-b border-line bg-accent/5 px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <span className={`inline-block size-2 shrink-0 rounded-full ${status === "running" || status === "starting" ? "animate-pulse bg-accent" : status === "error" ? "bg-negative" : "bg-positive"}`} />
-          <span className="rounded bg-accent/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-accent-ink">/btw</span>
-          <span className="truncate font-sans text-xs font-medium text-ink-1">{btw.question}</span>
-          <span className="hidden text-2xs text-ink-3 sm:inline">只读分叉 · 不写入主上下文</span>
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          {status === "idle" && btwSessionPath ? (
-            <>
+    <div className="mx-auto w-full max-w-4xl px-1.5 pb-1.5">
+      <div
+        className="flex flex-col overflow-hidden rounded-lg border border-line bg-fill-weak font-sans text-ui backdrop-blur-sm"
+        role="region"
+        aria-label="旁路提问 /btw"
+      >
+        <div className="flex min-h-9 items-center justify-between gap-2 border-b border-stroke px-3 py-1.5">
+          <div className="flex min-w-0 items-center gap-2">
+            {status === "running" || status === "starting" ? (
+              <Loader aria-hidden className="size-3.5 shrink-0 animate-spin text-accent" strokeWidth={1.75} />
+            ) : status === "error" ? (
+              <X aria-hidden className="size-3.5 shrink-0 text-negative" strokeWidth={2} />
+            ) : (
+              <Check aria-hidden className="size-3.5 shrink-0 text-positive" strokeWidth={2} />
+            )}
+            <span className="shrink-0 text-xs text-ink-3">旁路提问</span>
+            <span className="min-w-0 truncate text-ui font-medium text-ink-1">{btw.question}</span>
+            <span className="hidden shrink-0 text-2xs text-ink-3 sm:inline">· 只读分叉</span>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
+            {status === "idle" && btwSessionPath ? (
+              <>
+                <button
+                  type="button"
+                  disabled={promoting}
+                  onClick={() => void promote("same_cwd")}
+                  className="h-6 rounded-md px-2 text-2xs text-ink-2 transition-colors hover:bg-fill-strong hover:text-ink-1 disabled:opacity-40"
+                >
+                  转为正式会话
+                </button>
+                <button
+                  type="button"
+                  disabled={promoting}
+                  onClick={() => void promote("worktree")}
+                  className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-2xs text-accent-ink transition-colors hover:bg-fill-strong disabled:opacity-40"
+                  title="在独立 Git Worktree 中转为正式会话继续开发"
+                >
+                  <GitBranch aria-hidden className="size-3" strokeWidth={1.75} />
+                  工作树继续
+                </button>
+              </>
+            ) : null}
+            {status === "running" ? (
               <button
                 type="button"
-                disabled={promoting}
-                onClick={() => void promote("same_cwd")}
-                className="rounded-md px-2 py-1 font-sans text-2xs text-ink-2 hover:bg-fill hover:text-ink-1 disabled:opacity-40"
+                onClick={stopBtw}
+                className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-2xs text-negative transition-colors hover:bg-negative/10"
               >
-                转为正式会话
+                <Square aria-hidden className="size-2.5" />
+                停止
               </button>
-              <button
-                type="button"
-                disabled={promoting}
-                onClick={() => void promote("worktree")}
-                className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-sans text-2xs text-accent-ink hover:bg-accent/10 disabled:opacity-40"
-                title="在独立 Git Worktree 中转为正式会话继续开发"
-              >
-                <GitBranch aria-hidden className="size-3" />
-                工作树继续
-              </button>
-            </>
-          ) : null}
-          {status === "running" ? (
+            ) : null}
             <button
               type="button"
-              onClick={stopBtw}
-              className="inline-flex items-center gap-1 rounded-md px-2 py-1 font-sans text-2xs text-negative hover:bg-negative/10"
+              onClick={onClose}
+              aria-label="关闭旁路提问"
+              className="grid size-6 shrink-0 place-items-center rounded-md text-ink-3 transition-colors hover:bg-fill-strong hover:text-ink-1"
             >
-              <Square aria-hidden className="size-3" />
-              停止
+              <X aria-hidden className="size-3.5" strokeWidth={1.75} />
             </button>
+          </div>
+        </div>
+
+        <div ref={scrollerRef} className="max-h-72 space-y-2 overflow-y-auto px-3 py-2.5 text-xs leading-5">
+          {tools.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-2xs text-ink-3">
+              {tools.slice(-6).map(({ id: toolId, tool }) => (
+                <span key={toolId} className="font-mono">
+                  {!tool.running ? (tool.isError ? "✗" : "✓") : "⋯"} {tool.name}
+                </span>
+              ))}
+            </div>
           ) : null}
+          {messages.map((msg, idx) => (
+            <div
+              key={idx}
+              className={msg.role === "user" ? "rounded-md bg-fill px-2.5 py-1.5 text-ink-1" : "text-ink-1"}
+            >
+              {msg.role === "user" ? (
+                <span className="whitespace-pre-wrap">{msg.text}</span>
+              ) : (
+                <Markdown content={msg.text} />
+              )}
+            </div>
+          ))}
+          {status === "starting" ? <div className="text-2xs text-ink-3">正在创建只读分叉上下文…</div> : null}
+          {status === "running" && !messages.some((m) => m.role === "assistant") ? (
+            <div className="text-2xs text-ink-3">正在检查代码并回答…</div>
+          ) : null}
+          {error ? <div className="rounded-md bg-negative/10 px-2.5 py-1.5 text-negative">{error}</div> : null}
+        </div>
+
+        <div className="flex items-center gap-2 border-t border-stroke px-3 py-1.5">
+          <input
+            type="text"
+            value={followUp}
+            onChange={(event) => setFollowUp(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                void sendFollowUp();
+              }
+            }}
+            placeholder="在旁路分叉里继续追问（不污染主对话）…"
+            disabled={status === "starting"}
+            className="min-w-0 flex-1 bg-transparent py-1 text-xs text-ink-1 placeholder:text-ink-3 focus:outline-none"
+          />
           <button
             type="button"
-            onClick={onClose}
-            aria-label="关闭旁路提问"
-            className="rounded-md p-1 text-ink-3 hover:bg-fill hover:text-ink-1"
+            disabled={!followUp.trim() || status === "starting"}
+            onClick={() => void sendFollowUp()}
+            aria-label="发送追问"
+            className="composer-send primary-action grid size-6.5 shrink-0 place-items-center rounded-md disabled:cursor-default disabled:opacity-40"
           >
-            <X aria-hidden className="size-3.5" />
+            <ArrowUp aria-hidden className="size-3.5" strokeWidth={2.25} />
           </button>
         </div>
-      </div>
-
-      <div ref={scrollerRef} className="max-h-72 space-y-2 overflow-y-auto px-3 py-2.5 font-sans text-xs leading-5">
-        {tools.length > 0 ? (
-          <div className="flex flex-wrap items-center gap-1.5 text-2xs text-ink-3">
-            {tools.slice(-6).map(({ id: toolId, tool }) => (
-              <span key={toolId} className="rounded bg-fill px-1.5 py-0.5 font-mono">
-                {!tool.running ? (tool.isError ? "✗" : "✓") : "⋯"} {tool.name}
-              </span>
-            ))}
-          </div>
-        ) : null}
-        {messages.map((msg, idx) => (
-          <div
-            key={idx}
-            className={msg.role === "user" ? "rounded-lg bg-fill px-2.5 py-1.5 text-ink-1" : "text-ink-1"}
-          >
-            {msg.role === "user" ? (
-              <span className="whitespace-pre-wrap">{msg.text}</span>
-            ) : (
-              <Markdown content={msg.text} />
-            )}
-          </div>
-        ))}
-        {status === "starting" ? <div className="text-2xs text-ink-3">正在创建只读分叉上下文…</div> : null}
-        {status === "running" && !messages.some((m) => m.role === "assistant") ? (
-          <div className="text-2xs text-ink-3">正在检查代码并回答…</div>
-        ) : null}
-        {error ? <div className="rounded-md bg-negative/10 px-2.5 py-1.5 text-negative">{error}</div> : null}
-      </div>
-
-      <div className="flex items-center gap-2 border-t border-line bg-surface-raised/60 px-2.5 py-1.5">
-        <input
-          type="text"
-          value={followUp}
-          onChange={(event) => setFollowUp(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey) {
-              event.preventDefault();
-              void sendFollowUp();
-            }
-          }}
-          placeholder="在旁路分叉里继续追问（不污染主对话）…"
-          disabled={status === "starting"}
-          className="min-w-0 flex-1 bg-transparent px-1 py-1 font-sans text-xs text-ink-1 placeholder:text-ink-3 focus:outline-none"
-        />
-        <button
-          type="button"
-          disabled={!followUp.trim() || status === "starting"}
-          onClick={() => void sendFollowUp()}
-          className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 font-sans text-2xs text-accent-fg disabled:opacity-40"
-        >
-          <ArrowUp aria-hidden className="size-3" />
-          追问
-        </button>
       </div>
     </div>
   );

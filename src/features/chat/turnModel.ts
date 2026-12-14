@@ -87,9 +87,9 @@ export function workCategory(name: string): WorkCategory {
   const kind = toolKind(name);
   // browser_*、gui_task 和历史 browser_task 都按浏览器/电脑工具展示。
   if (kind === "computer") return "computer";
-  // 委派工具才叫子 agent：`spawn_agent` / `wait_agent` / `delegate`，或某家 harness
-  // 里光秃秃的 `task`——但 `xxx_task` 永远不是。
-  if (/(^|[_-])(agent|subagent|delegate)([_-]|$)|^task$/i.test(name)) return "agent";
+  // 委派工具才叫子 agent：`spawn_agent` / `wait_agent` / `delegate` / `run_workflow`，
+  // 或某家 harness 里光秃秃的 `task`——但 `xxx_task` 永远不是。
+  if (/(^|[_-])(agent|subagent|delegate|workflow)([_-]|$)|^task$/i.test(name)) return "agent";
   if (kind === "edit") return "edit";
   if (kind === "read" || kind === "search") return "research";
   if (kind === "command") return "run";
@@ -385,6 +385,9 @@ export function toolLabel(part: Part, tools: Record<string, Tool>): ToolLabel {
   if (kind === "search") return { action: /list|ls/i.test(name) ? "List" : "Search", target: first(["pattern", "query", "glob", "path"]), file: false };
   if (kind === "command") return { action: "Run", target: first(["command", "cmd", "script"]), file: false };
   if (kind === "computer") return { action: "Computer", target: first(["goal", "app", "url", "target"]), file: false };
+  if (name === "run_workflow") {
+    return { action: "编排", target: first(["title"]), file: false };
+  }
   if (name === "question") {
     const questions = args.questions;
     const firstQuestion = Array.isArray(questions) && questions[0] && typeof questions[0] === "object" ? (questions[0] as { question?: unknown }).question : "";

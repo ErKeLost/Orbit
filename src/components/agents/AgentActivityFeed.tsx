@@ -63,8 +63,8 @@ function AgentLine({ agent, depth, now, onOpenAgent }: { agent: AgentNode; depth
     <span className="agent-feed-copy">
       <strong>
         {agent.name}
-        {agent.role ? <span className="ml-1.5 rounded bg-fill px-1 py-0.5 font-mono text-[10px] font-normal text-ink-3">{agent.role}</span> : null}
-        {agent.worktreeBranch ? <span className="ml-1 rounded bg-accent/15 px-1 py-0.5 font-mono text-[10px] font-normal text-accent-ink" title={agent.worktreePath}>⎇ {agent.worktreeBranch}</span> : null}
+        {agent.role ? <span className="ml-1.5 font-mono text-2xs font-normal text-ink-3">{agent.role}</span> : null}
+        {agent.worktreeBranch ? <span className="ml-1.5 font-mono text-2xs font-normal text-accent-ink" title={agent.worktreePath}>⎇ {agent.worktreeBranch}</span> : null}
       </strong>
       <span className={agent.status === "running" ? "agent-feed-shimmer" : undefined}>{statusText(agent)}</span>
     </span>
