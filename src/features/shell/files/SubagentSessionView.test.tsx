@@ -1,7 +1,8 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
-import { workspaceStore } from "../../../lib/store";
+import { currentPanelRevision, workspaceStore } from "../../../lib/store";
+import { newWorkspaceTab, useShell } from "../shellStore";
 import * as rpc from "../../../lib/rpc";
 import { SubagentSessionView } from "./SubagentSessionView";
 
@@ -125,5 +126,50 @@ describe("SubagentSessionView right-side panel tab", () => {
     expect(host.textContent).toContain("请评审短链服务架构");
     expect(host.textContent).toContain("推荐号段发号器 + Base62 编码方案。");
     expect(host.textContent).toContain("独立会话");
+  });
+
+  test("openFile commits once, focusFile skips no-op clicks, and workspaceStore.set skips identical values", () => {
+    const ws = newWorkspaceTab("/repo", "conn-main");
+    useShell.setState({ workspaces: [ws], activeWorkspaceId: ws.id, entering: {} });
+
+    let shellNotifies = 0;
+    const unsubShell = useShell.subscribe(() => { shellNotifies += 1; });
+    try {
+      useShell.getState().openFile("subagent:agent:a1", {
+        pin: true,
+        name: "architect",
+        subagent: { agentId: "a1", name: "architect", status: "completed" },
+      });
+      // 一次 openFile 只触发一次 Zustand commit（不再先 set fileOpenSeq 再 patchActive）。
+      expect(shellNotifies).toBe(1);
+
+      const wsRefAfterOpen = useShell.getState().workspaces;
+      // 再次点击已经激活的同一个 tab，workspaces 引用保持不变且只更新 fileOpenSeq。
+      useShell.getState().openFile("subagent:agent:a1", {
+        pin: true,
+        name: "architect",
+        subagent: { agentId: "a1", name: "architect", status: "completed" },
+      });
+      expect(useShell.getState().workspaces).toBe(wsRefAfterOpen);
+
+      shellNotifies = 0;
+      const paneId = Object.keys(useShell.getState().workspaces[0]!.panes)[0]!;
+      // focusFile 命中当前已聚焦文件时零通知、零重渲。
+      useShell.getState().focusFile("subagent:agent:a1", paneId);
+      expect(shellNotifies).toBe(0);
+    } finally {
+      unsubShell();
+    }
+
+    let wsNotifies = 0;
+    const unsubWs = workspaceStore.subscribe(() => { wsNotifies += 1; });
+    try {
+      const revBefore = currentPanelRevision();
+      workspaceStore.getState().set({ panel: "chat" });
+      expect(currentPanelRevision()).toBe(revBefore + 1);
+      expect(wsNotifies).toBe(0);
+    } finally {
+      unsubWs();
+    }
   });
 });

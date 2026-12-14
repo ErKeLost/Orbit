@@ -345,6 +345,13 @@ function patch(id:string,value:Partial<Snapshot>){
   resolved={...resolved,transcript:transcriptLoading(emptyTranscript(),true)}
   transcriptOwners.delete(id)
  }else if(owner&&owner.pending&&ownerKey===resolvedKey)owner.pending=false
+ let changed=orphaned
+ if(!changed){
+  for(const key of Object.keys(resolved) as (keyof Snapshot)[]){
+   if(!Object.is(previous[key],resolved[key])){changed=true;break}
+  }
+ }
+ if(!changed)return
  const next={...previous,...resolved}
  const nextKey=next.state?.sessionFile?sessionPathKey(next.state.sessionFile):''
  if(previousKey&&previousKey!==nextKey&&sessionOwners.get(previousKey)===id)sessionOwners.delete(previousKey)
@@ -764,7 +771,10 @@ async function runLoadMessages(id:string,hintSessionPath:string|undefined,genera
    // 调用方已经 switch_session 成功：先把文件读出来画上，pi 的 get_state 慢多少都无所谓。
    const primed=await primeProjection(hintSessionPath).catch(()=>undefined)
    if(stale())return
-   if(primed){ownTranscript(id,hintSessionPath,{pending:true});patch(id,{transcript:primed.transcript})}
+   if(primed){
+    ownTranscript(id,hintSessionPath,{pending:true})
+    if(current(id).transcript!==primed.transcript)patch(id,{transcript:primed.transcript})
+   }
   }
   // pi 的内存状态是唯一能对账的东西：sessionFile、messageCount、是否在跑。
   const state=await refresh(id)
@@ -787,7 +797,7 @@ async function runLoadMessages(id:string,hintSessionPath:string|undefined,genera
   if(cached&&!cached.dirty&&stamp&&fileStamp(stamp)===cached.stamp&&cached.count===state.messageCount){
    // 文件没动过、条数也对得上：这份 transcript 就是 pi 会返回的东西。
    ownTranscript(id,sessionFile)
-   patch(id,{transcript:cached.transcript})
+   if(current(id).transcript!==cached.transcript)patch(id,{transcript:cached.transcript})
   }else if(!(sessionFile&&await adoptProjection(id,sessionFile,state.messageCount,stale,stamp))){
    if(stale())return
    await readAuthoritative()
