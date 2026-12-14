@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.132
+
+- **点击任意子 Agent 直接在右侧面板打开独立标签页，不再切走当前主会话**：新增 `SubagentSessionView` 右侧面板标签（支持同时打开多个子 Agent 并排切换），通过 Rust `session_project` 零延迟直接渲染真实 `.jsonl` 完整对话与调用链，同时实时订阅 `gui-agent-stream` 展示运行中的思考、工具调用、流式正文、跳动计时器，并支持直接插话纠偏与中止；顶部仍保留「独立会话」按钮按需提升为主标签页。
+- **修复多阶段编排（`run_workflow`）运行中无实时状态与点击无反应的问题**：将工作流子 `SubagentRuntime` 的实时进度、模型、会话路径和流式事件全部接入 `gui-workflow` 与统一的 `gui-agent-inspect` / `gui-agent-message` / `gui-agent-interrupt` 通道；调用链行运行中实时展示旋转指示、「运行中」状态、当前工具/摘要进展与跳动耗时，且任意状态（等待/运行/完成/历史）均可点击直达右侧面板标签。
+
 ## v1.0.131
 
 - 修掉 1.0.130 的发布失败：更新清单里有些资产（例如 Windows 的 MSI）在草稿阶段拿到的 `browser_download_url` 里是 `untagged-<hash>` 而不是 tag，校验判它「不属于本次发布」。现在清单里的地址按 `tag + 文件名` 自己拼（`github.com/<repo>/releases/download/<tag>/<file>`），发布后唯一的确定地址，校验也按同一规则核对。1.0.130 那次没有发布出去（草稿失败）。
