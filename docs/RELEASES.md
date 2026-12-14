@@ -6,6 +6,14 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.134
+
+- **大幅优化打开与切换历史会话的加载速度（首帧秒开，不再长时间卡在骨架屏）**：
+  - **带分支会话也支持 ~2ms 本地秒开预览**：此前 `session_project` 遇到有分支的历史文件返回 `exact: false` 时会被前端直接丢弃，被迫干等 Pi 冷启动 + `switch_session` + `get_messages`（1–3 秒骨架屏）。现将预览缓存（`previewCache`）与权威缓存解耦，任何本地会话均可即时渲染正文，同时后台仍走 Pi 权威 `get_messages` 对账；内容一致时直接沿用原 `Transcript` 引用，零闪烁、零二次重渲。
+  - **Pi 进程启动直达目标会话（`--session`）**：`pi_connect` 启动前校验会话文件头及 `cwd` 后直接附加 `--session <path>`，跳过临时空会话创建、`switch_session` RPC 与冗余的二次 `get_state` 往返；原地 `switch_session` 切换时也会并行预热 Rust 投影。
+  - **悬停与按下（`pointerDown`）提前预热**：项目栏、会话侧栏与顶部标题栏标签均补齐悬停与 `pointerDown` 提前预读（比 `click` 早约 80–120ms），点击释放时正文已在内存就绪。
+  - **消除桌面端多余骨架屏与误报提示**：`ChatPane` 首帧长会话骨架阈值从 12 组提升至 32 组并避免无谓的二次 `heavyReady` 状态更新；「正在重连电脑…」浮标仅在移动端显示，不再在桌面端后台热启 Pi 时误弹。
+
 ## v1.0.133
 
 - **彻底修掉点击会话/文件/子 Agent 时频繁二次重渲与闪骨架屏的问题**：
