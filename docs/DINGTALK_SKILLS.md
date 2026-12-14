@@ -63,14 +63,23 @@ Pi 已经会把仓库的 `AGENTS.md` 放进系统提示，所以 `uniapp.md` 不
 
 | 位置 | 作用域 | 适合 |
 | --- | --- | --- |
-| `~/.agents/skills/<name>/` | 用户级：这台电脑上所有项目都能选 | 通用流程技能（如 `deliver-mr`）、个人或本机的团队技能；可作「默认技能」 |
+| `<agent dir>/dingtalk/skills/<name>/` | 用户级，**只有群绑定能选**：Pi 的默认会话不加载 | 只给数字员工用的技能，比如 `dws` 装的钉钉产品技能（`dingtalk-*`） |
+| `~/.agents/skills/<name>/`、`<agent dir>/skills/<name>/` | 用户级：这台电脑上所有项目都能选；Pi 的每个会话也都会加载 | 通用流程技能（如 `deliver-mr`）、个人或本机的团队技能；可作「默认技能」 |
 | `<repo>/.agents/skills/<name>/` | 项目级：随仓库走 | 团队技能随代码分发（GitLab 上别人检出就有）；只能在该仓库的群绑定里选 |
 | `<repo>/.pi/skills/<name>/` | 项目级 | 同上 |
 | `<repo>/…/.agents/skills/`（从工作目录往上到仓库根） | 项目级 | monorepo 子目录里的会话也能找到仓库根的技能 |
 
-Orbit 按 Pi 自己的规则扫这些目录（`src-tauri/src/dingtalk/skills.rs`）：目录下有 `SKILL.md` 就是一个技能；
-没有 `description` 的不列；同名先找到的算（项目优先于用户）。设置页「钉钉 → 群 ↔ 项目 → 技能」里能勾的，
+Orbit 按 Pi 自己的规则扫这些目录（`src-tauri/src/dingtalk/skills.rs`），外加第一行那个只有它扫的目录：
+目录下有 `SKILL.md` 就是一个技能；没有 `description` 的不列；同名先找到的算（项目优先于用户，
+`<agent dir>/dingtalk/skills` 优先于其余用户目录）。设置页「钉钉 → 群 ↔ 项目 → 技能」里能勾的，
 用户级技能来自前两行，项目级技能来自绑定项目的后几行。
+
+**为什么要有第一行**：`~/.agents/skills` 和 `<agent dir>/skills` 是 Pi 的用户级目录，装进去的技能会进
+每一个会话的系统提示。`dws` 从技能市场装钉钉技能时就装在这两处（实文件在 `~/.agents/skills`，
+`<agent dir>/skills` 里是软链），结果是写代码的会话每轮都带着十几个 `dingtalk-*` 的描述。
+只想让数字员工用的技能，挪到 `<agent dir>/dingtalk/skills/` 下，再把原目录里的删掉；`dws` 下次安装
+或更新还会装回原处，装完再挪一次。不想挪的话，在 `~/.agents/skills/` 放一个 `.ignore` 写
+`dingtalk-*/`：Pi 扫目录认它，这里的扫描不认。
 
 **放 GitLab 的两条路**：(a) 技能目录直接进各仓库的 `.agents/skills/`，和代码一起 review；(b) 独立仓库，
 用 Pi 包（`git:`）安装，或在每台机器 symlink 到 `~/.agents/skills/`。连不上 GitLab 时，技能就在本机用户目录。
