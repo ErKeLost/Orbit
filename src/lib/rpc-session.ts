@@ -7,7 +7,7 @@ import { reduceEvent, transcriptLoading, type PiMessage, type UiRequest } from "
 import { emptyTelemetry } from "./telemetry";
 import { runRemoteHostOperation } from "./remote-runtime";
 import {
-  cachedTranscript,
+  cachedPreviewTranscript,
   connections,
   current,
   forgetCachedTranscript,
@@ -16,6 +16,7 @@ import {
   fresh,
   loadMessages,
   patch,
+  primeProjection,
   projectActive,
   projectDisconnected,
   queryClient,
@@ -279,11 +280,25 @@ async function changeSessionOnce(command:RpcCommand, keepPanel: boolean | undefi
  // 新连接上，所以这时不能在 active 上置位：没人会去收回它。
  const swapsConnection=(command.type==='new_session'||command.type==='switch_session')&&busy&&!mobileRuntime()
  // 开过的会话有正文缓存：先直接画出来（无骨架屏），再去后台确认。
+ // 没缓存但在桌面端切已有文件时，和 switch_session 并行跑一次 Rust 投影（~2ms），
+ // 不必干等 Pi 侧 switch_session 往返完才撤掉骨架屏。
  const switchingTo=command.type==='switch_session'?command.sessionPath:undefined
- const cached=switchingTo?cachedTranscript(switchingTo):undefined
+ const cached=switchingTo?cachedPreviewTranscript(switchingTo):undefined
+ let switchInFlight=true
  if(switching&&!swapsConnection){
   if(cached&&switchingTo){ownTranscript(active,switchingTo,{pending:true});patch(active,{transcript:cached,error:null})}
-  else markSessionLoading(active)
+  else {
+   markSessionLoading(active)
+   if(switchingTo&&!mobileRuntime()){
+    void primeProjection(switchingTo).then(primed=>{
+     if(!primed||!switchInFlight||!connections.has(active))return
+     const cur=current(active).transcript
+     if(!cur.loading&&cur.messages.length>0)return
+     ownTranscript(active,switchingTo,{pending:true})
+     patch(active,{transcript:primed.transcript,error:null})
+    }).catch(()=>undefined)
+   }
+  }
  }
  // 从这个请求发出到新会话就绪，这条连接的扩展上下文正在（或即将）作废。
  // 期间自动发起的 `/gui-*` 命令先让开（会话元数据、指标轮询），替换完再发。
@@ -319,9 +334,10 @@ async function changeSessionOnce(command:RpcCommand, keepPanel: boolean | undefi
    if(useWorkspace.getState().workspaceMode==='project')await syncConfiguredProjectRoots(cwd,opened)
    await invalidateCheckoutSessions(cwd);return
   }
-  const result=await request<{cancelled?:boolean;text?:string}>(command,60000,active);if(result?.cancelled)throw new Error('扩展取消了会话切换');patch(active,{error:null,telemetry:emptyTelemetry(),draft:result?.text??'',dialogs:[],statuses:{},widgets:{},agents:null});if(mayOpenChat()&&useWorkspace.getState().connectionId===active)useWorkspace.getState().set({panel:'chat'});await loadMessages(active,command.type==='switch_session'?command.sessionPath:undefined);if(useWorkspace.getState().workspaceMode==='project')await syncConfiguredProjectRoots(cwd,active);await invalidateCheckoutSessions(cwd)
+  const result=await request<{cancelled?:boolean;text?:string}>(command,60000,active);switchInFlight=false;if(result?.cancelled)throw new Error('扩展取消了会话切换');patch(active,{error:null,telemetry:emptyTelemetry(),draft:result?.text??'',dialogs:[],statuses:{},widgets:{},agents:null});if(mayOpenChat()&&useWorkspace.getState().connectionId===active)useWorkspace.getState().set({panel:'chat'});await loadMessages(active,command.type==='switch_session'?command.sessionPath:undefined);if(useWorkspace.getState().workspaceMode==='project')await syncConfiguredProjectRoots(cwd,active);await invalidateCheckoutSessions(cwd)
  }
  catch(error){
+  switchInFlight=false
   // 取消/失败时手动收起骨架屏：这条路径不会走到 loadMessages 的 hydrate。
   // 只动这次切换落在的那条连接：全局投影可能已经是用户切过去的另一个项目了。
   patch(active,{transcript:transcriptLoading(current(active).transcript,false)})
@@ -330,6 +346,7 @@ async function changeSessionOnce(command:RpcCommand, keepPanel: boolean | undefi
   if(!swapsConnection)void loadMessages(active).catch(()=>undefined)
   throw error
  } finally {
+  switchInFlight=false
   if(switching)endSessionReplacement(active)
  }
 }

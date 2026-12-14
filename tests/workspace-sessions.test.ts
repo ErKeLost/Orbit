@@ -44,6 +44,7 @@ const patch = (id: string, value: Partial<Snap>) => model.snapshots.set(id, { ..
 let currentCwd = "/p"
 
 mock.module("../src/lib/rpc", () => ({
+  cachedPreviewTranscript: () => undefined,
   cachedTranscript: () => undefined,
   async changeSession(command: { type: string; sessionPath?: string }) {
     const active = useWorkspace.getState().connectionId || currentCwd

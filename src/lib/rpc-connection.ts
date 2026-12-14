@@ -247,11 +247,12 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   if(event.kind==='protocol_error')patch(id,{error:event.message})
  }
  try{
-  // 打开的会话已知路径：先读文件把它画出来（~110ms），不必等 pi 加载完再 serializer
-  // 一遍。缓存会记下文件戳与条数，随后 loadMessages 对账后直接采用。
+  const initialSessionPath = options?.sessionPath ?? (options?.restoreLast ? (persistedSessionFile(cwd) || undefined) : undefined)
+  // 打开的会话已知路径：先读文件把它画出来（~2ms），不必等 pi 启动完再 serialize
+  // 一遍。缓存会记下文件戳与条数，随后 loadMessages 对账后直接采用或静默对齐。
   const beforeEarly=current(id).transcript
-  if(options?.sessionPath&&(beforeEarly.loading||beforeEarly.messages.length===0)){
-   const primedPath=options.sessionPath
+  if(initialSessionPath&&(beforeEarly.loading||beforeEarly.messages.length===0)){
+   const primedPath=initialSessionPath
    // 迟到的预取不能盖到别的会话上：大会话读盘可能慢于 pi_connect，若 switch_session 失败
    // 走了新会话（loadMessages 已把新会话放上来），这份旧会话的正文再 patch 上去就是
    // 「新会话里是旧会话的消息」，还会写进新会话的缓存。
@@ -261,13 +262,15 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
     patch(id,{transcript:primed.transcript})
    }).catch(()=>undefined)
   }
-  const launch = await invoke<{ defaultModel?: { provider: string; id: string } | null }>('pi_connect',{cwd,onEvent,connectionId:id})
+  const launch = await invoke<{ defaultModel?: { provider: string; id: string } | null }>('pi_connect',{cwd,onEvent,connectionId:id,...(initialSessionPath?{sessionPath:initialSessionPath}:{})})
   const defaultModel = launch?.defaultModel
   if(options?.signal?.aborted){await invoke('pi_disconnect',{project:id}).catch(()=>{});throw new DOMException("Aborted","AbortError")}
   const state=await request<RpcSessionState>({type:'get_state'},45000,id)
   if(connections.get(id)?.token!==token)return
   const previousFile = !options?.sessionPath && options?.restoreLast ? (persistedSessionFile(cwd) || undefined) : undefined
-  const targetSessionPath = options?.sessionPath ?? (previousFile && sessionPathKey(previousFile) !== sessionPathKey(state.sessionFile ?? '') ? previousFile : undefined)
+  const wantedSessionPath = options?.sessionPath ?? previousFile
+  const alreadyOnTarget = Boolean(wantedSessionPath && sessionPathKey(state.sessionFile ?? '') === sessionPathKey(wantedSessionPath))
+  const targetSessionPath = wantedSessionPath && !alreadyOnTarget ? wantedSessionPath : undefined
   // 即将立刻 switch_session 到目标会话时，跳过把启动临时空会话 state 先写进快照：
   // 否则 `rpc-core` 会把预加载的目标正文判成 orphaned 并清成骨架屏，随后 switch_session 完再整屏重渲第二次。
   if(!targetSessionPath)patch(id,{state})
@@ -286,13 +289,13 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   if(connections.get(id)?.token!==token)return
   // 模式同步不挡连接：发送前 `ensureSessionModes` 会再确认一次键，这里错了也会被纠正。
   void ensureSessionModes(id).catch(()=>{})
-  // switch_session 成功才有资格把路径当作投影预告：否则先画的会是别人的历史。
-  let switchedTo:string|undefined
+  // switch_session 成功（或 --session 已直达目标会话）才有资格把路径当作投影预告：否则先画的会是别人的历史。
+  let switchedTo:string|undefined=alreadyOnTarget?wantedSessionPath:undefined
   if(targetSessionPath){
    try{await request({type:'switch_session',sessionPath:targetSessionPath},45000,id);switchedTo=targetSessionPath}
    catch{patch(id,{notices:[options?.sessionPath?'会话无法读取，已打开新会话':'上次会话无法读取，已打开新会话']})}
   }
-  await loadMessages(id,switchedTo)
+  await loadMessages(id,switchedTo,alreadyOnTarget?(current(id).state??state):undefined)
   if(connections.get(id)?.token!==token)return
   patch(id,{connection:'online'})
  }catch(error){

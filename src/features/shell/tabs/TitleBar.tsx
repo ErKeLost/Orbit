@@ -13,7 +13,7 @@ import { compactTitle, sessionTitle } from "../../../lib/session-visual";
 import { useArchivedSessionPaths } from "../../../lib/session-archive";
 import { sessionPathKey } from "../../../hooks/use-project-sessions";
 import { useRailSessions, type RailSession } from "../sessions/use-rail-sessions";
-import { connectionSnapshot, firstUserTitle, report, subscribeSnapshot } from "../../../lib/rpc";
+import { connectionSnapshot, firstUserTitle, prefetchSession, primeProjection, report, subscribeSnapshot } from "../../../lib/rpc";
 import type { Snapshot } from "../../../lib/rpc";
 import { MenuItem, MenuSeparator, PointMenu } from "../../../shared/ui/controls";
 
@@ -105,6 +105,12 @@ function WorkspaceTabItem({
         aria-selected={active}
         title={working ? `${label} · 运行中` : label}
         onClick={onOpen}
+        onPointerEnter={() => {
+          if (!active && tab.sessionPath) prefetchSession(tab.sessionPath);
+        }}
+        onPointerDown={(event) => {
+          if (event.button === 0 && !active && tab.sessionPath) void primeProjection(tab.sessionPath);
+        }}
         className={`relative flex h-full min-w-0 flex-1 cursor-default items-center gap-1.5 rounded-t-control border-x border-t px-2.5 pr-7 text-left text-ui ${
           active
             ? "border-line bg-surface-canvas text-ink-1"

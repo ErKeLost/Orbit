@@ -15,7 +15,7 @@ import {
   useProjects,
   type Project,
 } from "../../../lib/projects";
-import { desktopRuntime, forgetProject, prefetchSession, renameSession, report, setSessionRoots } from "../../../lib/rpc";
+import { desktopRuntime, forgetProject, prefetchSession, primeProjection, renameSession, report, setSessionRoots } from "../../../lib/rpc";
 import { useWorkspaceTabs } from "../use-workspace-tabs";
 import { useSessionContextMenu } from "../sessions/SessionMenu";
 import { SessionRowActions } from "../sessions/SessionRowActions";
@@ -253,6 +253,9 @@ const RailSessionCard = memo(function RailSessionCard({
       onClick={() => onSelect(session, project)}
       onContextMenu={event => onContextMenu(session, event)}
       onPointerEnter={() => prefetchSession(session.path)}
+      onPointerDown={(event) => {
+        if (event.button === 0 && !active) void primeProjection(session.path);
+      }}
       className={`group flex h-8 w-full cursor-default select-none items-center gap-2 rounded-control px-1.5 text-left ${
         active ? "bg-selection-strong text-ink-1" : "text-ink-2 hover:bg-fill hover:text-ink-1"
       }`}

@@ -593,8 +593,20 @@ export async function sessionProject(sessionPath: string, leaf?: string) {
  * 多会话同时跑是这个应用的常态：正在跑（`dirty`）的条目绝不被预取覆盖；缓存里
  * 已有的干净条目只要文件戳没变就原样返回，悬停与打开都不会重复读盘。
  */
-export type PrimedProjection = { transcript: Transcript; count: number }
-/** 同一个会话文件同时只读一次：悬停预取和真正的打开会撞在同一毫秒。 */
+export type PrimedProjection = { transcript: Transcript; count: number; exact: boolean }
+const PREVIEW_CACHE_LIMIT = 16
+/** 分支会话（`exact: false`）的快速预览缓存：只用于点击秒开预览，绝不当作 `loadMessages` 的权威缓存命中。 */
+const previewCache = new Map<string, { transcript: Transcript; stamp?: string; count: number }>()
+function rememberPreview(sessionPath: string, transcript: Transcript, stamp: string | undefined, count: number) {
+ const key = sessionPathKey(sessionPath)
+ previewCache.delete(key)
+ previewCache.set(key, { transcript, stamp, count })
+ if (previewCache.size > PREVIEW_CACHE_LIMIT) {
+  const oldest = previewCache.keys().next().value
+  if (oldest !== undefined) previewCache.delete(oldest)
+ }
+}
+/** 同一个会话文件同时只读一次：悬停预取、pointerdown 预热和真正的打开会撞在同一毫秒。 */
 const projectionsInFlight = new Map<string, Promise<PrimedProjection | undefined>>()
 export function primeProjection(sessionPath: string): Promise<PrimedProjection | undefined> {
  if (!sessionPath || mobileRuntime()) return Promise.resolve(undefined)
@@ -615,12 +627,20 @@ async function readProjection(sessionPath: string, cancelled: () => boolean): Pr
  // Stamp before reading. A concurrent append must invalidate these bytes on the next load.
  const stamp = await sessionStamp(sessionPath).catch(() => undefined)
  if (stale()) return undefined
- if (existing && stamp && existing.stamp === fileStamp(stamp)) return { transcript: existing.transcript, count: existing.count }
+ const stampKey = stamp ? fileStamp(stamp) : undefined
+ if (existing && stampKey && existing.stamp === stampKey) return { transcript: existing.transcript, count: existing.count, exact: true }
+ const existingPreview = previewCache.get(key)
+ if (existingPreview && stampKey && existingPreview.stamp === stampKey) return { transcript: existingPreview.transcript, count: existingPreview.count, exact: false }
  const projection = await sessionProject(sessionPath).catch(() => undefined)
- if (stale() || !projection?.exact || projection.messages.length === 0) return undefined
+ if (stale() || !projection || projection.messages.length === 0) return undefined
  const transcript = hydrate(projection.messages)
- rememberTranscript(sessionPath, transcript, stamp ? fileStamp(stamp) : undefined, projection.count)
- return { transcript, count: projection.count }
+ if (projection.exact) {
+  previewCache.delete(key)
+  rememberTranscript(sessionPath, transcript, stampKey, projection.count)
+  return { transcript, count: projection.count, exact: true }
+ }
+ rememberPreview(sessionPath, transcript, stampKey, projection.count)
+ return { transcript, count: projection.count, exact: false }
 }
 
 /** 鼠标悬停时预取一条会话（同一个 `history::project`）。 */
@@ -686,10 +706,65 @@ function rememberTranscript(sessionPath: string, transcript: Transcript, stamp: 
  }
 }
 export function cachedTranscript(sessionPath: string): Transcript | undefined { return transcriptCache.get(sessionPathKey(sessionPath))?.transcript }
+/** 秒开预览用的缓存（含分支会话的快速投影），只用于先画正文、不跳过权威对账。 */
+export function cachedPreviewTranscript(sessionPath: string): Transcript | undefined {
+ const key = sessionPathKey(sessionPath)
+ return transcriptCache.get(key)?.transcript ?? previewCache.get(key)?.transcript
+}
 export function forgetCachedTranscript(sessionPath: string) {
  const key = sessionPathKey(sessionPath)
  transcriptCache.delete(key)
+ previewCache.delete(key)
  projectionsInFlight.delete(key)
+}
+
+function sameMessageContent(left: PiMessage["content"], right: PiMessage["content"]): boolean {
+ if (left === right) return true
+ if (typeof left === "string" || typeof right === "string") return left === right
+ if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
+ for (let i = 0; i < left.length; i += 1) {
+  const a = left[i], b = right[i]
+  if (a.type !== b.type || a.text !== b.text || a.thinking !== b.thinking || a.id !== b.id || a.name !== b.name) return false
+  if (a.type === "image") {
+   if (a.mimeType !== b.mimeType || a.url !== b.url) return false
+   // Rust 投影用 session/at/ordinal 引用历史图片，Pi get_messages 带 file/data，两者表现形式不同时需落盘权威版本。
+   if (a.file !== b.file || a.data !== b.data || a.session !== b.session || a.at !== b.at || a.ordinal !== b.ordinal) return false
+  }
+  if (a.type === "toolCall" && a.arguments !== b.arguments) {
+   if (JSON.stringify(a.arguments) !== JSON.stringify(b.arguments)) return false
+  }
+ }
+ return true
+}
+
+/** 预览投影与 Pi 权威 `get_messages` 语义完全一致时沿用旧引用，避免对账落地后再闪一次重渲。 */
+function sameHydratedTranscript(left: Transcript, right: Transcript): boolean {
+ if (left === right) return true
+ if (left.loading || left.running !== right.running || left.compacting !== right.compacting) return false
+ if (left.messages.length !== right.messages.length) return false
+ for (let i = 0; i < left.messages.length; i += 1) {
+  const a = left.messages[i].message, b = right.messages[i].message
+  if (
+   a.role !== b.role ||
+   a.timestamp !== b.timestamp ||
+   a.stopReason !== b.stopReason ||
+   a.errorMessage !== b.errorMessage ||
+   a.command !== b.command ||
+   a.output !== b.output ||
+   a.summary !== b.summary
+  ) return false
+  if (!sameMessageContent(a.content, b.content)) return false
+ }
+ const leftKeys = Object.keys(left.tools), rightKeys = Object.keys(right.tools)
+ if (leftKeys.length !== rightKeys.length) return false
+ for (const key of rightKeys) {
+  const a = left.tools[key], b = right.tools[key]
+  if (!a || a.name !== b.name || a.running !== b.running || a.isError !== b.isError || a.result !== b.result) return false
+  if ((a.images?.length ?? 0) > 0 || (b.images?.length ?? 0) > 0) return false
+  if (Boolean(a.details) !== Boolean(b.details)) return false
+  if (a.details && b.details && JSON.stringify(a.details) !== JSON.stringify(b.details)) return false
+ }
+ return true
 }
 
 /**
@@ -744,7 +819,7 @@ async function adoptProjection(id: string, sessionFile: string, messageCount: nu
  */
 const loadsInFlight=new Map<string,Promise<void>>()
 const loadGenerations=new Map<string,number>()
-export function loadMessages(target=activeTarget(),hintSessionPath?:string):Promise<void>{
+export function loadMessages(target=activeTarget(),hintSessionPath?:string,knownState?:RpcSessionState):Promise<void>{
  const id=route(target)
  const generation=(loadGenerations.get(id)??0)+1
  loadGenerations.set(id,generation)
@@ -754,7 +829,7 @@ export function loadMessages(target=activeTarget(),hintSessionPath?:string):Prom
  const task=(async()=>{
   if(superseded){try{await superseded}catch{/* 被取代那次的失败由它自己的调用方处理，这里只等它落地。 */}}
   if(loadGenerations.get(id)!==generation)return
-  await runLoadMessages(id,hintSessionPath,generation)
+  await runLoadMessages(id,hintSessionPath,generation,knownState)
  })().finally(()=>{
   const left=(loadingConnections.get(id)??1)-1
   if(left>0)loadingConnections.set(id,left);else loadingConnections.delete(id)
@@ -763,21 +838,32 @@ export function loadMessages(target=activeTarget(),hintSessionPath?:string):Prom
  loadsInFlight.set(id,task)
  return task
 }
-async function runLoadMessages(id:string,hintSessionPath:string|undefined,generation:number){
+async function runLoadMessages(id:string,hintSessionPath:string|undefined,generation:number,knownState?:RpcSessionState){
  const span=perfSpan('load-history',hintSessionPath?hintSessionPath.split(/[\\/]/).at(-1):id)
  const stale=()=>loadGenerations.get(id)!==generation
  try{
   if(hintSessionPath){
-   // 调用方已经 switch_session 成功：先把文件读出来画上，pi 的 get_state 慢多少都无所谓。
+   // 调用方已经 switch_session 成功（或 --session 启动）：先把文件读出来画上，pi 的 get_state 慢多少都无所谓。
    const primed=await primeProjection(hintSessionPath).catch(()=>undefined)
    if(stale())return
    if(primed){
-    ownTranscript(id,hintSessionPath,{pending:true})
-    if(current(id).transcript!==primed.transcript)patch(id,{transcript:primed.transcript})
+    const cur=current(id).transcript
+    const allowPreview=primed.exact||cur.loading||cur.messages.length===0
+    if(allowPreview){
+     ownTranscript(id,hintSessionPath,{pending:true})
+     if(cur!==primed.transcript)patch(id,{transcript:primed.transcript})
+    }
    }
   }
   // pi 的内存状态是唯一能对账的东西：sessionFile、messageCount、是否在跑。
-  const state=await refresh(id)
+  // 调用方刚拿过目标会话自己的 get_state（`--session` 直开路径）时直接复用，省一次往返。
+  let state:RpcSessionState
+  if(knownState){
+   patch(id,{state:knownState})
+   state=knownState
+  }else{
+   state=await refresh(id)
+  }
   if(stale())return
   const sessionFile=state.sessionFile
   const readAuthoritative=async()=>{
@@ -788,7 +874,7 @@ async function runLoadMessages(id:string,hintSessionPath:string|undefined,genera
    if(stale())return
    const transcript=hydrate(data.messages)
    ownTranscript(id,sessionFile)
-   patch(id,{transcript})
+   if(!sameHydratedTranscript(current(id).transcript,transcript))patch(id,{transcript})
   }
   // 一次装载只 stat 一次：缓存校验和随后的记录共用同一份文件戳。
   const stamp=sessionFile?await sessionStamp(sessionFile).catch(()=>undefined):undefined

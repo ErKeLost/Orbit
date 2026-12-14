@@ -4,7 +4,7 @@ import type { Session } from "../../../lib/protocol";
 import { useWorkspace } from "../../../lib/store";
 import { useRootScope } from "../../../lib/active-root";
 import { normalizeProjectPath, useProjects } from "../../../lib/projects";
-import { prefetchSession, renameSession, report } from "../../../lib/rpc";
+import { prefetchSession, primeProjection, renameSession, report } from "../../../lib/rpc";
 import { mergeProjectSessions, useProjectSessions } from "../../../hooks/use-project-sessions";
 import { useGitCurrentBranch } from "../../../lib/git";
 import { useDragResize } from "../../../shared/hooks/useDragResize";
@@ -80,6 +80,9 @@ const SessionCard = memo(function SessionCard({
         onClick={() => onSelect(session)}
         onContextMenu={event => onContextMenu(session, event)}
         onPointerEnter={() => prefetchSession(session.path)}
+        onPointerDown={(event) => {
+          if (event.button === 0 && !active) void primeProjection(session.path);
+        }}
         className={`relative flex w-full cursor-default select-none flex-col rounded-md border px-2.5 py-2 text-left ${
           needsInput
             ? "border-dashed border-line-strong bg-fill-strong text-ink-1"

@@ -600,6 +600,84 @@ fn startup_default_model(runtime: &RuntimePaths, cwd: &Path) -> Option<Value> {
     (!provider.is_empty() && !model_id.is_empty()).then(|| json!({"provider": provider, "id": model_id}))
 }
 
+#[cfg(desktop)]
+fn launch_args_specify_session(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--session"
+                | "--session-id"
+                | "--fork"
+                | "--continue"
+                | "-c"
+                | "--resume"
+                | "-r"
+                | "--no-session"
+        ) || arg.starts_with("--session=")
+            || arg.starts_with("--session-id=")
+            || arg.starts_with("--fork=")
+    })
+}
+
+/// Validates an optional initial session file before passing `--session <path>` to Pi.
+/// Pi exits the worker process if `--session` points to a missing or corrupt file, so we only
+/// pass it when the file exists on disk as a `.jsonl` with a valid `"type": "session"` header
+/// matching `worker_cwd`; otherwise we omit `--session` and let the RPC layer fall back to
+/// `switch_session`.
+#[cfg(desktop)]
+fn usable_initial_session(
+    session_path: Option<&str>,
+    worker_cwd: &Path,
+    launch_args: &[String],
+) -> Option<PathBuf> {
+    let raw = session_path?.trim();
+    if raw.is_empty() || launch_args_specify_session(launch_args) {
+        return None;
+    }
+    let path = PathBuf::from(raw);
+    if !path.is_absolute() || !path.is_file() {
+        return None;
+    }
+    let ext_ok = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+    if !ext_ok {
+        return None;
+    }
+    let file = std::fs::File::open(&path).ok()?;
+    let mut reader = BufReader::new(std::io::Read::take(file, 64 * 1024));
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line).ok()?;
+        if read == 0 {
+            return None;
+        }
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let header: Value = serde_json::from_str(trimmed).ok()?;
+        if header.get("type").and_then(Value::as_str) != Some("session")
+            || header.get("id").and_then(Value::as_str).is_none()
+        {
+            return None;
+        }
+        if let Some(header_cwd) = header
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if !crate::bridge::same_native_path(Path::new(header_cwd), worker_cwd) {
+                return None;
+            }
+        }
+        return Some(path);
+    }
+}
+
 #[tauri::command]
 pub async fn pi_connect(
     app: AppHandle,
@@ -607,10 +685,11 @@ pub async fn pi_connect(
     on_event: Channel<Value>,
     state: State<'_, Bridge>,
     connection_id: Option<String>,
+    session_path: Option<String>,
 ) -> Result<Value, String> {
     #[cfg(mobile)]
     {
-        let _ = (app, cwd, on_event, state, connection_id);
+        let _ = (app, cwd, on_event, state, connection_id, session_path);
         return Err("移动端通过 Orbit Host 连接 Pi，不能启动本地 Pi 进程".into());
     }
     #[cfg(desktop)]
@@ -645,6 +724,11 @@ pub async fn pi_connect(
         if !runtime.pi_executable { command.arg(&pi); }
         runtime.apply_environment(&mut command);
         command.args(&runtime.launch_args).args(["--mode", "rpc", "--offline"]);
+        if let Some(initial_session) =
+            usable_initial_session(session_path.as_deref(), &path, &runtime.launch_args)
+        {
+            command.arg("--session").arg(&initial_session);
+        }
         command
             .arg("--extension")
             .arg(&runtime.extension)
@@ -946,5 +1030,80 @@ pub async fn open_pi_terminal(
                 return Err("找不到可用终端；请安装 Konsole 或其他常用终端".into());
             }
         }
+    }
+}
+
+#[cfg(all(test, desktop))]
+mod tests {
+    use super::usable_initial_session;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn scratch_dir(name: &str) -> std::path::PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("orbit-pi-session-{name}-{nonce}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn usable_initial_session_accepts_valid_matching_jsonl() {
+        let dir = scratch_dir("valid");
+        let work = dir.join("repo");
+        fs::create_dir_all(&work).unwrap();
+        let session = dir.join("chat.jsonl");
+        let header = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": "abc-123",
+            "cwd": work.to_string_lossy(),
+        });
+        fs::write(&session, format!("{header}\n")).unwrap();
+
+        let chosen = usable_initial_session(session.to_str(), &work, &[]);
+        assert_eq!(chosen.as_deref(), Some(session.as_path()));
+
+        // Conflicting launch flags must prevent adding `--session`.
+        for flag in ["--session", "--session=/tmp/x", "--fork", "-c", "--no-session"] {
+            assert_eq!(
+                usable_initial_session(session.to_str(), &work, &[flag.to_string()]),
+                None
+            );
+        }
+
+        // Different project cwd falls back to RPC `switch_session`.
+        let other = dir.join("other");
+        fs::create_dir_all(&other).unwrap();
+        assert_eq!(usable_initial_session(session.to_str(), &other, &[]), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn usable_initial_session_rejects_corrupt_or_non_jsonl_files() {
+        let dir = scratch_dir("invalid");
+        let txt = dir.join("chat.txt");
+        fs::write(&txt, "{\"type\":\"session\",\"id\":\"1\"}\n").unwrap();
+        assert_eq!(usable_initial_session(txt.to_str(), &dir, &[]), None);
+
+        let missing = dir.join("missing.jsonl");
+        assert_eq!(usable_initial_session(missing.to_str(), &dir, &[]), None);
+
+        let corrupt = dir.join("corrupt.jsonl");
+        fs::write(&corrupt, "not json\n").unwrap();
+        assert_eq!(usable_initial_session(corrupt.to_str(), &dir, &[]), None);
+
+        let wrong_type = dir.join("wrong.jsonl");
+        fs::write(&wrong_type, "{\"type\":\"message\",\"id\":\"1\"}\n").unwrap();
+        assert_eq!(usable_initial_session(wrong_type.to_str(), &dir, &[]), None);
+
+        let no_id = dir.join("noid.jsonl");
+        fs::write(&no_id, "{\"type\":\"session\"}\n").unwrap();
+        assert_eq!(usable_initial_session(no_id.to_str(), &dir, &[]), None);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

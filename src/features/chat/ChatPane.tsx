@@ -137,11 +137,12 @@ export const ChatPane = memo(function ChatPane({
   // 骨架，把真正的正文放到下一轮 task 里的 transition 中渲染：React 可以把这棵
   // 大树分片安排，中间的帧照样画（占位条还在动、点别的标签也有反馈），而不是
   // 整机“卡成 ppt”。挂载后不再变，流式渲染不受影响。
-  const [heavyReady, setHeavyReady] = useState(false);
+  const [heavyReady, setHeavyReady] = useState(() => groups.length <= 32);
   useEffect(() => {
+    if (heavyReady) return;
     const timer = window.setTimeout(() => startTransition(() => setHeavyReady(true)), 0);
     return () => window.clearTimeout(timer);
-  }, []);
+  }, [heavyReady]);
   const seenUserTurns = useRef(userTurns);
   if (userTurns !== seenUserTurns.current) {
     // 只有「多了一条提示」才是发送；切会话/重连 hydrate 一次换进整段历史不算。
@@ -320,8 +321,8 @@ export const ChatPane = memo(function ChatPane({
   );
 
   // 会话还没到：骨架屏占位，不要停在旧会话的内容上再突然换掉。
-  // 首帧（切换后的那一帧）也只有长会话才画骨架：短会话直接出正文，不闪。
-  if (transcript.loading || (!heavyReady && groups.length > 12)) {
+  // 首帧（切换后的那一帧）也只有长会话才画骨架：短/中会话直接出正文，不闪。
+  if (transcript.loading || (!heavyReady && groups.length > 32)) {
     return sheet(
       <>
         <div className="relative z-10 min-h-0 flex-1 overflow-hidden">
@@ -363,10 +364,11 @@ export const ChatPane = memo(function ChatPane({
   return sheet(
     <>
       <ForkBanner sessionFile={sessionFile} paneId={paneId} />
-      {/* Kept content during a reconnect: the screen is still the session the
-          user left, and saying so is the difference between "it is thinking"
-          and "it is lying to me". */}
-      {connection === "connecting" && transcript.messages.length > 0 ? (
+      {/* Kept content during a mobile host reconnect: the screen is still the
+          session the user left, and saying so is the difference between "it is
+          thinking" and "it is lying to me". Desktop warms Pi in the background
+          after instant local preview, so it does not show a reconnect pill. */}
+      {runtimeTarget === "mobile" && connection === "connecting" && transcript.messages.length > 0 ? (
         <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex justify-center">
           <span className="mt-2 rounded-full border border-stroke/60 bg-background-base/85 px-2.5 py-1 text-2xs text-ink-2 backdrop-blur">正在重连电脑…</span>
         </div>
