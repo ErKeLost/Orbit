@@ -587,9 +587,14 @@ jobs:
                       print(f'{platform}: {binary_name} was not built, not publishing that entry')
                       continue
                   raise SystemExit(f'{platform}: missing {binary_name} or its signature')
+              # 普通下载链接（releases/download/<tag>/<file>），不是 API 的 assets/<id>：
+              # api.github.com 匿名只有 60 次/小时/IP，共享出口（VPN、公司 NAT）上几乎
+              # 永远是 0，更新器就会拿到 403 API rate limit exceeded。这个链接走的是
+              # release-assets 的 CDN，没有那个配额。
               platforms[platform] = {
                   'signature': open(signature_file).read(),
-                  'url': f'https://api.github.com/repos/{repo}/releases/assets/{binary["id"]}',
+                  'url': binary.get('browser_download_url')
+                         or f'https://github.com/{repo}/releases/download/{release["tag_name"]}/{binary_name}',
               }
           manifest['platforms'] = {key: platforms[key] for key in sorted(platforms)}
           json.dump(manifest, open(manifest_path, 'w'), ensure_ascii=False, indent=2)
@@ -643,9 +648,18 @@ jobs:
           if missing:
               raise SystemExit(f'Missing updater platforms: {sorted(missing)}')
           for platform in required_platforms:
-              asset_id = update['platforms'][platform]['url'].rsplit('/', 1)[-1]
-              if asset_id not in ids:
-                  raise SystemExit(f'{platform} points outside this release: {asset_id}')
+              url = update['platforms'][platform]['url']
+              # 两种都认：老的 API 资产端点（assets/<id>）和普通下载链接
+              # （releases/download/<tag>/<name>）—— 只要指向的是这次发布的资产。
+              if '/releases/assets/' in url:
+                  asset_id = url.rsplit('/', 1)[-1]
+                  if asset_id not in ids:
+                      raise SystemExit(f'{platform} points outside this release: {asset_id}')
+                  continue
+              tail = url.partition('/releases/download/')[2]
+              tag, _, asset_name = tail.partition('/')
+              if tag != release['tag_name'] or asset_name not in names:
+                  raise SystemExit(f'{platform} points outside this release: {url}')
           print('All release assets and updater entries verified')
           PY
 
