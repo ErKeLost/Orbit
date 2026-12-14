@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.130
+
+- **更新器不再依赖 GitHub API 配额**：`latest.json` 里各平台的地址以前写的是 `api.github.com/.../releases/assets/<id>`，而匿名 API 是 60 次/小时/IP——共享出口（VPN 节点、公司 NAT）上这个额度几乎永远是 0，更新就报 `403 Forbidden`（同一个包的普通下载链接却是 200）。现在生成清单时改用 `browser_download_url`（`github.com/.../releases/download/<tag>/<file>`），它跳到 release-assets CDN，不消耗 API 配额；校验步骤两种形式都认，只要指向本次发布的资产。
+
 ## v1.0.129
 
 - **本轮文件改动条移至输入框正上方并紧凑居中展示**：从对话正文中移除宽条改动卡片，改为居中停靠在输入框上方的紧凑暖色玻璃条（默认单行 `N 个文件改动 +A −D · 查看改动`，点击向上展开文件列表且底部按钮不跳动，避免拉长对话区域）。
