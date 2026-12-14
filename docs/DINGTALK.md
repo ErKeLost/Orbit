@@ -96,7 +96,7 @@ REPLY_ACTION: develop
 
 ### 数字员工技能
 
-群可以勾选 Agent Skills（`SKILL.md`），告诉数字员工这个组的「我是谁、怎么判断、怎么交付」；规范见 [DINGTALK_SKILLS.md](DINGTALK_SKILLS.md)。Rust 按 Pi 自己的目录规则扫出本机能选的技能（`skills.rs`）：用户目录的 `~/.agents/skills`、`<agent dir>/skills`，项目里的 `.pi/skills` 和到仓库根为止的 `.agents/skills`（附加 root 一样）。设置里「默认技能」只能选用户级的，群绑定可以「跟随默认」或从用户级 + 本项目技能里多选；群自己选过的（哪怕是空）不再继承默认。
+群可以勾选 Agent Skills（`SKILL.md`），告诉数字员工这个组的「我是谁、怎么判断、怎么交付」；规范见 [DINGTALK_SKILLS.md](DINGTALK_SKILLS.md)。Rust 按 Pi 自己的目录规则扫出本机能选的技能（`skills.rs`）：用户目录的 `~/.agents/skills`、`<agent dir>/skills`，再加上只有这里扫、Pi 默认会话不加载的 `<agent dir>/dingtalk/skills`（给 `dws` 装的钉钉技能用），项目里的 `.pi/skills` 和到仓库根为止的 `.agents/skills`（附加 root 一样）。设置里「默认技能」只能选用户级的，群绑定可以「跟随默认」或从用户级 + 本项目技能里多选；群自己选过的（哪怕是空）不再继承默认。
 
 生效方式：判为需求后，开发会话的系统提示按绝对路径列出所选技能，要求开工前先读完每一份 `SKILL.md`，结束时按会话里实际的 `read` 事件核对（没读的记进 notes）；技能冲突时团队技能优先于通用流程技能，分支和命令以技能指向的项目规范文件（如仓库根的 `uniapp.md`）为准，代码风格以仓库 `AGENTS.md` 为准。开发会话只加载本机目录中能找到的技能。
 
