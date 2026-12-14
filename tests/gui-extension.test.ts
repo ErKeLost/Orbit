@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { applyGuiToolSelection, parseSessionMetadata, parseSuggestionText, readClassifierImages, suggestionConversation, suggestionFailure, suggestionUserText } from '../src-tauri/resources/gui-extension'
 import { enableFastSearchTools, FAST_SEARCH_TOOLS } from '../src-tauri/resources/search-tools'
 import { currentDateSection } from '../src-tauri/resources/current-date'
-import { STEERING_GUIDELINE } from '../src-tauri/resources/steering'
+import { PREAMBLE_GUIDELINE, STEERING_GUIDELINE } from '../src-tauri/resources/steering'
 import { enableWebSearchTool, formatWebSearchResult, resolveWebSearchSettings, webSearchRequest, WEB_SEARCH_TOOL } from '../src-tauri/resources/web-search'
 
 describe('agent-generated session metadata', () => {
@@ -306,5 +306,12 @@ describe('steering 的提示词', () => {
     expect(STEERING_GUIDELINE).toContain('先用一两句话直接回应')
     expect(STEERING_GUIDELINE).toContain('再继续工作')
     expect(STEERING_GUIDELINE).toContain('不要等这一轮全部做完')
+  })
+
+  test('每轮动手前先说一句，别只发工具调用', () => {
+    expect(PREAMBLE_GUIDELINE).toContain('先用一句话说明')
+    expect(PREAMBLE_GUIDELINE).toContain('不要一声不吭地只发工具调用')
+    // 简单确认类回答不该被迫展开成一大段。
+    expect(PREAMBLE_GUIDELINE).toContain('不必重复展开')
   })
 })
