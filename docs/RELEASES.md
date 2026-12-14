@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.123
+
+- **「无项目对话」固定在项目上面**：以前主目录只有几行散在「会话」顶上，一切进项目就像消失了，回去的路还藏在「项目」的加号菜单里。现在只要知道主目录，项目列表上方就有一条 **无项目对话**（当前就在主目录时是选中态，行尾显示它下面有几条会话），主目录的会话挂在这一段里，切到项目也不会跑掉。分组仍按每条会话自己的目录算，所以在项目里开出来的会话（包括从那个选择器选的）会出现在对应项目下面。
+
 ## v1.0.122
 
 - **移除团队模式（Team Mode）**：彻底移除团队群聊、Captain 全局巡检、成员/任务/产物侧栏分段、`team-extension.ts` 与相关前后端命令和 DiceBear 依赖，顶栏标签页、默认新会话与右侧检视栏（文件 / 历史）恢复纯粹简洁。
