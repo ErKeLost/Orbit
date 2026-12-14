@@ -59,9 +59,11 @@ struct RawEntry {
 }
 
 fn now_iso() -> Result<String, String> {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|e| e.to_string())
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?
+        .as_millis() as i64;
+    Ok(crate::sessions::ms_to_iso(ms))
 }
 
 fn validate_session_jsonl(path: &Path) -> Result<PathBuf, String> {
