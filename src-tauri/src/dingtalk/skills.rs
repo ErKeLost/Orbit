@@ -4,6 +4,10 @@
 //! 和 Pi 的资源加载器保持同一套目录：项目里的 `.pi/skills`、从项目目录往上到仓库根的
 //! `.agents/skills`，以及用户目录的 `<agent dir>/skills` 和 `~/.agents/skills`。Orbit 项目的
 //! 附加 root 各自按项目目录对待。同名技能先找到的算（项目优先于用户），Pi 也是这样。
+//!
+//! 多一个只有这里扫的目录：`<agent dir>/dingtalk/skills`。上面两个用户目录 Pi 在每个会话里
+//! 都会加载，装进去的技能（比如 `dws` 装的钉钉产品技能）就跟着进了所有项目的系统提示；
+//! 放进这个目录的只有群绑定能勾，Pi 的默认会话看不到。同名时它排在其余用户目录前面。
 //! 这里只读目录和 frontmatter，不执行任何东西；技能正文由会话里的 agent 自己 read。
 
 use serde::{Deserialize, Serialize};
@@ -62,14 +66,31 @@ pub(crate) fn discover(cwd: Option<&str>, roots: &[String]) -> Vec<Skill> {
             }
         }
     }
-    if let Ok(dir) = crate::sessions::agent_dir() {
-        scan_skills_dir(&dir.join("skills"), true, 0, SCOPE_USER, &mut found);
+    let agent_dir = crate::sessions::agent_dir().ok();
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    collect_user(agent_dir.as_deref(), home.as_deref(), &mut found);
+    dedupe(found)
+}
+
+/// 用户目录里的技能，按这个顺序：`<agent dir>/dingtalk/skills`（只有群绑定能勾，Pi 的默认
+/// 会话不加载，见模块说明）、`<agent dir>/skills`、`~/.agents/skills`。后两个 Pi 在每个会话里
+/// 都加载；`<agent dir>/skills` 里常是指向 `~/.agents/skills` 的链接，同名会出现两次，
+/// 由 [`dedupe`] 留先找到的那个。
+fn collect_user(agent_dir: Option<&Path>, home: Option<&Path>, found: &mut Vec<Skill>) {
+    if let Some(dir) = agent_dir {
+        scan_skills_dir(&dir.join("dingtalk").join("skills"), false, 0, SCOPE_USER, found);
+        scan_skills_dir(&dir.join("skills"), true, 0, SCOPE_USER, found);
     }
-    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-        scan_skills_dir(&PathBuf::from(home).join(".agents").join("skills"), false, 0, SCOPE_USER, &mut found);
+    if let Some(home) = home {
+        scan_skills_dir(&home.join(".agents").join("skills"), false, 0, SCOPE_USER, found);
     }
-    // 同名只留第一个：项目里的优先于用户目录的（`~/.pi/agent/skills` 里常是指向
-    // `~/.agents/skills` 的链接，同名会出现两次）。
+}
+
+/// 同名只留第一个：项目里的优先于用户目录的，`<agent dir>/dingtalk/skills` 里的优先于其余
+/// 用户目录的。最后按作用域、再按名字排序。
+fn dedupe(found: Vec<Skill>) -> Vec<Skill> {
     let mut seen = HashSet::new();
     let mut skills: Vec<Skill> = found.into_iter().filter(|skill| seen.insert(skill.name.clone())).collect();
     skills.sort_by(|a, b| a.scope.cmp(&b.scope).then_with(|| a.name.cmp(&b.name)));
@@ -276,6 +297,8 @@ mod tests {
             "pi" => root.join(".pi").join("skills").join(name),
             "agents" => root.join(".agents").join("skills").join(name),
             "user" => root.join("home").join(".agents").join("skills").join(name),
+            "agent-skills" => root.join("skills").join(name),
+            "dingtalk" => root.join("dingtalk").join("skills").join(name),
             _ => unreachable!(),
         };
         fs::create_dir_all(&dir).unwrap();
@@ -359,6 +382,37 @@ mod tests {
         let long = format!("## 判断\n{}", "规则".repeat(2000));
         assert_eq!(draft_sections(&long).map(|text| text.chars().count()), Some(MAX_TRIAGE_CHARS));
         assert!(draft_sections(&format!("## 角色\n{}\n## 判断\n{}", "a".repeat(3000), "b".repeat(3000))).unwrap().chars().count() <= MAX_DRAFT_CHARS);
+    }
+
+    #[test]
+    fn the_dingtalk_directory_under_the_agent_dir_is_listed_first_among_user_dirs() {
+        let root = std::env::temp_dir().join(format!("orbit-dingtalk-skills-dir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let agent = root.join("agent");
+        skill_dir(&agent, "dingtalk", "dws-tool", "---\ndescription: only bindings pick this\n---\n");
+        skill_dir(&agent, "agent-skills", "plain", "---\ndescription: pi loads this everywhere\n---\n");
+        skill_dir(&root, "user", "shared", "---\ndescription: agents dir\n---\n");
+        // 同名两份：dingtalk/skills 里的赢，~/.agents/skills 里的是旧位置。
+        skill_dir(&agent, "dingtalk", "both", "---\ndescription: from dingtalk dir\n---\n");
+        skill_dir(&root, "user", "both", "---\ndescription: from agents dir\n---\n");
+
+        let mut found = Vec::new();
+        collect_user(Some(&agent), Some(&root.join("home")), &mut found);
+        let skills = dedupe(found);
+        let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
+        assert_eq!(names, ["both", "dws-tool", "plain", "shared"], "{names:?}");
+        assert!(skills[0].path.contains("dingtalk/skills/both/SKILL.md"), "{}", skills[0].path);
+        assert_eq!(skills[0].description, "from dingtalk dir");
+        assert!(skills.iter().all(|skill| skill.scope == SCOPE_USER));
+
+        // 没有 agent dir（读不到配置）时只剩 ~/.agents/skills；没有 home 时什么都不扫。
+        let mut found = Vec::new();
+        collect_user(None, Some(&root.join("home")), &mut found);
+        assert_eq!(found.iter().map(|skill| skill.name.as_str()).collect::<Vec<_>>(), ["both", "shared"]);
+        let mut found = Vec::new();
+        collect_user(Some(&agent), None, &mut found);
+        assert_eq!(found.iter().map(|skill| skill.name.as_str()).collect::<Vec<_>>(), ["both", "dws-tool", "plain"]);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
