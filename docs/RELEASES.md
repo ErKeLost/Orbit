@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.127
+
+- **多阶段编排（`run_workflow`）直接融入调用链，且每个子 Agent 可点击打开独立会话**：取消此前浮在输入框上方的独立白底卡片，将 Phase → Task 树直接嵌进 `Worked for …` 调用链轨道中；后端流式回传并持久化每个任务的真实 `.jsonl` 会话路径与工作目录，点击任意任务即可直接打开该子 Agent 自己的完整对话会话（右键支持右侧分屏打开与复制路径），普通已结束的子 Agent 行点击也会直达独立会话。
+- **统一 `/plan`、`/goal`、`/btw`、子 Agent 实时抽屉与分叉横幅视觉质感**：改为与输入框完全齐平的 `bg-fill-weak` 暖色玻璃材质和细线边框，去掉多层套盒、孤立网格空洞和密集灰色胶囊标签。
+
 ## v1.0.126
 
 - **修复 Android 端 `session_fork` 编译与 Windows Hooks 单元测试兼容性**：移除 `session_fork` 对桌面专属 `time` crate 的依赖（改为复用纯 `std` 的 `sessions::ms_to_iso`），并将 Hooks 测试命令改为跨平台脚本，完整包含 `v1.0.125` 全部 Agent 运行时升级与全局右键菜单能力。
