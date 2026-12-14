@@ -267,13 +267,15 @@ it("无项目对话永远排在项目上面，切进项目之后也不消失", a
   const section = () => host.querySelector('section[aria-label="无项目对话"]');
   expect(section()).not.toBeNull();
   expect(section()?.textContent).toContain("无项目对话");
+  // 只是一个分区标题（和「项目」同一个组件），不是一行可点的东西。
+  expect(section()?.textContent).not.toMatch(/无项目对话[\s\S]*\d$/);
   // 主目录的会话挂在这一段里，不再混进项目的日期分组。
   await vi.waitFor(() => expect(row(loose)).not.toBeNull());
   expect(section()?.contains(row(loose))).toBe(true);
   expect(host.querySelector('section[aria-label="今天"]')?.contains(row(loose))).toBe(false);
-
-  // 切到主目录范围：这一段还在，只是变成选中态。
-  await act(async () => useWorkspace.getState().set({ cwd: home, workspaceMode: "home" }));
-  expect(section()).not.toBeNull();
-  expect(section()?.querySelector('[aria-current="true"]')).not.toBeNull();
+  // 加号在主目录开一条新会话。
+  const create = vi.spyOn(workspaceTabs, "create").mockResolvedValue();
+  const plus = [...(section()?.querySelectorAll("button") ?? [])].find(button => button.getAttribute("aria-label") === "在主目录新建会话");
+  await act(async () => plus?.click());
+  expect(create).toHaveBeenCalledWith(home);
 });

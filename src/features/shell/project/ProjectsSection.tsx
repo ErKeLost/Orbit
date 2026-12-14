@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { useMemo, type MouseEvent as ReactMouseEvent } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
   derivedProjectColor,
@@ -8,10 +8,9 @@ import {
   type Project,
 } from "../../../lib/projects";
 import { useAnimatedReorder } from "../../../shared/hooks/useAnimatedReorder";
-import { Popover } from "../../../shared/ui/Popover";
 import { ParallaxImage } from "../../../shared/ui/ParallaxImage";
-import { MenuItem } from "../../../shared/ui/controls";
-import { Folder, FolderOpen, FolderPlus, MessageSquare, MoreHorizontal, Plus } from "../../../shared/ui/icons";
+import { Folder, FolderOpen, FolderPlus, MessageSquare, MoreHorizontal } from "../../../shared/ui/icons";
+import { SectionHeader } from "./SectionHeader";
 import { TerminalSpinner } from "../TerminalSpinner";
 
 /**
@@ -20,53 +19,6 @@ import { TerminalSpinner } from "../TerminalSpinner";
  *
  * 行内还能拖动排序、右键改名字 / Logo / 目录 / 归档。
  */
-
-/** 分段标题：只有名字和「打开项目」的加号菜单，右侧不再挂数量。 */
-function SectionHeader({
-  label,
-  onAdd,
-  extraItem,
-}: {
-  label: string;
-  onAdd?: () => void;
-  extraItem?: { label: string; icon: ReactNode; onClick: () => void };
-}) {
-  const anchor = useRef<HTMLButtonElement>(null);
-  const [menu, setMenu] = useState(false);
-  return (
-    <div className="flex h-8 items-center gap-1 px-3 pb-1 pt-3">
-      <span className="min-w-0 flex-1 truncate px-0.5 text-2xs leading-5 text-ink-3">{label}</span>
-      {onAdd ? (
-        <>
-          <button
-            ref={anchor}
-            type="button"
-            title="打开项目"
-            aria-label="打开项目"
-            aria-haspopup="menu"
-            aria-expanded={menu}
-            onClick={() => setMenu((value) => !value)}
-            className="grid size-5 shrink-0 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1 aria-expanded:bg-fill-strong aria-expanded:text-ink-1"
-          >
-            <Plus className="size-3.5" strokeWidth={1.75} />
-          </button>
-          {menu ? (
-            <Popover anchor={anchor} align="start" width={230} onDismiss={() => setMenu(false)} role="menu" aria-label="打开项目" className="p-1">
-              <MenuItem icon={<FolderPlus strokeWidth={1.75} />} onClick={() => { setMenu(false); onAdd(); }}>
-                打开文件夹…
-              </MenuItem>
-              {extraItem ? (
-                <MenuItem icon={extraItem.icon} onClick={() => { setMenu(false); extraItem.onClick(); }}>
-                  {extraItem.label}
-                </MenuItem>
-              ) : null}
-            </Popover>
-          ) : null}
-        </>
-      ) : null}
-    </div>
-  );
-}
 
 type SortableApi = ReturnType<typeof useAnimatedReorder>;
 

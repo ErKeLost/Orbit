@@ -43,7 +43,6 @@ import {
   Inbox as InboxIcon,
   ArrowDownCircle,
   Loader,
-  MessageSquare,
   Plus,
   Search,
   Settings,
@@ -59,6 +58,7 @@ import { DevModeSlot, IS_MAC, MOD, ResizeHandle, TabVisitNav } from "../chrome";
 import { TerminalSpinner } from "../TerminalSpinner";
 import { SessionWorktreesDialog } from "../../chat/SessionWorktreesDialog";
 import { ProjectContextMenu } from "./ProjectContextMenu";
+import { SectionHeader } from "./SectionHeader";
 import { ProjectsSection } from "./ProjectsSection";
 import { useShell } from "../shellStore";
 import { ProjectEditorDialog } from "./ProjectEditorDialog";
@@ -402,7 +402,6 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
    * 当前就在主目录时，无目录会话就是这一列，不再单独顶上一块。
    * 切到项目后，它们整块留在项目会话上面，不跟着日期分组混进去。
    */
-  const viewingLooseScope = Boolean(homeDir && cwd && sameScope(cwd, homeDir));
   const looseSessions = useMemo(
     () => (homeDir ? railSessions.filter((entry) => sameScope(entry.project, homeDir)) : []),
     [homeDir, railSessions],
@@ -577,29 +576,20 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
           </div>
 
           <div ref={lockOverscroll} className="sidebar-scroll flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-none pb-2">
-            {/* 无项目对话：主目录。永远在「项目」上面单独一段——它是另一种范围，
-                不是某个项目；切进项目之后也还在，找得到之前那些没挂项目的会话。 */}
+            {/* 无项目对话：和「项目」并列的一种范围，所以标题也用同一个 SectionHeader
+                （同样的字号、同样的上边距）。它本身不是一行可点的东西：加号在主目录开
+                新会话，回来的路是点下面列出来的某条会话。 */}
             {homeDir ? (
               <section aria-label="无项目对话" className="mb-2 shrink-0">
-                <button
-                  type="button"
-                  aria-current={viewingLooseScope ? "true" : undefined}
-                  title={homeDir}
-                  onClick={() => void chooseHome()}
-                  className={`mx-2 flex h-7 w-[calc(100%-1rem)] min-w-0 items-center gap-2 rounded-md px-2 text-left text-xs transition-colors duration-150 hover:bg-fill-strong ${
-                    viewingLooseScope ? "bg-fill-strong text-ink-1" : "text-ink-2"
-                  }`}
-                >
-                  {busyProject === homeDir ? (
-                    <TerminalSpinner className="size-3.5 shrink-0" />
-                  ) : (
-                    <MessageSquare className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} />
-                  )}
-                  <span className="min-w-0 flex-1 truncate">无项目对话</span>
-                  {looseSessions.length ? <span className="shrink-0 text-2xs tabular-nums text-ink-3">{looseSessions.length}</span> : null}
-                </button>
+                <SectionHeader
+                  label="无项目对话"
+                  onNewSession={() => {
+                    useWorkspace.getState().set({ panel: "chat" });
+                    void tabs.create(homeDir).catch(report);
+                  }}
+                />
                 {looseSessions.length ? (
-                  <div className="mt-px flex flex-col gap-px px-2">
+                  <div className="flex flex-col gap-px px-2">
                     {looseSessions.map(renderSession)}
                   </div>
                 ) : null}
