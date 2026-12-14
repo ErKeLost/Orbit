@@ -5,7 +5,7 @@ import { isSessionBusy, useWorkspace, type WorkspaceMode } from "../../lib/store
 import { normalizeProjectPath, sessionPathKey } from "../../lib/projects";
 import { useArchivedSessionPaths } from "../../lib/session-archive";
 import {
-  cachedTranscript,
+  cachedPreviewTranscript,
   changeSession,
   connect,
   closeWorkspaceConnection,
@@ -256,7 +256,7 @@ async function runShow(id: string, cwd: string, requestedTarget: string) {
     return;
   }
   const stale = live ? bound : "";
-  const cached = revivePath ? cachedTranscript(revivePath) : undefined;
+  const cached = revivePath ? cachedPreviewTranscript(revivePath) : undefined;
   // 首页和标签页用同一套规则：能复用就复用，否则开一条新的。用随机 id 而不是
   // 固定 `<cwd>#home`，避免首页被升格成标签页后，新首页和它抢同一个连接。
   const target = foreignLive ? `${workspace.cwd}#${crypto.randomUUID()}` : requestedTarget;
@@ -770,8 +770,8 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string }
   const workspace = shell.newWorkspace(cwd, target);
   shell.updateWorkspace(workspace.id, { sessionPath: session.path });
   primeConnectionSnapshot(target);
-  // 之前开过这个会话：先把缓存正文画上去，连 pi 进程的时间也不用看骨架屏。
-  const cached = cachedTranscript(session.path);
+  // 之前开过或 pointerdown 预热过的会话：先把缓存正文画上去，连 pi 进程的时间也不用看骨架屏。
+  const cached = cachedPreviewTranscript(session.path);
   if (cached) patchConnectionSnapshot(target, { transcript: cached }, session.path);
   if (hasWorkspaceConnection(target)) {
     focusWorkspaceConnection(target, cwd);

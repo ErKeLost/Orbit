@@ -24,11 +24,13 @@ let piModel = defaultModel;
 /** Pi 收到的命令，按顺序。 */
 const sent: { type: string; modelId?: string }[] = [];
 let refuseSetModel = false;
+let piSessionFile: string | undefined;
 
 beforeEach(() => {
   sent.length = 0;
   refuseSetModel = false;
   piModel = defaultModel;
+  piSessionFile = undefined;
   useWorkspace.setState({ connectionId: id, runtimeTarget: "desktop", connection: "offline", state: null, error: null });
 });
 
@@ -39,7 +41,7 @@ afterEach(() => {
 function piState(): RpcSessionState {
   return {
     model: piModel, thinkingLevel: "off", isStreaming: false, isCompacting: false, steeringMode: "one-at-a-time", followUpMode: "one-at-a-time",
-    sessionId: "session-1", autoCompactionEnabled: false, messageCount: 0, pendingMessageCount: 0,
+    sessionId: "session-1", ...(piSessionFile ? { sessionFile: piSessionFile } : {}), autoCompactionEnabled: false, messageCount: 0, pendingMessageCount: 0,
   };
 }
 
@@ -47,10 +49,14 @@ function piState(): RpcSessionState {
  * 真实链路里 `pi_send` 只写 stdin，回包是 reader 线程从 stdout 读出来经 Channel 送回的。
  * 这里让 `pi_send` 按 Pi 的真实状态立刻回一包。
  */
-function bridge(configuredModel?: { provider: string; id: string }) {
+function bridge(configuredModel?: { provider: string; id: string }, options?: { honorDirectSession?: boolean }) {
   let channel: { onmessage(event: unknown): void };
   invoke.mockImplementation(async (name, args) => {
-    if (name === "pi_connect") { channel = args.onEvent; return { pid: 1, defaultModel: configuredModel }; }
+    if (name === "pi_connect") {
+      channel = args.onEvent;
+      if (options?.honorDirectSession && typeof args.sessionPath === "string") piSessionFile = args.sessionPath;
+      return { pid: 1, defaultModel: configuredModel };
+    }
     if (name === "set_default_model") return { provider: args.provider, id: args.modelId };
     if (name === "pi_disconnect") return;
     if (name !== "pi_send") throw new Error(`unexpected request ${name}`);
@@ -92,6 +98,15 @@ it("leaves the model alone when opening a historical session", async () => {
   await startConnection(cwd, id, { sessionPath: "/fixture/history.jsonl" });
   expect(commands()).toContain("switch_session");
   expect(commands()).not.toContain("set_model");
+});
+
+it("skips switch_session and redundant get_state when pi_connect boots directly into sessionPath", async () => {
+  bridge({ provider: chosen.provider, id: chosen.id }, { honorDirectSession: true });
+  await startConnection(cwd, id, { sessionPath: "/fixture/history.jsonl" });
+  expect(invoke).toHaveBeenCalledWith("pi_connect", expect.objectContaining({ cwd, connectionId: id, sessionPath: "/fixture/history.jsonl" }));
+  expect(commands()).toEqual(["get_state", "get_messages"]);
+  expect(current(id).state?.sessionFile).toBe("/fixture/history.jsonl");
+  expect(current(id).connection).toBe("online");
 });
 
 it("does not push anything when Pi already came up with the chosen model", async () => {

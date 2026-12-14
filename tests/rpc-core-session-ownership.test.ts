@@ -86,6 +86,8 @@ beforeEach(() => {
   core.snapshots.clear()
   core.transcriptOwners.clear()
   core.transcriptCache.clear()
+  core.forgetCachedTranscript(A)
+  core.forgetCachedTranscript(B)
   core.syncedModes.clear()
   script.session = A
   script.files = new Map([[A, "A 的消息"], [B, "B 的消息"]])
@@ -215,6 +217,29 @@ describe("disk projection cache", () => {
     await core.loadMessages("c", A)
     expect(projections).toBe(1)
     expect(script.sent).not.toContain("get_messages")
+  })
+
+  test("a branched file still previews immediately and keeps the reference when Pi agrees", async () => {
+    script.branch = "A 的消息"
+    const primed = await core.primeProjection(A)
+    expect(primed?.exact).toBe(false)
+    expect(firstText(primed!.transcript)).toBe("A 的消息")
+    expect(core.cachedTranscript(A)).toBeUndefined()
+    expect(core.cachedPreviewTranscript(A)).toBe(primed!.transcript)
+
+    await core.loadMessages("c", A)
+    // Authoritative reconciliation still queried Pi, and reused the identical preview reference.
+    expect(script.sent.filter(type => type === "get_messages")).toHaveLength(1)
+    expect(snapshot("c").transcript).toBe(primed!.transcript)
+    expect(core.transcriptOwner("c")).toEqual({ sessionFile: A, pending: false })
+  })
+
+  test("loadMessages skips get_state when knownState is already supplied", async () => {
+    await core.primeProjection(A)
+    await core.loadMessages("c", A, state() as never)
+    expect(script.sent).not.toContain("get_state")
+    expect(script.sent).not.toContain("get_messages")
+    expect(firstText(snapshot("c").transcript)).toBe("A 的消息")
   })
 })
 
