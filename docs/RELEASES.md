@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.133
+
+- **彻底修掉点击会话/文件/子 Agent 时频繁二次重渲与闪骨架屏的问题**：
+  - 打开已有会话连接期间跳过先写入启动临时空会话 `state`，避免把预加载的正文误判为孤儿清成骨架屏再重绘第二遍；`rpc-core.patch`、`loadMessages` 与 `workspaceStore.set` 对无变化字段短路跳过，不再白触发全局重渲。
+  - 合并 `shellStore.openFile` 原本拆成两次的 `set`（`fileOpenSeq` + `patchActive`）为单次原子提交；`focusFile` 命中已聚焦标签时零提交；`SurfaceTabs` 去掉 `pointerDown` + `click` 里重复的三次聚焦调用；`WorkspaceSurface` 去掉 `ChatPane` 因绑定 `connectionId` 触发的无意义卸载重挂。
+  - 收窄 `SubagentSessionView` 订阅范围与历史加载去重，无关父会话工具更新不再连带重渲右侧子 Agent 面板。
+
 ## v1.0.132
 
 - **点击任意子 Agent 直接在右侧面板打开独立标签页，不再切走当前主会话**：新增 `SubagentSessionView` 右侧面板标签（支持同时打开多个子 Agent 并排切换），通过 Rust `session_project` 零延迟直接渲染真实 `.jsonl` 完整对话与调用链，同时实时订阅 `gui-agent-stream` 展示运行中的思考、工具调用、流式正文、跳动计时器，并支持直接插话纠偏与中止；顶部仍保留「独立会话」按钮按需提升为主标签页。
