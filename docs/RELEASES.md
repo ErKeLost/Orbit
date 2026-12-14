@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.129
+
+- **本轮文件改动条移至输入框正上方并紧凑居中展示**：从对话正文中移除宽条改动卡片，改为居中停靠在输入框上方的紧凑暖色玻璃条（默认单行 `N 个文件改动 +A −D · 查看改动`，点击向上展开文件列表且底部按钮不跳动，避免拉长对话区域）。
+- **清理聊天界面多余的状态占位文案**：删除本轮改动条上的「本轮仍在进行」、等待态闪烁的「正在思考 / 正在运行 / 执行 xxx」、空任务栏的「正在写下…」、子 Agent 活动条与抽屉里的「正在启动 / 正在处理 / 等待启动 / 进行中」及 `/btw` 抽屉占位提示，界面更克制干净。
+
 ## v1.0.128
 
 - **钉钉技能有了专属目录，不再混进写代码的会话**：群绑定能勾选的技能新增扫描 `<agent dir>/dingtalk/skills`（默认 `~/.pi/agent/dingtalk/skills`），这个目录 Pi 的默认会话不加载。以前放在 `~/.agents/skills` 或 `~/.pi/agent/skills` 里的技能（比如 `dws` 装的 `dingtalk-*`）会进每个会话的系统提示，每轮多带几千 token；挪到新目录后只有钉钉群绑定能选，写代码的会话看不到。同名时新目录优先。
