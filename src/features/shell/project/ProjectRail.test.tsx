@@ -255,3 +255,25 @@ it("keeps the owner project selected and opens a sibling in its actual checkout"
     useWorktreeProjects.setState(ownerMap, true);
   }
 });
+
+it("无项目对话永远排在项目上面，切进项目之后也不消失", async () => {
+  const home = "/Users/me";
+  const loose: Session = { ...makeSession("无项目那边", 0), cwd: home, path: "/sessions/loose.jsonl", id: "loose" };
+  queryClient.setQueryData(["pi", "sessions", home], [loose]);
+  useWorkspace.getState().set({ homeDir: home, cwd, workspaceMode: "project", liveSessions: [] });
+
+  await act(async () => root.render(<QueryClientProvider client={queryClient}><ProjectRail visible onSearch={onSearch} /></QueryClientProvider>));
+
+  const section = () => host.querySelector('section[aria-label="无项目对话"]');
+  expect(section()).not.toBeNull();
+  expect(section()?.textContent).toContain("无项目对话");
+  // 主目录的会话挂在这一段里，不再混进项目的日期分组。
+  await vi.waitFor(() => expect(row(loose)).not.toBeNull());
+  expect(section()?.contains(row(loose))).toBe(true);
+  expect(host.querySelector('section[aria-label="今天"]')?.contains(row(loose))).toBe(false);
+
+  // 切到主目录范围：这一段还在，只是变成选中态。
+  await act(async () => useWorkspace.getState().set({ cwd: home, workspaceMode: "home" }));
+  expect(section()).not.toBeNull();
+  expect(section()?.querySelector('[aria-current="true"]')).not.toBeNull();
+});

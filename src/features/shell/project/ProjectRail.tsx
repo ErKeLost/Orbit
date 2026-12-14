@@ -43,6 +43,7 @@ import {
   Inbox as InboxIcon,
   ArrowDownCircle,
   Loader,
+  MessageSquare,
   Plus,
   Search,
   Settings,
@@ -406,9 +407,11 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
     () => (homeDir ? railSessions.filter((entry) => sameScope(entry.project, homeDir)) : []),
     [homeDir, railSessions],
   );
+  // 主目录会话只在上面「无项目对话」那一段里出现，不再混进项目会话的日期分组；
+  // 切到项目里也不会整块消失（以前它们挂在「会话」顶上，一换项目就找不到了）。
   const projectSessions = useMemo(
-    () => (viewingLooseScope ? railSessions : railSessions.filter((entry) => !homeDir || !sameScope(entry.project, homeDir))),
-    [homeDir, railSessions, viewingLooseScope],
+    () => railSessions.filter((entry) => !homeDir || !sameScope(entry.project, homeDir)),
+    [homeDir, railSessions],
   );
   /**
    * 项目会话按最近活动分组。29 条排成一列、每条都一样重，读起来就是一堵墙；
@@ -574,6 +577,34 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
           </div>
 
           <div ref={lockOverscroll} className="sidebar-scroll flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-none pb-2">
+            {/* 无项目对话：主目录。永远在「项目」上面单独一段——它是另一种范围，
+                不是某个项目；切进项目之后也还在，找得到之前那些没挂项目的会话。 */}
+            {homeDir ? (
+              <section aria-label="无项目对话" className="mb-2 shrink-0">
+                <button
+                  type="button"
+                  aria-current={viewingLooseScope ? "true" : undefined}
+                  title={homeDir}
+                  onClick={() => void chooseHome()}
+                  className={`mx-2 flex h-7 w-[calc(100%-1rem)] min-w-0 items-center gap-2 rounded-md px-2 text-left text-xs transition-colors duration-150 hover:bg-fill-strong ${
+                    viewingLooseScope ? "bg-fill-strong text-ink-1" : "text-ink-2"
+                  }`}
+                >
+                  {busyProject === homeDir ? (
+                    <TerminalSpinner className="size-3.5 shrink-0" />
+                  ) : (
+                    <MessageSquare className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} />
+                  )}
+                  <span className="min-w-0 flex-1 truncate">无项目对话</span>
+                  {looseSessions.length ? <span className="shrink-0 text-2xs tabular-nums text-ink-3">{looseSessions.length}</span> : null}
+                </button>
+                {looseSessions.length ? (
+                  <div className="mt-px flex flex-col gap-px px-2">
+                    {looseSessions.map(renderSession)}
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
             {/* 项目段：切项目的唯一入口。 */}
             <ProjectsSection
               projects={visibleProjects}
@@ -613,21 +644,13 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
                 </button>
                 {sessionsOpen ? (
                   <div className="flex flex-col pb-1">
-                    {/* 无目录会话直接排在「会话」下面：它们就是最近的几条，不再单挂一行说明。 */}
-                    {!viewingLooseScope && looseSessions.length > 0 ? (
-                      <section aria-label={LOOSE_LABEL}>
-                        <div className="flex flex-col gap-px px-2">
-                          {looseSessions.map(renderSession)}
-                        </div>
-                      </section>
-                    ) : null}
                     {sessionAgeSections.map((group, index) => (
                       <section key={group.id} aria-label={group.label}>
                         {/* 分组标题：11px、40% 灰，只做分隔不做主角。第一个分组紧贴
                             「会话」，那圈 pt-4 在这里只是一道空档，收掉。 */}
                         <h3
                           className={`flex items-center gap-2 px-3 pb-1 text-2xs font-medium text-ink-3 ${
-                            index === 0 && (viewingLooseScope || looseSessions.length === 0) ? "pt-0.5" : "pt-4"
+                            index === 0 ? "pt-0.5" : "pt-4"
                           }`}
                         >
                           <span className="min-w-0 truncate">{group.label}</span>
