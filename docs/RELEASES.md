@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.125
+
+- **Agent 运行时与 Subagent 委派全面升级**：内置 `research`（只读探索）、`verifier`（独立验证）、`self` 角色并支持发现 `.agents/agents/*.md` / `.pi/agents/*.md` 与运行时 `define_subagent`；支持 `workspace: "branch"` 自动创建独立 Git Worktree 隔离改动、同辈 `fork_from` 上下文分叉、嵌套深度提升至 10 及子进程扩展继承；新增子 Agent 实时流式观测与人工接管抽屉（`AgentLiveDrawer`），默认开启多 Agent 协作。
+- **原生 Session Fork、Worktree Fork 与 `/btw` 只读旁路提问**：Rust 端原生操作 JSONL 树实现当前目录分叉、独立 Worktree 分叉与中段分叉悬空工具调用裁剪；对话内支持任意轮次分叉、父子谱系条与分屏对比；新增 `/btw <问题>` 与划词 `Ask /btw` 只读旁路抽屉，不污染主会话且支持一键提升为独立会话。
+- **生命周期 Hooks、`/goal` 自治目标、`/run-workflow` 编排、双模型路由、`/learn` 与 `/plan` 审批门禁**：支持 `.agents/hooks.json` / `.pi/hooks.json` 桥接 `SessionStart` / `PreInvocation` / `PreToolUse` / `PostToolUse` / `Stop`（含 `continuation_active` 防循环）；新增 `/goal` 自主闭环、`/run-workflow` 多阶段并行编排、`orbit/orchestrator` 双模型路由、源码指纹锚定记忆 `/learn` 与 `/plan` 只读规划审批门禁。
+- **全局右键菜单体系补齐**：新增统一 `ContextMenuHost` 与全应用兜底菜单，补齐 Markdown（外链打开与复制链接/Markdown 链接、文件芯片路径与行号、图片预览/复制/另存为、代码块与围栏复制、表格单元格/整行/Markdown/TSV 复制）、聊天转录与划词「引用」、终端与标签页、代码编辑器、目录视图、子 Agent 活动、Git 变更与提交历史、本轮改动、全局搜索、搜索来源、产物、笔记、收件箱与自动化列表的右键菜单。
+
 ## v1.0.124
 
 - **「无项目对话」改成和「项目」一样的分区标题**：它本来就是和项目并列的另一种范围，以前却做成一行带图标、带计数、可点击的会话式行。现在两段用同一个 `SectionHeader`（同字号、同一个上边距，所以和上面「移动端」之间的距离也一致），标题右侧的加号在主目录开一条新会话，回到旧对话直接点下面列出的那一条。
