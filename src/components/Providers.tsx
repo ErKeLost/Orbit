@@ -1,6 +1,7 @@
 import { useEffect, type ReactNode } from "react";
 import { LazyMotion, MotionConfig, domAnimation } from "motion/react";
 import { PromptProvider } from "../shared/ui/PromptProvider";
+import { ContextMenuHost } from "../shared/ui/ContextMenuHost";
 import { ToastHost } from "./ToastHost";
 import { UpdateChecker } from "./UpdateChecker";
 import { installAppearance } from "../lib/appearance";
@@ -54,6 +55,7 @@ export function Providers({ children }: { children: ReactNode }) {
           <RemoteThemeSync />
           <UpdateChecker />
           <ToastHost />
+          <ContextMenuHost />
           {children}
         </PromptProvider>
       </MotionConfig>

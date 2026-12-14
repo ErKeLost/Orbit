@@ -96,6 +96,7 @@ function resolveMediaSource(raw: string, cwd: string): ResolvedSource {
 /** 手机：文件在另一台机器上，只能通过配对 socket 要字节再转 object URL。 */
 function RemoteLocalMedia(props: {
   path: string;
+  rawSrc?: string;
   media: MediaKind;
   alt: string;
   standalone: boolean;
@@ -113,7 +114,7 @@ function RemoteLocalMedia(props: {
     setObjectUrl(next);
     return () => URL.revokeObjectURL(next);
   }, [bytes.data]);
-  return <MediaElement {...props} src={objectUrl} />;
+  return <MediaElement {...props} localPath={props.path} src={objectUrl} />;
 }
 
 function MarkdownMediaUnavailable({ alt, detail }: { alt?: string; detail?: string }) {
@@ -133,14 +134,14 @@ function formatDuration(seconds: number) {
   return `${minutes}:${String(rest).padStart(2, "0")}`;
 }
 
-function MarkdownAudio({ src, name }: { src: string | null; name: string }) {
+function MarkdownAudio({ src, name, localPath, rawSrc }: { src: string | null; name: string; localPath?: string; rawSrc?: string }) {
   const ref = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
   const [duration, setDuration] = useState(0);
   const [failed, setFailed] = useState(false);
   if (failed) return <MarkdownMediaUnavailable alt={name} />;
   return (
-    <span className="md-audio">
+    <span className="md-audio" data-media-kind="audio" data-media-path={localPath} data-media-raw={rawSrc ?? src ?? undefined}>
       <audio
         ref={ref}
         src={src ?? undefined}
@@ -189,6 +190,8 @@ function MediaElement({
   standalone,
   title,
   fallbackSrc,
+  localPath,
+  rawSrc,
 }: {
   media: MediaKind;
   src: string | null;
@@ -196,6 +199,8 @@ function MediaElement({
   standalone: boolean;
   title?: string;
   fallbackSrc?: string;
+  localPath?: string;
+  rawSrc?: string;
 }) {
   const [failed, setFailed] = useState(false);
   const size = sizeFromTitle(title);
@@ -203,7 +208,7 @@ function MediaElement({
 
   if (media === "audio") {
     if (failedSrc) return <MarkdownMediaUnavailable alt={alt} />;
-    return <MarkdownAudio src={src} name={alt || "audio"} />;
+    return <MarkdownAudio src={src} name={alt || "audio"} localPath={localPath} rawSrc={rawSrc} />;
   }
   if (media === "video") {
     if (failedSrc) return <MarkdownMediaUnavailable alt={alt} />;
@@ -214,13 +219,22 @@ function MediaElement({
         controls
         preload="metadata"
         data-standalone={standalone ? "" : undefined}
+        data-media-kind="video"
+        data-media-path={localPath}
+        data-media-raw={rawSrc ?? src ?? undefined}
         onError={() => setFailed(true)}
       />
     );
   }
   if (media === "pdf") {
     return (
-      <a className="md-file-chip" href={src ?? fallbackSrc ?? "#"} target="_blank" rel="noreferrer">
+      <a
+        className="md-file-chip"
+        href={src ?? fallbackSrc ?? "#"}
+        data-file-path={localPath}
+        target="_blank"
+        rel="noreferrer"
+      >
         <span className="md-file-chip-label">{alt || src || "PDF"}</span>
       </a>
     );
@@ -237,6 +251,8 @@ function MediaElement({
       loading="lazy"
       decoding="async"
       data-standalone={standalone ? "" : undefined}
+      data-media-path={localPath}
+      data-media-raw={rawSrc ?? src ?? undefined}
       style={size?.height ? { width: size.width, height: "auto" } : size ? { maxWidth: size.width } : undefined}
       // `"=320x"` 是尺寸提示，不是给鼠标悬停看的文案。
       onError={() => setFailed(true)}
@@ -263,6 +279,7 @@ function assetSrc(path: string) {
  */
 function LocalMedia(props: {
   path: string;
+  rawSrc?: string;
   media: MediaKind;
   alt: string;
   standalone: boolean;
@@ -270,7 +287,7 @@ function LocalMedia(props: {
 }) {
   const remote = useWorkspace((state) => state.runtimeTarget === "mobile");
   if (remote) return <RemoteLocalMedia {...props} />;
-  return <MediaElement {...props} src={assetSrc(props.path)} />;
+  return <MediaElement {...props} localPath={props.path} src={assetSrc(props.path)} />;
 }
 
 export function MarkdownImage({
@@ -295,6 +312,7 @@ export function MarkdownImage({
       <MediaElement
         media={resolved.media}
         src={resolved.url}
+        rawSrc={src}
         alt={label}
         standalone={standalone ?? false}
         title={title}
@@ -304,6 +322,7 @@ export function MarkdownImage({
   return (
     <LocalMedia
       path={resolved.path}
+      rawSrc={src}
       media={resolved.media}
       alt={label}
       standalone={standalone ?? false}

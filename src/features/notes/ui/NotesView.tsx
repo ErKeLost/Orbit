@@ -213,6 +213,8 @@ export function NotesView({
                   note={note}
                   active={selected?.id === note.id}
                   onSelect={() => setSelectedId(note.id)}
+                  onAddToChat={() => onAddToChat(note)}
+                  onDelete={() => void onDelete(note.id)}
                 />
               </li>
             ))}

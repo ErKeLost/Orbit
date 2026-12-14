@@ -9,6 +9,7 @@ import { saveFileDraft } from "../../../lib/file-save";
 import { useWorkspace } from "../../../lib/store";
 import { rootForPath, useRootScope } from "../../../lib/active-root";
 import { toast } from "../../../shared/ui/toast";
+import { buildFilePathMenuItems, openContextMenu } from "../../../shared/ui/contextMenu";
 import { formatBytes, mediaKind, type MediaKind } from "../../../lib/media";
 import { previewKind } from "../../files/preview/kind";
 import { DocumentPreview } from "../../files/preview/DocumentPreview";
@@ -330,6 +331,8 @@ export const FileView = memo(function FileView({
                 key={`${file.path}:source`}
                 value={draft ?? contents.data}
                 fileName={file.name}
+                filePath={file.path}
+                cwd={repoCwd}
                 onChange={(text) => setDraftFor(file.path, text)}
                 onSave={() => void save()}
               />
@@ -348,6 +351,8 @@ export const FileView = memo(function FileView({
                 key={file.path}
                 value={draft ?? contents.data ?? ""}
                 fileName={file.name}
+                filePath={file.path}
+                cwd={repoCwd}
                 onChange={(text) => setDraftFor(file.path, text)}
                 onSave={() => void save()}
               />
@@ -355,7 +360,16 @@ export const FileView = memo(function FileView({
           )}
         </div>
       )}
-      <div className={`flex h-7 shrink-0 items-center gap-2 border-t border-stroke px-3 font-mono text-2xs text-ink-3 ${review ? "hidden" : ""}`}>
+      <div
+        onContextMenu={(event) => {
+          openContextMenu(event, {
+            label: "文件路径操作",
+            width: 224,
+            items: buildFilePathMenuItems({ path: file.path, cwd: repoCwd, isDir: isDirectory }),
+          });
+        }}
+        className={`flex h-7 shrink-0 items-center gap-2 border-t border-stroke px-3 font-mono text-2xs text-ink-3 ${review ? "hidden" : ""}`}
+      >
         <span className="min-w-0 truncate">{relative}</span>
         {remote && dirty ? (
           <button

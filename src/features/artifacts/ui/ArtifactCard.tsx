@@ -1,4 +1,5 @@
-import { ChartBreakoutSquare, File } from "../../../shared/ui/icons";
+import { ChartBreakoutSquare, Copy, Eye, File } from "../../../shared/ui/icons";
+import { copyText, openContextMenu, type ContextMenuEntry } from "../../../shared/ui/contextMenu";
 import { artifactLabel, type ArtifactCard as Card } from "../artifacts";
 
 export function ArtifactIcon({ kind, className }: { kind: Card["kind"]; className?: string }) {
@@ -21,6 +22,30 @@ export function ArtifactCard({ card, onOpen }: { card: Card; onOpen?: (id: strin
       aria-label={`打开${label} ${card.title}`}
       title={`打开${label}`}
       onClick={() => onOpen?.(card.id)}
+      onContextMenu={(event) => {
+        const items: ContextMenuEntry[] = [];
+        if (onOpen) {
+          items.push({
+            label: `打开${label}`,
+            icon: <Eye strokeWidth={1.75} />,
+            onSelect: () => onOpen(card.id),
+          });
+          items.push({ type: "separator" });
+        }
+        items.push(
+          {
+            label: "复制标题",
+            icon: <Copy strokeWidth={1.75} />,
+            onSelect: () => copyText(card.title, "已复制标题"),
+          },
+          {
+            label: "复制产物 ID",
+            icon: <Copy strokeWidth={1.75} />,
+            onSelect: () => copyText(card.id, "已复制 ID"),
+          },
+        );
+        openContextMenu(event, { label: `${label}操作`, width: 210, items });
+      }}
       disabled={!onOpen}
       className="flex w-fit max-w-[min(24rem,100%)] min-w-0 items-center gap-2.5 min-h-[38px] rounded-xl border border-line py-2 pr-3.5 pl-3 text-left font-sans transition-colors hover:border-line-strong hover:bg-fill focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent disabled:opacity-60"
     >

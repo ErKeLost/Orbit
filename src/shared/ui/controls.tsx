@@ -426,12 +426,14 @@ export function Select({
 /** A menu row inside a Popover (Orbit's project/plus menus). */
 export function MenuItem({
   icon,
+  shortcut,
   children,
   danger = false,
   disabled = false,
   onClick,
 }: {
   icon?: ReactNode;
+  shortcut?: string;
   children: ReactNode;
   danger?: boolean;
   disabled?: boolean;
@@ -442,13 +444,15 @@ export function MenuItem({
       type="button"
       role="menuitem"
       disabled={disabled}
+      onMouseDown={(event) => event.preventDefault()}
       onClick={onClick}
-      className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-ui disabled:cursor-default disabled:opacity-40 ${
-        danger ? "text-negative hover:bg-negative/10" : "text-ink-1 hover:bg-fill-strong hover:text-ink-1"
+      className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-ui outline-none focus-visible:bg-fill-strong disabled:cursor-default disabled:opacity-40 ${
+        danger ? "text-negative hover:bg-negative/10 focus-visible:bg-negative/10" : "text-ink-1 hover:bg-fill-strong hover:text-ink-1"
       }`}
     >
       {icon ? <span className="grid size-3.5 shrink-0 place-items-center [&>svg]:size-3.5">{icon}</span> : null}
       <span className="min-w-0 flex-1 truncate">{children}</span>
+      {shortcut ? <span className="ml-auto shrink-0 pl-3 font-sans text-2xs text-ink-3">{shortcut}</span> : null}
     </button>
   );
 }
@@ -473,8 +477,32 @@ export function PointMenu({
   children: ReactNode;
   width?: number;
 }) {
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const root = menuRef.current;
+    if (!root) return;
+    const items = Array.from(root.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'));
+    if (items.length === 0) return;
+    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      items[(index + 1 + items.length) % items.length]?.focus();
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      items[(index - 1 + items.length) % items.length]?.focus();
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      items[0]?.focus();
+    } else if (event.key === "End") {
+      event.preventDefault();
+      items[items.length - 1]?.focus();
+    }
+  };
+
   return (
     <Popover
+      ref={menuRef}
       anchor={{ x, y }}
       align="start"
       width={width}
@@ -482,6 +510,11 @@ export function PointMenu({
       onDismiss={onClose}
       role="menu"
       aria-label={label}
+      onKeyDown={onKeyDown}
+      onContextMenu={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
       className="p-1"
     >
       {children}

@@ -9,7 +9,8 @@ import { useShell } from "../shell/shellStore";
 import { TrafficLightSpacer } from "../shell/chrome";
 import { FileTypeIcon } from "../shell/FileTypeIcon";
 import { ProjectInitial } from "../shell/project/ProjectInitial";
-import { Loader, MessageSquare, Search as SearchIcon } from "../../shared/ui/icons";
+import { Copy, Loader, MessageSquare, Search as SearchIcon } from "../../shared/ui/icons";
+import { buildFilePathMenuItems, copyText, openContextMenu } from "../../shared/ui/contextMenu";
 
 type Tab = "all" | "sessions" | "files" | "projects";
 
@@ -58,6 +59,7 @@ function Row({
   active,
   innerRef,
   onClick,
+  onContextMenu,
   children,
 }: {
   icon: React.ReactNode;
@@ -66,6 +68,7 @@ function Row({
   active?: boolean;
   innerRef?: (el: HTMLButtonElement | null) => void;
   onClick: () => void;
+  onContextMenu?: (event: React.MouseEvent<HTMLButtonElement>) => void;
   /** 会话命中的消息摘要（monocode 的 message preview）。 */
   children?: React.ReactNode;
 }) {
@@ -74,6 +77,7 @@ function Row({
       ref={innerRef}
       type="button"
       onClick={onClick}
+      onContextMenu={onContextMenu}
       className={`flex min-h-9 w-full flex-col justify-center gap-0.5 rounded-lg px-2 py-1 text-left text-ui leading-none focus-visible:outline-none ${
         active ? "bg-selection text-ink-1" : "text-ink-1 hover:bg-fill"
       }`}
@@ -250,6 +254,20 @@ export function SearchView() {
                       useWorkspace.getState().set({ panel: "chat" });
                       void tabs.openScope(item.path, "project").catch(report);
                     }}
+                    onContextMenu={(event) => {
+                      openContextMenu(event, {
+                        label: "项目操作",
+                        width: 224,
+                        items: buildFilePathMenuItems({
+                          path: item.path,
+                          isDir: true,
+                          onOpen: () => {
+                            useWorkspace.getState().set({ panel: "chat" });
+                            void tabs.openScope(item.path, "project").catch(report);
+                          },
+                        }),
+                      });
+                    }}
                   />
                 );
               })}
@@ -272,6 +290,30 @@ export function SearchView() {
                     title={<MatchText text={hit.title || "未命名会话"} query={query} />}
                     meta={sessionPathKey(hit.path) === sessionPathKey(persistedSessionFile(cwd)) ? "当前" : undefined}
                     onClick={() => openSession(hit)}
+                    onContextMenu={(event) => {
+                      openContextMenu(event, {
+                        label: "会话搜索结果",
+                        width: 220,
+                        items: [
+                          {
+                            label: "打开会话",
+                            icon: <MessageSquare strokeWidth={1.75} />,
+                            onSelect: () => openSession(hit),
+                          },
+                          { type: "separator" },
+                          {
+                            label: "复制标题",
+                            icon: <Copy strokeWidth={1.75} />,
+                            onSelect: () => copyText(hit.title || "未命名会话", "已复制标题"),
+                          },
+                          {
+                            label: "复制会话路径",
+                            icon: <Copy strokeWidth={1.75} />,
+                            onSelect: () => copyText(hit.path, "已复制路径"),
+                          },
+                        ],
+                      });
+                    }}
                   >
                     {hit.snippet ? <MatchText text={hit.snippet} query={query} /> : null}
                   </Row>
@@ -303,6 +345,18 @@ export function SearchView() {
                     }
                     meta={hit.line ? `:${hit.line}` : undefined}
                     onClick={() => openFile(hit)}
+                    onContextMenu={(event) => {
+                      openContextMenu(event, {
+                        label: "文件搜索结果",
+                        width: 228,
+                        items: buildFilePathMenuItems({
+                          path: hit.path,
+                          cwd: root || cwd,
+                          line: hit.line ?? undefined,
+                          onOpen: () => openFile(hit),
+                        }),
+                      });
+                    }}
                   />
                 );
               })}

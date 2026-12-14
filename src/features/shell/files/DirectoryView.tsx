@@ -2,6 +2,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { ChevronRight, Folder, ImagePlus, Loader, RefreshCw } from "../../../shared/ui/icons";
+import { buildFilePathMenuItems, openContextMenu } from "../../../shared/ui/contextMenu";
 import { FileTypeIcon } from "../../files/ui/FileTypeIcon";
 import { ParallaxImage } from "../../../shared/ui/ParallaxImage";
 import {
@@ -80,6 +81,18 @@ function DirectoryListing({
                 className="dir-crumb-button"
                 aria-current={index === crumbs.length - 1 ? "page" : undefined}
                 onClick={() => onOpen(crumb.path, true)}
+                onContextMenu={(event) => {
+                  openContextMenu(event, {
+                    label: "路径操作",
+                    width: 220,
+                    items: buildFilePathMenuItems({
+                      path: crumb.path,
+                      cwd,
+                      isDir: true,
+                      onOpen: () => onOpen(crumb.path, true),
+                    }),
+                  });
+                }}
               >
                 {crumb.label}
               </button>
@@ -116,7 +129,24 @@ function DirectoryListing({
                 <h3 className="dir-section-head">文件夹<span>{groups.folders.length}</span></h3>
                 <div className="dir-folder-grid">
                   {groups.folders.map((entry) => (
-                    <button key={entry.path} type="button" className="dir-folder" onClick={() => onOpen(entry.path, true)}>
+                    <button
+                      key={entry.path}
+                      type="button"
+                      className="dir-folder"
+                      onClick={() => onOpen(entry.path, true)}
+                      onContextMenu={(event) => {
+                        openContextMenu(event, {
+                          label: "文件夹操作",
+                          width: 224,
+                          items: buildFilePathMenuItems({
+                            path: entry.path,
+                            cwd,
+                            isDir: true,
+                            onOpen: () => onOpen(entry.path, true),
+                          }),
+                        });
+                      }}
+                    >
                       <FileTypeIcon name={entry.name} isDir />
                       <span className="dir-folder-name">{entry.name}</span>
                     </button>
@@ -130,7 +160,25 @@ function DirectoryListing({
                 <h3 className="dir-section-head">图片<span>{groups.images.length}</span></h3>
                 <div className="dir-image-grid">
                   {groups.images.map((entry) => (
-                    <button key={entry.path} type="button" className="dir-tile" onClick={() => onOpen(entry.path, false)} title={entry.name}>
+                    <button
+                      key={entry.path}
+                      type="button"
+                      className="dir-tile"
+                      onClick={() => onOpen(entry.path, false)}
+                      onContextMenu={(event) => {
+                        openContextMenu(event, {
+                          label: "图片文件操作",
+                          width: 224,
+                          items: buildFilePathMenuItems({
+                            path: entry.path,
+                            cwd,
+                            isDir: false,
+                            onOpen: () => onOpen(entry.path, false),
+                          }),
+                        });
+                      }}
+                      title={entry.name}
+                    >
                       <span className={`dir-tile-frame${remote ? " dir-tile-remote" : ""}`}>
                         {remote ? <ImagePlus strokeWidth={1.5} /> : <ParallaxImage deferUntilHover src={toSrc(entry.path)} alt={entry.name} loading="lazy" decoding="async" draggable={false} />}
                       </span>
@@ -147,7 +195,23 @@ function DirectoryListing({
                 <ul className="dir-file-list">
                   {groups.files.map((entry) => (
                     <li key={entry.path}>
-                      <button type="button" className="dir-file" onClick={() => onOpen(entry.path, false)}>
+                      <button
+                        type="button"
+                        className="dir-file"
+                        onClick={() => onOpen(entry.path, false)}
+                        onContextMenu={(event) => {
+                          openContextMenu(event, {
+                            label: "文件操作",
+                            width: 224,
+                            items: buildFilePathMenuItems({
+                              path: entry.path,
+                              cwd,
+                              isDir: false,
+                              onOpen: () => onOpen(entry.path, false),
+                            }),
+                          });
+                        }}
+                      >
                         <FileTypeIcon name={entry.name} isDir={false} />
                         <span className="dir-file-name">{entry.name}</span>
                         <span className="dir-file-size">{entrySizeLabel(entry)}</span>

@@ -3,6 +3,7 @@ import { normalizeProjectPath } from "../../lib/projects";
 import { useWorkspace } from "../../lib/store";
 import { useShell } from "../shell/shellStore";
 import { ChevronRight, ExternalLink, Eye, FileDiff } from "../../shared/ui/icons";
+import { buildFilePathMenuItems, openContextMenu } from "../../shared/ui/contextMenu";
 import { turnChangeTotals, turnFileChanges, turnFileKey } from "./turnChangeSummary";
 import type { PiMessage, Tool } from "../../lib/protocol";
 import { openTurnDiff } from "./turnDiffTab";
@@ -77,6 +78,25 @@ export const TurnChangesCard = memo(function TurnChangesCard({ items, tools, run
                   type="button"
                   title={`在右侧打开 ${file.path} 的本轮改动`}
                   onClick={() => openTurnDiff(file)}
+                  onContextMenu={(event) => {
+                    openContextMenu(event, {
+                      label: "本轮改动文件操作",
+                      width: 224,
+                      items: [
+                        {
+                          label: "查看本轮改动 (Diff)",
+                          icon: <FileDiff strokeWidth={1.75} />,
+                          onSelect: () => openTurnDiff(file),
+                        },
+                        { type: "separator" },
+                        ...buildFilePathMenuItems({
+                          path: file.path,
+                          cwd,
+                          onOpen: () => useShell.getState().openFile(file.path, { pin: true }),
+                        }),
+                      ],
+                    });
+                  }}
                   className="group flex min-h-9 w-full min-w-0 items-center gap-2 px-2.5 text-left transition-colors duration-150 hover:bg-fill-strong"
                 >
                   <span className="min-w-0 flex-1 truncate pl-5 font-mono text-xs text-ink-2 transition-colors duration-150 group-hover:text-ink-1">

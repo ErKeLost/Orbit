@@ -1,7 +1,10 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChartBreakoutSquare, File, Loader, Plus, RefreshCw } from "../../../shared/ui/icons";
-import { ARTIFACTS_CHANGED_EVENT, artifactLabel, listArtifacts, type Artifact } from "../artifacts";
+import { ChartBreakoutSquare, Copy, Eye, File, Loader, Plus, RefreshCw, Trash } from "../../../shared/ui/icons";
+import { copyText, openContextMenu } from "../../../shared/ui/contextMenu";
+import { toast } from "../../../shared/ui/toast";
+import { report } from "../../../lib/rpc";
+import { ARTIFACTS_CHANGED_EVENT, artifactLabel, deleteArtifact, listArtifacts, type Artifact } from "../artifacts";
 import { ArtifactReader } from "./ArtifactReader";
 import { subscribeArtifactOpen } from "./openArtifact";
 
@@ -52,7 +55,18 @@ export function ArtifactsPage() {
           <ul className="flex flex-col gap-px">
             {artifacts.map((artifact) => (
               <li key={artifact.id}>
-                <ArtifactRow artifact={artifact} onOpen={() => setOpenId(artifact.id)} />
+                <ArtifactRow
+                  artifact={artifact}
+                  onOpen={() => setOpenId(artifact.id)}
+                  onDelete={() => {
+                    void deleteArtifact(artifact.id)
+                      .then(() => {
+                        window.dispatchEvent(new Event(ARTIFACTS_CHANGED_EVENT));
+                        toast.success("产物已删除");
+                      })
+                      .catch(report);
+                  }}
+                />
               </li>
             ))}
           </ul>
@@ -62,12 +76,26 @@ export function ArtifactsPage() {
   );
 }
 
-function ArtifactRow({ artifact, onOpen }: { artifact: Artifact; onOpen: () => void }) {
+function ArtifactRow({ artifact, onOpen, onDelete }: { artifact: Artifact; onOpen: () => void; onDelete: () => void }) {
   const Icon = artifact.kind === "html" ? ChartBreakoutSquare : File;
   return (
     <button
       type="button"
       onClick={onOpen}
+      onContextMenu={(event) => {
+        openContextMenu(event, {
+          label: "产物操作",
+          width: 212,
+          items: [
+            { label: "打开产物", icon: <Eye strokeWidth={1.75} />, onSelect: onOpen },
+            { type: "separator" },
+            { label: "复制标题", icon: <Copy strokeWidth={1.75} />, onSelect: () => copyText(artifact.title, "已复制标题") },
+            { label: "复制产物 ID", icon: <Copy strokeWidth={1.75} />, onSelect: () => copyText(artifact.id, "已复制 ID") },
+            { type: "separator" },
+            { label: "删除产物", icon: <Trash strokeWidth={1.75} />, danger: true, onSelect: onDelete },
+          ],
+        });
+      }}
       title={`${artifact.title}\n${artifactLabel(artifact.kind)} · ${new Date(artifact.updatedAt).toLocaleString()}`}
       className="flex w-full items-center gap-2.5 rounded-md px-2 py-2 text-left hover:bg-fill"
     >

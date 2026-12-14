@@ -1,8 +1,17 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DisplayMessage, Part, PiMessage, Tool } from "../../lib/protocol";
 import { formatTranscriptError, toolResultText, type Part as MessagePart, type ToolImage } from "../../lib/protocol";
 import { getToolCodePresentation } from "../../lib/changes";
 import { branchFromMessage, report } from "../../lib/rpc";
+import { forkSession } from "../../lib/fork";
+import { workspaceTabs } from "../shell/use-workspace-tabs";
+import { Popover } from "../../shared/ui/Popover";
+import {
+  buildImageMenuItems,
+  copyText,
+  openContextMenu,
+  type ContextMenuEntry,
+} from "../../shared/ui/contextMenu";
 import { useWorkspace } from "../../lib/store";
 import { Markdown } from "../../components/Markdown";
 import { CodeChange } from "../../components/LazyCodeChange";
@@ -123,6 +132,13 @@ function MessagePhoto({ src, alt, className, wrapperClassName }: { src: string; 
         onClick={(event) => {
           event.stopPropagation();
           setPreview(true);
+        }}
+        onContextMenu={(event) => {
+          openContextMenu(event, {
+            label: "图片操作",
+            width: 216,
+            items: buildImageMenuItems({ src, alt }),
+          });
         }}
       >
         <ParallaxImage intrinsic={!wrapperClassName} src={src} alt={alt} decoding="async" draggable={false} className={className} />
@@ -707,21 +723,88 @@ function CopyButton({ text, label = "复制回复" }: { text: string; label?: st
 
 function BranchButton({ message }: { message: PiMessage }) {
   const [busy, setBusy] = useState(false);
-  const disabled = useWorkspace((state) => state.connection !== "online" || state.transcript.running || state.transcript.compacting);
+  const [open, setOpen] = useState(false);
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const runtimeTarget = useWorkspace((state) => state.runtimeTarget);
+  const sessionFile = useWorkspace((state) => state.state?.sessionFile ?? "");
+  const cwd = useWorkspace((state) => state.cwd);
+  const canInPlace = useWorkspace((state) => state.connection === "online" && !state.transcript.running && !state.transcript.compacting);
+  const canDesktopFork = runtimeTarget === "desktop" && Boolean(sessionFile && cwd);
+
+  const runFork = async (mode: "same_cwd" | "worktree") => {
+    setOpen(false);
+    setBusy(true);
+    try {
+      const result = await forkSession({
+        sourcePath: sessionFile,
+        cwd,
+        mode,
+        uptoTimestamp: typeof message.timestamp === "number" ? message.timestamp : undefined,
+        uptoRole: message.role,
+        copyUncommitted: true,
+      });
+      await workspaceTabs.openSession({ path: result.sessionPath, cwd: result.cwd });
+    } catch (error) {
+      report(error);
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
-    <button
-      type="button"
-      title={busy ? "正在创建分支" : "分支到新聊天"}
-      aria-label={busy ? "正在创建分支" : "分支到新聊天"}
-      disabled={disabled || busy}
-      className="rounded-md p-1 text-ink-3 hover:bg-fill-strong hover:text-ink-2 disabled:opacity-40 disabled:hover:bg-transparent"
-      onClick={() => {
-        setBusy(true);
-        void branchFromMessage(message).catch(report).finally(() => setBusy(false));
-      }}
-    >
-      <GitBranch className="size-3.5" strokeWidth={1.75} />
-    </button>
+    <span className="relative inline-flex">
+      <button
+        ref={buttonRef}
+        type="button"
+        title={busy ? "正在创建分支" : "分叉会话（当前目录 / Git Worktree）"}
+        aria-label={busy ? "正在创建分支" : "分支到新聊天"}
+        disabled={(!canDesktopFork && !canInPlace) || busy}
+        className="rounded-md p-1 text-ink-3 hover:bg-fill-strong hover:text-ink-2 disabled:opacity-40 disabled:hover:bg-transparent"
+        onClick={() => {
+          if (canDesktopFork) {
+            setOpen((prev) => !prev);
+          } else {
+            setBusy(true);
+            void branchFromMessage(message).catch(report).finally(() => setBusy(false));
+          }
+        }}
+      >
+        <GitBranch className="size-3.5" strokeWidth={1.75} />
+      </button>
+      {open ? (
+        <Popover anchor={buttonRef} side="top" align="start" width={228} onDismiss={() => setOpen(false)} className="p-1">
+          <button
+            type="button"
+            onClick={() => void runFork("same_cwd")}
+            className="flex w-full flex-col items-start rounded-lg px-2.5 py-1.5 text-left hover:bg-fill-strong"
+          >
+            <span className="text-xs font-medium text-ink-1">在当前目录分叉</span>
+            <span className="text-2xs text-ink-3">新标签打开，保留至此轮历史</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void runFork("worktree")}
+            className="flex w-full flex-col items-start rounded-lg px-2.5 py-1.5 text-left hover:bg-fill-strong"
+          >
+            <span className="text-xs font-medium text-ink-1">在新 Git Worktree 中分叉</span>
+            <span className="text-2xs text-ink-3">独立检出并复制当前未提交改动</span>
+          </button>
+          {canInPlace ? (
+            <button
+              type="button"
+              onClick={() => {
+                setOpen(false);
+                setBusy(true);
+                void branchFromMessage(message).catch(report).finally(() => setBusy(false));
+              }}
+              className="mt-0.5 flex w-full flex-col items-start border-t border-line/60 px-2.5 pb-1 pt-1.5 text-left hover:bg-fill-strong"
+            >
+              <span className="text-2xs text-ink-2">原地切换分支（Pi 原生）</span>
+            </button>
+          ) : null}
+        </Popover>
+      ) : null}
+    </span>
   );
 }
 
@@ -789,6 +872,17 @@ const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }
   // 大粘贴不走 markdown：既避免解析整段大文本，也避免把几十万个节点塞进气泡。
   const huge = text.length > HUGE_USER_MESSAGE_CHARS;
   const shown = huge && !expanded ? `${text.slice(0, HUGE_USER_MESSAGE_PREVIEW_CHARS)}\n…` : text;
+  const userMenuItems = useCallback((): ContextMenuEntry[] => {
+    const items: ContextMenuEntry[] = [];
+    if (text || quote) {
+      items.push({
+        label: "引用这条消息",
+        icon: <Quote strokeWidth={1.75} />,
+        onSelect: () => setQuote({ role: "user", text: quote ? `${quote.text}\n${text}` : text }),
+      });
+    }
+    return items;
+  }, [quote, text]);
   useLayoutEffect(() => {
     const el = textRef.current;
     if (el) setClamped(el.scrollHeight > el.clientHeight + 1);
@@ -821,9 +915,23 @@ const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }
               className={`user-message-markdown min-w-0 break-words ${expanded ? "" : "max-h-20 overflow-hidden"}`}
             >
               {huge ? (
-                <pre className="min-w-0 whitespace-pre-wrap break-words font-sans text-ui leading-5 text-ink-1">{shown}</pre>
+                <pre
+                  onContextMenu={(event) => {
+                    openContextMenu(event, {
+                      label: "用户消息操作",
+                      width: 224,
+                      items: [
+                        { label: "复制消息", icon: <Copy strokeWidth={1.75} />, onSelect: () => copyText(text, "已复制消息") },
+                        ...userMenuItems(),
+                      ],
+                    });
+                  }}
+                  className="min-w-0 whitespace-pre-wrap break-words font-sans text-ui leading-5 text-ink-1"
+                >
+                  {shown}
+                </pre>
               ) : (
-                <Markdown content={text} links="panel" />
+                <Markdown content={text} links="panel" contextMenuItems={userMenuItems} />
               )}
             </div>
             {clamped && !expanded ? (
@@ -859,15 +967,53 @@ const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }
 
 function BashExecution({ message }: { message: PiMessage }) {
   const status = message.cancelled ? "已取消" : message.exitCode === 0 ? "完成" : message.exitCode == null ? "运行中" : `退出 ${message.exitCode}`;
+  const command = message.command ?? "";
+  const output = message.output ?? "";
   return (
-    <div className="px-4 py-1">
+    <div
+      className="px-4 py-1"
+      onContextMenu={(event) => {
+        const items: ContextMenuEntry[] = [];
+        if (command) {
+          items.push({
+            label: "复制命令",
+            icon: <Terminal strokeWidth={1.75} />,
+            onSelect: () => copyText(command, "已复制命令"),
+          });
+        }
+        if (output) {
+          items.push({
+            label: "复制输出",
+            icon: <Copy strokeWidth={1.75} />,
+            onSelect: () => copyText(output, "已复制输出"),
+          });
+        }
+        if (command || output) {
+          const full = [command ? `$ ${command}` : "", output].filter(Boolean).join("\n");
+          items.push(
+            { type: "separator" },
+            {
+              label: "复制命令与输出",
+              icon: <Copy strokeWidth={1.75} />,
+              onSelect: () => copyText(full, "已复制命令与输出"),
+            },
+            {
+              label: "引用到对话",
+              icon: <Quote strokeWidth={1.75} />,
+              onSelect: () => setQuote({ role: "assistant", text: `\`\`\`sh\n${full}\n\`\`\`` }),
+            },
+          );
+        }
+        openContextMenu(event, { label: "命令执行操作", width: 224, items });
+      }}
+    >
       <div className="overflow-hidden rounded-card border border-line bg-fill-weak">
         <div className="flex h-8 items-center gap-2 border-b border-stroke px-2.5 font-mono text-xs">
           <Terminal className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} />
-          <code className="min-w-0 flex-1 truncate text-ink-1">{message.command ?? ""}</code>
+          <code className="min-w-0 flex-1 truncate text-ink-1">{command}</code>
           <span className="shrink-0 text-2xs text-ink-3">{status}</span>
         </div>
-        <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words px-2.5 py-2 font-mono text-xs leading-5 text-ink-2">{message.output ?? ""}</pre>
+        <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-words px-2.5 py-2 font-mono text-xs leading-5 text-ink-2">{output}</pre>
       </div>
     </div>
   );
@@ -894,9 +1040,23 @@ function CompactionNotice({ message }: { message: PiMessage }) {
 }
 
 export function ErrorRow({ error }: { error: string }) {
+  const formatted = formatTranscriptError(error);
   return (
-    <div role="alert" className="mx-4 my-1 min-w-0 overflow-hidden rounded-lg border border-negative/25 bg-negative/8 px-3 py-2 text-ui leading-relaxed break-words text-negative [overflow-wrap:anywhere]">
-      {formatTranscriptError(error)}
+    <div
+      role="alert"
+      onContextMenu={(event) => {
+        openContextMenu(event, {
+          label: "错误消息操作",
+          width: 220,
+          items: [
+            { label: "复制错误信息", icon: <Copy strokeWidth={1.75} />, onSelect: () => copyText(formatted, "已复制错误信息") },
+            { label: "引用错误到对话", icon: <Quote strokeWidth={1.75} />, onSelect: () => setQuote({ role: "assistant", text: formatted }) },
+          ],
+        });
+      }}
+      className="mx-4 my-1 min-w-0 overflow-hidden rounded-lg border border-negative/25 bg-negative/8 px-3 py-2 text-ui leading-relaxed break-words text-negative [overflow-wrap:anywhere]"
+    >
+      {formatted}
     </div>
   );
 }
@@ -947,6 +1107,50 @@ const AssistantTurn = memo(
       formatWorkingDuration(duration, undefined, true)
     );
     const answerText = turn.answer.flatMap((step) => (step.kind === "note" && step.text ? [step.text] : [])).join("\n\n");
+    const lastMessage = turn.last?.message;
+    const assistantMenuItems = useCallback((): ContextMenuEntry[] => {
+      const items: ContextMenuEntry[] = [];
+      if (answerText) {
+        items.push({
+          label: "引用这条回复",
+          icon: <Quote strokeWidth={1.75} />,
+          onSelect: () => setQuote({ role: "assistant", text: answerText }),
+        });
+      }
+      if (!streaming && lastMessage) {
+        const ws = useWorkspace.getState();
+        const sessionFile = ws.state?.sessionFile ?? "";
+        const canDesktopFork = ws.runtimeTarget === "desktop" && Boolean(sessionFile && ws.cwd);
+        if (canDesktopFork) {
+          const runFork = (mode: "same_cwd" | "worktree") => {
+            void forkSession({
+              sourcePath: sessionFile,
+              cwd: ws.cwd,
+              mode,
+              uptoTimestamp: typeof lastMessage.timestamp === "number" ? lastMessage.timestamp : undefined,
+              uptoRole: lastMessage.role,
+              copyUncommitted: true,
+            })
+              .then((result) => workspaceTabs.openSession({ path: result.sessionPath, cwd: result.cwd }))
+              .catch(report);
+          };
+          items.push(
+            { type: "separator" },
+            {
+              label: "在此处分叉会话",
+              icon: <GitBranch strokeWidth={1.75} />,
+              onSelect: () => runFork("same_cwd"),
+            },
+            {
+              label: "在新 Git Worktree 中分叉",
+              icon: <GitBranch strokeWidth={1.75} />,
+              onSelect: () => runFork("worktree"),
+            },
+          );
+        }
+      }
+      return items;
+    }, [answerText, lastMessage, streaming]);
     // What the turn read on the web. The work fold that used to hold these rows
     // is shut once the answer lands, so the sources are re-listed under it.
     const sources = useMemo(() => turnSources([...turn.work, ...turn.answer], tools), [turn.work, turn.answer, tools]);
@@ -1007,7 +1211,7 @@ const AssistantTurn = memo(
               data-chat-message-role="assistant"
               className={`min-w-0 px-4 pb-1 text-ink-1 ${index === 0 ? (workVisible || searches.length ? "pt-5" : "pt-3") : "pt-3"}`}
             >
-              <Markdown content={step.text ?? ""} animated={streaming && step.live} links="panel" />
+              <Markdown content={step.text ?? ""} animated={streaming && step.live} links="panel" contextMenuItems={assistantMenuItems} />
             </div>
           ) : (
             <div key={step.key} className="px-4 py-1">

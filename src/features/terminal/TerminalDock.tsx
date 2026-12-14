@@ -3,12 +3,22 @@ import { invoke } from "../../lib/native";
 import { useLockOverscroll } from "../../shared/hooks/useLockOverscroll";
 import { MenuItem, PointMenu } from "../../shared/ui/controls";
 import {
+  copyText,
+  isDesktopTauri,
+  openContextMenu,
+  REVEAL_IN_FILE_MANAGER,
+  revealInFileManager,
+  type ContextMenuEntry,
+} from "../../shared/ui/contextMenu";
+import {
   Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   ChevronUp,
+  Copy,
   Folder,
+  FolderOpen,
   GripVertical,
   PanelBottom,
   PanelLeft,
@@ -332,7 +342,51 @@ export const TerminalDock = memo(function TerminalDock({
             const status = statusById[tab.id];
             const label = status ? `${tab.label} · ${piStatusLabel(status)}` : tab.label;
             return (
-              <div key={tab.id} className="group relative flex h-full w-56 min-w-28 shrink items-center">
+              <div
+                key={tab.id}
+                className="group relative flex h-full w-56 min-w-28 shrink items-center"
+                onContextMenu={(event) => {
+                  const items: ContextMenuEntry[] = [
+                    {
+                      label: "新建终端",
+                      icon: <Plus strokeWidth={1.75} />,
+                      onSelect: () => spawn(tab.cwd),
+                    },
+                    { type: "separator" },
+                    {
+                      label: "复制目录路径",
+                      icon: <Copy strokeWidth={1.75} />,
+                      onSelect: () => copyText(tab.cwd, "已复制目录路径"),
+                    },
+                  ];
+                  if (isDesktopTauri()) {
+                    items.push({
+                      label: REVEAL_IN_FILE_MANAGER,
+                      icon: <FolderOpen strokeWidth={1.75} />,
+                      onSelect: () => revealInFileManager(tab.cwd),
+                    });
+                  }
+                  items.push(
+                    { type: "separator" },
+                    {
+                      label: "关闭终端",
+                      icon: <X strokeWidth={1.75} />,
+                      onSelect: () => close(tab.id),
+                    },
+                    {
+                      label: "关闭其他终端",
+                      disabled: tabs.length <= 1,
+                      onSelect: () => {
+                        for (const other of tabs) {
+                          if (other.id !== tab.id) close(other.id);
+                        }
+                        setActiveId(tab.id);
+                      },
+                    },
+                  );
+                  openContextMenu(event, { label: "终端标签操作", width: 210, items });
+                }}
+              >
                 <button
                   type="button"
                   role="tab"

@@ -3,7 +3,9 @@ import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import type { PluggableList } from "unified";
 import { remarkMentions } from "../lib/remark-mentions";
 import { createMarkdownComponents } from "./markdown/renderers";
+import { handleMarkdownContextMenu } from "./markdown/markdownContextMenu";
 import { rehypeHeadingIds } from "./markdown/markdownFragments";
+import type { ContextMenuEntry } from "../shared/ui/contextMenu";
 import {
   MARKDOWN_REHYPE_PLUGINS,
   MARKDOWN_REMARK_PLUGINS,
@@ -70,12 +72,14 @@ export const Markdown = memo(function Markdown({
   className = "",
   links = "external",
   lineBreaks = false,
+  contextMenuItems,
 }: {
   content: string;
   animated?: boolean;
   className?: string;
   links?: "external" | "panel";
   lineBreaks?: boolean;
+  contextMenuItems?: () => ContextMenuEntry[];
 }) {
   const settleDelay = animated ? 180 : 0;
   const hasMath = MATH_PATTERN.test(content);
@@ -112,6 +116,13 @@ export const Markdown = memo(function Markdown({
       // 链接该开在哪个表面：data 属性而不是 prop，`a` 组件才能保持稳定身份。
       data-link-surface={links}
       data-streaming={animated ? "" : undefined}
+      onContextMenu={(event) => {
+        handleMarkdownContextMenu(event, {
+          content,
+          links,
+          extraItems: contextMenuItems?.(),
+        });
+      }}
       className={`agent-markdown chat-markdown min-w-0 font-sans text-sm leading-6 ${className} ${animated ? "is-streaming" : "markdown-static"}`.trim()}
     >
       <ReactMarkdown

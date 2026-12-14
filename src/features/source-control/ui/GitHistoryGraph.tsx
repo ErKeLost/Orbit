@@ -6,7 +6,9 @@ import {
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
-import { ChevronDown, ChevronRight, GitBranch, Search, X } from "../../../shared/ui/icons";
+import { ChevronDown, ChevronRight, Copy, Eye, GitBranch, Quote, Search, X } from "../../../shared/ui/icons";
+import { setQuote } from "../../chat/quoteStore";
+import { copyText, openContextMenu } from "../../../shared/ui/contextMenu";
 import { useLockOverscroll } from "../../../shared/hooks/useLockOverscroll";
 import { MatchText } from "../../../shared/ui/MatchText";
 import {
@@ -297,6 +299,46 @@ function HistoryRow({
         title={`${commit.shortSha} ${commit.subject}${commit.author ? ` — ${commit.author}` : ""}`}
         onClick={() => onOpen()}
         onDoubleClick={() => onOpen(true)}
+        onContextMenu={(event) => {
+          openContextMenu(event, {
+            label: "提交操作",
+            width: 228,
+            items: [
+              {
+                label: "查看提交详情",
+                icon: <Eye strokeWidth={1.75} />,
+                onSelect: () => onOpen(true),
+              },
+              { type: "separator" },
+              {
+                label: `复制短 SHA (${commit.shortSha})`,
+                icon: <Copy strokeWidth={1.75} />,
+                onSelect: () => copyText(commit.shortSha, "已复制短 SHA"),
+              },
+              {
+                label: "复制完整 Commit SHA",
+                icon: <Copy strokeWidth={1.75} />,
+                onSelect: () => copyText(commit.sha, "已复制完整 SHA"),
+              },
+              {
+                label: "复制提交标题",
+                icon: <Copy strokeWidth={1.75} />,
+                onSelect: () => copyText(commit.subject, "已复制提交标题"),
+              },
+              {
+                label: "复制提交摘要",
+                icon: <Copy strokeWidth={1.75} />,
+                onSelect: () => copyText(`${commit.shortSha} ${commit.subject}`, "已复制提交摘要"),
+              },
+              { type: "separator" },
+              {
+                label: "引用此提交到对话",
+                icon: <Quote strokeWidth={1.75} />,
+                onSelect: () => setQuote({ role: "user", text: `commit ${commit.shortSha} (${commit.subject})` }),
+              },
+            ],
+          });
+        }}
         aria-pressed={active}
         className={`git-history-item flex h-[22px] min-w-0 w-full items-stretch overflow-visible pr-2 text-left ${
           row.kind === "HEAD" ? "is-head" : ""

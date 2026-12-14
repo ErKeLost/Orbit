@@ -5,6 +5,7 @@ import type { Part, Tool } from "../../lib/protocol";
 import { toolResultText } from "../../lib/protocol";
 import { isLowPerf } from "../../lib/perf-tier";
 import { Shimmer } from "../../shared/ui/Shimmer";
+import { buildLinkMenuItems, openContextMenu } from "../../shared/ui/contextMenu";
 import { useShell } from "../shell/shellStore";
 import { SiteLogo } from "./site-logo";
 import { searchResults, siteLabel, type SearchHit } from "./web-search-site";
@@ -291,6 +292,13 @@ function SourceCard({ source, index }: { source: SearchHit; index: number }) {
       data-slot="web-search-source"
       title={`${source.title} · ${source.url}`}
       onClick={(event) => openPage(source.url, event)}
+      onContextMenu={(event) => {
+        openContextMenu(event, {
+          label: "搜索结果操作",
+          width: 224,
+          items: buildLinkMenuItems({ href: source.url, label: source.title }),
+        });
+      }}
       className={cx(CARD_SHELL, "group justify-between")}
     >
       <span className="line-clamp-2 text-xs leading-4 font-semibold text-ink-1/85 transition-colors group-hover:text-ink-1">{source.title}</span>

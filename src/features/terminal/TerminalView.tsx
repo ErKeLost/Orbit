@@ -7,6 +7,16 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { useAppearance } from "../../lib/appearance";
+import {
+  copyText,
+  isDesktopTauri,
+  MOD_KEY,
+  openContextMenu,
+  REVEAL_IN_FILE_MANAGER,
+  revealInFileManager,
+  type ContextMenuEntry,
+} from "../../shared/ui/contextMenu";
+import { Copy, FolderOpen, Quote, Square, Trash } from "../../shared/ui/icons";
 
 type PtyData = { id: string; data: string };
 type PtyExit = { id: string; code: number | null };
@@ -258,5 +268,75 @@ export function TerminalView({ id, cwd, active, launch, onStatus, onCheckpoint }
     return () => cancelAnimationFrame(frame);
   }, [active]);
 
-  return <div ref={host} className="orbit-terminal h-full w-full min-w-0" />;
+  const onContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
+    const terminal = term.current;
+    if (!terminal) return;
+    const selection = terminal.hasSelection() ? terminal.getSelection() : "";
+    const items: ContextMenuEntry[] = [
+      {
+        label: "复制",
+        icon: <Copy strokeWidth={1.75} />,
+        shortcut: `${MOD_KEY}C`,
+        disabled: !selection,
+        onSelect: () => {
+          if (selection) copyText(selection, "已复制终端内容");
+        },
+      },
+      {
+        label: "粘贴",
+        icon: <Quote strokeWidth={1.75} />,
+        shortcut: `${MOD_KEY}V`,
+        onSelect: () => {
+          void navigator.clipboard
+            ?.readText()
+            .then((text) => {
+              if (text) terminal.paste(text);
+              terminal.focus();
+            })
+            .catch(() => undefined);
+        },
+      },
+      {
+        label: "全选",
+        shortcut: `${MOD_KEY}A`,
+        onSelect: () => {
+          terminal.selectAll();
+          terminal.focus();
+        },
+      },
+      { type: "separator" },
+      {
+        label: "清空终端",
+        icon: <Trash strokeWidth={1.75} />,
+        onSelect: () => {
+          terminal.clear();
+          terminal.focus();
+        },
+      },
+      {
+        label: "发送中断 (Ctrl+C)",
+        icon: <Square strokeWidth={1.75} />,
+        onSelect: () => {
+          void invoke("pty_write", { id, data: "\x03" }).catch(() => undefined);
+          terminal.focus();
+        },
+      },
+      { type: "separator" },
+      {
+        label: "复制工作目录路径",
+        icon: <Copy strokeWidth={1.75} />,
+        onSelect: () => copyText(cwd, "已复制目录路径"),
+      },
+    ];
+    if (isDesktopTauri()) {
+      items.push({
+        label: REVEAL_IN_FILE_MANAGER,
+        icon: <FolderOpen strokeWidth={1.75} />,
+        onSelect: () => revealInFileManager(cwd),
+      });
+    }
+    openContextMenu(event, { label: "终端操作", width: 220, items });
+  };
+
+  return <div ref={host} onContextMenu={onContextMenu} className="orbit-terminal h-full w-full min-w-0" />;
 }

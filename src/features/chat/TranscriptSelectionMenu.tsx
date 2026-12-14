@@ -1,15 +1,17 @@
 import { useEffect, useRef } from "react";
-import { Copy } from "../../shared/ui/icons";
+import { Copy, MessageSquare, Quote } from "../../shared/ui/icons";
 import { Popover } from "../../shared/ui/Popover";
+import { setQuote } from "./quoteStore";
 import type { TranscriptSelection } from "./useTranscriptSelection";
 
 type Props = {
   selection: TranscriptSelection | null;
   onDismiss: () => void;
+  onAskBtw?: (quotedText: string) => void;
 };
 
-/** 选中回答文字后的浮动操作条：复制到剪贴板（Orbit `TranscriptSelectionMenu`）。 */
-export function TranscriptSelectionMenu({ selection, onDismiss }: Props) {
+/** 选中回答文字后的浮动操作条：复制或发起 `/btw` 只读旁路提问。 */
+export function TranscriptSelectionMenu({ selection, onDismiss, onAskBtw }: Props) {
   const onDismissRef = useRef(onDismiss);
   onDismissRef.current = onDismiss;
 
@@ -38,7 +40,7 @@ export function TranscriptSelectionMenu({ selection, onDismiss }: Props) {
       }}
       role="toolbar"
       aria-label="选中文字操作"
-      className="p-1"
+      className="flex items-center gap-0.5 p-1"
     >
       <button
         type="button"
@@ -48,11 +50,40 @@ export function TranscriptSelectionMenu({ selection, onDismiss }: Props) {
           window.getSelection()?.removeAllRanges();
           onDismiss();
         }}
-        className="flex h-8 w-full items-center gap-2 whitespace-nowrap rounded-lg px-2.5 font-sans text-ui leading-none text-ink-1 outline-none ring-accent/40 hover:bg-fill focus-visible:ring-2"
+        className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 font-sans text-ui leading-none text-ink-1 outline-none ring-accent/40 hover:bg-fill focus-visible:ring-2"
       >
         <Copy aria-hidden className="size-3.5" strokeWidth={1.75} />
         复制
       </button>
+      <button
+        type="button"
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => {
+          setQuote({ role: "assistant", text: selection.text });
+          window.getSelection()?.removeAllRanges();
+          onDismiss();
+        }}
+        className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 font-sans text-ui leading-none text-ink-1 outline-none ring-accent/40 hover:bg-fill focus-visible:ring-2"
+      >
+        <Quote aria-hidden className="size-3.5" strokeWidth={1.75} />
+        引用
+      </button>
+      {onAskBtw ? (
+        <button
+          type="button"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => {
+            const text = selection.text;
+            window.getSelection()?.removeAllRanges();
+            onDismiss();
+            onAskBtw(text);
+          }}
+          className="flex h-8 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 font-sans text-ui leading-none text-accent-ink outline-none ring-accent/40 hover:bg-fill focus-visible:ring-2"
+        >
+          <MessageSquare aria-hidden className="size-3.5" strokeWidth={1.75} />
+          Ask /btw
+        </button>
+      ) : null}
     </Popover>
   );
 }
