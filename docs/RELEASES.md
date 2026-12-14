@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.131
+
+- 修掉 1.0.130 的发布失败：更新清单里有些资产（例如 Windows 的 MSI）在草稿阶段拿到的 `browser_download_url` 里是 `untagged-<hash>` 而不是 tag，校验判它「不属于本次发布」。现在清单里的地址按 `tag + 文件名` 自己拼（`github.com/<repo>/releases/download/<tag>/<file>`），发布后唯一的确定地址，校验也按同一规则核对。1.0.130 那次没有发布出去（草稿失败）。
+
 ## v1.0.130
 
 - **更新器不再依赖 GitHub API 配额**：`latest.json` 里各平台的地址以前写的是 `api.github.com/.../releases/assets/<id>`，而匿名 API 是 60 次/小时/IP——共享出口（VPN 节点、公司 NAT）上这个额度几乎永远是 0，更新就报 `403 Forbidden`（同一个包的普通下载链接却是 200）。现在生成清单时改用 `browser_download_url`（`github.com/.../releases/download/<tag>/<file>`），它跳到 release-assets CDN，不消耗 API 配额；校验步骤两种形式都认，只要指向本次发布的资产。
