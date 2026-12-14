@@ -1,0 +1,129 @@
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { workspaceStore } from "../../../lib/store";
+import * as rpc from "../../../lib/rpc";
+import { SubagentSessionView } from "./SubagentSessionView";
+
+vi.mock("../../../lib/native", () => ({ invoke: vi.fn(async () => { throw new Error("no asset"); }) }));
+
+let host: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  workspaceStore.setState({
+    ...workspaceStore.getInitialState(),
+    cwd: "/repo",
+    connectionId: "conn-main",
+    statuses: {},
+    agents: null,
+  } as never);
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe("SubagentSessionView right-side panel tab", () => {
+  test("subscribes to live stream when running, renders thinking/tools/text, and supports steer & interrupt", async () => {
+    const inspectSpy = vi.spyOn(rpc, "inspectSubagent").mockResolvedValue(undefined as never);
+    const messageSpy = vi.spyOn(rpc, "messageSubagent").mockResolvedValue(undefined as never);
+    const interruptSpy = vi.spyOn(rpc, "interruptSubagent").mockResolvedValue(undefined as never);
+    vi.spyOn(rpc, "sessionStamp").mockResolvedValue(undefined);
+    vi.spyOn(rpc, "sessionProject").mockResolvedValue(undefined);
+
+    workspaceStore.setState({
+      ...workspaceStore.getState(),
+      statuses: {
+        "gui-agent-stream": JSON.stringify({
+          agentId: "agent-1",
+          path: "/root/architect",
+          name: "architect",
+          role: "research",
+          status: "running",
+          entries: [
+            { kind: "tool_start", timestamp: 1000, toolName: "read", text: "read(src/App.tsx)" },
+          ],
+          streamingThinking: "先分析整体架构依赖",
+          streamingText: "已完成核心模块扫描。",
+          updatedAt: Date.now(),
+        }),
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <SubagentSessionView
+          info={{
+            agentId: "agent-1",
+            name: "architect",
+            role: "research",
+            status: "running",
+            startedAt: Date.now() - 4000,
+            connectionId: "conn-main",
+          }}
+        />,
+      );
+    });
+
+    expect(inspectSpy).toHaveBeenCalledWith("agent-1", "conn-main");
+    expect(host.textContent).toContain("architect");
+    expect(host.textContent).toContain("运行中");
+    expect(host.textContent).toContain("read(src/App.tsx)");
+    expect(host.textContent).toContain("先分析整体架构依赖");
+    expect(host.textContent).toContain("已完成核心模块扫描。");
+
+    const input = host.querySelector<HTMLInputElement>("input[type='text']")!;
+    expect(input).not.toBeNull();
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set;
+      setter?.call(input, "顺便看看缓存层");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    const sendBtn = host.querySelector<HTMLButtonElement>('button[aria-label="发送纠偏"]')!;
+    await act(async () => sendBtn.click());
+    expect(messageSpy).toHaveBeenCalledWith("agent-1", "顺便看看缓存层", "steer", "conn-main");
+
+    const stopBtn = [...host.querySelectorAll("button")].find((btn) => btn.textContent?.includes("中止"))!;
+    await act(async () => stopBtn.click());
+    expect(interruptSpy).toHaveBeenCalledWith("agent-1", "conn-main");
+  });
+
+  test("hydrates real Pi JSONL transcript via sessionProject for settled subagents", async () => {
+    vi.spyOn(rpc, "sessionStamp").mockResolvedValue({ size: 512, mtimeMs: 12345 });
+    vi.spyOn(rpc, "sessionProject").mockResolvedValue({
+      count: 2,
+      exact: true,
+      leaf: "a1",
+      messages: [
+        { role: "user", content: "请评审短链服务架构", timestamp: 1000 },
+        { role: "assistant", content: [{ type: "text", text: "推荐号段发号器 + Base62 编码方案。" }], timestamp: 2000 },
+      ],
+    });
+
+    await act(async () => {
+      root.render(
+        <SubagentSessionView
+          info={{
+            name: "architect",
+            role: "research",
+            status: "completed",
+            sessionPath: "/sessions/subagents/a1/session.jsonl",
+            cwd: "/repo",
+          }}
+        />,
+      );
+    });
+
+    expect(host.textContent).toContain("请评审短链服务架构");
+    expect(host.textContent).toContain("推荐号段发号器 + Base62 编码方案。");
+    expect(host.textContent).toContain("独立会话");
+  });
+});

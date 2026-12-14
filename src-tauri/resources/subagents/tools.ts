@@ -286,10 +286,30 @@ function resolveTarget(runtime: SubagentRuntime, target: string): string {
 export interface SubagentController {
   hasRunning: () => boolean
   getRuntime: () => SubagentRuntime | undefined
+  /** Attach an isolated runtime (e.g. `run_workflow`) so GUI live inspection, steer, and interrupt reach its workers too. */
+  registerExternalRuntime: (runtime: SubagentRuntime) => () => void
 }
 
 export function registerSubagentTools(pi: ExtensionAPI): SubagentController {
   const state: { runtime?: SubagentRuntime } = {}
+  const extraRuntimes = new Set<SubagentRuntime>()
+  const allRuntimes = (): SubagentRuntime[] => [
+    ...(state.runtime ? [state.runtime] : []),
+    ...extraRuntimes,
+  ]
+  const findTargetRuntime = (target: string): { runtime: SubagentRuntime; id: string } | null => {
+    for (const runtime of allRuntimes()) {
+      if (runtime.getLiveStream(target)) return { runtime, id: target }
+    }
+    for (const runtime of allRuntimes()) {
+      try {
+        return { runtime, id: resolveTarget(runtime, target) }
+      } catch {
+        // Not owned by this runtime.
+      }
+    }
+    return null
+  }
 
   pi.registerTool({
     name: "spawn_agent",
@@ -463,13 +483,17 @@ export function registerSubagentTools(pi: ExtensionAPI): SubagentController {
       description: "GUI: watch or fetch live stream of a child agent",
       handler: async (args, ctx) => {
         const input = JSON.parse(args || "{}") as { target?: string | null }
-        const runtime = state.runtime
-        if (!runtime || !input.target) {
-          runtime?.watchStream(null)
+        for (const rt of allRuntimes()) rt.watchStream(null)
+        if (!input.target) {
           ctx.ui.setStatus(AGENT_STREAM_STATUS, "")
           return
         }
-        const stream = runtime.watchStream(input.target)
+        const match = findTargetRuntime(input.target)
+        if (!match) {
+          ctx.ui.setStatus(AGENT_STREAM_STATUS, "")
+          return
+        }
+        const stream = match.runtime.watchStream(match.id)
         ctx.ui.setStatus(AGENT_STREAM_STATUS, stream ? JSON.stringify(stream) : "")
       },
     })
@@ -478,8 +502,9 @@ export function registerSubagentTools(pi: ExtensionAPI): SubagentController {
       handler: async (args, ctx) => {
         const input = JSON.parse(args || "{}") as { target?: string; message?: string; mode?: "steer" | "followUp" }
         if (!input.target || !input.message?.trim()) throw new Error("需要 target 和 message")
-        const runtime = runtimeFor(ctx, state, pi)
-        const id = resolveTarget(runtime, input.target)
+        const match = findTargetRuntime(input.target)
+        const runtime = match?.runtime ?? runtimeFor(ctx, state, pi)
+        const id = match?.id ?? resolveTarget(runtime, input.target)
         const node = runtime.snapshot().active.find((a) => a.id === id)
         const mode = input.mode ?? (node ? "steer" : "followUp")
         await runtime.send(id, input.message.trim(), mode)
@@ -491,10 +516,11 @@ export function registerSubagentTools(pi: ExtensionAPI): SubagentController {
       description: "GUI: interrupt a running child agent",
       handler: async (args, ctx) => {
         const input = JSON.parse(args || "{}") as { target?: string }
-        if (!input.target || !state.runtime) return
-        const id = resolveTarget(state.runtime, input.target)
-        await state.runtime.interrupt(id)
-        const stream = state.runtime.getLiveStream(id)
+        if (!input.target) return
+        const match = findTargetRuntime(input.target)
+        if (!match) return
+        await match.runtime.interrupt(match.id)
+        const stream = match.runtime.getLiveStream(match.id)
         if (stream) ctx.ui.setStatus(AGENT_STREAM_STATUS, JSON.stringify(stream))
       },
     })
@@ -523,7 +549,13 @@ export function registerSubagentTools(pi: ExtensionAPI): SubagentController {
   })
 
   return {
-    hasRunning: () => Boolean(state.runtime && state.runtime.snapshot().active.length > 0),
+    hasRunning: () => allRuntimes().some((rt) => rt.snapshot().active.length > 0),
     getRuntime: () => state.runtime,
+    registerExternalRuntime: (runtime: SubagentRuntime) => {
+      extraRuntimes.add(runtime)
+      return () => {
+        extraRuntimes.delete(runtime)
+      }
+    },
   }
 }

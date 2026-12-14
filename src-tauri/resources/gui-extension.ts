@@ -1158,7 +1158,10 @@ export default async function (pi: ExtensionAPI) {
   const subagents = registerSubagentTools(pi)
   registerLifecycleHooks(pi)
   registerGoalMode(pi, { hasRunningSubagents: subagents.hasRunning })
-  registerWorkflowRunner(pi, subagents.getRuntime)
+  registerWorkflowRunner(pi, {
+    getRuntime: subagents.getRuntime,
+    registerExternalRuntime: subagents.registerExternalRuntime,
+  })
   registerOrchestratorRouter(pi)
   registerWorkspaceLearn(pi)
   registerPlanMode(pi)

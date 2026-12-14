@@ -3,6 +3,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { emptyTranscript, reduceEvent, type Part, type Tool } from "../../lib/protocol";
 import { useWorkspace } from "../../lib/store";
+import { newWorkspaceTab, useShell } from "../shell/shellStore";
 import { workspaceTabs } from "../shell/use-workspace-tabs";
 import { WorkflowToolRow } from "./WorkflowCard";
 
@@ -11,7 +12,9 @@ let root: Root;
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  useWorkspace.setState({ cwd: "/repo", statuses: {} });
+  useWorkspace.setState({ cwd: "/repo", connectionId: "conn-main", statuses: {} });
+  const ws = newWorkspaceTab("/repo", "conn-main");
+  useShell.setState({ workspaces: [ws], activeWorkspaceId: ws.id, entering: {} });
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -24,9 +27,15 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
+const rightPaneFiles = () => {
+  const ws = useShell.getState().workspaces[0]!;
+  return Object.values(ws.panes).flatMap((pane) => pane.files);
+};
+
 describe("WorkflowToolRow inside call chain", () => {
-  test("renders phases and tasks inline and opens each task's own session on click", async () => {
-    const openSpy = vi.spyOn(workspaceTabs, "openSession").mockResolvedValue(undefined);
+  test("clicking tasks opens multiple right-side panel tabs without switching the current session", async () => {
+    const openSessionSpy = vi.spyOn(workspaceTabs, "openSession").mockResolvedValue(undefined);
+    const activeBefore = useShell.getState().activeWorkspaceId;
     const part: Part = {
       type: "toolCall",
       id: "wf-call-1",
@@ -55,6 +64,7 @@ describe("WorkflowToolRow inside call chain", () => {
                     name: "architect",
                     role: "research",
                     status: "completed",
+                    agentId: "agent-arch",
                     sessionPath: "/sessions/architect.jsonl",
                     cwd: "/repo",
                     summary: "号段发号器 + Base62",
@@ -63,6 +73,7 @@ describe("WorkflowToolRow inside call chain", () => {
                     name: "security_reviewer",
                     role: "verifier",
                     status: "completed",
+                    agentId: "agent-sec",
                     sessionPath: "/sessions/security.jsonl",
                     cwd: "/repo-wt",
                     worktreeBranch: "orbit/sec",
@@ -88,14 +99,97 @@ describe("WorkflowToolRow inside call chain", () => {
     const architectBtn = host.querySelector<HTMLButtonElement>('button[title*="architect"]')!;
     expect(architectBtn).not.toBeNull();
     await act(async () => architectBtn.click());
-    expect(openSpy).toHaveBeenCalledWith({ path: "/sessions/architect.jsonl", cwd: "/repo" });
 
     const secBtn = host.querySelector<HTMLButtonElement>('button[title*="security_reviewer"]')!;
     await act(async () => secBtn.click());
-    expect(openSpy).toHaveBeenCalledWith({ path: "/sessions/security.jsonl", cwd: "/repo-wt" });
+
+    // 绝不切走当前主会话，而是在右侧面板开出两个独立子 Agent 标签页。
+    expect(openSessionSpy).not.toHaveBeenCalled();
+    expect(useShell.getState().activeWorkspaceId).toBe(activeBefore);
+    const tabs = rightPaneFiles();
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0]?.subagent).toMatchObject({
+      workflowId: "wf-1",
+      name: "architect",
+      sessionPath: "/sessions/architect.jsonl",
+      cwd: "/repo",
+    });
+    expect(tabs[1]?.subagent).toMatchObject({
+      workflowId: "wf-1",
+      name: "security_reviewer",
+      sessionPath: "/sessions/security.jsonl",
+      cwd: "/repo-wt",
+      worktreeBranch: "orbit/sec",
+    });
   });
 
-  test("falls back to tool arguments for legacy sessions without details.workflow", async () => {
+  test("prefers live gui-workflow status while running and shows live running indicator and summary", async () => {
+    const part: Part = {
+      type: "toolCall",
+      id: "wf-run",
+      name: "run_workflow",
+      arguments: { title: "实时代码审计" },
+    };
+    const tools: Record<string, Tool> = {
+      "wf-run": {
+        name: "run_workflow",
+        running: true,
+        details: {
+          workflow: {
+            id: "wf-live",
+            title: "实时代码审计",
+            status: "running",
+            startedAt: Date.now() - 5000,
+            phases: [
+              {
+                name: "Phase 1",
+                mode: "parallel",
+                status: "running",
+                tasks: [{ name: "auditor", role: "research", status: "pending" }],
+              },
+            ],
+          },
+        },
+      },
+    };
+    useWorkspace.setState({
+      statuses: {
+        "gui-workflow": JSON.stringify({
+          id: "wf-live",
+          title: "实时代码审计",
+          status: "running",
+          startedAt: Date.now() - 5000,
+          phases: [
+            {
+              name: "Phase 1",
+              mode: "parallel",
+              status: "running",
+              tasks: [
+                {
+                  name: "auditor",
+                  role: "research",
+                  status: "running",
+                  agentId: "agent-auditor",
+                  startedAt: Date.now() - 4000,
+                  summary: "read: src/App.tsx",
+                },
+              ],
+            },
+          ],
+        }),
+      },
+    });
+
+    await act(async () => {
+      root.render(<WorkflowToolRow part={part} tools={tools} />);
+    });
+
+    expect(host.textContent).toContain("运行中");
+    expect(host.textContent).toContain("read: src/App.tsx");
+    expect(host.textContent).toContain("0/1");
+  });
+
+  test("falls back to tool arguments for legacy sessions without details.workflow and stays clickable", async () => {
     const part: Part = {
       type: "toolCall",
       id: "wf-legacy",
@@ -114,7 +208,11 @@ describe("WorkflowToolRow inside call chain", () => {
     });
 
     expect(host.textContent).toContain("旧版工作流");
-    expect(host.textContent).toContain("worker_a");
+    const btn = host.querySelector<HTMLButtonElement>('button[title*="worker_a"]')!;
+    expect(btn).not.toBeNull();
+    await act(async () => btn.click());
+    expect(rightPaneFiles()).toHaveLength(1);
+    expect(rightPaneFiles()[0]?.subagent?.name).toBe("worker_a");
   });
 
   test("protocol preserves live workflow snapshot from tool_execution_update partialResult", () => {
@@ -146,6 +244,7 @@ describe("WorkflowToolRow inside call chain", () => {
                   {
                     name: "architect",
                     role: "research",
+                    model: "anthropic/claude-sonnet-4-6",
                     status: "running",
                     sessionPath: "/sessions/live-architect.jsonl",
                   },
@@ -158,6 +257,9 @@ describe("WorkflowToolRow inside call chain", () => {
     });
     expect(state.tools["wf-live"]?.details?.workflow?.phases[0]?.tasks[0]?.sessionPath).toBe(
       "/sessions/live-architect.jsonl",
+    );
+    expect(state.tools["wf-live"]?.details?.workflow?.phases[0]?.tasks[0]?.model).toBe(
+      "anthropic/claude-sonnet-4-6",
     );
   });
 });

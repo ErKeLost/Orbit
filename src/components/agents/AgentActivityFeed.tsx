@@ -48,8 +48,8 @@ function statusText(agent: AgentNode): string {
  * so is better than a row that silently ignores the click.
  */
 function openHint(agent: AgentNode): string {
-  if (agent.status === "running") return "打开子会话（实时流式监控与纠偏）";
-  if (agent.sessionPath) return "打开子会话";
+  if (agent.status === "running") return "在右侧面板打开子会话（实时流与纠偏）";
+  if (agent.sessionPath) return "在右侧面板打开子会话";
   if (agent.status === "queued") return "子会话尚未启动";
   return "子会话没有落盘（启动即失败），失败原因见上方";
 }
@@ -75,7 +75,7 @@ function AgentLine({ agent, depth, now, onOpenAgent }: { agent: AgentNode; depth
     const items: ContextMenuEntry[] = [];
     if (interactive && onOpenAgent) {
       items.push({
-        label: agent.status === "running" ? "打开实时监控抽屉" : "查看子会话",
+        label: "在右侧面板打开",
         icon: <Eye strokeWidth={1.75} />,
         onSelect: () => onOpenAgent(agent),
       });

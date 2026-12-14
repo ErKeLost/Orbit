@@ -1,8 +1,7 @@
 import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useWorkspace } from "../../lib/store";
-import { getSessionTurnDurations, persistedSessionFile, report } from "../../lib/rpc";
-import { useWorkspaceTabs } from "../shell/use-workspace-tabs";
+import { getSessionTurnDurations, persistedSessionFile } from "../../lib/rpc";
 import type { AgentNode } from "../../lib/agents";
 import { isQueuedPreview, transcriptLayout } from "../../lib/protocol";
 import { readTurnDurations, saveTurnDurations, turnDurationId } from "../../lib/turn-duration";
@@ -14,11 +13,11 @@ import { useTranscriptSelection } from "./useTranscriptSelection";
 import { TranscriptSelectionMenu } from "./TranscriptSelectionMenu";
 import { useLockOverscroll } from "../../shared/hooks/useLockOverscroll";
 import { AgentActivityFeed } from "../../components/agents/AgentActivityFeed";
-import { AgentLiveDrawer } from "../../components/agents/AgentLiveDrawer";
 import { ForkBanner } from "./ForkBanner";
 import { BtwDrawer } from "./BtwDrawer";
 import { GoalBanner } from "./GoalBanner";
 import { PlanGateBanner } from "./PlanGateBanner";
+import { openSubagentTab } from "./subagentTab";
 import { useBtwStore } from "./btwStore";
 import { GalaxyDotBackground } from "../background/GalaxyDotBackground";
 import { TerminalDock } from "../terminal/TerminalDock";
@@ -114,7 +113,6 @@ export const ChatPane = memo(function ChatPane({
   const extensionStatuses = useWorkspace((state) => extensionStatusLine(state.statuses));
   const connection = useWorkspace((state) => state.connection);
   const connectionId = useWorkspace((state) => state.connectionId);
-  const [inspectedAgent, setInspectedAgent] = useState<AgentNode | null>(null);
   const activeBtw = useBtwStore((state) => state.byPane[paneId]);
   const closeBtw = useCallback(() => useBtwStore.getState().closeBtw(paneId), [paneId]);
   const { transcript, sessionFile: liveSessionFile } = useFrameStream(visible);
@@ -184,31 +182,25 @@ export const ChatPane = memo(function ChatPane({
     saveTurnDurations(sessionFile, completed);
   }, [groups, sessionFile, transcript.loading, transcript.running, transcript.messages, savedDurations, visible]);
 
-  const tabs = useWorkspaceTabs();
   const openAgent = useCallback((agent: AgentNode) => {
-    // 运行中的子 agent 打开实时监控与直接接管面板（不另起冲突 Pi 进程）；
-    // 已结束且有独立 session 文件的子 agent 直接打开对应子会话标签页。
-    if (agent.status !== "running" && agent.status !== "queued" && agent.sessionPath) {
-      void tabs.openSession({ path: agent.sessionPath, cwd: agent.worktreePath || project }).catch(report);
-      return;
-    }
-    setInspectedAgent(agent);
-  }, [project, tabs]);
-  const openAgentSession = useCallback((path: string) => {
-    void tabs.openSession({ path }).catch(report);
-  }, [tabs]);
-  const liveInspectedAgent = useMemo(() => {
-    if (!inspectedAgent || !agents) return inspectedAgent;
-    const find = (nodes: AgentNode[]): AgentNode | null => {
-      for (const node of nodes) {
-        if (node.id === inspectedAgent.id) return node;
-        const nested = find(node.children);
-        if (nested) return nested;
-      }
-      return null;
-    };
-    return find([...agents.active, ...agents.recent]) ?? inspectedAgent;
-  }, [agents, inspectedAgent]);
+    // 所有子 Agent 统一在右侧面板以独立标签页打开（实时流 + 完整历史），不切走当前主会话。
+    openSubagentTab({
+      agentId: agent.id,
+      name: agent.name,
+      role: agent.role,
+      model: agent.model,
+      sessionPath: agent.sessionPath,
+      cwd: agent.worktreePath || project,
+      connectionId,
+      worktreeBranch: agent.worktreeBranch,
+      worktreePath: agent.worktreePath,
+      status: agent.status,
+      summary: agent.summary,
+      error: agent.error,
+      startedAt: agent.startedAt,
+      endedAt: agent.endedAt,
+    });
+  }, [connectionId, project]);
   const activity = useMemo(
     () => (agents && (agents.active.length > 0 || agents.recent.length > 0) ? <AgentActivityFeed snapshot={agents} onOpenAgent={openAgent} /> : undefined),
     [agents, openAgent],
@@ -433,14 +425,6 @@ export const ChatPane = memo(function ChatPane({
       {activeBtw ? <BtwDrawer key={activeBtw.id} btw={activeBtw} onClose={closeBtw} /> : null}
       <PlanGateBanner />
       <GoalBanner />
-      {liveInspectedAgent ? (
-        <AgentLiveDrawer
-          agent={liveInspectedAgent}
-          connectionId={connectionId}
-          onClose={() => setInspectedAgent(null)}
-          onOpenSession={openAgentSession}
-        />
-      ) : null}
       {extensionStatusRows(extensionStatuses).map(([key, value]) => <div key={key} className="extension-status">{key}: {value}</div>)}
       <TurnChangesCard key={`${sessionFile}:${latestTurn.key}`} items={latestTurn.items} tools={transcript.tools} />
       {/* Sending anchors the turn to the top instead of pinning to the bottom. */}
