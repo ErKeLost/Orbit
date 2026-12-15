@@ -44,6 +44,8 @@ mod shadow_git;
 #[cfg(desktop)]
 mod shadow_ipc;
 #[cfg(desktop)]
+mod shadow_v3;
+#[cfg(desktop)]
 mod workspace_coordinator;
 #[cfg(desktop)]
 mod session_worktrees;
