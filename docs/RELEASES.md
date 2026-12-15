@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.136
+
+- **修复 Android 发布构建失败**：`shadow_git_turn_changes` 的 Tauri 命令注册缺少 `#[cfg(desktop)]` 门控，导致移动端编译时找不到仅桌面端编译的 `shadow_git` 模块；补齐门控后 Android 目标可正常编译，桌面端 checkpoint 功能不变。
+
 ## v1.0.135
 
 - **Workspace 级 Shadow Git Checkpoint V2**：新增 Rust Workspace Coordinator，以 canonical workspace roots 为单位管理跨会话/跨 worktree 的写锁；同一 iteration 的并行工具共享 ownership，只读工具不拿锁；锁冲突时 `WORKSPACE_BUSY` 直接中止当前 run 而不等待。每个 mutating iteration 在 Pi `turn_end` barrier 同步执行 `git add -A` + `write-tree`，把不可变 tree hash、临时保护 ref 与完整 checkpoint journal 持久化后才释放锁，后台再异步 `commit-tree` / `update-ref` / 更新 state，支持崩溃恢复、GC 保护和 tree 未变化时复用 commit 映射。
