@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.139
+
+- **明确显示 WORKSPACE_BUSY 并区分并发终止与普通失败**：工作区被其他 Session 占用时，会话内展示 `WORKSPACE_BUSY · 当前工作区被其他 Session 占用` 提示条，说明本轮已终止且被拦截的修改未写入；同批次因并发中止的工具标记为「并发终止 / 未执行」，不再和普通工具失败混在一起。扩展通知同步改为中文提示。
+- **被拦截的 Write/Edit 不再显示成功写入的绿色 diff**：失败或被并发拦截的 edit/write 工具卡不再渲染旧/新文本 diff 与增删行数，本轮改动卡也会跳过失败工具的参数猜测。
+- **「查看改动」直接打开本轮文件改动**：本轮改动卡的「查看改动」按钮不再跳到源码管理的仓库级变更列表（图二），而是直接打开对应文件的「本轮改动」Diff 标签页（图三）；多文件时仍可点各行打开各自快照。
+
 ## v1.0.138
 
 - **修复 v1.0.137 遗漏的单元测试**：同步更新 transcript 布局与 phase 测试以匹配「所有 assistant 正文都按消息完整展示、不再折进 Working 折叠区」的新行为（子 Agent envelope 仍保留折叠），修复 Web CI 的 8 个单测失败。
