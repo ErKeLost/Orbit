@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.137
+
+- **修复助手正文被折叠**：模型在调用工具前写出的正文（例如「刚才我看错了对象……我现在直接查报价工具」）之前只作为折叠区里的阶段标题且被截断，回合结束后跟着「Working for…」一起收起。现在所有 assistant 文本都按正常消息完整展示（子 Agent envelope 仍在折叠区），不再被 `proseSummary` 截断或隐藏。
+- **修复 CI 门禁失败**：清理新增导出导致的 `check:dead-exports` 报错，并修掉 Rust `clippy -D warnings` 下的 dead-code / needless-borrow / cloned-ref lints；桌面与移动端编译门控保持一致。
+
 ## v1.0.136
 
 - **修复 Android 发布构建失败**：`shadow_git_turn_changes` 的 Tauri 命令注册缺少 `#[cfg(desktop)]` 门控，导致移动端编译时找不到仅桌面端编译的 `shadow_git` 模块；补齐门控后 Android 目标可正常编译，桌面端 checkpoint 功能不变。
