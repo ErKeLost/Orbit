@@ -80,6 +80,7 @@ type AcquireResult = {
   workspaceId?: string
   roots?: string[]
   owner?: Owner
+  holder?: Owner
   code?: string
   message?: string
 }
@@ -231,6 +232,11 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     blockedRun = null
     blockedMessage = ""
     gitUnavailable = false
+    try {
+      ctx.ui.setStatus("gui-workspace-busy", undefined)
+    } catch {
+      /* stale extension context after session replacement */
+    }
   })
 
   pi.on("turn_start", async (event) => {
@@ -278,7 +284,7 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
         if (!notifiedBlocked.has(iterationId)) {
           notifiedBlocked.add(iterationId)
           try {
-            ctx.ui.notify(blockedMessage, "warning")
+            ctx.ui.notify("WORKSPACE_BUSY：当前工作区被其他 Session 占用，本轮运行已终止，请稍后重试。", "warning")
             ctx.ui.setStatus(
               "gui-workspace-busy",
               JSON.stringify({
@@ -286,7 +292,7 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
                 message: blockedMessage,
                 retryable: true,
                 workspaceId: result.workspaceId ?? null,
-                holder: result.owner ?? null,
+                holder: result.holder ?? null,
               }),
             )
           } catch {
