@@ -6,6 +6,19 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.146
+
+- **彻底修复 Windows 下启动与新会话频繁弹出 Git / 终端窗口的问题**：
+  - `shadow_v3.rs` 的所有 `git` 调用改走统一带 `CREATE_NO_WINDOW` 标志的 `crate::git::git_cmd()`，`shadow_v3_environment.rs` 的 `cmd.exe` 与超时强杀改用 `hide_window_console` / `windows::kill_tree`，彻底消除 Windows 下疯狂弹黑框。
+- **修复 Shadow Git / V3 `index.lock` 残留冲突与 Windows 无全局 git 身份恢复失败**：
+  - `shadow_git.rs` 与 `shadow_v3.rs` 共享按仓库粒度的互斥锁（`repo_mutex`），启动恢复自动清理崩溃遗留的 `index.lock` 与孤儿 standby worktree/空 JSONL；`capture_tree` 超时强杀整棵进程树并清理残留锁、遇 `index.lock` 冲突自动自愈重试一次；`shadow_v3` 的 worktree 操作统一注入 Shadow Git 身份，避免未配置全局 `user.name/email` 时恢复检查点报错。
+- **新会话秒开与彻底消除新会话骨架屏**：
+  - 新增单槽热备 Pi worker + V3 worktree 预热池（`pi_prewarm`），切换项目或新建空白会话后后台静默预热并在首条消息发送时毫秒级认领，完成后延迟 600ms 自动补热下一槽；`pi_connect` 阻塞准备移入 `spawn_blocking`，`shadow_v3_environment` 依赖复制改为最多 8 线程并行 OS 原生 `fs::copy`，并合并 `git worktree add -b` 子进程调用。
+  - 所有新会话路径（占位标签、首页首条消息、`/new`、分屏）不再进入 `<TranscriptSkeleton />` 骨架屏，首条消息 0ms 乐观上屏；空会话跳过冗余的 `get_state` / `get_messages` RPC。
+- **修复离线模型选择器提示「Pi 尚未启动，暂时拿不到模型目录」与 MCP 自动 Codemode 默认值**：
+  - `ModelPicker` 接入响应式缓存订阅（`useRecalledCatalog`），桌面端离线且本地无缓存目录时点开菜单自动唤醒 Pi 并拉取目录，同时提供可点击的「启动 Pi」按钮；后台预热也会顺带回填模型目录缓存。
+  - 未显式配置 `autoEnableCodemode` 时在 `~/.pi/agent/mcp.json` 落盘默认 `false` 并补齐设置页开关，配置变更自动失效热备池。
+
 ## v1.0.145
 
 - 包含 v1.0.144 的全部改动：桌面 Shadow V3 持久工作树、旧会话迁移与会话路由、多根目录同步和同 Run 冲突修复、事务恢复与数据保护、Provider 模型上下文/输出参数配置。
