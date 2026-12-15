@@ -33,6 +33,9 @@ function connectionId(): string {
   return process.env.ORBIT_SHADOW_CONNECTION_ID ?? ""
 }
 
+const V3_SESSION_ID = process.env.ORBIT_SHADOW_V3_SESSION_ID ?? ""
+const V3_MAX_CONFLICT_ATTEMPTS = 3
+
 /** Tools that cannot write the workspace. Unknown/custom tools are conservative. */
 const READ_ONLY_TOOLS = new Set([
   "read",
@@ -213,6 +216,9 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
   let lock: LockInfo | null = null
   let gitUnavailable = false
   let loggedIpcError = false
+  let v3RunId = ""
+  let v3ConflictRunId = ""
+  let v3ConflictContinuation = false
 
   const resetIteration = () => {
     currentTurnIndex = 0
@@ -247,9 +253,31 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     gitUnavailable = false
   })
 
+  pi.on("before_agent_start", (event) => {
+    if (event.messageType === "custom" && (event.message as { customType?: string }).customType === "orbit-merge-conflict") {
+      v3ConflictContinuation = true
+    }
+  })
+
   pi.on("agent_start", async (_event, ctx) => {
     sessionId = ctx.sessionManager.getSessionId()
     await releaseLock("agent_start")
+    if (V3_SESSION_ID) {
+      if (v3ConflictContinuation && v3ConflictRunId) {
+        runId = v3ConflictRunId
+        v3ConflictContinuation = false
+      } else {
+        runCounter += 1
+        runId = `${V3_SESSION_ID}:${Date.now()}:${runCounter}`
+      }
+      v3RunId = runId
+      iterationId = ""
+      currentTurnIndex = 0
+      gitUnavailable = false
+      const reply = await callHost({ op: "v3.run.begin", sessionId: V3_SESSION_ID, runId })
+      if (!reply.ok) console.error(`[orbit-shadow-v3] begin run failed: ${reply.code ?? ""} ${reply.message ?? ""}`)
+      return
+    }
     runCounter += 1
     runId = `${sessionId}:${Date.now()}:${runCounter}`
     iterationId = ""
@@ -269,6 +297,7 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
   })
 
   pi.on("tool_call", async (event, ctx) => {
+    if (V3_SESSION_ID) return undefined
     if (!ipcEnabled() || gitUnavailable) return undefined
     if (!sessionId) sessionId = ctx.sessionManager.getSessionId()
     if (!runId) runId = `${sessionId}:bootstrap`
@@ -339,6 +368,24 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
   })
 
   pi.on("turn_end", async (event, ctx) => {
+    if (V3_SESSION_ID) {
+      if (!v3RunId) return
+      const reply = await callHost({
+        op: "v3.checkpoint",
+        sessionId: V3_SESSION_ID,
+        runId: v3RunId,
+        iterationId: iterationId || `${v3RunId}:${event.turnIndex}`,
+        messageId: event.messageEntryId,
+      })
+      if (!reply.ok) {
+        console.error(`[orbit-shadow-v3] checkpoint failed: ${reply.code ?? ""} ${reply.message ?? ""}`)
+        reportDiagnostic(ctx, { status: "checkpoint_failed", error: reply.message ?? reply.code ?? "checkpoint failed" })
+      } else if (reply.result) {
+        const cp = reply.result as { checkpointId?: string; iterationId?: string }
+        reportDiagnostic(ctx, { status: "checkpointed", checkpointId: cp.checkpointId ?? null, iterationId: cp.iterationId ?? null })
+      }
+      return
+    }
     const held = lock
     if (!held || held.owner.iterationId !== iterationId) return
     try {
@@ -378,6 +425,41 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     await releaseLock(reason)
   }
   pi.on("agent_end", async () => cleanup("agent_end"))
-  pi.on("agent_settled", async () => cleanup("agent_settled"))
+  pi.on("agent_settled", async (event, ctx) => {
+    await cleanup("agent_settled")
+    if (!V3_SESSION_ID || !v3RunId) return
+    if ((event as { aborted?: boolean }).aborted) {
+      const reply = await callHost({ op: "v3.run.cancel", sessionId: V3_SESSION_ID, runId: v3RunId })
+      if (!reply.ok) console.error(`[orbit-shadow-v3] cancel run failed: ${reply.message ?? reply.code ?? ""}`)
+      return
+    }
+    const reply = await callHost({
+      op: "v3.run.finish",
+      sessionId: V3_SESSION_ID,
+      runId: v3RunId,
+      maxAttempts: V3_MAX_CONFLICT_ATTEMPTS,
+    })
+    if (!reply.ok) {
+      console.error(`[orbit-shadow-v3] finish run failed: ${reply.message ?? reply.code ?? ""}`)
+      reportDiagnostic(ctx, { status: "merge_failed", error: reply.message ?? reply.code ?? "merge failed" })
+      return
+    }
+    const outcome = reply.result as { status?: string; message?: string; conflictFiles?: string[]; attempts?: number }
+    if (outcome.status === "conflict" && outcome.message) {
+      v3ConflictRunId = v3RunId
+      v3ConflictContinuation = true
+      reportDiagnostic(ctx, { status: "conflict_resolving", conflictFiles: outcome.conflictFiles ?? [], attempts: outcome.attempts ?? 1 })
+      try {
+        pi.sendMessage(
+          { customType: "orbit-merge-conflict", content: outcome.message, display: true, details: { runId: v3RunId, conflictFiles: outcome.conflictFiles ?? [] } },
+          { triggerTurn: true, deliverAs: "followUp" },
+        )
+      } catch (error) {
+        console.error(`[orbit-shadow-v3] inject conflict message failed: ${String(error)}`)
+      }
+      return
+    }
+    reportDiagnostic(ctx, { status: outcome.status ?? "completed", merged: true, synced: outcome.status === "completed" })
+  })
   pi.on("session_shutdown", async () => cleanup("session_shutdown"))
 }

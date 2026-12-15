@@ -269,6 +269,13 @@ fn dispatch(base: &Path, coordinator: &WorkspaceCoordinator, request: &Value) ->
                 Err(error) => json!({"ok": false, "code": "V3_CHECKPOINT_FAILED", "message": error}),
             }
         }
+        "v3.run.cancel" => {
+            let run_id = request.get("runId").and_then(Value::as_str).unwrap_or("");
+            match crate::shadow_v3::cancel_run(base, run_id) {
+                Ok(run) => json!({"ok": true, "result": run}),
+                Err(error) => json!({"ok": false, "code": "V3_CANCEL_FAILED", "message": error}),
+            }
+        }
         "v3.run.finish" => {
             let session_id = request.get("sessionId").and_then(Value::as_str).unwrap_or("");
             let run_id = request.get("runId").and_then(Value::as_str).unwrap_or("");

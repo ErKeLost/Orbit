@@ -762,15 +762,26 @@ pub async fn pi_connect(
         state.stop_project(&id);
         let initial_session =
             usable_initial_session(session_path.as_deref(), &path, &runtime.launch_args);
-        let mut command = pi_rpc_command(&runtime, &path, initial_session.as_deref());
+        let v3_worktree = if initial_session.is_none() && session_path.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            crate::shadow_v3::session_for_app(&app, &id, std::slice::from_ref(&path))
+                .ok()
+                .and_then(|session| session.roots.into_iter().next().map(|root| PathBuf::from(root.worktree_path)))
+        } else {
+            None
+        };
+        let worker_cwd = v3_worktree.clone().unwrap_or_else(|| path.clone());
+        let mut command = pi_rpc_command(&runtime, &worker_cwd, initial_session.as_deref());
         if let Some(ipc) = crate::shadow_ipc::ensure_server(&app) {
             command
                 .env("ORBIT_SHADOW_IPC_PORT", ipc.port.to_string())
                 .env("ORBIT_SHADOW_IPC_TOKEN", &ipc.token)
                 .env("ORBIT_SHADOW_CONNECTION_ID", &id);
+            if v3_worktree.is_some() {
+                command.env("ORBIT_SHADOW_V3_SESSION_ID", &id);
+            }
         }
         let checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
-        crate::session_worktrees::verify_worker_cwd(Path::new(&cwd), &path)?;
+        crate::session_worktrees::verify_worker_cwd(Path::new(&cwd), &worker_cwd)?;
         let review_worktrees = REVIEW_WORKTREES.lock().map_err(|error| error.to_string())?;
         if review_worktrees
             .iter()
@@ -797,7 +808,7 @@ pub async fn pi_connect(
             Worker {
                 child: child.clone(),
                 stdin: Arc::new(Mutex::new(stdin)),
-                cwd: path.clone(),
+                cwd: worker_cwd.clone(),
             },
         );
         drop(review_worktrees);

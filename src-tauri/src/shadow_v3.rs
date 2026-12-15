@@ -989,6 +989,16 @@ pub(crate) fn conflict_message(run: &RunState, incoming_main: &str, files: &[Str
 
 /// Host-owned run completion: merge -> sync; on conflict record attempts and
 /// return a structured message for the original session agent to resolve.
+pub(crate) fn cancel_run(base: &Path, run_id: &str) -> Result<RunState, String> {
+    let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut run = read_json::<RunState>(&run_file(base, run_id)).ok_or_else(|| "run 不存在".to_string())?;
+    if matches!(run.status.as_str(), "running" | "conflict" | "merging") {
+        run.status = "cancelled".into();
+        write_json(&run_file(base, run_id), &run)?;
+    }
+    Ok(run)
+}
+
 pub(crate) fn finish_run(base: &Path, session_id: &str, run_id: &str, max_attempts: u8) -> Result<FinishRunOutcome, String> {
     let merge = merge_run(base, session_id, run_id)?;
     let mut run = read_json::<RunState>(&run_file(base, run_id)).ok_or_else(|| "run 不存在".to_string())?;
@@ -1042,6 +1052,11 @@ pub fn shadow_v3_finish_run(app: tauri::AppHandle, session_id: String, run_id: S
 // ---------------------------------------------------------------------------
 // Tauri command surface (UI wiring can follow; backend APIs are ready)
 // ---------------------------------------------------------------------------
+
+#[allow(dead_code)]
+pub(crate) fn session_for_app(app: &tauri::AppHandle, session_id: &str, roots: &[PathBuf]) -> Result<SessionWorkspace, String> {
+    create_session(&app_base(app)?, session_id, roots)
+}
 
 fn app_base(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     use tauri::Manager;
