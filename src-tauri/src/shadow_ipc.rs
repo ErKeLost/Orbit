@@ -41,7 +41,11 @@ pub(crate) fn ensure_server(app: &tauri::AppHandle) -> Option<IpcInfo> {
                 .ok()
                 .map(|dir| dir.join("shadow-git"))?;
             shadow_git::start_recovery(base.clone());
-            let _ = crate::shadow_v3::recover_transactions(&base);
+            if let Err(error) = crate::shadow_v3::recover_transactions(&base) {
+                // Pending journals still block overlapping V3 mutations. Do
+                // not disable IPC for unrelated projects or legacy captures.
+                log::error!("[shadow-ipc] V3 事务恢复未完成：{error}");
+            }
             let listener = match TcpListener::bind(("127.0.0.1", 0)) {
                 Ok(listener) => listener,
                 Err(error) => {
@@ -271,7 +275,8 @@ fn dispatch(base: &Path, coordinator: &WorkspaceCoordinator, request: &Value) ->
         }
         "v3.run.cancel" => {
             let run_id = request.get("runId").and_then(Value::as_str).unwrap_or("");
-            match crate::shadow_v3::cancel_run(base, run_id) {
+            let session_id = request.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            match crate::shadow_v3::cancel_run(base, session_id, run_id) {
                 Ok(run) => json!({"ok": true, "result": run}),
                 Err(error) => json!({"ok": false, "code": "V3_CANCEL_FAILED", "message": error}),
             }
@@ -351,6 +356,46 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("a.txt"), "one\n").unwrap();
         root
+    }
+
+    #[test]
+    #[ignore = "requires bundled Pi: node scripts/bundle-pi.mjs"]
+    fn real_pi_rpc_v3_session_lifecycle() {
+        use crate::shadow_v3::{create_session, list_checkpoints};
+        let temp = tempfile::tempdir().unwrap();
+        let directory = dunce::canonicalize(temp.path()).unwrap();
+        let base = directory.join("shadow");
+        let original = directory.join("original");
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join("a.txt"), "baseline\n").unwrap();
+        let a = create_session(&base, "pi-e2e-legacy", std::slice::from_ref(&original)).unwrap();
+        let b = create_session(&base, "pi-e2e-new", std::slice::from_ref(&original)).unwrap();
+        let a_file = directory.join("legacy.jsonl");
+        let b_file = directory.join("new.jsonl");
+        crate::pi_session::create_session_header(&a_file, &a.session_id, &original).unwrap();
+        let entry = json!({"type":"message","id":"legacy1","parentId":null,"timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"legacy conversation witness"}],"timestamp":1767225600000i64}});
+        writeln!(fs::OpenOptions::new().append(true).open(&a_file).unwrap(), "{entry}").unwrap();
+        crate::pi_session::move_session_cwd(&a_file, &a.session_id, &original, Path::new(&a.roots[0].worktree_path)).unwrap();
+        crate::pi_session::create_session_header(&b_file, &b.session_id, Path::new(&b.roots[0].worktree_path)).unwrap();
+        assert!(list_checkpoints(&base, &a.session_id).is_empty());
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let token = uuid::Uuid::new_v4().to_string();
+        let server_base = base.clone();
+        let server_token = token.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                handle_connection(stream, &server_base, &server_token);
+            }
+        });
+        let fixture = directory.join("fixture.json");
+        fs::write(&fixture, serde_json::to_vec(&json!({"directory":directory,"original":original,"sessions":[&a,&b],"files":[a_file,b_file],"port":port,"token":token})).unwrap()).unwrap();
+        let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/e2e-shadow-v3.mjs");
+        let status = std::process::Command::new("node").arg(script).arg(fixture).status().unwrap();
+        assert!(status.success());
+        let checkpoints = list_checkpoints(&base, &b.session_id);
+        assert!(checkpoints.len() >= 4);
+        assert!(checkpoints.iter().all(|cp| cp.run_id == checkpoints[0].run_id && cp.message_id.is_some()));
     }
 
     #[test]

@@ -844,7 +844,7 @@ fn canonical_existing_ancestor(path: &Path) -> PathBuf {
 /// any directory that contains the shadow-git storage directory itself. Doing
 /// so recursively copies gigabytes into `shadow-git/` and stalls tool calls and
 /// steering delivery for minutes.
-fn is_unsafe_shadow_root(base: &Path, root: &Path) -> bool {
+pub(crate) fn is_unsafe_shadow_root(base: &Path, root: &Path) -> bool {
     let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     if root.parent().is_none() {
         return true;
@@ -1265,7 +1265,13 @@ pub async fn shadow_git_turn_changes(
     let Some(base) = app_base(&app) else {
         return Ok(Vec::new());
     };
-    tauri::async_runtime::spawn_blocking(move || turn_changes_at(&base, &session_id, since_ms))
+    tauri::async_runtime::spawn_blocking(move || {
+        if crate::shadow_v3::get_session(&base, &session_id).is_some() {
+            let files = crate::shadow_v3::turn_changes_at(&base, &session_id, since_ms)?;
+            if !files.is_empty() { return Ok(files); }
+        }
+        turn_changes_at(&base, &session_id, since_ms)
+    })
         .await
         .map_err(|error| error.to_string())?
 }

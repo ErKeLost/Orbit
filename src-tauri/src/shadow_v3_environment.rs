@@ -341,7 +341,7 @@ mod tests {
         fs::create_dir(&source).unwrap();
         fs::create_dir(&tree).unwrap();
         let session = SessionWorkspace {
-            session_id: "session".into(), created_at: 0, last_synced_commit: None,
+            session_id: "session".into(), created_at: 0, last_synced_commit: None, isolated: false,
             roots: vec![SessionRoot { root_path: source.to_string_lossy().into_owned(), repo_dir: temp.path().join("shadow.git").to_string_lossy().into_owned(), branch: "session/test".into(), worktree_path: tree.to_string_lossy().into_owned(), base_commit: "baseline".into(), last_merged_commit: None }],
         };
         let base = temp.path().join("state");

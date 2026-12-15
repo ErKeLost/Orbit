@@ -33,6 +33,7 @@ pub(crate) struct Worker {
     pub(crate) child: Arc<Mutex<Child>>,
     pub(crate) stdin: Arc<Mutex<ChildStdin>>,
     pub(crate) cwd: PathBuf,
+    pub(crate) v3_session_id: Option<String>,
 }
 #[derive(Default)]
 pub struct Bridge(pub(crate) Arc<Mutex<HashMap<String, Worker>>>);
@@ -79,6 +80,11 @@ fn worker_key(workers: &HashMap<String, Worker>, project: &str) -> Option<String
 }
 
 impl Bridge {
+    #[cfg(desktop)]
+    pub(crate) fn has_v3_worker(&self, session_id: &str) -> Result<bool, String> {
+        Ok(self.0.lock().map_err(|e| e.to_string())?.values().any(|worker| worker.v3_session_id.as_deref() == Some(session_id)))
+    }
+
     pub fn send(&self, project: &str, command: Value) -> Result<(), String> {
         if !command.is_object() || command.get("type").and_then(Value::as_str).is_none() {
             return Err("RPC command requires a type".into());
@@ -90,7 +96,11 @@ impl Bridge {
         let stdin = {
             let mut slot = self.0.lock().map_err(|e| e.to_string())?;
             let key = worker_key(&slot, project).ok_or("项目尚未连接")?;
-            slot.get_mut(&key).ok_or("项目尚未连接")?.stdin.clone()
+            let worker = slot.get_mut(&key).ok_or("项目尚未连接")?;
+            if worker.v3_session_id.is_some() && matches!(command["type"].as_str(), Some("new_session" | "switch_session" | "clone" | "fork")) {
+                return Err("V3 会话必须通过 Host 重新打开，不能在 Pi worker 中替换会话".into());
+            }
+            worker.stdin.clone()
         };
         let mut stdin = stdin.lock().map_err(|e| e.to_string())?;
         stdin

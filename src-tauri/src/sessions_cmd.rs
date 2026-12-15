@@ -90,8 +90,12 @@ pub async fn list_project_files(cwd: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn delete_session(session_path: String) -> Result<(), String> {
+pub async fn delete_session(app: AppHandle, session_path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(desktop)]
+        let _launch = crate::pi_session::SESSION_LAUNCH_GATE.lock().map_err(|e| e.to_string())?;
+        #[cfg(not(desktop))]
+        let _ = app;
         let root = sessions_dir()?
             .canonicalize()
             .map_err(|_| "Pi 会话目录不可用".to_string())?;
@@ -102,6 +106,20 @@ pub async fn delete_session(session_path: String) -> Result<(), String> {
             || !target.starts_with(&root)
         {
             return Err("只能删除 Pi 会话目录中的 JSONL 文件".into());
+        }
+        #[cfg(desktop)]
+        {
+            use tauri::Manager;
+            if let Ok(id) = crate::pi_session::session_header_id(&target) {
+                if app.state::<Bridge>().has_v3_worker(&id)? {
+                    return Err("请先关闭会话再删除".into());
+                }
+                let base = crate::shadow_v3::app_base(&app)?;
+                let removed = crate::shadow_v3::remove_session(&base, &id, false)?;
+                if !removed.removed {
+                    return Err(format!("此会话还有未合并的改动，未删除：{}", removed.unmerged.join(", ")));
+                }
+            }
         }
         fs::remove_file(target).map_err(|e| format!("删除会话失败：{e}"))
     })

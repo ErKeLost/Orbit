@@ -278,7 +278,7 @@ async function changeSessionOnce(command:RpcCommand, keepPanel: boolean | undefi
  const switching=SESSION_SWITCH_COMMANDS.has(String(command.type))
  // 正在跑的那一轮会切到一条新连接上（旧连接留在快照里继续跑），加载发生在
  // 新连接上，所以这时不能在 active 上置位：没人会去收回它。
- const swapsConnection=(command.type==='new_session'||command.type==='switch_session')&&busy&&!mobileRuntime()
+ const swapsConnection=(command.type==='new_session'||command.type==='switch_session')&&(busy||Boolean(connections.get(active)?.v3SessionId))&&!mobileRuntime()
  // 开过的会话有正文缓存：先直接画出来（无骨架屏），再去后台确认。
  // 没缓存但在桌面端切已有文件时，和 switch_session 并行跑一次 Rust 投影（~2ms），
  // 不必干等 Pi 侧 switch_session 往返完才撤掉骨架屏。
@@ -314,7 +314,7 @@ async function changeSessionOnce(command:RpcCommand, keepPanel: boolean | undefi
    await invalidateCheckoutSessions(cwd)
    return
   }
-  if((command.type==='new_session'||command.type==='switch_session')&&busy){
+  if(swapsConnection){
    const id=`${cwd}#${crypto.randomUUID()}`
    snapshots.set(active,snapshot())
    useWorkspace.getState().set({...fresh(),cwd,connectionId:id,...(mayOpenChat()?{panel:'chat'}:{})})
@@ -331,6 +331,7 @@ async function changeSessionOnce(command:RpcCommand, keepPanel: boolean | undefi
     throw error
    }finally{endConnectionHandoff(active)}
    if(opened!==id)useWorkspace.getState().set({connectionId:opened})
+   if(!busy)await closeConnection(active,'会话已切换')
    if(useWorkspace.getState().workspaceMode==='project')await syncConfiguredProjectRoots(cwd,opened)
    await invalidateCheckoutSessions(cwd);return
   }

@@ -960,7 +960,7 @@ mod desktop {
                 crate::sessions_cmd::session_turn_durations(app.clone(), session_path).await
             }
             super::RemoteHostOperation::SessionDelete { session_path } => {
-                crate::sessions_cmd::delete_session(session_path)
+                crate::sessions_cmd::delete_session(app.clone(), session_path)
                     .await
                     .map(|()| Value::Null)
             }

@@ -149,14 +149,11 @@ async function startConnection(cwd:string,id:string,options?:{restoreLast?:boole
  if(starting&&starting.cwd===cwd){
   const wanted=options?.sessionPath
   if(!wanted||sessionPathKey(wanted)===sessionPathKey(starting.sessionPath??''))return starting.task
-  // 要的是另一个会话：等它连上，再在这条连接上切过去，而不是另起一个进程。
+  // A different V3 transcript must get its own host-prepared worktree.
   await starting.task
   if(!connections.has(id))throw new Error('连接已关闭')
-  if(sessionPathKey(current(id).state?.sessionFile??'')!==sessionPathKey(wanted)){
-   try{await request({type:'switch_session',sessionPath:wanted},45000,id)}catch{patch(id,{notices:['会话无法读取，已打开新会话']})}
-   await loadMessages(id,wanted)
-  }
-  return
+  if(sessionPathKey(current(id).state?.sessionFile??'')===sessionPathKey(wanted))return
+  return startConnection(cwd,id,options)
  }
  const task=runStartConnection(cwd,id,options).finally(()=>{if(startingConnections.get(id)?.task===task)startingConnections.delete(id)})
  startingConnections.set(id,{cwd,sessionPath:options?.sessionPath,task})
@@ -298,7 +295,9 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
    }).catch(()=>undefined)
   }
   const projectRootsForLaunch = [cwd, ...configuredExtraRoots(cwd)]
-  const launch = await invoke<{ defaultModel?: { provider: string; id: string } | null }>('pi_connect',{cwd,roots:projectRootsForLaunch,onEvent,connectionId:id,...(initialSessionPath?{sessionPath:initialSessionPath}:{})})
+  const launch = await invoke<{ defaultModel?: { provider: string; id: string } | null; v3SessionId?:string }>('pi_connect',{cwd,roots:projectRootsForLaunch,onEvent,connectionId:id,...(initialSessionPath?{sessionPath:initialSessionPath}:{})})
+  const metadata=connections.get(id)
+  if(metadata?.token===token&&launch?.v3SessionId)metadata.v3SessionId=launch.v3SessionId
   const defaultModel = launch?.defaultModel
   if(options?.signal?.aborted){await invoke('pi_disconnect',{project:id}).catch(()=>{});throw new DOMException("Aborted","AbortError")}
   const state=await request<RpcSessionState>({type:'get_state'},45000,id)
@@ -329,6 +328,7 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   // switch_session 成功（或 --session 已直达目标会话）才有资格把路径当作投影预告：否则先画的会是别人的历史。
   let switchedTo:string|undefined=alreadyOnTarget?wantedSessionPath:undefined
   if(targetSessionPath){
+   if(launch?.v3SessionId)throw new Error('Pi 未加载 Host 指定的 V3 会话')
    try{await request({type:'switch_session',sessionPath:targetSessionPath},45000,id);switchedTo=targetSessionPath}
    catch{patch(id,{notices:[options?.sessionPath?'会话无法读取，已打开新会话':'上次会话无法读取，已打开新会话']})}
   }

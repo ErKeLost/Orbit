@@ -595,7 +595,7 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
             Ok(Value::Null)
         }
         "list_sessions" => json(sessions_cmd::list_sessions(app.clone(), text(&args, "cwd")?).await?),
-        "delete_session" => json(sessions_cmd::delete_session(text(&args, "sessionPath")?).await?),
+        "delete_session" => json(sessions_cmd::delete_session(app.clone(), text(&args, "sessionPath")?).await?),
         "rename_session" => json(
             sessions_cmd::rename_session(text(&args, "sessionPath")?, text(&args, "name")?).await?,
         ),

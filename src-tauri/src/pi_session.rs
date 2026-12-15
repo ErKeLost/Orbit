@@ -680,6 +680,59 @@ fn usable_initial_session(
     }
 }
 
+/// Pi takes the execution cwd from an explicit session's header. Keep the
+/// original file/ID and copy every entry byte-for-byte after that header.
+#[cfg(desktop)]
+pub(crate) fn move_session_cwd(file: &Path, id: &str, original: &Path, worktree: &Path) -> Result<(), String> {
+    use std::io::{Read, Write};
+    let mut reader = BufReader::new(std::fs::File::open(file).map_err(|e| e.to_string())?);
+    let mut first = String::new();
+    (&mut reader).take(64 * 1024).read_line(&mut first).map_err(|e| e.to_string())?;
+    let mut header: Value = serde_json::from_str(first.trim_start_matches('\u{feff}').trim()).map_err(|_| "无效的 Pi 会话头")?;
+    if header["type"] != "session" || header["id"].as_str() != Some(id) {
+        return Err("Pi 会话身份已变化".into());
+    }
+    let cwd = header["cwd"].as_str().ok_or("Pi 会话缺少 cwd")?;
+    if crate::bridge::same_native_path(Path::new(cwd), worktree) { return Ok(()); }
+    if !crate::bridge::same_native_path(Path::new(cwd), original) {
+        return Err("Pi 会话属于另一个工作目录".into());
+    }
+    header["cwd"] = json!(worktree);
+    let parent = file.parent().ok_or("无效的会话路径")?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut temp, &header).map_err(|e| e.to_string())?;
+    temp.write_all(b"\n").and_then(|_| std::io::copy(&mut reader, &mut temp).map(|_| ())).map_err(|e| e.to_string())?;
+    temp.as_file().sync_all().map_err(|e| e.to_string())?;
+    drop(reader);
+    temp.persist(file).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
+#[cfg(desktop)]
+pub(crate) static SESSION_LAUNCH_GATE: Mutex<()> = Mutex::new(());
+
+#[cfg(desktop)]
+pub(crate) fn session_header_id(file: &Path) -> Result<String, String> {
+    let mut line = String::new();
+    BufReader::new(std::io::Read::take(std::fs::File::open(file).map_err(|e| e.to_string())?, 64 * 1024))
+        .read_line(&mut line).map_err(|e| e.to_string())?;
+    let header: Value = serde_json::from_str(line.trim_start_matches('\u{feff}').trim()).map_err(|_| "无效的 Pi 会话头")?;
+    header.get("id").and_then(Value::as_str).filter(|id| header["type"] == "session" && !id.is_empty()).map(str::to_owned).ok_or_else(|| "无效的 Pi 会话 ID".into())
+}
+
+#[cfg(desktop)]
+pub(crate) fn create_session_header(file: &Path, id: &str, cwd: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let parent = file.parent().ok_or("无效的会话目录")?;
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    let timestamp = time::OffsetDateTime::now_utc().format(&time::format_description::well_known::Rfc3339).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut temp, &json!({"type":"session","version":3,"id":id,"timestamp":timestamp,"cwd":cwd})).map_err(|e| e.to_string())?;
+    temp.write_all(b"\n").and_then(|_| temp.as_file().sync_all()).map_err(|e| e.to_string())?;
+    temp.persist_noclobber(file).map_err(|e| e.error.to_string())?;
+    Ok(())
+}
+
 /// Build the `pi --mode rpc` worker command for a session or a headless
 /// automation run. The same launch path (bundled Node, Orbit Agent disclaim on
 /// macOS, configured environment, extension) is shared so headless runs behave
@@ -760,9 +813,15 @@ pub async fn pi_connect(
         let id = connection_id
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| cwd.clone());
+        // Serialize worker spawn/ownership, including opens through different connection IDs.
+        let _launch = SESSION_LAUNCH_GATE.lock().map_err(|e| e.to_string())?;
         state.stop_project(&id);
-        let initial_session =
-            usable_initial_session(session_path.as_deref(), &path, &runtime.launch_args);
+        let requested_session = session_path.as_deref().map(str::trim).filter(|value| !value.is_empty());
+        let managed_checkout = crate::session_worktrees::project_worktrees(&path)?.iter().any(|record| crate::bridge::same_native_path(&record.cwd, &path));
+        let use_v3 = !launch_args_specify_session(&runtime.launch_args) && !managed_checkout
+            && crate::shadow_v3::supports_root(&app, &path);
+        let mut initial_session = usable_initial_session(requested_session, &path, &runtime.launch_args);
+        let mut v3_id = None;
         let mut session_roots: Vec<PathBuf> = Vec::new();
         session_roots.push(path.clone());
         if let Some(extra) = roots.as_ref() {
@@ -776,9 +835,41 @@ pub async fn pi_connect(
                 }
             }
         }
-        let v3_session = if initial_session.is_none() && session_path.as_deref().map(str::trim).unwrap_or("").is_empty() {
-            // Preparation failures must never silently launch tools in Original Workspace.
-            Some(crate::shadow_v3::session_for_app(&app, &id, &session_roots)?)
+        let v3_session = if use_v3 {
+            let session_dir = crate::sessions::encoded_sessions_dir(&path);
+            let (identity, file) = if let Some(raw) = requested_session {
+                let file = dunce::canonicalize(raw).map_err(|_| "无法打开待迁移的会话文件")?;
+                let store = dunce::canonicalize(&runtime.sessions_dir).map_err(|_| "Pi 会话目录不可用")?;
+                if !file.starts_with(&store) || file.extension().and_then(|v| v.to_str()) != Some("jsonl") {
+                    return Err("只能迁移 Pi 会话目录中的 JSONL".into());
+                }
+                (session_header_id(&file)?, file)
+            } else {
+                let identity = uuid::Uuid::new_v4().to_string();
+                let file = session_dir.join(format!("orbit-{identity}.jsonl"));
+                (identity, file)
+            };
+            if state.0.lock().map_err(|e| e.to_string())?.values().any(|worker| worker.v3_session_id.as_deref() == Some(&identity)) {
+                return Err("此 V3 会话已在另一连接上打开".into());
+            }
+            // Validate the legacy cwd before creating a persistent branch for it.
+            if requested_session.is_some()
+                && crate::shadow_v3::get_session(&crate::shadow_v3::app_base(&app)?, &identity).is_none()
+                && initial_session.is_none()
+            {
+                return Err("Pi 会话不属于此项目目录".into());
+            }
+            let session = crate::shadow_v3::session_for_app(&app, &identity, &session_roots)?;
+            let primary = session.roots.iter().find(|root| crate::bridge::same_native_path(Path::new(&root.root_path), &path)).ok_or("V3 会话的主目录不匹配")?;
+            let worktree = Path::new(&primary.worktree_path);
+            if requested_session.is_some() {
+                move_session_cwd(&file, &identity, &path, worktree)?;
+            } else {
+                create_session_header(&file, &identity, worktree)?;
+            }
+            initial_session = Some(file);
+            v3_id = Some(identity);
+            Some(session)
         } else {
             None
         };
@@ -799,7 +890,7 @@ pub async fn pi_connect(
                 .env("ORBIT_SHADOW_IPC_TOKEN", &ipc.token)
                 .env("ORBIT_SHADOW_CONNECTION_ID", &id);
             if let Some(session) = &v3_session {
-                command.env("ORBIT_SHADOW_V3_SESSION_ID", &id);
+                command.env("ORBIT_SHADOW_V3_SESSION_ID", &session.session_id);
                 let map: serde_json::Map<String, serde_json::Value> = session.roots.iter().map(|root| {
                     (root.root_path.clone(), serde_json::Value::String(root.worktree_path.clone()))
                 }).collect();
@@ -834,7 +925,8 @@ pub async fn pi_connect(
             Worker {
                 child: child.clone(),
                 stdin: Arc::new(Mutex::new(stdin)),
-                cwd: worker_cwd.clone(),
+                cwd: path.clone(),
+                v3_session_id: v3_id.clone(),
             },
         );
         drop(review_worktrees);
@@ -882,7 +974,7 @@ pub async fn pi_connect(
             diagnostic_home,
         );
         Ok(
-            json!({"pid":pid,"cwd":path,"pi":pi,"node":node,"piSource":runtime.pi_source,"piVersion":runtime.pi_version,"connectionId":id,"defaultModel":startup_default_model(&runtime, &path)}),
+            json!({"pid":pid,"cwd":path,"pi":pi,"node":node,"piSource":runtime.pi_source,"piVersion":runtime.pi_version,"connectionId":id,"v3SessionId":v3_id,"defaultModel":startup_default_model(&runtime, &path)}),
         )
     }
 }

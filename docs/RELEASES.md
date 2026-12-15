@@ -6,6 +6,15 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.144
+
+- **桌面 Shadow V3 持久工作树**：每个会话使用独立、可重开的 Shadow Git Worktree，支持项目多根目录、迭代检查点和正常轮次结束后的 squash 合并及原目录同步；旧会话保留 JSONL 路径、会话 ID 和历史。
+- **会话路由与合并修复**：桌面新建/切换通过 Host 准备对应工作树，不在同一个 Pi worker 中偷偷替换会话；合并冲突先写入原 Worktree，再由同一 Pi 会话、同一 Run 修复，最多自动尝试三次；取消轮次的残留不隐式进入下一轮增量。
+- **恢复与数据保护**：补充多根事务日志和中断恢复、原目录同步前检查、未合并改动及活跃会话删除保护；历史文件系统分叉保持隔离。环境文件和依赖副本不进入 Shadow 提交，工作树准备脚本仍需显式授权。
+- **Provider 模型参数配置**：自定义 Provider 的模型可手动设置上下文窗口和最大输出 Token，并单项恢复默认；配置保存为 Pi 原生 modelOverrides，补足接口缺少模型元数据时的上下文上限。
+- **验证**：真实 macOS 桌面 CEF → 前端会话路由 → Tauri Host → Pi 1.9.0 → Shadow Git 链路连续通过两次，模型端使用确定性本地夹具；Rust 618 项、Bun 1225 项、UI 563 项通过，独立真实 Pi IPC E2E、TypeScript、Clippy 和生产前端构建通过。
+- **范围说明**：工作树路径检查不是操作系统沙箱；检测到第三方原目录改动时停止同步，不做双向自动同步。完整历史分叉/Promote、Undo 工作流和所有崩溃点/平台尚未完成端到端验收，不能据此认定完整 V3 已全部交付。
+
 ## v1.0.143
 
 - **修复新会话的「本轮改动」卡片误报整个仓库改动**：

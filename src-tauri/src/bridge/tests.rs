@@ -228,6 +228,7 @@ fn worker() -> Worker {
         child: Arc::new(Mutex::new(child)),
         stdin: Arc::new(Mutex::new(stdin)),
         cwd: std::env::temp_dir(),
+        v3_session_id: None,
     }
 }
 #[test]

@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,6 +36,9 @@ pub struct SessionWorkspace {
     pub created_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_synced_commit: Option<String>,
+    /// Historical forks may checkpoint locally but cannot update Main until promoted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub isolated: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,9 +48,13 @@ pub struct RunRoot {
     pub repo_dir: String,
     pub base_commit: String,
     #[serde(default)]
+    pub initial_commit: Option<String>,
+    #[serde(default)]
     pub end_commit: Option<String>,
     #[serde(default)]
     pub merged_main_commit: Option<String>,
+    #[serde(default)]
+    pub repair_tree: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +179,58 @@ fn checkpoint_file(base: &Path, session_id: &str) -> PathBuf {
     v3_dir(base).join("checkpoints").join(format!("{}.json", safe_session_id(session_id)))
 }
 
+fn transaction_file(base: &Path, run_id: &str) -> PathBuf {
+    v3_dir(base).join("transactions").join(format!("{}.json", safe_session_id(run_id)))
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RefUpdate {
+    root: String,
+    main: String,
+    commit: String,
+    #[serde(default)]
+    end: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MergeTransaction {
+    run_id: String,
+    session_id: String,
+    updates: Vec<RefUpdate>,
+}
+
+fn transactions(base: &Path) -> Result<Vec<MergeTransaction>, String> {
+    let dir = v3_dir(base).join("transactions");
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut pending = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            pending.push(read_json(&path).ok_or_else(|| format!("损坏的 V3 事务：{}", path.display()))?);
+        }
+    }
+    Ok(pending)
+}
+
+fn check_pending(base: &Path, roots: &[SessionRoot], allowed_run: &str) -> Result<(), String> {
+    for transaction in transactions(base)? {
+        if transaction.run_id != allowed_run && transaction.updates.iter().any(|update| roots.iter().any(|root| {
+            let left = Path::new(&root.root_path);
+            let right = Path::new(&update.root);
+            left.starts_with(right) || right.starts_with(left)
+        })) {
+            return Err(format!("V3 事务 {} 尚未同步；请先恢复该事务", transaction.run_id));
+        }
+    }
+    Ok(())
+}
+
 fn sync_file(base: &Path) -> PathBuf {
     v3_dir(base).join("sync.json")
 }
@@ -191,19 +250,22 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let raw = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(&tmp, raw).map_err(|e| e.to_string())?;
-    if fs::rename(&tmp, path).is_err() {
-        let _ = fs::remove_file(path);
-        fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    }
+    let parent = path.parent().ok_or("V3 metadata path has no parent")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut tmp, value).map_err(|e| e.to_string())?;
+    tmp.as_file().sync_all().map_err(|e| e.to_string())?;
+    tmp.persist(path).map_err(|e| e.error.to_string())?;
+    #[cfg(unix)]
+    fs::File::open(parent).and_then(|file| file.sync_all()).map_err(|e| e.to_string())?;
     Ok(())
 }
 
 fn git_command(current_dir: Option<&Path>, args: &[&str], envs: &[(&str, String)]) -> Result<Output, String> {
-    let mut command = Command::new("git");
-    command.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0");
+    let mut command = crate::git::git_cmd();
+    for key in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
+        command.env_remove(key);
+    }
+    command.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
     for config in ["core.autocrlf=false", "core.safecrlf=false", "core.fileMode=false", "core.quotepath=false"] {
         command.arg("-c").arg(config);
     }
@@ -334,16 +396,28 @@ fn capture_tree_in_worktree(work_tree: &Path) -> Result<String, String> {
 fn capture_tree_for_workspace(repo: &Path, work_tree: &Path) -> Result<String, String> {
     let repo_str = repo.to_string_lossy().into_owned();
     let wt_str = work_tree.to_string_lossy().into_owned();
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let env = [("GIT_INDEX_FILE", scratch.path().join("index").to_string_lossy().into_owned())];
+    // Seed tracked files without using the shared index (also used by legacy V2).
+    if let Ok(main) = main_commit(repo) {
+        git_checked_output(git_command(None, &["--git-dir", &repo_str, "read-tree", &main], &env)?, "read-tree")?;
+    }
     let add = git_command(
         None,
         &["--git-dir", &repo_str, "--work-tree", &wt_str, "add", "-A"],
-        &[],
+        &env,
     )?;
     if !add.status.success() {
         return Err(format!("git add 失败：{}", String::from_utf8_lossy(&add.stderr).trim()));
     }
-    let tree = git_repo_ok(repo, &["write-tree"])?;
-    Ok(tree.trim().to_string())
+    git_checked_output(git_command(None, &["--git-dir", &repo_str, "write-tree"], &env)?, "write-tree")
+}
+
+fn git_checked_output(output: Output, action: &str) -> Result<String, String> {
+    if !output.status.success() {
+        return Err(format!("git {action} 失败：{}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 #[allow(dead_code)]
@@ -354,6 +428,9 @@ pub(crate) fn ensure_project(base: &Path, root: &Path) -> Result<String, String>
 }
 
 fn ensure_project_locked(base: &Path, root: &Path) -> Result<String, String> {
+    if crate::shadow_git::is_unsafe_shadow_root(base, root) {
+        return Err(format!("不支持为系统或宽泛目录建立 V3 worktree：{}", root.display()));
+    }
     let repo = ensure_repo(base, root)?;
     crate::shadow_v3_environment::configure_excludes(root, &repo)?;
     if let Ok(existing) = git_repo_ok(&repo, &["rev-parse", "--verify", "--quiet", MAIN_REF]) {
@@ -382,12 +459,28 @@ fn main_commit(repo: &Path) -> Result<String, String> {
 pub(crate) fn create_session(base: &Path, session_id: &str, roots: &[PathBuf]) -> Result<SessionWorkspace, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = session_file(base, session_id);
-    if let Some(existing) = read_json::<SessionWorkspace>(&path) {
+    let mut canonical = Vec::new();
+    for raw in roots {
+        let root = canonical_root(raw)?;
+        if !root.is_dir() || crate::shadow_git::is_unsafe_shadow_root(base, &root) {
+            return Err(format!("不支持的 V3 root：{}", root.display()));
+        }
+        if canonical.contains(&root) { continue; }
+        if canonical.iter().any(|other: &PathBuf| root.starts_with(other) || other.starts_with(&root)) {
+            return Err("V3 项目根目录不能互相包含".into());
+        }
+        canonical.push(root);
+    }
+    if canonical.is_empty() { return Err("V3 会话没有项目根目录".into()); }
+    if path.exists() {
+        let existing = read_json::<SessionWorkspace>(&path).ok_or("V3 会话记录损坏")?;
+        if existing.roots.len() != canonical.len() || existing.roots.iter().any(|root| !canonical.contains(&PathBuf::from(&root.root_path))) {
+            return Err("项目根目录与持久会话不匹配；不能重用其他目录的 worktree".into());
+        }
         return restore_session(base, existing);
     }
     let mut session_roots = Vec::new();
-    for raw in roots {
-        let root = canonical_root(raw)?;
+    for root in canonical {
         let repo = ensure_repo(base, &root)?;
         let main = ensure_project_locked(base, &root)?;
         let branch = format!("session/{}", safe_session_id(session_id));
@@ -416,6 +509,7 @@ pub(crate) fn create_session(base: &Path, session_id: &str, roots: &[PathBuf]) -
         roots: session_roots,
         created_at: now_ms(),
         last_synced_commit: None,
+        isolated: false,
     };
     write_json(&path, &session)?;
     Ok(session)
@@ -457,9 +551,12 @@ pub(crate) fn get_session(base: &Path, session_id: &str) -> Option<SessionWorksp
 
 pub(crate) fn remove_session(base: &Path, session_id: &str, force: bool) -> Result<RemoveOutcome, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(session) = read_json::<SessionWorkspace>(&session_file(base, session_id)) else {
+    let path = session_file(base, session_id);
+    if !path.exists() {
         return Ok(RemoveOutcome { removed: true, unmerged: Vec::new() });
-    };
+    }
+    let session = read_json::<SessionWorkspace>(&path).ok_or("V3 会话记录损坏")?;
+    check_pending(base, &session.roots, "")?;
     let mut unmerged = Vec::new();
     for entry in &session.roots {
         let repo = PathBuf::from(&entry.repo_dir);
@@ -470,7 +567,10 @@ pub(crate) fn remove_session(base: &Path, session_id: &str, force: bool) -> Resu
             || (!branch.is_empty()
                 && !main.is_empty()
                 && git_repo(&repo, &["merge-base", "--is-ancestor", &branch_ref, MAIN_REF]).map(|o| o.status.success()).unwrap_or(false));
-        if !branch.is_empty() && !main.is_empty() && branch != main && !already_merged {
+        let worktree = Path::new(&entry.worktree_path);
+        let dirty = worktree.exists()
+            && !git_ok(Some(worktree), &["status", "--porcelain", "--untracked-files=all"])?.is_empty();
+        if dirty || (!branch.is_empty() && !main.is_empty() && branch != main && !already_merged) {
             unmerged.push(entry.root_path.clone());
         }
     }
@@ -481,19 +581,25 @@ pub(crate) fn remove_session(base: &Path, session_id: &str, force: bool) -> Resu
         let repo = PathBuf::from(&entry.repo_dir);
         let worktree = PathBuf::from(&entry.worktree_path);
         let wt_str = worktree.to_string_lossy().into_owned();
-        let _ = git_repo_ok(&repo, &["worktree", "remove", "--force", &wt_str]);
-        let _ = fs::remove_dir_all(&worktree);
-        let _ = git_repo_ok(&repo, &["worktree", "prune"]);
-        let _ = git_repo_ok(&repo, &["branch", "-D", &entry.branch]);
+        if worktree.exists() {
+            git_repo_ok(&repo, &["worktree", "remove", "--force", &wt_str])?;
+        } else {
+            git_repo_ok(&repo, &["worktree", "prune", "--expire", "now"])?;
+        }
+        git_repo_ok(&repo, &["update-ref", "-d", &format!("refs/heads/{}", entry.branch)])?;
     }
-    let _ = fs::remove_file(session_file(base, session_id));
+    fs::remove_file(session_file(base, session_id)).map_err(|e| e.to_string())?;
     Ok(RemoveOutcome { removed: true, unmerged: Vec::new() })
 }
 
 pub(crate) fn begin_run(base: &Path, session_id: &str, run_id: &str) -> Result<RunState, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let session = get_session(base, session_id).ok_or_else(|| "session 尚未创建 shadow worktree".to_string())?;
+    if run_id.trim().is_empty() { return Err("run ID 不能为空".into()); }
     if let Some(existing) = read_json::<RunState>(&run_file(base, run_id)) {
+        if existing.session_id != session_id || !matches!(existing.status.as_str(), "running" | "conflict") {
+            return Err("不能重用已结束或其他会话的 run".into());
+        }
         return Ok(existing);
     }
     let mut roots = Vec::new();
@@ -502,12 +608,23 @@ pub(crate) fn begin_run(base: &Path, session_id: &str, run_id: &str) -> Result<R
         let head = git_repo_ok(&repo, &["rev-parse", "--verify", &format!("refs/heads/{}", entry.branch)])?
             .trim()
             .to_string();
+        // Exclude residue from cancelled or interrupted runs and idle shell
+        // commands from the next Run's delta without discarding the files.
+        let tree = capture_tree_in_worktree(Path::new(&entry.worktree_path))?;
+        let head_tree = git_repo_ok(&repo, &["rev-parse", &format!("{head}^{{tree}}")])?;
+        let head = if tree == head_tree.trim() { head } else {
+            let baseline = commit_tree(&repo, &tree, Some(&head), &format!("pre-run baseline {run_id}"))?;
+            git_repo_ok(&repo, &["update-ref", &format!("refs/heads/{}", entry.branch), &baseline, &head])?;
+            baseline
+        };
         roots.push(RunRoot {
             root_path: entry.root_path.clone(),
             repo_dir: entry.repo_dir.clone(),
-            base_commit: head,
-            end_commit: None,
+            base_commit: head.clone(),
+            initial_commit: Some(head.clone()),
+            end_commit: Some(head),
             merged_main_commit: None,
+            repair_tree: None,
         });
     }
     let run = RunState { run_id: run_id.to_string(), session_id: session_id.to_string(), status: "running".into(), roots, conflict_attempts: 0, error: None };
@@ -523,7 +640,11 @@ pub(crate) fn checkpoint_iteration(
     message_id: Option<&str>,
 ) -> Result<LogicalCheckpoint, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let session = get_session(base, session_id).ok_or_else(|| "session 尚未创建 shadow worktree".to_string())?;
+    let session = get_session(base, session_id).ok_or("session 尚未创建 shadow worktree")?;
+    let mut run = load_run(base, session_id, run_id)?;
+    if !matches!(run.status.as_str(), "running" | "conflict") {
+        return Err("run 已结束，不能创建 checkpoint".into());
+    }
     let mut roots = Vec::new();
     for entry in &session.roots {
         let repo = PathBuf::from(&entry.repo_dir);
@@ -559,14 +680,12 @@ pub(crate) fn checkpoint_iteration(
     };
     checkpoints.push(checkpoint.clone());
     write_json(&path, &checkpoints)?;
-    if let Some(mut run) = read_json::<RunState>(&run_file(base, run_id)) {
-        for entry in &checkpoint.roots {
-            if let Some(root) = run.roots.iter_mut().find(|r| r.root_path == entry.root_path) {
-                root.end_commit = Some(entry.commit.clone());
-            }
+    for entry in &checkpoint.roots {
+        if let Some(root) = run.roots.iter_mut().find(|r| r.root_path == entry.root_path) {
+            root.end_commit = Some(entry.commit.clone());
         }
-        write_json(&run_file(base, run_id), &run)?;
     }
+    write_json(&run_file(base, run_id), &run)?;
     Ok(checkpoint)
 }
 
@@ -574,110 +693,222 @@ pub(crate) fn list_checkpoints(base: &Path, session_id: &str) -> Vec<LogicalChec
     read_json(&checkpoint_file(base, session_id)).unwrap_or_default()
 }
 
+pub(crate) fn turn_changes_at(base: &Path, session_id: &str, since_ms: i64) -> Result<Vec<crate::shadow_git::TurnDiffFile>, String> {
+    let checkpoint_list = list_checkpoints(base, session_id);
+    let Some(last) = checkpoint_list.iter().rev().find(|cp| cp.message_id.is_some() && cp.created_at >= since_ms) else {
+        return Ok(Vec::new());
+    };
+    let run = load_run(base, session_id, &last.run_id)?;
+    let previous = if since_ms > 0 {
+        checkpoint_list.iter().rev().find(|cp| cp.run_id == run.run_id && cp.created_at < since_ms)
+    } else {
+        checkpoint_list.iter().find(|cp| Some(cp.checkpoint_id.as_str()) == last.parent_checkpoint_id.as_deref() && cp.run_id == run.run_id)
+    };
+    let mut files = Vec::new();
+    for end in &last.roots {
+        let Some(root) = run.roots.iter().find(|r| r.root_path == end.root_path) else { continue };
+        let start = previous.and_then(|cp| cp.roots.iter().find(|r| r.root_path == end.root_path)).map(|r| r.commit.as_str())
+            .or(root.initial_commit.as_deref()).unwrap_or(&root.base_commit);
+        let repo = Path::new(&root.repo_dir);
+        let stat = git_repo_ok(repo, &["diff-tree", "-r", "--no-commit-id", "--no-renames", "--numstat", "-z", start, &end.commit])?;
+        for entry in stat.split('\0').filter(|entry| !entry.is_empty()) {
+            let mut fields = entry.splitn(3, '\t');
+            let additions = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let deletions = fields.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+            let Some(relative) = fields.next() else { continue };
+            let patch = git_repo_ok(repo, &["--literal-pathspecs", "diff-tree", "-r", "-p", "--no-commit-id", "--no-renames", start, &end.commit, "--", relative])?;
+            files.push(crate::shadow_git::TurnDiffFile { path: Path::new(&root.root_path).join(relative).to_string_lossy().into_owned(), additions, deletions, patch });
+        }
+    }
+    files.sort_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
+}
+
 /// Squash-merge the run's delta from `runBaseCommit` onto the latest Shadow Main.
 /// All roots are checked before any Main is updated; conflicts update the run
 /// state to `conflict` and leave Main untouched.
 pub(crate) fn merge_run(base: &Path, session_id: &str, run_id: &str) -> Result<MergeOutcome, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut run = read_json::<RunState>(&run_file(base, run_id)).ok_or_else(|| "run 不存在".to_string())?;
+    merge_run_locked(base, session_id, run_id, None)
+}
+
+fn load_run(base: &Path, session_id: &str, run_id: &str) -> Result<RunState, String> {
+    let run = read_json::<RunState>(&run_file(base, run_id)).ok_or("run 不存在")?;
+    if run.session_id != session_id {
+        return Err("run 不属于当前 session".into());
+    }
+    Ok(run)
+}
+
+fn merge_run_locked(base: &Path, session_id: &str, run_id: &str, repair_limit: Option<u8>) -> Result<MergeOutcome, String> {
+    let mut run = load_run(base, session_id, run_id)?;
+    if transaction_file(base, run_id).is_file() {
+        recover_merge_locked(base, run_id)?;
+        run = load_run(base, session_id, run_id)?;
+    }
     if run.status == "completed" || run.status == "merged" || run.status == "syncing" {
         return Ok(MergeOutcome { merged: true, status: run.status, conflict_files: Vec::new() });
     }
-    let session = get_session(base, session_id).ok_or_else(|| "session 不存在".to_string())?;
+    if run.status == "isolated" {
+        return Ok(MergeOutcome { merged: false, status: run.status, conflict_files: Vec::new() });
+    }
+    if !matches!(run.status.as_str(), "running" | "conflict") {
+        return Err(format!("不能合并状态为 {} 的 run", run.status));
+    }
+    let session = get_session(base, session_id).ok_or("session 不存在")?;
+    if session.isolated {
+        run.status = "isolated".into();
+        write_json(&run_file(base, run_id), &run)?;
+        return Ok(MergeOutcome { merged: false, status: run.status, conflict_files: Vec::new() });
+    }
+    check_pending(base, &session.roots, run_id)?;
     let mut plans = Vec::new();
     let mut conflict_files = Vec::new();
+    let mut unresolved = false;
     for entry in &session.roots {
         let repo = PathBuf::from(&entry.repo_dir);
         let run_root = run.roots.iter().find(|r| r.root_path == entry.root_path).ok_or_else(|| "run root 缺失".to_string())?;
         let main = main_commit(&repo)?;
-        let branch_ref = format!("refs/heads/{}", entry.branch);
-        let branch = git_repo_ok(&repo, &["rev-parse", "--verify", &branch_ref])?.trim().to_string();
-        let base_commit = &run_root.base_commit;
-        // Detached worktree changes are already checkpointed; use branch head.
-        let output = git_repo(
-            &repo,
-            &["merge-tree", "--write-tree", "--merge-base", base_commit, &main, &branch],
-        )?;
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let tree = stdout.lines().next().unwrap_or("").trim().to_string();
-        if !output.status.success() || tree.is_empty() {
-            for line in stdout.lines().skip(1) {
-                if let Some(rest) = line.strip_prefix("CONFLICT (") {
-                    if let Some((_, file)) = rest.split_once("): ") {
-                        let path = file.rsplit(" in ").next().unwrap_or(file).trim().to_string();
-                        if !path.is_empty() {
-                            conflict_files.push(path);
-                        }
-                    }
-                }
+        let branch = run_root.end_commit.as_deref().ok_or("run 缺少已完成的 checkpoint")?;
+        let worktree = Path::new(&entry.worktree_path);
+        if let Some(prepared) = &run_root.repair_tree {
+            let end_tree = git_repo_ok(&repo, &["rev-parse", &format!("{branch}^{{tree}}")])?;
+            let check = git_repo(&repo, &["diff", "--check", &run_root.base_commit, branch])?;
+            let markers = String::from_utf8_lossy(&check.stdout).contains("leftover conflict marker");
+            if end_tree.trim() == prepared || markers {
+                unresolved = true;
+                continue;
             }
-            continue;
         }
-        plans.push((root_path_key(&entry.root_path), repo.clone(), main, branch.clone(), tree, run_root.base_commit.clone()));
+        let output = git_repo(&repo, &["merge-tree", "--write-tree", "--name-only", "-z", "--merge-base", &run_root.base_commit, &main, branch])?;
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            return Err(format!("Shadow Git merge-tree failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        let stdout = std::str::from_utf8(&output.stdout).map_err(|_| "Shadow Git merge output is not UTF-8")?;
+        let mut fields = stdout.split('\0');
+        let tree = fields.next().filter(|field| !field.is_empty()).ok_or("merge-tree did not return a tree")?.to_owned();
+        let conflicted = !output.status.success();
+        if conflicted {
+            conflict_files.extend(fields.take_while(|field| !field.is_empty()).map(|file| worktree.join(file).to_string_lossy().into_owned()));
+        }
+        plans.push((entry, repo, main, branch.to_owned(), tree, conflicted));
     }
-    if !conflict_files.is_empty() || plans.len() != session.roots.len() {
+    if unresolved || plans.iter().any(|plan| plan.5) {
         conflict_files.sort();
         conflict_files.dedup();
         run.status = "conflict".into();
-        run.error = Some(if conflict_files.is_empty() { "merge conflict".into() } else { conflict_files.join(", ") });
+        if let Some(limit) = repair_limit {
+            if run.conflict_attempts >= limit.min(3) {
+                run.status = "merge_failed".into();
+            } else {
+                run.conflict_attempts += 1;
+                if !unresolved {
+                    // Apply the complete merge result (including clean incoming changes)
+                    // only after all roots have been computed. Main refs stay untouched.
+                    for (entry, _, _, branch, tree, _) in &plans {
+                        if git_ok(Some(Path::new(&entry.worktree_path)), &["rev-parse", "HEAD"])?.trim() != branch {
+                            return Err("冲突准备时 Session 分支已变化".into());
+                        }
+                        let current = capture_tree_in_worktree(Path::new(&entry.worktree_path))?;
+                        if current != git_repo_ok(Path::new(&entry.repo_dir), &["rev-parse", &format!("{branch}^{{tree}}")])?.trim() {
+                            return Err("冲突准备时 Worktree 已变化".into());
+                        }
+                        // Validate tree transition without touching checkout files.
+                        git_ok(Some(Path::new(&entry.worktree_path)), &["read-tree", "--dry-run", "-m", "-u", branch, tree])?;
+                    }
+                    for (entry, _, main, branch, tree, conflicted) in &plans {
+                        git_ok(Some(Path::new(&entry.worktree_path)), &["read-tree", "-m", "-u", branch, tree])?;
+                        let root = run.roots.iter_mut().find(|root| root.root_path == entry.root_path).ok_or("run root missing")?;
+                        root.base_commit.clone_from(main);
+                        root.repair_tree = conflicted.then(|| tree.clone());
+                    }
+                }
+            }
+        }
+        run.error = Some(if unresolved || conflict_files.is_empty() { "仍有未解决的冲突；请实际修订冲突文件并移除标记".into() } else { conflict_files.join(", ") });
         write_json(&run_file(base, run_id), &run)?;
-        return Ok(MergeOutcome { merged: false, status: "conflict".into(), conflict_files });
+        return Ok(MergeOutcome { merged: false, status: run.status, conflict_files });
     }
     let mut updates = Vec::new();
-    for (root_key, repo, main, branch, tree, _base) in plans {
+    for (entry, repo, main, branch, tree, _) in plans {
+        let root_key = entry.root_path.clone();
         let main_tree = git_repo_ok(&repo, &["rev-parse", &format!("{main}^{{tree}}")]).unwrap_or_default().trim().to_string();
         let commit = if tree == main_tree {
             main.clone()
         } else {
             commit_tree(&repo, &tree, Some(&main), &format!("squash merge {run_id}"))?
         };
-        updates.push((root_key, repo, main, commit, branch, tree));
+        // Keep every object reachable before publishing the transaction intent.
+        git_repo_ok(&repo, &["update-ref", &transaction_ref(run_id), &commit])?;
+        updates.push(RefUpdate { root: root_key, main, commit, end: Some(branch) });
     }
-    // Durable transaction journal before updating any Main ref.
-    let journal = serde_json::json!({
-        "runId": run_id,
-        "sessionId": session_id,
-        "updates": updates.iter().map(|(root, _repo, main, commit, _branch, _tree)| serde_json::json!({
-            "root": root, "main": main, "commit": commit
-        })).collect::<Vec<_>>(),
-    });
-    write_json(&v3_dir(base).join("transactions").join(format!("{}.json", safe_session_id(run_id))), &journal)?;
-    for (root_key, repo, main, commit, branch, _tree) in &updates {
-        if commit != main {
-            git_repo_ok(repo, &["update-ref", MAIN_REF, commit, main])?;
-        }
-        if let Some(root) = run.roots.iter_mut().find(|r| r.root_path == *root_key) {
-            root.merged_main_commit = Some(commit.clone());
-            root.end_commit = Some(branch.clone());
-        }
-    }
-    if let Some(mut session_record) = get_session(base, session_id) {
-        for (root_key, _repo, _main, _commit, branch, _tree) in &updates {
-            if let Some(root) = session_record.roots.iter_mut().find(|r| r.root_path == *root_key) {
-                root.last_merged_commit = Some(branch.clone());
-            }
-        }
-        write_json(&session_file(base, session_id), &session_record)?;
-    }
-    run.status = "merged".into();
-    run.error = None;
-    write_json(&run_file(base, run_id), &run)?;
+    let journal = MergeTransaction { run_id: run_id.into(), session_id: session_id.into(), updates };
+    write_json(&transaction_file(base, run_id), &journal)?;
+    recover_merge_locked(base, run_id)?;
     Ok(MergeOutcome { merged: true, status: "merged".into(), conflict_files: Vec::new() })
 }
 
-fn root_path_key(path: &str) -> String {
-    path.to_string()
+fn transaction_ref(run_id: &str) -> String {
+    format!("refs/orbit/v3/transactions/{}", safe_session_id(run_id))
+}
+
+fn recover_merge_locked(base: &Path, run_id: &str) -> Result<(), String> {
+    let transaction = read_json::<MergeTransaction>(&transaction_file(base, run_id)).ok_or("损坏的 V3 事务")?;
+    let mut run = load_run(base, &transaction.session_id, run_id)?;
+    let mut session = get_session(base, &run.session_id).ok_or("事务对应的 session 不存在")?;
+    // Check all roots before touching any ref, including recovery after a crash.
+    for update in &transaction.updates {
+        let root = run.roots.iter().find(|root| root.root_path == update.root).ok_or("事务 root 不匹配")?;
+        let repo = Path::new(&root.repo_dir);
+        let current = main_commit(repo)?;
+        if current != update.main && current != update.commit {
+            return Err(format!("事务 {run_id} 的 Main 已偏离，拒绝覆盖"));
+        }
+        git_repo_ok(repo, &["cat-file", "-e", &format!("{}^{{commit}}", update.commit)])?;
+    }
+    for update in &transaction.updates {
+        let root = run.roots.iter_mut().find(|root| root.root_path == update.root).ok_or("事务 root 不匹配")?;
+        let repo = Path::new(&root.repo_dir);
+        if main_commit(repo)? != update.commit {
+            git_repo_ok(repo, &["update-ref", MAIN_REF, &update.commit, &update.main])?;
+        }
+        root.merged_main_commit = Some(update.commit.clone());
+        root.end_commit = update.end.clone().or_else(|| root.end_commit.clone());
+        if let Some(entry) = session.roots.iter_mut().find(|entry| entry.root_path == update.root) {
+            entry.last_merged_commit.clone_from(&root.end_commit);
+        }
+    }
+    if !matches!(run.status.as_str(), "completed" | "syncing") { run.status = "merged".into(); }
+    write_json(&session_file(base, &run.session_id), &session)?;
+    write_json(&run_file(base, run_id), &run)
 }
 
 /// Safely sync a merged run's Main trees into Original Workspace. Refuses to
 /// overwrite any external edit detected relative to the last synced tree.
 pub(crate) fn sync_run(base: &Path, session_id: &str, run_id: &str) -> Result<SyncOutcome, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut run = read_json::<RunState>(&run_file(base, run_id)).ok_or_else(|| "run 不存在".to_string())?;
+    sync_run_locked(base, session_id, run_id)
+}
+
+fn sync_run_locked(base: &Path, session_id: &str, run_id: &str) -> Result<SyncOutcome, String> {
+    let mut run = load_run(base, session_id, run_id)?;
     if run.status == "completed" {
+        cleanup_transaction(base, session_id, run_id)?;
         return Ok(SyncOutcome { synced: true, status: "completed".into(), external_files: Vec::new() });
     }
+    if !matches!(run.status.as_str(), "merged" | "syncing") {
+        return Err("run 尚未合并，不能同步".into());
+    }
     let session = get_session(base, session_id).ok_or_else(|| "session 不存在".to_string())?;
+    check_pending(base, &session.roots, run_id)?;
+    // Only the filesystem sync takes an Original Workspace lease. Repair
+    // inference and tools in independent Session worktrees never hold it.
+    let paths = session.roots.iter().map(|root| PathBuf::from(&root.root_path)).collect::<Vec<_>>();
+    let coordinator = crate::workspace_coordinator::coordinator();
+    let lease = coordinator.try_acquire(&paths, &crate::workspace_coordinator::LockOwnerInput {
+        session_id: session_id.into(), run_id: run_id.into(), iteration_id: "shadow-v3-sync".into(),
+    }, None);
+    let _lease = SyncLease(lease.owner.ok_or_else(|| lease.message.unwrap_or_else(|| "原工作区正在使用，未同步".into()))?);
     let mut sync_state = read_json::<SyncState>(&sync_file(base)).unwrap_or(SyncState { roots: Default::default() });
     let mut prepared = Vec::new();
     let mut external_files = Vec::new();
@@ -694,11 +925,14 @@ pub(crate) fn sync_run(base: &Path, session_id: &str, run_id: &str) -> Result<Sy
         });
         if current_tree != last_synced && current_tree != main_tree {
             let old = last_synced;
-            let diff = git_repo_ok(&repo, &["diff-tree", "-r", "--name-only", &old, &current_tree]).unwrap_or_default();
-            external_files.extend(diff.lines().filter(|line| !line.trim().is_empty()).map(|line| root.join(line).to_string_lossy().into_owned()));
+            let diff = git_repo_ok(&repo, &["diff-tree", "-r", "--name-only", "-z", &old, &current_tree])?;
+            external_files.extend(diff.split('\0').filter(|line| !line.is_empty()).map(|line| root.join(line).to_string_lossy().into_owned()));
             continue;
         }
-        prepared.push((entry.root_path.clone(), repo, root, main, main_tree, current_tree));
+        if current_tree != main_tree {
+            sync_workspace_tree(&repo, &root, &current_tree, &main_tree, true)?;
+        }
+        prepared.push((entry.root_path.clone(), repo, root, main_tree, current_tree));
     }
     if !external_files.is_empty() {
         run.status = "syncing".into();
@@ -706,45 +940,78 @@ pub(crate) fn sync_run(base: &Path, session_id: &str, run_id: &str) -> Result<Sy
         write_json(&run_file(base, run_id), &run)?;
         return Ok(SyncOutcome { synced: false, status: "sync_failed".into(), external_files });
     }
-    for (root_key, repo, root, main, main_tree, old_tree) in prepared {
+    for (root_key, repo, root, main_tree, old_tree) in prepared {
         if old_tree != main_tree {
-            sync_workspace_tree(&repo, &root, &old_tree, &main_tree)?;
+            if capture_tree_for_workspace(&repo, &root)? != old_tree {
+                return Err(format!("同步前工作目录已变化：{}", root.display()));
+            }
+            sync_workspace_tree(&repo, &root, &old_tree, &main_tree, false)?;
+            if capture_tree_for_workspace(&repo, &root)? != main_tree {
+                return Err(format!("同步后目录验证失败：{}", root.display()));
+            }
         }
-        sync_state.roots.insert(root_key.clone(), main_tree);
-        if let Some(root) = run.roots.iter_mut().find(|r| r.root_path == root_key) {
-            root.merged_main_commit = Some(main);
-        }
+        sync_state.roots.insert(root_key, main_tree);
     }
     write_json(&sync_file(base), &sync_state)?;
     run.status = "completed".into();
     run.error = None;
     write_json(&run_file(base, run_id), &run)?;
-    let _ = fs::remove_file(v3_dir(base).join("transactions").join(format!("{}.json", safe_session_id(run_id))));
+    cleanup_transaction(base, session_id, run_id)?;
     Ok(SyncOutcome { synced: true, status: "completed".into(), external_files: Vec::new() })
 }
 
-fn sync_workspace_tree(repo: &Path, root: &Path, old_tree: &str, new_tree: &str) -> Result<(), String> {
+struct SyncLease(crate::workspace_coordinator::WorkspaceLockOwner);
+
+impl Drop for SyncLease {
+    fn drop(&mut self) {
+        crate::workspace_coordinator::coordinator().release(&self.0);
+    }
+}
+
+fn cleanup_transaction(base: &Path, session_id: &str, run_id: &str) -> Result<(), String> {
+    let journal = transaction_file(base, run_id);
+    if journal.exists() {
+        let session = get_session(base, session_id).ok_or("事务对应的 session 不存在")?;
+        for entry in &session.roots {
+            git_repo_ok(Path::new(&entry.repo_dir), &["update-ref", "-d", &transaction_ref(run_id)])?;
+        }
+        fs::remove_file(journal).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn sync_workspace_tree(repo: &Path, root: &Path, old_tree: &str, new_tree: &str, dry_run: bool) -> Result<(), String> {
     let repo_str = repo.to_string_lossy().into_owned();
     let root_str = root.to_string_lossy().into_owned();
-    let deleted = git_repo_ok(repo, &["diff-tree", "-r", "--name-only", "--diff-filter=D", old_tree, new_tree]).unwrap_or_default();
-    git_repo_ok(repo, &["read-tree", new_tree])?;
-    let check = git_command(
-        None,
-        &["--git-dir", &repo_str, "--work-tree", &root_str, "checkout-index", "-a", "-f"],
-        &[],
-    )?;
-    if !check.status.success() {
-        return Err(format!("同步 Original Workspace 失败：{}", String::from_utf8_lossy(&check.stderr).trim()));
-    }
-    for rel in deleted.lines().filter(|line| !line.trim().is_empty()) {
-        let target = root.join(rel);
-        let _ = fs::remove_file(&target);
-        if let Some(parent) = target.parent() {
-            if fs::read_dir(parent).map(|mut it| it.next().is_none()).unwrap_or(false) {
-                let _ = fs::remove_dir(parent);
+    let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let env = [("GIT_INDEX_FILE", scratch.path().join("index").to_string_lossy().into_owned())];
+    // Git's two-tree checkout may overwrite ignored files, which are absent
+    // from our workspace snapshot. Reject collisions before asking Git to apply.
+    let added = git_repo(repo, &["diff-tree", "-r", "--no-renames", "--name-only", "--diff-filter=A", "-z", old_tree, new_tree])?;
+    if !added.status.success() { return Err("无法检查同步路径".into()); }
+    for relative in std::str::from_utf8(&added.stdout).map_err(|_| "同步路径不是有效 UTF-8")?.split('\0').filter(|path| !path.is_empty()) {
+        let target = root.join(relative);
+        match fs::symlink_metadata(&target) {
+            Ok(_) => return Err(format!("同步会覆盖未跟踪或私有路径：{}", target.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(error) => return Err(format!("无法检查同步路径 {}：{error}", target.display())),
+        }
+        for ancestor in target.ancestors().skip(1).take_while(|path| *path != root) {
+            if fs::symlink_metadata(ancestor).is_ok_and(|metadata| !metadata.is_dir()) {
+                return Err(format!("同步路径的父目录被文件或链接占用：{}", ancestor.display()));
             }
         }
     }
+    // Update only changed paths, without sharing the V2 or user's index.
+    let prefix = ["--git-dir", &repo_str, "--work-tree", &root_str, "read-tree"];
+    let mut args = prefix.to_vec();
+    args.push(old_tree);
+    git_checked_output(git_command(Some(root), &args, &env)?, "seed sync index")?;
+    git_checked_output(git_command(Some(root), &["--git-dir", &repo_str, "--work-tree", &root_str, "update-index", "--refresh"], &env)?, "refresh sync index")?;
+    let mut args = prefix.to_vec();
+    if dry_run { args.push("--dry-run"); }
+    args.extend(["--no-sparse-checkout", "-m", "-u", old_tree, new_tree]);
+    git_checked_output(git_command(Some(root), &args, &env)?, "sync Original Workspace")?;
     Ok(())
 }
 
@@ -803,7 +1070,9 @@ fn append_checkpoint(base: &Path, session_id: &str, run_id: &str, iteration_id: 
 pub(crate) fn restore_checkpoint(base: &Path, session_id: &str, checkpoint_id: &str) -> Result<LogicalCheckpoint, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let session = get_session(base, session_id).ok_or_else(|| "session 不存在".to_string())?;
-    let target = checkpoint_at(base, checkpoint_id).ok_or_else(|| "checkpoint 不存在".to_string())?;
+    check_pending(base, &session.roots, "")?;
+    let target = checkpoint_at(base, checkpoint_id).filter(|cp| cp.session_id == session_id)
+        .ok_or("checkpoint 不属于此会话")?;
     // Safety checkpoint of the current state before overwriting worktrees.
     let mut current_roots = Vec::new();
     for entry in &session.roots {
@@ -908,10 +1177,18 @@ impl RunRoot {
 pub(crate) fn fork_from_checkpoint(base: &Path, source_session_id: &str, checkpoint_id: &str, new_session_id: &str) -> Result<SessionWorkspace, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let source = get_session(base, source_session_id).ok_or_else(|| "source session 不存在".to_string())?;
-    let checkpoint = checkpoint_at(base, checkpoint_id).ok_or_else(|| "checkpoint 不存在".to_string())?;
+    check_pending(base, &source.roots, "")?;
+    let checkpoint = checkpoint_at(base, checkpoint_id).filter(|cp| cp.session_id == source_session_id)
+        .ok_or("checkpoint 不属于源会话")?;
+    if new_session_id.trim().is_empty() || session_file(base, new_session_id).exists() {
+        return Err("分叉会话 ID 无效或已存在".into());
+    }
+    if source.roots.iter().any(|root| !checkpoint.roots.iter().any(|cp| cp.root_path == root.root_path)) {
+        return Err("checkpoint 缺少源会话的根目录".into());
+    }
     let mut roots = Vec::new();
     for entry in &source.roots {
-        let Some(target) = checkpoint.roots.iter().find(|r| r.root_path == entry.root_path) else { continue };
+        let target = checkpoint.roots.iter().find(|r| r.root_path == entry.root_path).ok_or("checkpoint root missing")?;
         let repo = PathBuf::from(&entry.repo_dir);
         let branch = format!("session/{}", safe_session_id(new_session_id));
         let worktree = worktree_root(base, new_session_id, Path::new(&entry.root_path));
@@ -938,6 +1215,7 @@ pub(crate) fn fork_from_checkpoint(base: &Path, source_session_id: &str, checkpo
         roots,
         created_at: now_ms(),
         last_synced_commit: None,
+        isolated: true,
     };
     // Fork stays isolated (not promoted). Do not update Shadow Main.
     write_json(&session_file(base, new_session_id), &session)?;
@@ -948,34 +1226,19 @@ pub(crate) fn fork_from_checkpoint(base: &Path, source_session_id: &str, checkpo
 /// that were durably journaled before a crash.
 pub(crate) fn recover_transactions(base: &Path) -> Result<usize, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = v3_dir(base).join("transactions");
-    let Ok(entries) = fs::read_dir(&dir) else { return Ok(0) };
+    let pending = transactions(base)?;
     let mut recovered = 0;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(value) = read_json::<serde_json::Value>(&path) else { continue };
-        let Some(updates) = value.get("updates").and_then(|u| u.as_array()) else { continue };
-        let mut complete = true;
-        for update in updates {
-            let root = update.get("root").and_then(|v| v.as_str()).unwrap_or("");
-            let repo = repo_for(base, Path::new(root));
-            let main = update.get("main").and_then(|v| v.as_str()).unwrap_or("");
-            let commit = update.get("commit").and_then(|v| v.as_str()).unwrap_or("");
-            if repo.join("HEAD").is_file() {
-                let current = main_commit(&repo).unwrap_or_default();
-                if current == main && current != commit {
-                    git_repo_ok(&repo, &["update-ref", MAIN_REF, commit, main])?;
-                    recovered += 1;
-                } else if current != commit {
-                    complete = false;
-                }
-            }
-        }
-        if complete {
-            let _ = fs::remove_file(&path);
+    let mut failures = Vec::new();
+    for transaction in &pending {
+        let result = recover_merge_locked(base, &transaction.run_id)
+            .and_then(|()| sync_run_locked(base, &transaction.session_id, &transaction.run_id));
+        match result {
+            Ok(outcome) if outcome.synced => recovered += 1,
+            Ok(outcome) => failures.push(format!("{}: {}", transaction.run_id, outcome.external_files.join(", "))),
+            Err(error) => failures.push(format!("{}: {error}", transaction.run_id)),
         }
     }
-    Ok(recovered)
+    if failures.is_empty() { Ok(recovered) } else { Err(failures.join("; ")) }
 }
 
 
@@ -1008,9 +1271,10 @@ pub(crate) fn conflict_message(run: &RunState, incoming_main: &str, files: &[Str
 
 /// Host-owned run completion: merge -> sync; on conflict record attempts and
 /// return a structured message for the original session agent to resolve.
-pub(crate) fn cancel_run(base: &Path, run_id: &str) -> Result<RunState, String> {
+pub(crate) fn cancel_run(base: &Path, session_id: &str, run_id: &str) -> Result<RunState, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut run = read_json::<RunState>(&run_file(base, run_id)).ok_or_else(|| "run 不存在".to_string())?;
+    let mut run = load_run(base, session_id, run_id)?;
+    if transaction_file(base, run_id).exists() { return Err("合并事务已经提交，不能取消".into()); }
     if matches!(run.status.as_str(), "running" | "conflict" | "merging") {
         run.status = "cancelled".into();
         write_json(&run_file(base, run_id), &run)?;
@@ -1019,26 +1283,16 @@ pub(crate) fn cancel_run(base: &Path, run_id: &str) -> Result<RunState, String> 
 }
 
 pub(crate) fn finish_run(base: &Path, session_id: &str, run_id: &str, max_attempts: u8) -> Result<FinishRunOutcome, String> {
-    let merge = merge_run(base, session_id, run_id)?;
-    let mut run = read_json::<RunState>(&run_file(base, run_id)).ok_or_else(|| "run 不存在".to_string())?;
+    let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let merge = merge_run_locked(base, session_id, run_id, Some(max_attempts))?;
+    let run = load_run(base, session_id, run_id)?;
     if merge.status == "conflict" {
-        run.conflict_attempts = run.conflict_attempts.saturating_add(1);
-        if run.conflict_attempts > max_attempts {
-            run.status = "merge_failed".into();
-            run.error = Some(format!("merge conflict retries exceeded ({max_attempts})"));
-            write_json(&run_file(base, run_id), &run)?;
-            return Ok(FinishRunOutcome {
-                status: "merge_failed".into(),
-                merged: false,
-                synced: false,
-                conflict_files: merge.conflict_files,
-                message: None,
-                attempts: run.conflict_attempts,
-            });
+        let incoming = run.roots.iter().map(|root| format!("{}: {}", root.root_path, root.base_commit)).collect::<Vec<_>>().join("\n");
+        let mut message = conflict_message(&run, &incoming, &merge.conflict_files);
+        if let Some(error) = &run.error {
+            message.push('\n');
+            message.push_str(error);
         }
-        write_json(&run_file(base, run_id), &run)?;
-        let incoming = run.roots.first().and_then(|r| r.merged_main_commit.clone()).unwrap_or_default();
-        let message = conflict_message(&run, &incoming, &merge.conflict_files);
         return Ok(FinishRunOutcome {
             status: "conflict".into(),
             merged: false,
@@ -1051,7 +1305,7 @@ pub(crate) fn finish_run(base: &Path, session_id: &str, run_id: &str, max_attemp
     if !merge.merged {
         return Ok(FinishRunOutcome { status: merge.status, merged: false, synced: false, conflict_files: merge.conflict_files, message: None, attempts: run.conflict_attempts });
     }
-    let sync = sync_run(base, session_id, run_id)?;
+    let sync = sync_run_locked(base, session_id, run_id)?;
     let status = if sync.synced { "completed".to_string() } else { "sync_failed".to_string() };
     Ok(FinishRunOutcome {
         status,
@@ -1080,7 +1334,11 @@ pub(crate) fn session_for_app(app: &tauri::AppHandle, session_id: &str, roots: &
     Ok(session)
 }
 
-fn app_base(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn supports_root(app: &tauri::AppHandle, root: &Path) -> bool {
+    app_base(app).is_ok_and(|base| !crate::shadow_git::is_unsafe_shadow_root(&base, root))
+}
+
+pub(crate) fn app_base(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     use tauri::Manager;
     app.path().app_data_dir().map(|dir| dir.join("shadow-git")).map_err(|e| e.to_string())
 }
@@ -1111,6 +1369,11 @@ pub fn shadow_v3_restore_session(app: tauri::AppHandle, session_id: String) -> R
 
 #[tauri::command]
 pub fn shadow_v3_remove_session(app: tauri::AppHandle, session_id: String, force: bool) -> Result<RemoveOutcome, String> {
+    use tauri::Manager;
+    let _launch = crate::pi_session::SESSION_LAUNCH_GATE.lock().map_err(|e| e.to_string())?;
+    if app.state::<crate::bridge::Bridge>().has_v3_worker(&session_id)? {
+        return Err("请先关闭会话再删除工作树".into());
+    }
     remove_session(&app_base(&app)?, &session_id, force)
 }
 
@@ -1176,6 +1439,59 @@ mod tests {
     }
 
     #[test]
+    fn recovers_interrupted_multi_root_refs_and_partially_synced_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let roots = [workspace(tmp.path(), "first"), workspace(tmp.path(), "second")];
+        let session = create_session(&base, "s", &roots).unwrap();
+        begin_run(&base, "s", "run-recover").unwrap();
+        for root in &session.roots {
+            fs::write(Path::new(&root.worktree_path).join("a.txt"), "changed\n").unwrap();
+        }
+        checkpoint_iteration(&base, "s", "run-recover", "turn", Some("entry")).unwrap();
+        merge_run(&base, "s", "run-recover").unwrap();
+        let journal = transaction_file(&base, "run-recover");
+        let transaction: MergeTransaction = read_json(&journal).unwrap();
+        // Simulate a stop after updating only the first ref and syncing only
+        // the first directory. Neither sync metadata nor completion was saved.
+        let interrupted = &transaction.updates[1];
+        let repo = Path::new(&session.roots[1].repo_dir);
+        git_repo_ok(repo, &["update-ref", MAIN_REF, &interrupted.main, &interrupted.commit]).unwrap();
+        fs::write(roots[0].join("a.txt"), "changed\n").unwrap();
+        fs::write(roots[1].join("b.txt"), "external\n").unwrap();
+        assert!(recover_transactions(&base).is_err());
+        assert!(journal.is_file());
+        assert!(remove_session(&base, "s", true).is_err());
+        assert_eq!(fs::read_to_string(roots[1].join("a.txt")).unwrap(), "one\n");
+        assert_eq!(fs::read_to_string(roots[1].join("b.txt")).unwrap(), "external\n");
+        fs::write(roots[1].join("b.txt"), "two\n").unwrap();
+        assert_eq!(recover_transactions(&base).unwrap(), 1);
+        assert_eq!(recover_transactions(&base).unwrap(), 0);
+        assert_eq!(main_commit(repo).unwrap(), interrupted.commit);
+        assert_eq!(fs::read_to_string(roots[1].join("a.txt")).unwrap(), "changed\n");
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn refuses_to_overwrite_ignored_original_file_created_after_session_launch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        fs::write(root.join(".gitignore"), "private.txt\n").unwrap();
+        let session = create_session(&base, "s", std::slice::from_ref(&root)).unwrap();
+        let wt = Path::new(&session.roots[0].worktree_path);
+        begin_run(&base, "s", "run").unwrap();
+        fs::write(wt.join(".gitignore"), "").unwrap();
+        fs::write(wt.join("private.txt"), "generated\n").unwrap();
+        fs::write(root.join("private.txt"), "original private data\n").unwrap();
+        checkpoint_iteration(&base, "s", "run", "turn", None).unwrap();
+        let outcome = finish_run(&base, "s", "run", 3).unwrap();
+        assert!(!outcome.synced);
+        assert_eq!(outcome.status, "sync_failed");
+        assert_eq!(fs::read_to_string(root.join("private.txt")).unwrap(), "original private data\n");
+    }
+
+    #[test]
     fn persistent_worktree_and_parallel_sessions_merge_without_polluting_real_git() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("shadow-base");
@@ -1198,16 +1514,19 @@ mod tests {
         // Session A and B edit different files in parallel.
         let wt_a = PathBuf::from(&session_a.roots[0].worktree_path);
         let wt_b = PathBuf::from(&session_b.roots[0].worktree_path);
-        fs::write(wt_a.join("a.txt"), "A\n").unwrap();
-        fs::write(wt_b.join("b.txt"), "B\n").unwrap();
         begin_run(&base, "session-a", "run-a").unwrap();
         begin_run(&base, "session-b", "run-b").unwrap();
+        fs::write(wt_a.join("a.txt"), "A\n").unwrap();
+        fs::write(wt_b.join("b.txt"), "B\n").unwrap();
         let cp_a = checkpoint_iteration(&base, "session-a", "run-a", "it-1", Some("msg-a")).unwrap();
         let cp_b = checkpoint_iteration(&base, "session-b", "run-b", "it-1", Some("msg-b")).unwrap();
         assert_eq!(cp_a.roots[0].reused, false);
         assert_eq!(cp_b.roots[0].reused, false);
         let merged_a = merge_run(&base, "session-a", "run-a").unwrap();
         assert!(merged_a.merged);
+        assert!(merge_run(&base, "session-b", "run-b").is_err());
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap().trim(), "one");
+        assert!(sync_run(&base, "session-a", "run-a").unwrap().synced);
         let merged_b = merge_run(&base, "session-b", "run-b").unwrap();
         assert!(merged_b.merged);
 
@@ -1217,10 +1536,8 @@ mod tests {
         let b = git_repo_ok(&repo, &["show", &format!("{}:b.txt", main_tree.trim())]).unwrap();
         assert_eq!(a.trim(), "A");
         assert_eq!(b.trim(), "B");
-        // Original workspace untouched until sync.
-        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap().trim(), "one");
-        let synced = sync_run(&base, "session-a", "run-a").unwrap();
-        assert!(synced.synced);
+        // The second session's change remains private until its sync.
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap().trim(), "two");
         let synced_b = sync_run(&base, "session-b", "run-b").unwrap();
         assert!(synced_b.synced);
         assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap().trim(), "A");
@@ -1240,13 +1557,13 @@ mod tests {
         let session_b = create_session(&base, "session-b", std::slice::from_ref(&root)).unwrap();
         let wt_a = PathBuf::from(&session_a.roots[0].worktree_path);
         let wt_b = PathBuf::from(&session_b.roots[0].worktree_path);
-        fs::write(wt_a.join("a.txt"), "A\n").unwrap();
-        fs::write(wt_b.join("a.txt"), "B\n").unwrap();
         begin_run(&base, "session-a", "run-a").unwrap();
         begin_run(&base, "session-b", "run-b").unwrap();
+        fs::write(wt_a.join("a.txt"), "A\n").unwrap();
+        fs::write(wt_b.join("a.txt"), "B\n").unwrap();
         checkpoint_iteration(&base, "session-a", "run-a", "it-1", None).unwrap();
         checkpoint_iteration(&base, "session-b", "run-b", "it-1", None).unwrap();
-        assert!(merge_run(&base, "session-a", "run-a").unwrap().merged);
+        assert!(finish_run(&base, "session-a", "run-a", 3).unwrap().synced);
         let repo = PathBuf::from(&session_a.roots[0].repo_dir);
         let main_before = main_commit(&repo).unwrap();
         let conflict = merge_run(&base, "session-b", "run-b").unwrap();
@@ -1260,14 +1577,60 @@ mod tests {
     }
 
     #[test]
+    fn finish_materializes_conflict_and_retries_same_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        let a = create_session(&base, "session-a", std::slice::from_ref(&root)).unwrap();
+        let b = create_session(&base, "session-b", std::slice::from_ref(&root)).unwrap();
+        begin_run(&base, "session-a", "run-a").unwrap();
+        begin_run(&base, "session-b", "run-b").unwrap();
+        let file_a = Path::new(&a.roots[0].worktree_path).join("a.txt");
+        let file_b = Path::new(&b.roots[0].worktree_path).join("a.txt");
+        fs::write(file_a, "incoming\n").unwrap();
+        fs::write(&file_b, "session\n").unwrap();
+        checkpoint_iteration(&base, "session-a", "run-a", "1", None).unwrap();
+        checkpoint_iteration(&base, "session-b", "run-b", "1", None).unwrap();
+        assert!(finish_run(&base, "session-a", "run-a", 3).unwrap().synced);
+        let conflict = finish_run(&base, "session-b", "run-b", 3).unwrap();
+        assert_eq!(conflict.status, "conflict");
+        let contents = fs::read_to_string(&file_b).unwrap();
+        assert!(contents.contains("<<<<<<<") && contents.contains("incoming") && contents.contains("session"));
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "incoming\n");
+        fs::write(file_b, "incoming and session\n").unwrap();
+        checkpoint_iteration(&base, "session-b", "run-b", "2", None).unwrap();
+        assert!(finish_run(&base, "session-b", "run-b", 3).unwrap().synced);
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "incoming and session\n");
+    }
+
+    #[test]
+    fn cancelled_work_is_not_implicitly_carried_into_a_later_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        let session = create_session(&base, "session-a", std::slice::from_ref(&root)).unwrap();
+        let wt = Path::new(&session.roots[0].worktree_path);
+        begin_run(&base, "session-a", "cancelled").unwrap();
+        fs::write(wt.join("a.txt"), "cancelled text\n").unwrap();
+        cancel_run(&base, "session-a", "cancelled").unwrap();
+        assert!(finish_run(&base, "session-a", "cancelled", 3).is_err());
+        begin_run(&base, "session-a", "next").unwrap();
+        fs::write(wt.join("b.txt"), "next run\n").unwrap();
+        checkpoint_iteration(&base, "session-a", "next", "1", None).unwrap();
+        assert!(finish_run(&base, "session-a", "next", 3).unwrap().synced);
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "next run\n");
+    }
+
+    #[test]
     fn external_modification_blocks_sync_and_retry_does_not_duplicate_merge() {
         let tmp = tempfile::tempdir().unwrap();
         let base = tmp.path().join("shadow-base");
         let root = workspace(tmp.path(), "project");
         let session = create_session(&base, "session-a", std::slice::from_ref(&root)).unwrap();
         let wt = PathBuf::from(&session.roots[0].worktree_path);
-        fs::write(wt.join("a.txt"), "changed\n").unwrap();
         begin_run(&base, "session-a", "run-a").unwrap();
+        fs::write(wt.join("a.txt"), "changed\n").unwrap();
         checkpoint_iteration(&base, "session-a", "run-a", "it-1", None).unwrap();
         assert!(merge_run(&base, "session-a", "run-a").unwrap().merged);
         let repo = PathBuf::from(&session.roots[0].repo_dir);
@@ -1303,8 +1666,8 @@ mod tests {
         let wt = PathBuf::from(&session.roots[0].worktree_path);
         let repo = PathBuf::from(&session.roots[0].repo_dir);
 
-        fs::write(wt.join("a.txt"), "one-run1\n").unwrap();
         begin_run(&base, "session-a", "run-1").unwrap();
+        fs::write(wt.join("a.txt"), "one-run1\n").unwrap();
         checkpoint_iteration(&base, "session-a", "run-1", "it-1", None).unwrap();
         // Unchanged iteration reuses the branch commit.
         let reused = checkpoint_iteration(&base, "session-a", "run-1", "it-2", None).unwrap();
@@ -1314,9 +1677,9 @@ mod tests {
         assert!(merge_run(&base, "session-a", "run-1").unwrap().merged);
         sync_run(&base, "session-a", "run-1").unwrap();
 
+        begin_run(&base, "session-a", "run-2").unwrap();
         fs::write(wt.join("a.txt"), "one-run2\n").unwrap();
         fs::write(wt.join("b.txt"), "two-run2\n").unwrap();
-        begin_run(&base, "session-a", "run-2").unwrap();
         checkpoint_iteration(&base, "session-a", "run-2", "it-1", None).unwrap();
         assert!(merge_run(&base, "session-a", "run-2").unwrap().merged);
         sync_run(&base, "session-a", "run-2").unwrap();
@@ -1334,8 +1697,8 @@ mod tests {
         let root = workspace(tmp.path(), "project");
         let session = create_session(&base, "session-a", std::slice::from_ref(&root)).unwrap();
         let wt = PathBuf::from(&session.roots[0].worktree_path);
-        fs::write(wt.join("a.txt"), "unmerged\n").unwrap();
         begin_run(&base, "session-a", "run-a").unwrap();
+        fs::write(wt.join("a.txt"), "unmerged\n").unwrap();
         checkpoint_iteration(&base, "session-a", "run-a", "it-1", None).unwrap();
         let blocked = remove_session(&base, "session-a", false).unwrap();
         assert!(!blocked.removed);
@@ -1358,14 +1721,14 @@ mod tests {
         let wt = PathBuf::from(&session.roots[0].worktree_path);
         let repo = PathBuf::from(&session.roots[0].repo_dir);
 
-        fs::write(wt.join("a.txt"), "run-one\n").unwrap();
         begin_run(&base, "session-a", "run-1").unwrap();
+        fs::write(wt.join("a.txt"), "run-one\n").unwrap();
         let cp1 = checkpoint_iteration(&base, "session-a", "run-1", "it-1", None).unwrap();
         assert!(merge_run(&base, "session-a", "run-1").unwrap().merged);
         sync_run(&base, "session-a", "run-1").unwrap();
 
-        fs::write(wt.join("a.txt"), "run-two\n").unwrap();
         begin_run(&base, "session-a", "run-2").unwrap();
+        fs::write(wt.join("a.txt"), "run-two\n").unwrap();
         let cp2 = checkpoint_iteration(&base, "session-a", "run-2", "it-1", None).unwrap();
         assert!(merge_run(&base, "session-a", "run-2").unwrap().merged);
         sync_run(&base, "session-a", "run-2").unwrap();
@@ -1376,6 +1739,16 @@ mod tests {
         assert!(PathBuf::from(&fork.roots[0].worktree_path).join("a.txt").is_file());
         assert_eq!(fs::read_to_string(PathBuf::from(&fork.roots[0].worktree_path).join("a.txt")).unwrap().trim(), "run-one");
         assert_eq!(main_commit(&repo).unwrap(), main_before);
+
+        assert!(fork.isolated);
+        begin_run(&base, "session-fork", "fork-local").unwrap();
+        fs::write(Path::new(&fork.roots[0].worktree_path).join("fork.txt"), "isolated\n").unwrap();
+        checkpoint_iteration(&base, "session-fork", "fork-local", "turn", Some("entry")).unwrap();
+        let local = finish_run(&base, "session-fork", "fork-local", 3).unwrap();
+        assert_eq!(local.status, "isolated");
+        assert!(!local.merged && !local.synced && !root.join("fork.txt").exists());
+        assert_eq!(main_commit(&repo).unwrap(), main_before);
+        assert!(restore_checkpoint(&base, "session-fork", &cp1.checkpoint_id).is_err());
 
         // Restore checkpoint cp1 inside session-a (preserves safety checkpoint + new commit).
         let restored = restore_checkpoint(&base, "session-a", &cp1.checkpoint_id).unwrap();
