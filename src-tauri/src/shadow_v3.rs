@@ -727,6 +727,236 @@ fn sync_workspace_tree(repo: &Path, root: &Path, old_tree: &str, new_tree: &str)
     Ok(())
 }
 
+
+fn checkpoint_at(base: &Path, checkpoint_id: &str) -> Option<LogicalCheckpoint> {
+    let dir = v3_dir(base).join("checkpoints");
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let list = read_json::<Vec<LogicalCheckpoint>>(&entry.path()).unwrap_or_default();
+        if let Some(found) = list.into_iter().find(|c| c.checkpoint_id == checkpoint_id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn worktree_git(worktree: &Path, args: &[&str]) -> Result<Output, String> {
+    let mut full: Vec<&str> = vec!["-C"];
+    let wt = worktree.to_string_lossy().into_owned();
+    full.push(&wt);
+    full.extend_from_slice(args);
+    // Worktree has its own .git pointer; use plain git so its own index is used.
+    let output = git_command(None, &full[..], &[])?;
+    Ok(output)
+}
+
+fn worktree_ok(worktree: &Path, args: &[&str]) -> Result<String, String> {
+    let output = worktree_git(worktree, args)?;
+    if !output.status.success() {
+        return Err(format!("git {} 失败：{}", args.first().copied().unwrap_or(""), String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn append_checkpoint(base: &Path, session_id: &str, run_id: &str, iteration_id: &str, roots: Vec<CheckpointRootV3>) -> Result<LogicalCheckpoint, String> {
+    let path = checkpoint_file(base, session_id);
+    let mut list = read_json::<Vec<LogicalCheckpoint>>(&path).unwrap_or_default();
+    let cp = LogicalCheckpoint {
+        checkpoint_id: uuid::Uuid::new_v4().to_string(),
+        session_id: session_id.to_string(),
+        run_id: run_id.to_string(),
+        iteration_id: iteration_id.to_string(),
+        message_id: None,
+        parent_checkpoint_id: list.last().map(|c| c.checkpoint_id.clone()),
+        roots,
+        created_at: now_ms(),
+    };
+    list.push(cp.clone());
+    write_json(&path, &list)?;
+    Ok(cp)
+}
+
+/// Restore the session's persistent worktrees to a historical checkpoint.
+/// Creates a safety commit of the current state first, then a new commit on
+/// each session branch whose tree matches the checkpoint (history is preserved).
+pub(crate) fn restore_checkpoint(base: &Path, session_id: &str, checkpoint_id: &str) -> Result<LogicalCheckpoint, String> {
+    let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let session = get_session(base, session_id).ok_or_else(|| "session 不存在".to_string())?;
+    let target = checkpoint_at(base, checkpoint_id).ok_or_else(|| "checkpoint 不存在".to_string())?;
+    // Safety checkpoint of the current state before overwriting worktrees.
+    let mut current_roots = Vec::new();
+    for entry in &session.roots {
+        let wt = PathBuf::from(&entry.worktree_path);
+        let tree = capture_tree_in_worktree(&wt)?;
+        let head = worktree_ok(&wt, &["rev-parse", "HEAD"])?.trim().to_string();
+        let head_tree = worktree_ok(&wt, &["rev-parse", "HEAD^{tree}"])?.trim().to_string();
+        let commit = if head_tree == tree {
+            head
+        } else {
+            let commit = worktree_ok(&wt, &["commit-tree", &tree, "-p", &head, "-m", &format!("pre-restore safety {checkpoint_id}")])?;
+            commit.trim().to_string()
+        };
+        current_roots.push(CheckpointRootV3 { root_path: entry.root_path.clone(), commit, tree, reused: false });
+    }
+    append_checkpoint(base, session_id, "restore-safety", "pre-restore", current_roots)?;
+
+    let mut restored = Vec::new();
+    for entry in &session.roots {
+        let Some(root_target) = target.roots.iter().find(|r| r.root_path == entry.root_path) else { continue };
+        let wt = PathBuf::from(&entry.worktree_path);
+        let head = worktree_ok(&wt, &["rev-parse", "HEAD"])?.trim().to_string();
+        let head_tree = worktree_ok(&wt, &["rev-parse", "HEAD^{tree}"])?.trim().to_string();
+        let (commit, tree) = if head_tree == root_target.tree {
+            (head, root_target.tree.clone())
+        } else {
+            let commit = worktree_ok(&wt, &["commit-tree", &root_target.tree, "-p", &head, "-m", &format!("restore checkpoint {checkpoint_id}")])?;
+            let commit = commit.trim().to_string();
+            worktree_ok(&wt, &["reset", "--hard", &commit])?;
+            (commit, root_target.tree.clone())
+        };
+        restored.push(CheckpointRootV3 { root_path: entry.root_path.clone(), commit, tree, reused: false });
+    }
+    append_checkpoint(base, session_id, "restore", &format!("restore:{checkpoint_id}"), restored)
+}
+
+/// Revert a previously merged run on Shadow Main using a new Git commit.
+/// Uses a 3-way merge with the run's merge commit as base so later,
+/// non-conflicting changes on Main are preserved.
+pub(crate) fn revert_run(base: &Path, run_id: &str) -> Result<MergeOutcome, String> {
+    let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let run = read_json::<RunState>(&run_file(base, run_id)).ok_or_else(|| "run 不存在".to_string())?;
+    if !matches!(run.status.as_str(), "merged" | "completed" | "syncing" | "reverted") {
+        return Err("run 尚未合并，无法 revert".into());
+    }
+    if run.status == "reverted" {
+        return Ok(MergeOutcome { merged: true, status: "reverted".into(), conflict_files: Vec::new() });
+    }
+    let mut plans = Vec::new();
+    let mut conflicts = Vec::new();
+    for root in &run.roots {
+        let repo = PathBuf::from(&root.repo_dir);
+        let Some(merge_commit) = root.merged_main_commit.clone() else { continue };
+        let before = git_repo_ok(&repo, &["rev-parse", &format!("{merge_commit}~1")])?.trim().to_string();
+        let main = main_commit(&repo)?;
+        let output = git_repo(&repo, &["merge-tree", "--write-tree", "--merge-base", &merge_commit, &before, &main])?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let tree = stdout.lines().next().unwrap_or("").trim().to_string();
+        if !output.status.success() || tree.is_empty() {
+            for line in stdout.lines().skip(1) {
+                if let Some(rest) = line.strip_prefix("CONFLICT (") {
+                    if let Some((_, file)) = rest.split_once("): ") {
+                        conflicts.push(file.rsplit(" in ").next().unwrap_or(file).trim().to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        let main_tree = git_repo_ok(&repo, &["rev-parse", &format!("{main}^{{tree}}")])?.trim().to_string();
+        let commit = if tree == main_tree {
+            main.clone()
+        } else {
+            commit_tree(&repo, &tree, Some(&main), &format!("revert {run_id}"))?
+        };
+        plans.push((root.path_key(), repo, main, commit));
+    }
+    if !conflicts.is_empty() || plans.len() != run.roots.iter().filter(|r| r.merged_main_commit.is_some()).count() {
+        conflicts.sort();
+        conflicts.dedup();
+        return Ok(MergeOutcome { merged: false, status: "conflict".into(), conflict_files: conflicts });
+    }
+    for (_key, repo, main, commit) in &plans {
+        if commit != main {
+            git_repo_ok(repo, &["update-ref", MAIN_REF, commit, main])?;
+        }
+    }
+    let mut updated = run.clone();
+    updated.status = "reverted".into();
+    updated.error = None;
+    write_json(&run_file(base, run_id), &updated)?;
+    Ok(MergeOutcome { merged: true, status: "reverted".into(), conflict_files: Vec::new() })
+}
+
+impl RunRoot {
+    fn path_key(&self) -> String {
+        self.root_path.clone()
+    }
+}
+
+/// Fork a new session branch/worktree from a historical checkpoint without
+/// touching Shadow Main. The caller forks the JSONL session context separately.
+pub(crate) fn fork_from_checkpoint(base: &Path, source_session_id: &str, checkpoint_id: &str, new_session_id: &str) -> Result<SessionWorkspace, String> {
+    let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let source = get_session(base, source_session_id).ok_or_else(|| "source session 不存在".to_string())?;
+    let checkpoint = checkpoint_at(base, checkpoint_id).ok_or_else(|| "checkpoint 不存在".to_string())?;
+    let mut roots = Vec::new();
+    for entry in &source.roots {
+        let Some(target) = checkpoint.roots.iter().find(|r| r.root_path == entry.root_path) else { continue };
+        let repo = PathBuf::from(&entry.repo_dir);
+        let branch = format!("session/{}", safe_session_id(new_session_id));
+        let worktree = worktree_root(base, new_session_id, Path::new(&entry.root_path));
+        if let Some(parent) = worktree.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if git_repo_ok(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_err() {
+            git_repo_ok(&repo, &["branch", &branch, &target.commit])?;
+        }
+        if !worktree.exists() {
+            git_repo_ok(&repo, &["worktree", "add", "--force", &worktree.to_string_lossy(), &branch])?;
+        }
+        roots.push(SessionRoot {
+            root_path: entry.root_path.clone(),
+            repo_dir: entry.repo_dir.clone(),
+            branch,
+            worktree_path: worktree.to_string_lossy().into_owned(),
+            base_commit: target.commit.clone(),
+            last_merged_commit: None,
+        });
+    }
+    let session = SessionWorkspace {
+        session_id: new_session_id.to_string(),
+        roots,
+        created_at: now_ms(),
+        last_synced_commit: None,
+    };
+    // Fork stays isolated (not promoted). Do not update Shadow Main.
+    write_json(&session_file(base, new_session_id), &session)?;
+    Ok(session)
+}
+
+/// Recover interrupted merge transactions. Idempotently finishes ref updates
+/// that were durably journaled before a crash.
+pub(crate) fn recover_transactions(base: &Path) -> Result<usize, String> {
+    let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = v3_dir(base).join("transactions");
+    let Ok(entries) = fs::read_dir(&dir) else { return Ok(0) };
+    let mut recovered = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(value) = read_json::<serde_json::Value>(&path) else { continue };
+        let Some(updates) = value.get("updates").and_then(|u| u.as_array()) else { continue };
+        let mut complete = true;
+        for update in updates {
+            let root = update.get("root").and_then(|v| v.as_str()).unwrap_or("");
+            let repo = repo_for(base, Path::new(root));
+            let main = update.get("main").and_then(|v| v.as_str()).unwrap_or("");
+            let commit = update.get("commit").and_then(|v| v.as_str()).unwrap_or("");
+            if repo.join("HEAD").is_file() {
+                let current = main_commit(&repo).unwrap_or_default();
+                if current == main && current != commit {
+                    git_repo_ok(&repo, &["update-ref", MAIN_REF, commit, main])?;
+                    recovered += 1;
+                } else if current != commit {
+                    complete = false;
+                }
+            }
+        }
+        if complete {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(recovered)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -915,5 +1145,50 @@ mod tests {
         assert!(get_session(&base, "session-a").is_none());
         let repo = PathBuf::from(&session.roots[0].repo_dir);
         assert!(git_repo_ok(&repo, &["rev-parse", "--verify", &format!("refs/heads/{}", session.roots[0].branch)]).is_err());
+    }
+
+    #[test]
+    fn restore_and_fork_from_checkpoint_and_revert_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        let session = create_session(&base, "session-a", std::slice::from_ref(&root)).unwrap();
+        let wt = PathBuf::from(&session.roots[0].worktree_path);
+        let repo = PathBuf::from(&session.roots[0].repo_dir);
+
+        fs::write(wt.join("a.txt"), "run-one\n").unwrap();
+        begin_run(&base, "session-a", "run-1").unwrap();
+        let cp1 = checkpoint_iteration(&base, "session-a", "run-1", "it-1", None).unwrap();
+        assert!(merge_run(&base, "session-a", "run-1").unwrap().merged);
+        sync_run(&base, "session-a", "run-1").unwrap();
+
+        fs::write(wt.join("a.txt"), "run-two\n").unwrap();
+        begin_run(&base, "session-a", "run-2").unwrap();
+        let cp2 = checkpoint_iteration(&base, "session-a", "run-2", "it-1", None).unwrap();
+        assert!(merge_run(&base, "session-a", "run-2").unwrap().merged);
+        sync_run(&base, "session-a", "run-2").unwrap();
+
+        // Fork from cp1: new branch/worktree has old file state, Main untouched.
+        let main_before = main_commit(&repo).unwrap();
+        let fork = fork_from_checkpoint(&base, "session-a", &cp1.checkpoint_id, "session-fork").unwrap();
+        assert!(PathBuf::from(&fork.roots[0].worktree_path).join("a.txt").is_file());
+        assert_eq!(fs::read_to_string(PathBuf::from(&fork.roots[0].worktree_path).join("a.txt")).unwrap().trim(), "run-one");
+        assert_eq!(main_commit(&repo).unwrap(), main_before);
+
+        // Restore checkpoint cp1 inside session-a (preserves safety checkpoint + new commit).
+        let restored = restore_checkpoint(&base, "session-a", &cp1.checkpoint_id).unwrap();
+        assert_eq!(restored.roots[0].tree, cp1.roots[0].tree);
+        assert_eq!(fs::read_to_string(wt.join("a.txt")).unwrap().trim(), "run-one");
+        assert!(list_checkpoints(&base, "session-a").iter().any(|cp| cp.iteration_id == "pre-restore"));
+
+        // Revert run-2 on Main; later changes preserved.
+        let revert = revert_run(&base, "run-2").unwrap();
+        assert!(revert.merged);
+        let main_tree = git_repo_ok(&repo, &["rev-parse", &format!("{MAIN_REF}^{{tree}}")]).unwrap();
+        assert_eq!(git_repo_ok(&repo, &["show", &format!("{}:a.txt", main_tree.trim())]).unwrap().trim(), "run-one");
+        let main_after_revert = main_commit(&repo).unwrap();
+        assert_eq!(revert_run(&base, "run-2").unwrap().status, "reverted");
+        assert_eq!(main_commit(&repo).unwrap(), main_after_revert);
+        let _ = cp2;
     }
 }
