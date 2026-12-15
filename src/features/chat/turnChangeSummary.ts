@@ -15,12 +15,14 @@ import { parsePrPatch } from "../source-control/model/prDiff";
  * 认不出路径的改动不算：那不是用户要 review 的对象。
  */
 
-type TurnFileChange = {
+export type TurnFileChange = {
   path: string;
   additions: number;
   deletions: number;
   changes: Change[];
 };
+
+export type TurnDiffFile = { path: string; additions: number; deletions: number; patch: string };
 
 /** 工具卡里的合成名字，不是文件。 */
 const SYNTHETIC = new Set(["command-output.diff", "修改文件", "terminal-output.log", "command.sh"]);
@@ -94,4 +96,33 @@ export function turnChangeTotals(files: readonly TurnFileChange[]): { additions:
 /** 展开/收起用的稳定键：路径 + 改动次数，文件被再改一次时行会重新折叠。 */
 export function turnFileKey(file: TurnFileChange): string {
   return `${file.path}\u0000${file.changes.length}\u0000${file.additions}\u0000${file.deletions}`;
+}
+
+
+function absoluteKey(path: string, cwd: string): string {
+  const normalized = path.replace(/\\/g, "/").replace(/\/+$/, "");
+  const base = cwd.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (normalized.startsWith("/") || /^[A-Za-z]:\//.test(normalized)) return normalized.toLowerCase();
+  return `${base}/${normalized}`.toLowerCase();
+}
+
+/** Shadow checkpoint tree diff → the same card model used for tool-derived changes. */
+export function checkpointTurnFileChanges(files: readonly TurnDiffFile[]): TurnFileChange[] {
+  return files.map((file) => ({
+    path: file.path,
+    additions: file.additions,
+    deletions: file.deletions,
+    changes: file.patch ? [{ kind: "patch", patch: file.patch, name: file.path }] : [],
+  }));
+}
+
+/** Checkpoint diff is authoritative; keep tool-derived rows only for files the checkpoint never saw (e.g. ignored). */
+export function mergeTurnFileChanges(
+  checkpoint: readonly TurnFileChange[],
+  tool: readonly TurnFileChange[],
+  cwd: string,
+): TurnFileChange[] {
+  if (!checkpoint.length) return [...tool];
+  const seen = new Set(checkpoint.map((file) => absoluteKey(file.path, cwd)));
+  return [...checkpoint, ...tool.filter((file) => !seen.has(absoluteKey(file.path, cwd)))];
 }

@@ -288,8 +288,9 @@ export const ChatPane = memo(function ChatPane({
         break;
       }
     }
-    return { key, items: transcript.messages.slice(start) };
+    return { key, items: transcript.messages.slice(start), sinceMs: transcript.messages[start - 1]?.message.timestamp ?? 0 };
   }, [transcript.messages]);
+  const sessionId = useWorkspace((state) => state.state?.sessionId ?? "");
 
   const waitingStatus = waiting ? (
     <InitialWorking startedAt={transcript.turnStartedAt} compacting={transcript.compacting} />
@@ -428,7 +429,7 @@ export const ChatPane = memo(function ChatPane({
       <PlanGateBanner />
       <GoalBanner />
       {extensionStatusRows(extensionStatuses).map(([key, value]) => <div key={key} className="extension-status">{key}: {value}</div>)}
-      <TurnChangesCard key={`${sessionFile}:${latestTurn.key}`} items={latestTurn.items} tools={transcript.tools} />
+      <TurnChangesCard key={`${sessionFile}:${latestTurn.key}`} items={latestTurn.items} tools={transcript.tools} sessionId={sessionId} sinceMs={latestTurn.sinceMs} running={transcript.running || transcript.submitted} />
       {/* Sending anchors the turn to the top instead of pinning to the bottom. */}
       <Composer onSubmitted={onSubmitted ?? noop} paneId={paneId} visible={visible} />
     </>,

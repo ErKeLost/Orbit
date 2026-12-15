@@ -69,6 +69,8 @@ const EXCLUDED: Record<string, string> = {
   remove_session_worktree: "session checkout management is available in the desktop branch picker",
   restore_session_worktree: "session checkout management is available in the desktop branch picker",
   pi_process_stats: "perf HUD instrument: pids and resident memory of this desktop's own Pi processes; the phone has none of them",
+  shadow_git_status: "reads this desktop's shadow Git checkpoint status for a local project root",
+  shadow_git_turn_changes: "reads this desktop's shadow Git checkpoint trees for the local turn-changes card",
   list_provider_auth: "local Provider settings and account management; remote setup is not exposed",
   logout_provider: "local Provider settings and account management; remote setup is not exposed",
   start_provider_login: "local Provider settings and account management; remote setup is not exposed",
