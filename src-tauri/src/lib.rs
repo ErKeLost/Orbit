@@ -610,6 +610,34 @@ pub fn run() {
             #[cfg(desktop)]
             shadow_git::shadow_git_turn_changes,
             #[cfg(desktop)]
+            shadow_v3::shadow_v3_ensure_project,
+            #[cfg(desktop)]
+            shadow_v3::shadow_v3_create_session,
+            #[cfg(desktop)]
+            shadow_v3::shadow_v3_get_session,
+            #[cfg(desktop)]
+            shadow_v3::shadow_v3_restore_session,
+            #[cfg(desktop)]
+            shadow_v3::shadow_v3_remove_session,
+            #[cfg(desktop)]
+            shadow_v3::shadow_v3_begin_run,
+            #[cfg(desktop)]
+            shadow_v3::shadow_v3_checkpoint_iteration,
+            #[cfg(desktop)]
+            shadow_v3::shadow_v3_list_checkpoints,
+            #[cfg(desktop)]
+            shadow_v3::shadow_v3_merge_run,
+            #[cfg(desktop)]
+            shadow_v3::shadow_v3_sync_run,
+            #[cfg(desktop)]
+            shadow_v3::shadow_v3_restore_checkpoint,
+            #[cfg(desktop)]
+            shadow_v3::shadow_v3_fork_from_checkpoint,
+            #[cfg(desktop)]
+            shadow_v3::shadow_v3_revert_run,
+            #[cfg(desktop)]
+            shadow_v3::shadow_v3_recover_transactions,
+            #[cfg(desktop)]
             session_worktree_remove::remove_session_worktree,
             #[cfg(desktop)]
             session_worktrees::create_session_worktree,

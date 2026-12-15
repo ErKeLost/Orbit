@@ -34,7 +34,7 @@ function filesUnder(root: string): string[] {
 function registeredCommands(): string[] {
   const block = LIB.slice(LIB.indexOf("generate_handler!["))
   const body = block.slice(0, block.indexOf("])"))
-  return [...body.matchAll(/^\s*(?:#\[[^\]]+\]\s*)?[a-z_]+::([a-z0-9_]+),?/gm)]
+  return [...body.matchAll(/^\s*(?:#\[[^\]]+\]\s*)?[a-z0-9_]+::([a-z0-9_]+),?/gm)]
     .map((match) => match[1]!)
     .sort()
 }
@@ -71,6 +71,20 @@ const EXCLUDED: Record<string, string> = {
   pi_process_stats: "perf HUD instrument: pids and resident memory of this desktop's own Pi processes; the phone has none of them",
   shadow_git_status: "reads this desktop's shadow Git checkpoint status for a local project root",
   shadow_git_turn_changes: "reads this desktop's shadow Git checkpoint trees for the local turn-changes card",
+  shadow_v3_ensure_project: "desktop shadow Git V3 project baseline management",
+  shadow_v3_create_session: "desktop shadow Git V3 persistent worktree management",
+  shadow_v3_get_session: "desktop shadow Git V3 session mapping",
+  shadow_v3_restore_session: "desktop shadow Git V3 persistent worktree restore",
+  shadow_v3_remove_session: "desktop shadow Git V3 persistent worktree cleanup",
+  shadow_v3_begin_run: "desktop shadow Git V3 run transaction bookkeeping",
+  shadow_v3_checkpoint_iteration: "desktop shadow Git V3 iteration checkpoint capture",
+  shadow_v3_list_checkpoints: "desktop shadow Git V3 checkpoint history",
+  shadow_v3_merge_run: "desktop shadow Git V3 squash merge to Shadow Main",
+  shadow_v3_sync_run: "desktop shadow Git V3 Original Workspace sync",
+  shadow_v3_restore_checkpoint: "desktop shadow Git V3 checkpoint restore",
+  shadow_v3_fork_from_checkpoint: "desktop shadow Git V3 checkpoint fork",
+  shadow_v3_revert_run: "desktop shadow Git V3 run revert",
+  shadow_v3_recover_transactions: "desktop shadow Git V3 transaction journal recovery",
   list_provider_auth: "local Provider settings and account management; remote setup is not exposed",
   logout_provider: "local Provider settings and account management; remote setup is not exposed",
   start_provider_login: "local Provider settings and account management; remote setup is not exposed",

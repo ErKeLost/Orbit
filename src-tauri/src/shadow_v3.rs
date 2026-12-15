@@ -957,6 +957,90 @@ pub(crate) fn recover_transactions(base: &Path) -> Result<usize, String> {
     Ok(recovered)
 }
 
+
+// ---------------------------------------------------------------------------
+// Tauri command surface (UI wiring can follow; backend APIs are ready)
+// ---------------------------------------------------------------------------
+
+fn app_base(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    app.path().app_data_dir().map(|dir| dir.join("shadow-git")).map_err(|e| e.to_string())
+}
+
+fn string_roots(roots: Vec<String>) -> Vec<PathBuf> {
+    roots.into_iter().map(PathBuf::from).collect()
+}
+
+#[tauri::command]
+pub fn shadow_v3_ensure_project(app: tauri::AppHandle, root: String) -> Result<String, String> {
+    ensure_project(&app_base(&app)?, Path::new(&root))
+}
+
+#[tauri::command]
+pub fn shadow_v3_create_session(app: tauri::AppHandle, session_id: String, roots: Vec<String>) -> Result<SessionWorkspace, String> {
+    create_session(&app_base(&app)?, &session_id, &string_roots(roots))
+}
+
+#[tauri::command]
+pub fn shadow_v3_get_session(app: tauri::AppHandle, session_id: String) -> Option<SessionWorkspace> {
+    app_base(&app).ok().and_then(|base| get_session(&base, &session_id))
+}
+
+#[tauri::command]
+pub fn shadow_v3_restore_session(app: tauri::AppHandle, session_id: String) -> Result<Option<SessionWorkspace>, String> {
+    restore_session_by_id(&app_base(&app)?, &session_id)
+}
+
+#[tauri::command]
+pub fn shadow_v3_remove_session(app: tauri::AppHandle, session_id: String, force: bool) -> Result<RemoveOutcome, String> {
+    remove_session(&app_base(&app)?, &session_id, force)
+}
+
+#[tauri::command]
+pub fn shadow_v3_begin_run(app: tauri::AppHandle, session_id: String, run_id: String) -> Result<RunState, String> {
+    begin_run(&app_base(&app)?, &session_id, &run_id)
+}
+
+#[tauri::command]
+pub fn shadow_v3_checkpoint_iteration(app: tauri::AppHandle, session_id: String, run_id: String, iteration_id: String, message_id: Option<String>) -> Result<LogicalCheckpoint, String> {
+    checkpoint_iteration(&app_base(&app)?, &session_id, &run_id, &iteration_id, message_id.as_deref())
+}
+
+#[tauri::command]
+pub fn shadow_v3_list_checkpoints(app: tauri::AppHandle, session_id: String) -> Result<Vec<LogicalCheckpoint>, String> {
+    Ok(list_checkpoints(&app_base(&app)?, &session_id))
+}
+
+#[tauri::command]
+pub fn shadow_v3_merge_run(app: tauri::AppHandle, session_id: String, run_id: String) -> Result<MergeOutcome, String> {
+    merge_run(&app_base(&app)?, &session_id, &run_id)
+}
+
+#[tauri::command]
+pub fn shadow_v3_sync_run(app: tauri::AppHandle, session_id: String, run_id: String) -> Result<SyncOutcome, String> {
+    sync_run(&app_base(&app)?, &session_id, &run_id)
+}
+
+#[tauri::command]
+pub fn shadow_v3_restore_checkpoint(app: tauri::AppHandle, session_id: String, checkpoint_id: String) -> Result<LogicalCheckpoint, String> {
+    restore_checkpoint(&app_base(&app)?, &session_id, &checkpoint_id)
+}
+
+#[tauri::command]
+pub fn shadow_v3_fork_from_checkpoint(app: tauri::AppHandle, source_session_id: String, checkpoint_id: String, new_session_id: String) -> Result<SessionWorkspace, String> {
+    fork_from_checkpoint(&app_base(&app)?, &source_session_id, &checkpoint_id, &new_session_id)
+}
+
+#[tauri::command]
+pub fn shadow_v3_revert_run(app: tauri::AppHandle, run_id: String) -> Result<MergeOutcome, String> {
+    revert_run(&app_base(&app)?, &run_id)
+}
+
+#[tauri::command]
+pub fn shadow_v3_recover_transactions(app: tauri::AppHandle) -> Result<usize, String> {
+    recover_transactions(&app_base(&app)?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
