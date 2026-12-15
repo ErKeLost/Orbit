@@ -19,12 +19,17 @@ import { existsSync, readFileSync } from "node:fs"
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
 import { storedRoots } from "./workspace.ts"
 
-const IPC_PORT = Number(process.env.ORBIT_SHADOW_IPC_PORT ?? "")
-const IPC_TOKEN = process.env.ORBIT_SHADOW_IPC_TOKEN ?? ""
-const CONNECTION_ID = process.env.ORBIT_SHADOW_CONNECTION_ID ?? ""
+function ipcPort(): number {
+  return Number(process.env.ORBIT_SHADOW_IPC_PORT ?? "")
+}
 
-const WORKSPACE_BUSY_MESSAGE =
-  "The workspace is currently being modified by another agent. Please try again shortly."
+function ipcToken(): string {
+  return process.env.ORBIT_SHADOW_IPC_TOKEN ?? ""
+}
+
+function connectionId(): string {
+  return process.env.ORBIT_SHADOW_CONNECTION_ID ?? ""
+}
 
 /** Tools that cannot write the workspace. Unknown/custom tools are conservative. */
 const READ_ONLY_TOOLS = new Set([
@@ -86,11 +91,14 @@ type AcquireResult = {
 }
 
 function ipcEnabled(): boolean {
-  return Number.isFinite(IPC_PORT) && IPC_PORT > 0 && IPC_TOKEN.length > 0
+  const port = ipcPort()
+  return Number.isFinite(port) && port > 0 && ipcToken().length > 0
 }
 
 function callHost(payload: Record<string, unknown>, timeoutMs = 120_000): Promise<RpcReply> {
   if (!ipcEnabled()) return Promise.resolve({ ok: false, code: "IPC_DISABLED", message: "shadow IPC disabled" })
+  const port = ipcPort()
+  const token = ipcToken()
   return new Promise((resolve) => {
     let settled = false
     let buffer = ""
@@ -100,8 +108,8 @@ function callHost(payload: Record<string, unknown>, timeoutMs = 120_000): Promis
       socket.destroy()
       resolve(reply)
     }
-    const socket = net.createConnection({ host: "127.0.0.1", port: IPC_PORT }, () => {
-      socket.write(`${JSON.stringify({ token: IPC_TOKEN, ...payload })}\n`)
+    const socket = net.createConnection({ host: "127.0.0.1", port }, () => {
+      socket.write(`${JSON.stringify({ token, ...payload })}\n`)
     })
     socket.setEncoding("utf8")
     socket.setTimeout(timeoutMs, () => finish({ ok: false, code: "IPC_TIMEOUT", message: "shadow IPC timed out" }))
@@ -159,10 +167,6 @@ function workspaceRoots(ctx: ExtensionContext): string[] {
   })
 }
 
-function busyError(message: string): string {
-  return JSON.stringify({ code: "WORKSPACE_BUSY", message, retryable: true })
-}
-
 export function toolNeedsWorkspaceWriteLock(event: { toolName: string; input?: unknown }): boolean {
   if (READ_ONLY_TOOLS.has(event.toolName)) return false
   if (DELEGATION_TOOLS.has(event.toolName)) return false
@@ -178,10 +182,6 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
   let iterationId = ""
   let currentTurnIndex = 0
   let lock: LockInfo | null = null
-  let blockedIteration: string | null = null
-  let blockedRun: string | null = null
-  let blockedMessage = ""
-  let notifiedBlocked = new Set<string>()
   let gitUnavailable = false
   let loggedIpcError = false
 
@@ -215,9 +215,6 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     sessionId = ctx.sessionManager.getSessionId()
     resetIteration()
     runId = ""
-    blockedIteration = null
-    blockedRun = null
-    notifiedBlocked = new Set()
     gitUnavailable = false
   })
 
@@ -228,9 +225,6 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     runId = `${sessionId}:${Date.now()}:${runCounter}`
     iterationId = ""
     currentTurnIndex = 0
-    blockedIteration = null
-    blockedRun = null
-    blockedMessage = ""
     gitUnavailable = false
     try {
       ctx.ui.setStatus("gui-workspace-busy", undefined)
@@ -251,10 +245,6 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     if (!runId) runId = `${sessionId}:bootstrap`
     if (!iterationId) iterationId = `${runId}:${currentTurnIndex}`
 
-    if (blockedRun === runId || blockedIteration === iterationId) {
-      return { block: true, reason: busyError(blockedMessage || WORKSPACE_BUSY_MESSAGE) }
-    }
-
     if (!isMutatingTool({ toolName: event.toolName, input: event.input })) return undefined
     if (lock && lock.owner.iterationId === iterationId) return undefined
 
@@ -266,7 +256,7 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
       sessionId,
       runId,
       iterationId,
-      connectionId: CONNECTION_ID || undefined,
+      connectionId: connectionId() || undefined,
     })
     if (!reply.ok || !reply.result) {
       if (reply.code !== "IPC_DISABLED" && !loggedIpcError) {
@@ -278,30 +268,16 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     const result = reply.result as AcquireResult
     if (!result.ok) {
       if (result.code === "WORKSPACE_BUSY") {
-        blockedIteration = iterationId
-        blockedRun = runId
-        blockedMessage = result.message || WORKSPACE_BUSY_MESSAGE
-        if (!notifiedBlocked.has(iterationId)) {
-          notifiedBlocked.add(iterationId)
-          try {
-            ctx.ui.notify("WORKSPACE_BUSY：当前工作区被其他 Session 占用，本轮运行已终止，请稍后重试。", "warning")
-            ctx.ui.setStatus(
-              "gui-workspace-busy",
-              JSON.stringify({
-                code: "WORKSPACE_BUSY",
-                message: blockedMessage,
-                retryable: true,
-                workspaceId: result.workspaceId ?? null,
-                holder: result.holder ?? null,
-              }),
-            )
-          } catch {
-            /* ignore stale context */
-          }
-        }
-        // Reject this call and abort the current run, never the session/process.
-        ctx.abort()
-        return { block: true, reason: busyError(blockedMessage) }
+        // Orbit supports running multiple sessions concurrently in the same workspace.
+        // Shadow Git checkpointing is strictly observational: when another session holds
+        // the snapshot lease, gracefully skip checkpoint capture for this iteration instead
+        // of blocking tool execution or aborting the user's run.
+        reportDiagnostic(ctx, {
+          status: "concurrent_skipped",
+          workspaceId: result.workspaceId ?? null,
+          holder: result.holder ?? null,
+        })
+        return undefined
       }
       console.error(`[orbit-shadow] lock acquire rejected: ${result.code ?? ""} ${result.message ?? ""}`)
       return undefined
@@ -329,7 +305,6 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
   })
 
   pi.on("turn_end", async (event, ctx) => {
-    if (blockedRun === runId || blockedIteration === iterationId) return
     const held = lock
     if (!held || held.owner.iterationId !== iterationId) return
     try {
@@ -367,9 +342,6 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
 
   const cleanup = async (reason: string) => {
     await releaseLock(reason)
-    blockedIteration = null
-    blockedRun = null
-    notifiedBlocked = new Set()
   }
   pi.on("agent_end", async () => cleanup("agent_end"))
   pi.on("agent_settled", async () => cleanup("agent_settled"))
