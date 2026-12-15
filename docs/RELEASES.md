@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.142
+
+- **彻底修复「无项目对话」（主目录）工具执行与中途插话（steer）卡死 2–4 分钟的严重问题**：
+  - 根因：`shadow-git` 此前对任意目录（包括主目录 `~`）执行无超时的 `git add -A`，会把整个用户主目录（甚至递归包含 `shadow-git/` 自身、达数 GB）全量写入影子仓库，导致每次工具调用前 `baseline.ensure` 与 `turn_end` 各自卡死整整 120 秒（2 分钟），中途插话（steer）被迫等 4 分钟才能送达模型。
+  - 修复：Rust 侧（`shadow_git.rs`）与扩展侧（`shadow-checkpoint.ts`）双层拒绝主目录、系统根目录、桌面/下载/文稿等宽泛目录以及包含 `shadow-git` 存储目录自身的祖先目录；同时为 `capture_tree` 加上 **5 秒硬超时自动强杀**（IPC 超时同步从 120 秒降至 5 秒），超时或不支持时立即释放锁并跳过当前会话的影子快照，不再拖慢工具执行或卡住中途插话。
+
 ## v1.0.141
 
 - **恢复同工作区多会话并发执行（不再因 `WORKSPACE_BUSY` 强行中止其他标签页）**：
