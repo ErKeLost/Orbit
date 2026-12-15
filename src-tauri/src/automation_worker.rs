@@ -77,7 +77,7 @@ fn default_app_data_dir() -> Result<PathBuf, String> {
     }
     #[cfg(target_os = "macos")]
     {
-        return Ok(crate::bridge::home_dir()?.join("Library/Application Support/ai.pi.gui"));
+        Ok(crate::bridge::home_dir()?.join("Library/Application Support/ai.pi.gui"))
     }
     #[cfg(target_os = "windows")]
     {
@@ -86,7 +86,7 @@ fn default_app_data_dir() -> Result<PathBuf, String> {
                 return Ok(PathBuf::from(app_data).join("ai.pi.gui"));
             }
         }
-        return Ok(crate::bridge::home_dir()?.join("AppData/Roaming/ai.pi.gui"));
+        Ok(crate::bridge::home_dir()?.join("AppData/Roaming/ai.pi.gui"))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -299,7 +299,7 @@ fn failed_with_stderr<T: PiTransport>(transport: &mut T, message: impl Into<Stri
     let tail = transport.stderr_tail();
     let tail = tail.trim();
     if !tail.is_empty() {
-        text.push_str("：");
+        text.push('：');
         text.push_str(tail);
     }
     RunOutcome::failed(text, None)

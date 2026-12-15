@@ -183,9 +183,7 @@ pub(crate) fn uninstall_plist(
     runner: &dyn LaunchctlOps,
 ) -> Result<AutomationServiceStatus, String> {
     if runner.is_loaded(&paths.spec.label) {
-        if let Err(error) = runner.bootout(&paths.spec.label) {
-            return Err(error);
-        }
+        runner.bootout(&paths.spec.label)?;
     }
     if paths.plist.exists() {
         fs::remove_file(&paths.plist).map_err(|error| format!("无法删除后台任务配置：{error}"))?;

@@ -479,10 +479,12 @@ impl Drop for StoreLock {
 /// Held for the lifetime of a background worker process. A second worker
 /// (manual invocation while launchd's worker is alive) must not run recovery
 /// and mark the first worker's in-flight runs as failed.
+#[cfg(any(desktop, test))]
 pub(crate) struct WorkerLock {
     file: File,
 }
 
+#[cfg(any(desktop, test))]
 impl Drop for WorkerLock {
     fn drop(&mut self) {
         let _ = self.file.unlock();
@@ -494,6 +496,7 @@ impl Store {
         Self { dir: dir.into() }
     }
 
+    #[cfg(any(desktop, test))]
     pub(crate) fn dir(&self) -> &Path {
         &self.dir
     }
@@ -512,12 +515,14 @@ impl Store {
 
     /// Non-blocking single-worker lease. Returns `None` when another worker
     /// already holds it.
+    #[cfg(any(desktop, test))]
     pub(crate) fn try_worker_lock(&self) -> Result<Option<WorkerLock>, String> {
         std::fs::create_dir_all(&self.dir).map_err(|e| e.to_string())?;
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(self.dir.join(".automation-worker.lock"))
             .map_err(|e| format!("无法打开 worker 锁：{e}"))?;
         match file.try_lock() {
@@ -535,6 +540,7 @@ impl Store {
             .create(true)
             .read(true)
             .write(true)
+            .truncate(false)
             .open(self.lock_path())
             .map_err(|e| format!("无法打开自动化存储锁：{e}"))?;
         file.lock()
@@ -763,6 +769,7 @@ impl Store {
     /// in one lock acquisition. Each claimed automation's schedule is advanced
     /// before this returns so the caller can execute the run without holding
     /// the store lock.
+    #[cfg(any(desktop, test))]
     pub(crate) fn claim_due_time_automations(
         &self,
         now: i64,
