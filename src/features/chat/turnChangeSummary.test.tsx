@@ -80,3 +80,20 @@ describe("checkpoint turn changes", () => {
     expect(mergeTurnFileChanges([], tool, "/repo")).toEqual(tool);
   });
 });
+
+describe("failed or blocked tool changes", () => {
+  test("a blocked edit is not counted as a green diff", () => {
+    const messages = [
+      user("改一下"),
+      toolCall("blocked", "edit", { path: "src/a.ts", oldText: "old", newText: "new" }),
+    ];
+    const tools = {
+      blocked: {
+        name: "edit",
+        isError: true,
+        result: JSON.stringify({ code: "WORKSPACE_BUSY", message: "busy", retryable: true }),
+      },
+    };
+    expect(turnFileChanges(messages, tools)).toEqual([]);
+  });
+});

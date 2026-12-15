@@ -72,6 +72,9 @@ export function turnFileChanges(
   const byPath = new Map<string, TurnFileChange>();
   for (const { id, change } of collectChanges(messages as never, tools as never)) {
     if (!ids.has(id)) continue;
+    // A blocked/failed edit/write never changed the file; do not paint its
+    // requested old/new text as a successful diff.
+    if ((tools[id] as { isError?: boolean } | undefined)?.isError) continue;
     const path = change.name.trim();
     if (!path || SYNTHETIC.has(path) || change.kind === "file") continue;
     const row = byPath.get(path) ?? { path, additions: 0, deletions: 0, changes: [] };
