@@ -212,6 +212,7 @@ pub const REMOTE_COMMANDS: &[&str] = &[
     "list_provider_profiles",
     "probe_provider_models",
     "save_provider",
+    "save_provider_model_settings",
     "delete_provider",
     "sync_provider_models",
     "set_default_model",
@@ -856,6 +857,9 @@ pub async fn dispatch(app: &AppHandle, command: &str, args: Value) -> Result<Val
                 opt::<u64>(&args, "contextWindow")?,
             )
             .await?,
+        ),
+        "save_provider_model_settings" => providers::save_provider_model_settings(
+            text(&args, "provider")?, text(&args, "modelId")?, required(&args, "settings")?,
         ),
         "delete_provider" => json(providers::delete_provider(text(&args, "provider")?)?),
         "sync_provider_models" => {

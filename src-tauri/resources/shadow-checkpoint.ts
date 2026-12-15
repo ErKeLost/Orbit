@@ -20,6 +20,7 @@ import path from "node:path"
 import { existsSync, readFileSync } from "node:fs"
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
 import { storedRoots } from "./workspace.ts"
+import { evaluateV3Tool, v3WorktreePrompt } from "./shadow-v3-paths.ts"
 
 function ipcPort(): number {
   return Number(process.env.ORBIT_SHADOW_IPC_PORT ?? "")
@@ -46,21 +47,6 @@ const V3_ROOT_REWRITES: Array<[string, string]> = (() => {
     return []
   }
 })()
-function rewriteV3Paths(value: unknown): unknown {
-  if (!V3_ROOT_REWRITES.length) return value
-  if (typeof value === "string") {
-    let next = value
-    for (const [from, to] of V3_ROOT_REWRITES) { if (next.includes(from)) next = next.split(from).join(to) }
-    return next
-  }
-  if (Array.isArray(value)) return value.map(rewriteV3Paths)
-  if (value && typeof value === "object") {
-    const out: Record<string, unknown> = {}
-    for (const [key, item] of Object.entries(value)) out[key] = rewriteV3Paths(item)
-    return out
-  }
-  return value
-}
 
 /** Tools that cannot write the workspace. Unknown/custom tools are conservative. */
 const READ_ONLY_TOOLS = new Set([
@@ -279,7 +265,8 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     gitUnavailable = false
   })
 
-  pi.on("before_agent_start", (event) => {
+  pi.on("before_agent_start", (event, ctx) => {
+    if (V3_SESSION_ID) event.systemPromptOptions.sections.orbit_worktree = v3WorktreePrompt(ctx.cwd, V3_ROOT_REWRITES)
     if (event.messageType === "custom" && (event.message as { customType?: string }).customType === "orbit-merge-conflict") {
       v3ConflictContinuation = true
     }
@@ -322,14 +309,16 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     iterationId = `${runId || sessionId}:${event.turnIndex}`
   })
 
+  pi.on("user_bash", (event, ctx) => {
+    if (!V3_SESSION_ID) return
+    const verdict = evaluateV3Tool("bash", { command: event.command }, ctx.cwd, V3_ROOT_REWRITES)
+    if (verdict.block) return { result: { output: verdict.block, exitCode: 1, cancelled: false, truncated: false } }
+  })
+
   pi.on("tool_call", async (event, ctx) => {
     if (V3_SESSION_ID) {
-      if (V3_ROOT_REWRITES.length && event.input && typeof event.input === "object") {
-        const rewritten = rewriteV3Paths(event.input) as Record<string, unknown>
-        for (const key of Object.keys(event.input)) delete (event.input as Record<string, unknown>)[key]
-        Object.assign(event.input, rewritten)
-      }
-      return undefined
+      const verdict = evaluateV3Tool(event.toolName, event.input, ctx.cwd, V3_ROOT_REWRITES)
+      return verdict.block ? { block: true, reason: verdict.block } : undefined
     }
     if (!ipcEnabled() || gitUnavailable) return undefined
     if (!sessionId) sessionId = ctx.sessionManager.getSessionId()

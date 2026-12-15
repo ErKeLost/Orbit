@@ -6,6 +6,8 @@ import {
   probeProviderModels,
   syncProviderModels,
   saveProvider,
+  saveProviderModelSettings,
+  type ProviderModelSettings,
   deleteProvider,
   queryClient,
   imageConfig,
@@ -33,7 +35,9 @@ import { PiRuntimeConfiguration } from "../features/providers/PiRuntimeConfigura
 import { ProviderModelList } from "../features/providers/ProviderModelList";
 import { DefaultChatModel } from "../features/providers/DefaultChatModel";
 import { cachedCatalog, forgetCatalog, loadCatalog, rememberCatalog } from "../features/providers/provider-catalog";
-import { activateRuntimeProvider, saveAndActivate, syncAndActivate } from "../features/providers/provider-actions";
+import { activateRuntimeProvider, activateSavedProvider, saveAndActivate, syncAndActivate } from "../features/providers/provider-actions";
+import { mergeConfiguredModels } from "../features/providers/model-settings";
+import { ModelSettingsDialog } from "../features/providers/ModelSettingsDialog";
 import { mergeRuntimeProviders } from "../features/providers/runtime-providers";
 import "../styles/provider-page.css";
 
@@ -118,6 +122,8 @@ function ProviderSettingsEditor({
   const [switchingProviderId, setSwitchingProviderId] = useState<string | null>(null);
   const [deletingProfile, setDeletingProfile] = useState<ProviderProfile | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [editingModel, setEditingModel] = useState<ProviderModel | null>(null);
+  const [modelSettingsSaved, setModelSettingsSaved] = useState(false);
   // 搜索词不进表单 reducer：它只影响列表，不该带着整张表单和目录一起重渲。
   const [search, setSearch] = useState("");
   const { provider, name, baseUrl, modelsUrl, api, apiKey, defaultModelId, authHeader, contextWindow, models, busy } = form;
@@ -127,10 +133,7 @@ function ProviderSettingsEditor({
   const isDynamic = Boolean(selected?.dynamic);
   const isReadOnly = Boolean(selected?.native || selected?.dynamic);
   const displayedModels = isDynamic ? (selected?.models ?? []) : models;
-  const mergeConfiguredModels = (catalog: ProviderModel[], saved: ProviderModel[] = selected?.models ?? []) => {
-    const configured = new Map(saved.map(model => [model.id, model]));
-    return catalog.map(model => ({ ...configured.get(model.id), ...model }));
-  };
+  const hasModelSettings = modelSettingsSaved || displayedModels.some(model => model.overrides !== undefined);
   const providerConflict = allProfiles.find(item => item.id === provider.trim() && item.id !== editingProfileId);
   const savedProviders = allProfiles;
   const query = providerSearch.trim().toLowerCase();
@@ -143,6 +146,7 @@ function ProviderSettingsEditor({
     if (!profile || switchingProviderId || busy || running) return;
     lastSelectedProfileId.current = id;
     setEditingProfileId(id);
+    setModelSettingsSaved(false);
     setSearch("");
     // 动态 Provider 的目录直接来自 Pi 运行时 `get_available_models`，不走 Rust 侧静态/OAuth 探测。
     if (profile.dynamic) {
@@ -152,7 +156,7 @@ function ProviderSettingsEditor({
     // 先用已保存的目录把详情渲染出来，再去后台核对：以前这一步会把整个侧边栏
     // `disabled` 住，等一个 Node 凭据进程 + 一次网络请求，体感就是“点一下整页死住”。
     const cached = cachedCatalog(id);
-    update({ ...initialForm(profile), provider: id, models: cached ?? profile.models ?? [] });
+    update({ ...initialForm(profile), provider: id, models: cached ? mergeConfiguredModels(cached, profile.models) : profile.models ?? [] });
     if (cached) return;
     setSwitchingProviderId(id);
     try {
@@ -172,7 +176,9 @@ function ProviderSettingsEditor({
       const plan = { provider: id, label: selected.name || id, defaultModel: selected.defaultModel };
       const activated = selected.dynamic
         ? await activateRuntimeProvider(plan, { cwd, online }, previous)
-        : await syncAndActivate(plan, { cwd, online }, previous);
+        : hasModelSettings
+          ? await activateSavedProvider(plan, { cwd, online }, previous)
+          : await syncAndActivate(plan, { cwd, online }, previous);
       update({ defaultModelId: activated.modelId });
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["pi", "models"] }),
@@ -280,7 +286,7 @@ function ProviderSettingsEditor({
         : await probeProviderModels(provider.trim(), baseUrl.trim(), api, apiKey.trim() || undefined, authHeader, modelsUrl.trim() || undefined, providerDefaults.contextWindow);
       const next = Array.isArray(catalog.data) ? catalog.data : [];
       rememberCatalog(provider.trim(), next);
-      update({ models: mergeConfiguredModels(next) }); gooeyToast.success(`已加载 ${next.length} 个模型`, { description: "模型目录已更新", showTimestamp: false });
+      update({ models: mergeConfiguredModels(next, selected?.models) }); gooeyToast.success(`已加载 ${next.length} 个模型`, { description: "模型目录已更新", showTimestamp: false });
     } catch (error) { report(error); } finally { update({ busy: null }); }
   }
 
@@ -306,6 +312,7 @@ function ProviderSettingsEditor({
   }
 
   async function applyModel(model: ProviderModel) {
+    if (useWorkspace.getState().transcript.running) return;
     update({ busy: "use" });
     const previous = useWorkspace.getState().state;
     try {
@@ -324,7 +331,7 @@ function ProviderSettingsEditor({
         return;
       }
       if (!selected?.native) await saveProvider({ provider: provider.trim(), name: name.trim() || undefined, baseUrl: baseUrl.trim(), modelsUrl: modelsUrl.trim() || undefined, api, apiKey: apiKey.trim() || undefined, authHeader, ...providerDefaults });
-      await syncAndActivate(
+      await (hasModelSettings ? activateSavedProvider : syncAndActivate)(
         { provider: provider.trim(), defaultModel: model.id, firstModelId: model.id },
         { cwd, online },
         previous,
@@ -332,6 +339,27 @@ function ProviderSettingsEditor({
       update({ apiKey: "", defaultModelId: model.id }); gooeyToast.success("模型已切换", { description: `${provider.trim()} / ${model.id}`, showTimestamp: false });
       await profiles.refetch();
     } catch (error) { report(error); } finally { update({ busy: null }); }
+  }
+
+  async function saveModelSettings(settings: ProviderModelSettings) {
+    if (!selected || !editingModel || isReadOnly) return;
+    const result = await saveProviderModelSettings(selected.id, editingModel.id, settings);
+    forgetCatalog(selected.id);
+    setModelSettingsSaved(true);
+    // Save is entirely local and must not require a successful discovery request.
+    update({ models: displayedModels.map(model => model.id === editingModel.id ? {
+      ...model, overrides: result.overrides,
+      ...(result.overrides.name !== undefined ? { name: result.overrides.name } : { name: undefined }),
+      ...(result.overrides.contextWindow !== undefined ? { context_window: result.overrides.contextWindow } : { context_window: undefined }),
+      ...(result.overrides.maxTokens !== undefined ? { max_output_tokens: result.overrides.maxTokens } : { max_output_tokens: undefined }),
+    } : model) });
+    const [refreshed] = await Promise.all([
+      profiles.refetch(),
+      queryClient.invalidateQueries({ queryKey: ["pi", "models"] }),
+    ]);
+    const effective = refreshed.data?.find(profile => profile.id === selected.id)?.models;
+    if (effective) update({ models: effective });
+    gooeyToast.success("模型配置已保存", { description: "当前运行配置未改变；下次重新连接或应用配置后生效。", showTimestamp: false });
   }
 
   const imageSettings = useQuery({ queryKey: ["pi", "image-config"], queryFn: imageConfig });
@@ -421,11 +449,14 @@ function ProviderSettingsEditor({
               defaultModelId={selected.defaultModel}
               onUse={useChatModel}
               onUseImage={useImageModel}
+              onEdit={!isReadOnly && !busy && !switchingProviderId ? setEditingModel : undefined}
             />
             </section>
           </div>
         </> : <div className="provider-detail-empty"><Icon name="bot" /><h2>添加 Provider</h2><p>新增后，供应商和模型会显示在这里。</p><Button variant="default" onClick={newProvider}><Icon name="plus" />新增 Provider</Button></div>}
       </div>
+
+      {editingModel && <ModelSettingsDialog key={`${selected?.id}/${editingModel.id}`} model={editingModel} running={running} onClose={() => setEditingModel(null)} onSave={saveModelSettings} />}
 
       <ProviderEditorDialog
         open={editorOpen}

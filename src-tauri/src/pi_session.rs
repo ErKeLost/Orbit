@@ -777,7 +777,8 @@ pub async fn pi_connect(
             }
         }
         let v3_session = if initial_session.is_none() && session_path.as_deref().map(str::trim).unwrap_or("").is_empty() {
-            crate::shadow_v3::session_for_app(&app, &id, &session_roots).ok()
+            // Preparation failures must never silently launch tools in Original Workspace.
+            Some(crate::shadow_v3::session_for_app(&app, &id, &session_roots)?)
         } else {
             None
         };
@@ -788,7 +789,11 @@ pub async fn pi_connect(
         });
         let worker_cwd = primary_worktree.clone().unwrap_or_else(|| path.clone());
         let mut command = pi_rpc_command(&runtime, &worker_cwd, initial_session.as_deref());
-        if let Some(ipc) = crate::shadow_ipc::ensure_server(&app) {
+        let shadow_ipc = crate::shadow_ipc::ensure_server(&app);
+        if v3_session.is_some() && shadow_ipc.is_none() {
+            return Err("V3 Shadow IPC 不可用，已阻止启动以保护原目录".into());
+        }
+        if let Some(ipc) = shadow_ipc {
             command
                 .env("ORBIT_SHADOW_IPC_PORT", ipc.port.to_string())
                 .env("ORBIT_SHADOW_IPC_TOKEN", &ipc.token)

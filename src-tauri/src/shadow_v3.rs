@@ -269,6 +269,7 @@ fn ensure_repo(base: &Path, root: &Path) -> Result<PathBuf, String> {
                 }
             }
         }
+        ensure_environment_excludes(&repo)?;
         return Ok(repo);
     }
     fs::create_dir_all(repo.parent().unwrap_or(&repo)).map_err(|e| e.to_string())?;
@@ -279,7 +280,24 @@ fn ensure_repo(base: &Path, root: &Path) -> Result<PathBuf, String> {
     git_repo_ok(&repo, &["config", "core.bare", "false"])?;
     git_repo_ok(&repo, &["config", "gc.auto", "0"])?;
     git_repo_ok(&repo, &["symbolic-ref", "HEAD", MAIN_REF])?;
+    ensure_environment_excludes(&repo)?;
     Ok(repo)
+}
+
+/// These are private Shadow Git rules, never the user's index or excludes.
+/// Local secrets/dependencies are runtime material, not Run changes. Existing
+/// tracked entries remain tracked (Git exclude semantics).
+fn ensure_environment_excludes(repo: &Path) -> Result<(), String> {
+    use std::io::Write;
+    let info = repo.join("info");
+    fs::create_dir_all(&info).map_err(|e| e.to_string())?;
+    let file = info.join("exclude");
+    let current = fs::read_to_string(&file).unwrap_or_default();
+    if !current.contains("# Orbit V3 runtime environment") {
+        let mut out = fs::OpenOptions::new().create(true).append(true).open(file).map_err(|e| e.to_string())?;
+        out.write_all(b"\n# Orbit V3 runtime environment\n.env\n.env.*\nnode_modules/\n").map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 fn commit_tree(repo: &Path, tree: &str, parent: Option<&str>, message: &str) -> Result<String, String> {
@@ -337,6 +355,7 @@ pub(crate) fn ensure_project(base: &Path, root: &Path) -> Result<String, String>
 
 fn ensure_project_locked(base: &Path, root: &Path) -> Result<String, String> {
     let repo = ensure_repo(base, root)?;
+    crate::shadow_v3_environment::configure_excludes(root, &repo)?;
     if let Ok(existing) = git_repo_ok(&repo, &["rev-parse", "--verify", "--quiet", MAIN_REF]) {
         let commit = existing.trim().to_string();
         if !commit.is_empty() {
@@ -1055,7 +1074,10 @@ pub fn shadow_v3_finish_run(app: tauri::AppHandle, session_id: String, run_id: S
 
 #[allow(dead_code)]
 pub(crate) fn session_for_app(app: &tauri::AppHandle, session_id: &str, roots: &[PathBuf]) -> Result<SessionWorkspace, String> {
-    create_session(&app_base(app)?, session_id, roots)
+    let base = app_base(app)?;
+    let session = create_session(&base, session_id, roots)?;
+    crate::shadow_v3_environment::prepare(&base, &session)?;
+    Ok(session)
 }
 
 fn app_base(app: &tauri::AppHandle) -> Result<PathBuf, String> {

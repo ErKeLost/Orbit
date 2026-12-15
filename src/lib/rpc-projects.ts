@@ -6,6 +6,8 @@ import { desktopRuntime, mobileRuntime, native, workspaceBackend } from "./runti
 
 /** Rust commands that are not connection state: providers, models, MCP,
  *  settings, image and speech configuration, computer-use. */
+export type ProviderModelSettings={contextWindow?:number|null;maxTokens?:number|null;name?:string|null}
+export type ProviderModelOverrides={contextWindow?:number;maxTokens?:number;name?:string}
 export type ProviderModel={
   id:string
   name?:string
@@ -18,6 +20,7 @@ export type ProviderModel={
   effort_levels?:string[]
   pricing?:Record<string,number>
   raw?:Record<string,unknown>
+  overrides?:ProviderModelOverrides
 }
 export type PiEnvironmentVariable={name:string;value:string;sensitive:boolean;valueRedacted?:boolean}
 export type PiRuntimeSettings={binaryPath:string;launchArgs:string;environment:PiEnvironmentVariable[]}
@@ -46,6 +49,7 @@ export async function listProjectFiles(project=useWorkspace.getState().cwd):Prom
 export async function listProviderProfiles():Promise<ProviderProfile[]> { if(!workspaceBackend()) throw new Error('Provider 配置请在电脑端修改'); return invoke<ProviderProfile[]>('list_provider_profiles') }
 export async function probeProviderModels(provider:string,baseUrl:string,api:string,apiKey?:string,authHeader=true,modelsUrl?:string,contextWindow?:number):Promise<{data:ProviderModel[]}> { if(!workspaceBackend()) throw new Error('模型目录设置请在电脑端修改'); return invoke<{data:ProviderModel[]}>('probe_provider_models',{provider,baseUrl,api,apiKey:apiKey||null,authHeader,modelsUrl:modelsUrl||null,contextWindow:contextWindow??null}) }
 export async function saveProvider(input:{provider:string;name?:string;baseUrl:string;modelsUrl?:string;api:string;apiKey?:string;authHeader:boolean;contextWindow?:number}):Promise<{id:string;hasApiKey:boolean}> { if(!workspaceBackend()) throw new Error('Provider 配置请在电脑端修改'); return invoke<{id:string;hasApiKey:boolean}>('save_provider',{provider:input.provider,name:input.name||null,baseUrl:input.baseUrl,modelsUrl:input.modelsUrl||null,api:input.api,apiKey:input.apiKey||null,authHeader:input.authHeader,contextWindow:input.contextWindow??null}) }
+export async function saveProviderModelSettings(provider:string,modelId:string,settings:ProviderModelSettings):Promise<{overrides:ProviderModelOverrides}> { if(!workspaceBackend()) throw new Error('模型配置请在电脑端修改'); return invoke('save_provider_model_settings',{provider,modelId,settings}) }
 export async function deleteProvider(provider:string):Promise<{id:string;deleted:boolean}> { if(!workspaceBackend()) throw new Error('Provider 配置请在电脑端修改'); return invoke<{id:string;deleted:boolean}>('delete_provider',{provider}) }
 export async function syncProviderModels(provider:string) {
   if (!workspaceBackend()) throw new Error('同步模型请在电脑端执行');

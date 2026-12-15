@@ -46,6 +46,8 @@ mod shadow_ipc;
 #[cfg(desktop)]
 mod shadow_v3;
 #[cfg(desktop)]
+mod shadow_v3_environment;
+#[cfg(desktop)]
 mod workspace_coordinator;
 #[cfg(desktop)]
 mod session_worktrees;
@@ -501,6 +503,7 @@ pub fn run() {
             magpie::connect_magpie,
             providers::probe_provider_models,
             providers::save_provider,
+            providers::save_provider_model_settings,
             providers::delete_provider,
             providers::sync_provider_models,
             providers::set_default_model,

@@ -31,7 +31,7 @@ type ActivationContext = { cwd: string; online: boolean };
  * Pi 最后说的才算数，对不上就把被意图盖过的那份换回来。
  * 失败时把状态回滚到 `previous`，调用方只负责 toast。
  */
-async function activateProvider(plan: ActivationPlan, ctx: ActivationContext, previous?: RpcSessionState | null): Promise<{ provider: string; modelId: string }> {
+export async function activateSavedProvider(plan: ActivationPlan, ctx: ActivationContext, previous?: RpcSessionState | null): Promise<{ provider: string; modelId: string }> {
   const { cwd, online } = ctx;
   const provider = plan.provider;
   try {
@@ -109,7 +109,7 @@ export async function activateRuntimeProvider(
 /** 目录同步 + 启用，返回启用的模型 id。同步结果同时作为目标模型的兜底。 */
 export async function syncAndActivate(plan: ActivationPlan, ctx: ActivationContext, previous?: RpcSessionState | null) {
   const synced = await syncProviderModels(plan.provider);
-  const result = await activateProvider({ ...plan, firstModelId: plan.firstModelId ?? synced.firstModelId }, ctx, previous);
+  const result = await activateSavedProvider({ ...plan, firstModelId: plan.firstModelId ?? synced.firstModelId }, ctx, previous);
   return { ...result, count: synced.count };
 }
 

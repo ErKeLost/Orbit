@@ -20,7 +20,7 @@ const formatPricing = (pricing?: Record<string, number>) => {
 
 type ImageDefault = { currentId: string; onUse: (model: ProviderModel) => void };
 
-function ModelDetails({ model, onUse, disabled, imageDefault }: { model: ProviderModel; onUse: () => void; disabled: boolean; imageDefault?: ImageDefault }) {
+function ModelDetails({ model, onUse, onEdit, disabled, imageDefault }: { model: ProviderModel; onUse: () => void; onEdit?: () => void; disabled: boolean; imageDefault?: ImageDefault }) {
   // Image-only providers have no chat model to switch to: the row's job is to
   // pick the model the generate_image tool uses.
   if (imageDefault) return (
@@ -55,6 +55,7 @@ function ModelDetails({ model, onUse, disabled, imageDefault }: { model: Provide
         <div><dt>价格（美元 / 百万 tokens）</dt><dd>{formatPricing(model.pricing)}</dd></div>
       </dl>
       <Button variant="outline" className="provider-use-model" disabled={disabled} onClick={onUse}><Icon name="check" />使用此模型</Button>
+      {onEdit && <Button variant="outline" onClick={onEdit}><Icon name="pencil" />编辑模型配置</Button>}
       <Disclosure title={<span className="provider-disclosure-title"><Icon name="file-script" />接口原始元数据</span>}>
         <pre className="provider-raw-metadata">{JSON.stringify(model.raw, null, 2)}</pre>
       </Disclosure>
@@ -68,13 +69,14 @@ type RowProps = {
   disabled: boolean;
   imageDefault?: ImageDefault;
   onUse: (model: ProviderModel) => void;
+  onEdit?: (model: ProviderModel) => void;
 };
 
 /**
  * 一个大供应商就是 300+ 行。行本身是纯展示 + 一个 Disclosure 的开合状态，
  * `memo` 让搜索框每敲一个字时只有真正进出结果集的行才重新渲染。
  */
-const ModelRow = memo(function ModelRow({ model, isDefault, disabled, imageDefault, onUse }: RowProps) {
+const ModelRow = memo(function ModelRow({ model, isDefault, disabled, imageDefault, onUse, onEdit }: RowProps) {
   const inputs = modelModalities(model, "input");
   const outputs = modelModalities(model, "output");
   return (
@@ -94,6 +96,7 @@ const ModelRow = memo(function ModelRow({ model, isDefault, disabled, imageDefau
         disabled={disabled}
         imageDefault={imageDefault}
         onUse={() => onUse(model)}
+        onEdit={onEdit ? () => onEdit(model) : undefined}
       />
     </Disclosure>
   );
@@ -101,7 +104,7 @@ const ModelRow = memo(function ModelRow({ model, isDefault, disabled, imageDefau
 
 const PAGE = 60;
 
-export function ProviderModelList({ models, search, onSearchChange, disabled, imageProvider, currentImageModel, defaultModelId, onUse, onUseImage }: {
+export function ProviderModelList({ models, search, onSearchChange, disabled, imageProvider, currentImageModel, defaultModelId, onUse, onUseImage, onEdit }: {
   models: ProviderModel[];
   search: string;
   onSearchChange: (value: string) => void;
@@ -111,6 +114,7 @@ export function ProviderModelList({ models, search, onSearchChange, disabled, im
   defaultModelId?: string;
   onUse: (model: ProviderModel) => void;
   onUseImage: (model: ProviderModel) => void;
+  onEdit?: (model: ProviderModel) => void;
 }) {
   // 过滤是纯 CPU 工作：让输入框保持即时响应，把重活放到可被打断的延迟值上。
   const deferredSearch = useDeferredValue(search);
@@ -148,6 +152,7 @@ export function ProviderModelList({ models, search, onSearchChange, disabled, im
             disabled={disabled}
             imageDefault={imageDefault}
             onUse={onUse}
+            onEdit={onEdit}
           />
         ))}
         {visibleModels.length > shown.length ? (

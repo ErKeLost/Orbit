@@ -778,6 +778,10 @@ async fn get_runtime_catalog(app: AppHandle) -> Result<RuntimeCatalog, String> {
 /// The API key is read and used only inside this process and is never returned.
 #[tauri::command]
 pub async fn list_provider_models(app: AppHandle, provider: String) -> Result<Value, String> {
+    list_provider_models_with_overrides(app, provider, true).await
+}
+
+async fn list_provider_models_with_overrides(app: AppHandle, provider: String, apply_overrides: bool) -> Result<Value, String> {
     let dir = agent_dir()?;
     let models = read_json_file(dir.join("models.json"), "Pi models.json").unwrap_or_else(|_| json!({"providers": {}}));
     let auth = read_json_file(dir.join("auth.json"), "Pi auth.json").unwrap_or_else(|_| json!({}));
@@ -810,7 +814,7 @@ pub async fn list_provider_models(app: AppHandle, provider: String) -> Result<Va
     } else {
         None
     };
-    normalized_model_catalog(
+    let mut catalog = normalized_model_catalog(
         &provider,
         base_url,
         models_url,
@@ -819,11 +823,42 @@ pub async fn list_provider_models(app: AppHandle, provider: String) -> Result<Va
         auth_header,
         CatalogDefaults { context_window, pi },
     )
-    .await
+    .await?;
+    if apply_overrides {
+        overlay_model_catalog(&mut catalog, &provider_config["modelOverrides"]);
+    }
+    Ok(catalog)
+}
+
+/// Only editable metadata is exposed; transport headers and compatibility flags
+/// in modelOverrides must never leak into UI model metadata.
+fn explicit_model_settings(overrides: &Value) -> Value {
+    let mut settings = serde_json::Map::new();
+    for field in ["contextWindow", "maxTokens", "name"] {
+        if let Some(value) = overrides.get(field).filter(|value| !value.is_null()) {
+            settings.insert(field.into(), value.clone());
+        }
+    }
+    Value::Object(settings)
+}
+
+fn overlay_model_catalog(catalog: &mut Value, overrides: &Value) {
+    if let Some(models) = catalog.get_mut("data").and_then(Value::as_array_mut) {
+        for model in models {
+            let settings = model["id"].as_str().and_then(|id| overrides.get(id)).unwrap_or(&Value::Null);
+            let explicit = explicit_model_settings(settings);
+            for (source, target) in [("contextWindow", "context_window"), ("maxTokens", "max_output_tokens"), ("name", "name")] {
+                if let Some(value) = explicit.get(source) {
+                    model[target] = value.clone();
+                }
+            }
+            model["overrides"] = explicit;
+        }
+    }
 }
 
 fn model_catalog_display(model: &Value, overrides: &Value) -> Value {
-    let mut display = json!({"id": model["id"]});
+    let mut display = json!({"id": model["id"], "overrides": explicit_model_settings(overrides)});
     for (source, target) in [
         ("name", "name"), ("type", "type"), ("contextWindow", "context_window"),
         ("maxTokens", "max_output_tokens"), ("input", "input_modalities"),
@@ -1090,6 +1125,69 @@ pub async fn save_provider(
     )
 }
 
+/// Persist Pi-native per-model overrides, not a UI-only token budget. Pi's
+/// provider composer consumes these values when constructing its model registry.
+#[tauri::command]
+pub fn save_provider_model_settings(provider: String, model_id: String, settings: Value) -> Result<Value, String> {
+    save_provider_model_settings_in(&agent_dir()?, &provider, &model_id, &settings)
+}
+
+fn save_provider_model_settings_in(dir: &std::path::Path, provider: &str, model_id: &str, settings: &Value) -> Result<Value, String> {
+    if !valid_provider_id(provider) || model_id.trim().is_empty() {
+        return Err("Provider 和模型 ID 不能为空或无效".into());
+    }
+    let settings = settings.as_object().ok_or("模型配置必须是对象")?;
+    let mut validated = serde_json::Map::new();
+    for (field, value) in settings {
+        let value = match field.as_str() {
+            "contextWindow" | "maxTokens" => {
+                if !value.is_null() && !value.as_u64().is_some_and(|value| (1..=9_007_199_254_740_991).contains(&value)) {
+                    return Err(format!("{field} 必须是大于 0 的安全整数"));
+                }
+                value.clone()
+            }
+            "name" => {
+                if value.is_null() { Value::Null } else {
+                    let name = value.as_str().map(str::trim).filter(|name| !name.is_empty()).ok_or("模型名称不能为空")?;
+                    json!(name)
+                }
+            }
+            _ => return Err(format!("不支持的模型配置字段：{field}")),
+        };
+        validated.insert(field.clone(), value);
+    }
+    let path = dir.join("models.json");
+    let mut config = read_json_file(path.clone(), "Pi models.json")?;
+    let provider_config = config.get_mut("providers").and_then(Value::as_object_mut)
+        .and_then(|providers| providers.get_mut(provider)).and_then(Value::as_object_mut)
+        .ok_or_else(|| format!("Pi 未配置 provider：{provider}"))?;
+    if !provider_config.get("baseUrl").is_some_and(Value::is_string) {
+        return Err("当前仅支持编辑自定义 Provider 的模型配置".into());
+    }
+    if !provider_config.contains_key("modelOverrides") {
+        provider_config.insert("modelOverrides".into(), json!({}));
+    }
+    let overrides = provider_config.get_mut("modelOverrides").and_then(Value::as_object_mut).ok_or("modelOverrides 必须是对象")?;
+    let mut entry = overrides.get(model_id).cloned().unwrap_or_else(|| json!({}));
+    let fields = entry.as_object_mut().ok_or("模型覆盖配置必须是对象")?;
+    for (field, value) in validated {
+        if value.is_null() { fields.remove(&field); } else { fields.insert(field, value); }
+    }
+    let explicit = explicit_model_settings(&entry);
+    if entry.as_object().is_some_and(|entry| entry.is_empty()) {
+        overrides.remove(model_id);
+    } else {
+        overrides.insert(model_id.to_owned(), entry);
+    }
+    let temporary = dir.join(format!(".models.json.{}.tmp", uuid::Uuid::new_v4()));
+    let result = write_private_json(&temporary, &config).and_then(|()| {
+        fs::rename(&temporary, &path).map_err(|error| format!("写入 Pi models.json 失败：{error}"))
+    });
+    if result.is_err() { let _ = fs::remove_file(&temporary); }
+    result?;
+    Ok(json!({"provider":provider,"modelId":model_id,"overrides":explicit}))
+}
+
 #[tauri::command]
 pub fn delete_provider(provider: String) -> Result<Value, String> {
     if !valid_provider_id(&provider) {
@@ -1134,7 +1232,9 @@ pub fn delete_provider(provider: String) -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn sync_provider_models(app: AppHandle, provider: String) -> Result<Value, String> {
-    let catalog = list_provider_models(app, provider.clone()).await?;
+    // Keep discovered defaults separate from manual overrides so clearing an
+    // override restores the provider's original limits even after a refresh.
+    let catalog = list_provider_models_with_overrides(app, provider.clone(), false).await?;
     let remote = catalog
         .get("data")
         .and_then(Value::as_array)
@@ -1293,6 +1393,58 @@ pub async fn set_default_model(app: AppHandle, provider: String, model_id: Strin
 #[cfg(test)]
 mod default_model_tests {
     use super::*;
+
+    #[test]
+    fn model_settings_save_and_reset_preserve_other_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let original = json!({"providers":{"custom":{"baseUrl":"https://example.test/v1","apiKey":"env:KEY","headers":{"X-Test":"keep"},"models":[{"id":"model","contextWindow":128000}],"modelOverrides":{"model":{"compat":{"supportsStore":false},"headers":{"secret":"keep"}},"other":{"contextWindow":4000}}},"another":{"baseUrl":"https://other.test"}}});
+        write_private_json(&path, &original).unwrap();
+        let auth = b"{\"custom\":{\"type\":\"api_key\",\"key\":\"keep\"}}";
+        fs::write(dir.path().join("auth.json"), auth).unwrap();
+        let result = save_provider_model_settings_in(dir.path(), "custom", "model", &json!({"contextWindow":1000000,"maxTokens":32000,"name":" My Model "})).unwrap();
+        assert_eq!(result["overrides"], json!({"contextWindow":1000000,"maxTokens":32000,"name":"My Model"}));
+        let saved = read_json_file(path.clone(), "models").unwrap();
+        assert_eq!(saved["providers"]["custom"]["models"], original["providers"]["custom"]["models"]);
+        assert_eq!(saved["providers"]["custom"]["apiKey"], "env:KEY");
+        assert_eq!(saved["providers"]["another"], original["providers"]["another"]);
+        let reset = save_provider_model_settings_in(dir.path(), "custom", "model", &json!({"contextWindow":null,"maxTokens":null,"name":null})).unwrap();
+        assert_eq!(reset["overrides"], json!({}));
+        assert_eq!(read_json_file(path, "models").unwrap(), original);
+        assert_eq!(fs::read(dir.path().join("auth.json")).unwrap(), auth);
+    }
+
+    #[test]
+    fn model_settings_reject_invalid_limits_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        write_private_json(&path, &json!({"providers":{"custom":{"baseUrl":"https://example.test","models":[{"id":"model"}]}}})).unwrap();
+        let original = fs::read(&path).unwrap();
+        for settings in [json!({"contextWindow":0}),json!({"contextWindow":-1}),json!({"maxTokens":1.5}),json!({"contextWindow":"100000"}),json!({"contextWindow":9007199254740992u64}),json!({"name":" "}),json!({"headers":{"X":"unsafe"}})] {
+            assert!(save_provider_model_settings_in(dir.path(), "custom", "model", &settings).is_err(), "{settings}");
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+        assert!(save_provider_model_settings_in(dir.path(), "unknown", "model", &json!({"contextWindow":100})).is_err());
+        save_provider_model_settings_in(dir.path(), "custom", "model", &json!({"contextWindow":9007199254740991u64})).unwrap();
+    }
+
+    #[test]
+    fn model_catalog_overrides_apply_without_leaking_transport_or_mutating_raw() {
+        let overrides = json!({"contextWindow":1000000,"maxTokens":32000,"name":"Custom name","headers":{"secret":"hidden"},"compat":{"supportsStore":false}});
+        let display = model_catalog_display(&json!({"id":"model","contextWindow":128000,"maxTokens":8000,"name":"Original"}), &overrides);
+        assert_eq!(display["context_window"], 1000000);
+        assert_eq!(display["max_output_tokens"], 32000);
+        assert_eq!(display["overrides"], json!({"contextWindow":1000000,"maxTokens":32000,"name":"Custom name"}));
+        assert!(display.get("headers").is_none());
+        let mut catalog = json!({"data":[{"id":"model","context_window":128000,"raw":{"context_window":128000}}]});
+        let raw = catalog["data"][0]["raw"].clone();
+        overlay_model_catalog(&mut catalog, &json!({"model":overrides}));
+        assert_eq!(catalog["data"][0]["context_window"], 1000000);
+        assert_eq!(catalog["data"][0]["raw"], raw);
+        let reset = model_catalog_display(&json!({"id":"model","contextWindow":128000}), &Value::Null);
+        assert_eq!(reset["context_window"], 128000);
+        assert_eq!(reset["overrides"], json!({}));
+    }
 
     #[test]
     fn key_edits_preserve_oauth_and_other_credentials() {

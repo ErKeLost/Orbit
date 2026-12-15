@@ -1156,6 +1156,8 @@ function dropReason(settings:RequestBudgetSettings,result:{droppedByCount:number
 
 export default async function (pi: ExtensionAPI) {
   let latestProviderToolChars: number | undefined
+  // Route structured V3 addresses before user lifecycle hooks inspect them.
+  registerShadowCheckpoint(pi)
   const subagents = registerSubagentTools(pi)
   registerLifecycleHooks(pi)
   registerGoalMode(pi, { hasRunningSubagents: subagents.hasRunning })
@@ -1167,7 +1169,6 @@ export default async function (pi: ExtensionAPI) {
   registerWorkspaceLearn(pi)
   registerPlanMode(pi)
   registerWorkspace(pi)
-  registerShadowCheckpoint(pi)
   registerSessionGuard(pi)
   registerGitArchaeology(pi)
   registerChannelContext(pi)

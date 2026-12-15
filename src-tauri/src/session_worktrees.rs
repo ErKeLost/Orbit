@@ -2,7 +2,7 @@
 //! transcript in its normal per-cwd directory and runs every tool in that cwd.
 mod changes;
 mod fetch;
-mod include;
+pub(crate) mod include;
 
 use crate::git::{git_checked, git_run, git_stdout};
 use serde::{Deserialize, Serialize};
