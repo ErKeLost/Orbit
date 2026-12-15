@@ -72,19 +72,20 @@ describe("user messages", () => {
 });
 
 describe("turn projection", () => {
-  test("splits the final prose out as the answer and everything before as work", () => {
+  test("keeps every assistant prose message visible and folds only tools/thinking", () => {
     const turn = projectTurn(phases, phaseTools, false);
-    expect(turn.answer.map((step) => step.text)).toEqual(["最终结果：已完成"]);
+    expect(turn.answer.map((step) => step.text)).toEqual(["先检查实现", "现在运行验证", "最终结果：已完成"]);
     expect(turn.work.some((step) => step.kind === "tool")).toBe(true);
-    expect(turn.work.some((step) => step.text === "先检查实现")).toBe(true);
+    expect(turn.work.some((step) => step.text === "先检查实现")).toBe(false);
   });
 
-  test("a turn that ends on a tool call has no answer to fold behind", () => {
+  test("a turn that ends on a tool call still shows the assistant prose message", () => {
     const turn = projectTurn(phases.slice(0, 2), phaseTools, false);
-    expect(turn.answer).toEqual([]);
+    expect(turn.answer.map((step) => step.text)).toEqual(["先检查实现", "现在运行验证"]);
+    expect(turn.work.map((step) => step.kind)).not.toContain("note");
   });
 
-  test("the live tail prose is promoted while streaming; earlier narration stays in the fold", () => {
+  test("live prose stays visible while streaming; no assistant narration is folded", () => {
     const live: DisplayMessage[] = [
       { id: "a1", message: { role: "assistant", stopReason: "toolUse", content: [
         { type: "text", text: "第一段小结" },
@@ -94,20 +95,20 @@ describe("turn projection", () => {
     ];
     // 最终回答要逐字出现：流式中（还未 message_end）尾部正文就提升到回答区。
     const streamingTurn = projectTurn(live, phaseTools, true);
-    expect(streamingTurn.answer.map((step) => step.text)).toEqual(["第二段小结，还在流式输出"]);
-    expect(streamingTurn.work.some((step) => step.text === "第一段小结")).toBe(true);
+    expect(streamingTurn.answer.map((step) => step.text)).toEqual(["第一段小结", "第二段小结，还在流式输出"]);
+    expect(streamingTurn.work.some((step) => step.kind === "note")).toBe(false);
 
-    // message_end 之后依然无工具 → 还是最终总结，不回到折叠区。
+    // message_end 之后依然无工具 → 正文继续留在回答区。
     const settledTurn = projectTurn(
       live.map((item, index) => (index === live.length - 1 ? { ...item, settled: true } : item)),
       phaseTools,
       true,
     );
-    expect(settledTurn.answer.map((step) => step.text)).toEqual(["第二段小结，还在流式输出"]);
-    expect(settledTurn.work.some((step) => step.text === "第一段小结")).toBe(true);
+    expect(settledTurn.answer.map((step) => step.text)).toEqual(["第一段小结", "第二段小结，还在流式输出"]);
+    expect(settledTurn.work.some((step) => step.kind === "note")).toBe(false);
   });
 
-  test("a live message that ends on a tool call keeps its prose in the fold", () => {
+  test("a live message that ends on a tool call keeps its prose visible", () => {
     const live: DisplayMessage[] = [
       { id: "t1", message: { role: "assistant", content: [
         { type: "text", text: "我先看一下入口" },
@@ -115,11 +116,11 @@ describe("turn projection", () => {
       ] } },
     ];
     const turn = projectTurn(live, { read: { name: "read", running: true } }, true);
-    expect(turn.answer).toEqual([]);
-    expect(turn.work.some((step) => step.text === "我先看一下入口")).toBe(true);
+    expect(turn.answer.map((step) => step.text)).toEqual(["我先看一下入口"]);
+    expect(turn.work.some((step) => step.kind === "note")).toBe(false);
   });
 
-  test("a settled streaming message that ends on a tool call never promotes its prose", () => {
+  test("a settled message that ends on a tool call keeps its prose visible", () => {
     const live: DisplayMessage[] = [
       { id: "s1", settled: true, message: { role: "assistant", stopReason: "toolUse", content: [
         { type: "text", text: "中间叙述，后面还有工具" },
@@ -127,8 +128,8 @@ describe("turn projection", () => {
       ] } },
     ];
     const turn = projectTurn(live, { ...phaseTools, test: { ...phaseTools.test, running: true } }, true);
-    expect(turn.answer).toEqual([]);
-    expect(turn.work.some((step) => step.text === "中间叙述，后面还有工具")).toBe(true);
+    expect(turn.answer.map((step) => step.text)).toEqual(["中间叙述，后面还有工具"]);
+    expect(turn.work.some((step) => step.kind === "note")).toBe(false);
   });
 
   test("successful image generations lift out of the work fold as content", () => {
@@ -150,10 +151,15 @@ describe("turn projection", () => {
     expect(broken.work.some((step) => step.part?.id === "img")).toBe(true);
   });
 
-  test("narration starts a new phase and titles it", () => {
-    const turn = projectTurn(phases, phaseTools, false);
-    const built = buildPhases(turn.work, phaseTools);
-    expect(built.map((phase) => phase.headline?.text)).toEqual(["先检查实现", "现在运行验证", undefined]);
+  test("non-assistant narration still starts a new phase and titles it", () => {
+    const steps = [
+      { key: "n1", kind: "note" as const, text: "先检查实现", messageIndex: 0, role: "custom", live: false },
+      { key: "t1", kind: "tool" as const, part: { type: "toolCall", id: "read", name: "read", arguments: { path: "src/app.ts" } }, messageIndex: 0, role: "assistant", live: false },
+      { key: "n2", kind: "note" as const, text: "现在运行验证", messageIndex: 1, role: "custom", live: false },
+      { key: "t2", kind: "tool" as const, part: { type: "toolCall", id: "test", name: "bash", arguments: { command: "bun test" } }, messageIndex: 1, role: "assistant", live: false },
+    ];
+    const built = buildPhases(steps, phaseTools);
+    expect(built.map((phase) => phase.headline?.text)).toEqual(["先检查实现", "现在运行验证"]);
     expect(built[0]?.kind).toBe("research");
     expect(built[1]?.kind).toBe("run");
   });
@@ -205,9 +211,10 @@ describe("assistant turns", () => {
     const html = render(phases, phaseTools, false, 14_000);
     expect(text(html)).toContain("Worked for 14s");
     expect(html).toContain('aria-label="展开过程"');
-    // Settled work is folded away entirely; only the line remains.
+    // Settled work is folded away; assistant prose remains visible as messages.
     expect(html).not.toContain("zen-fold-rail");
-    expect(html).not.toContain("先检查实现");
+    expect(text(html)).toContain("先检查实现");
+    expect(text(html)).toContain("现在运行验证");
     expect(text(html)).toContain("最终结果：已完成");
     expect(html).toContain('aria-label="复制回复"');
     expect(html).toContain('aria-label="分支到新聊天"');
