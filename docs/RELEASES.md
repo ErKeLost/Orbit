@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.145
+
+- 包含 v1.0.144 的全部改动：桌面 Shadow V3 持久工作树、旧会话迁移与会话路由、多根目录同步和同 Run 冲突修复、事务恢复与数据保护、Provider 模型上下文/输出参数配置。
+- 修复 Windows CI 上 V3 路径边界测试写死 POSIX 路径的问题；测试改用平台路径，生产代码不变。
+- 重新触发发布：v1.0.144 构建的 macOS 任务因 GitHub 托管 runner 临时容量不足未启动，导致发布校验缺少 macOS 更新包。
+
 ## v1.0.144
 
 - **桌面 Shadow V3 持久工作树**：每个会话使用独立、可重开的 Shadow Git Worktree，支持项目多根目录、迭代检查点和正常轮次结束后的 squash 合并及原目录同步；旧会话保留 JSONL 路径、会话 ID 和历史。
