@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 pub(crate) const LABEL: &str = "ai.pi.gui.automations";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const PLIST_NAME: &str = "ai.pi.gui.automations.plist";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]

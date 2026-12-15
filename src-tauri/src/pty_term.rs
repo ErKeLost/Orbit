@@ -203,6 +203,7 @@ fn pty_launch(app: &AppHandle, cwd: &std::path::Path, pi: Option<PiTerminalLaunc
         return Err("无效的 Pi 终端标识".into());
     }
     let runtime = crate::bridge::RuntimePaths::resolve(app, cwd)?;
+    let _ = crate::mcp::ensure_mcp_auto_codemode_default(&runtime.agent_dir);
     let mut args = vec![
         runtime.resources_dir.join("pi-runtime/terminal.js").into_os_string(),
         crate::pi_runtime_settings::settings_dir()?.into_os_string(),

@@ -12,6 +12,8 @@ import { ModelPicker } from "./ModelPicker";
 const rpc = vi.hoisted(() => ({
   request: vi.fn(),
   refresh: vi.fn(),
+  connect: vi.fn(),
+  openWorkspaceConnection: vi.fn(),
   expectModel: vi.fn(),
   settleModel: vi.fn(),
   report: vi.fn(),
@@ -50,7 +52,9 @@ beforeEach(() => {
     messageCount: 0, pendingMessageCount: 0,
   };
   levels = ["off"];
-  useWorkspace.setState({ state: session, connection: "online", connectionId: "connection-1", runtimeTarget: "desktop" });
+  useWorkspace.setState({ state: session, connection: "online", connectionId: "connection-1", cwd: "/fixture", runtimeTarget: "desktop" });
+  rpc.connect.mockResolvedValue(undefined);
+  rpc.openWorkspaceConnection.mockResolvedValue("connection-1");
   rpc.refresh.mockImplementation(async () => {
     useWorkspace.setState({ state: session });
     return session;
@@ -326,4 +330,35 @@ test("derives Effort immediately during a model switch without racing set_model"
   expect(midSwitchCalls).toBe(initialCalls);
 
   await act(async () => { releaseSetModel?.(); });
+});
+
+test("opening the picker offline with no cached catalog wakes Pi on demand instead of dead-ending", async () => {
+  useWorkspace.setState({
+    state: null,
+    connection: "offline",
+    cwd: "/fixture",
+    connectionId: "/fixture#lazy-tab",
+    runtimeTarget: "desktop",
+  });
+  await openPicker();
+  expect(rpc.openWorkspaceConnection).toHaveBeenCalledWith("/fixture", "/fixture#lazy-tab", { keepTranscript: true });
+  expect(document.body.textContent).toContain("启动 Pi");
+});
+
+test("re-renders an open offline picker as soon as background prewarm populates the catalog cache", async () => {
+  const { rememberCatalog } = await import("../../lib/model-catalog");
+  useWorkspace.setState({
+    state: null,
+    connection: "connecting",
+    cwd: "/fixture",
+    connectionId: "/fixture#lazy-tab",
+    runtimeTarget: "desktop",
+  });
+  await openPicker();
+  expect(document.body.textContent).toContain("正在启动 Pi 并读取模型目录…");
+
+  await act(async () => {
+    rememberCatalog([model, otherModel]);
+  });
+  expect(document.querySelectorAll(".composer-model-row")).toHaveLength(2);
 });

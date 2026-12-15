@@ -229,6 +229,7 @@ fn worker() -> Worker {
         stdin: Arc::new(Mutex::new(stdin)),
         cwd: std::env::temp_dir(),
         v3_session_id: None,
+        shadow_connection_id: None,
     }
 }
 #[test]

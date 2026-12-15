@@ -22,7 +22,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
@@ -628,7 +628,76 @@ pub(crate) fn recover_at(base: &Path) {
     }
 }
 
+static REPO_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+
+/// Per-repository mutex shared between V2 (`shadow_git`) and V3 (`shadow_v3`),
+/// which store checkpoints inside the same `shadow-git/<hash>/repo.git`.
+pub(crate) fn repo_mutex(repo: &Path) -> Arc<Mutex<()>> {
+    let key = normalize_key(repo);
+    let table = REPO_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(key)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+pub(crate) fn is_index_lock_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("index.lock") && (lower.contains("file exists") || lower.contains("unable to create"))
+}
+
+/// Remove a leftover `index.lock` inside an Orbit-private shadow repo.
+/// Pass `None` during startup recovery (before any Orbit git process runs) or
+/// `Some(max_age)` while holding `repo_mutex` to recover from a previously
+/// crashed/timed-out git process.
+pub(crate) fn cleanup_stale_index_lock(repo: &Path, max_age: Option<Duration>) -> bool {
+    let lock = repo.join("index.lock");
+    let Ok(meta) = fs::symlink_metadata(&lock) else {
+        return false;
+    };
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return false;
+    }
+    if let Some(limit) = max_age {
+        let stale = meta
+            .modified()
+            .ok()
+            .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+            .is_some_and(|age| age >= limit);
+        if !stale {
+            return false;
+        }
+    }
+    fs::remove_file(&lock).is_ok()
+}
+
+/// Startup cleanup for stale `index.lock` files left behind when an earlier
+/// Orbit process was force-closed or timed out a `git add`.
+fn cleanup_startup_index_locks(base: &Path) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let repo = entry.path().join("repo.git");
+        if repo.is_dir() {
+            let lock = repo_mutex(&repo);
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if cleanup_stale_index_lock(&repo, None) {
+                log::info!("[shadow-git] removed stale index.lock in {}", repo.display());
+            }
+        }
+    }
+}
+
 pub(crate) fn start_recovery(base: PathBuf) {
+    let cleanup_base = base.clone();
+    let _ = std::thread::Builder::new()
+        .name("orbit-shadow-lock-cleanup".into())
+        .spawn(move || {
+            cleanup_startup_index_locks(&cleanup_base);
+            crate::shadow_v3::prune_orphaned_standbys(&cleanup_base);
+        });
     wake_finalizer(&base);
 }
 
@@ -935,10 +1004,17 @@ fn git_at_output_timed(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    #[cfg(windows)]
+                    crate::windows::kill_tree(child.id());
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = stdout_thread.join();
                     let _ = stderr_thread.join();
+                    // Killing `git add` / `read-tree` mid-flight leaves `index.lock` behind;
+                    // remove it immediately so the next snapshot does not fail permanently.
+                    if matches!(args.first().copied(), Some("add" | "read-tree")) {
+                        let _ = cleanup_stale_index_lock(repo, None);
+                    }
                     return Err(format!(
                         "CAPTURE_TIMEOUT: git {} 超过 {}s 未完成，已中止快照",
                         args.first().copied().unwrap_or(""),
@@ -948,10 +1024,15 @@ fn git_at_output_timed(
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(error) => {
+                #[cfg(windows)]
+                crate::windows::kill_tree(child.id());
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = stdout_thread.join();
                 let _ = stderr_thread.join();
+                if matches!(args.first().copied(), Some("add" | "read-tree")) {
+                    let _ = cleanup_stale_index_lock(repo, None);
+                }
                 return Err(format!("等待 git 进程失败：{error}"));
             }
         }
@@ -966,7 +1047,17 @@ fn git_at_output_timed(
 }
 
 fn capture_tree(repo: &Path, root: &Path) -> Result<String, String> {
-    let add = git_at_output_timed(repo, Some(root), &["add", "-A"], &[], CAPTURE_GIT_TIMEOUT)?;
+    let mutex = repo_mutex(repo);
+    let _guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+    let mut add = git_at_output_timed(repo, Some(root), &["add", "-A"], &[], CAPTURE_GIT_TIMEOUT)?;
+    if !add.status.success() {
+        let stderr = String::from_utf8_lossy(&add.stderr);
+        // Under the repo mutex no other Orbit operation owns this shadow repo's index.
+        // If a leftover lock file remains from an aborted run, clear it and retry once.
+        if is_index_lock_error(&stderr) && cleanup_stale_index_lock(repo, None) {
+            add = git_at_output_timed(repo, Some(root), &["add", "-A"], &[], CAPTURE_GIT_TIMEOUT)?;
+        }
+    }
     if !add.status.success() {
         return Err(format!(
             "git add 失败：{}",
@@ -1953,5 +2044,19 @@ mod tests {
             let err = baseline_ensure_at(&nested_base, "ws-home", "s1", "r1", &[home]).unwrap_err();
             assert!(err.starts_with("UNSUPPORTED_ROOT"));
         }
+    }
+
+    #[test]
+    fn stale_index_lock_is_recovered_during_capture() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-git");
+        let root = project(tmp.path(), "locked-repo");
+        let layout = ShadowLayout::for_root(&base, &root);
+        ensure_repo(&layout.repo).unwrap();
+        fs::write(layout.repo.join("index.lock"), b"stale").unwrap();
+
+        let tree = capture_tree(&layout.repo, &root).unwrap();
+        assert!(!tree.is_empty());
+        assert!(!layout.repo.join("index.lock").exists());
     }
 }

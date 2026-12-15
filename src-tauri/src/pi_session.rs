@@ -10,10 +10,13 @@ use tauri::{ipc::Channel, AppHandle, State};
 #[cfg(desktop)]
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::PathBuf,
-    process::{Child, ChildStdout, Command, Stdio},
-    sync::{Arc, Mutex},
+    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, OnceLock,
+    },
     thread,
 };
 
@@ -450,101 +453,268 @@ fn contains_image_marker(line: &[u8]) -> bool {
         || line.windows(SPACED.len()).any(|window| window == SPACED)
 }
 
-/// Pi's stdout pump: JSONL in, one Channel message per batch out.
-///
-/// 历史里的图片落盘后换成路径：桌面 webview 不该为它们付 169 MB 的 IPC 和内存
-/// （见 `media::offload_history` 里的测量）。
 #[cfg(desktop)]
-fn pi_reader_loop(
-    stdout: ChildStdout,
-    output_channel: Channel<Value>,
-    remote_app: AppHandle,
-    remote_project: String,
+const WARM_STATE_PROBE_ID: &str = "__orbit_warm_state__";
+#[cfg(desktop)]
+const WARM_MODELS_PROBE_ID: &str = "__orbit_warm_models__";
+#[cfg(desktop)]
+const STANDBY_BUFFER_LIMIT: usize = 64;
+#[cfg(desktop)]
+const STANDBY_REPLENISH_DELAY: Duration = Duration::from_millis(600);
+
+#[cfg(desktop)]
+#[derive(Clone)]
+struct AttachedTarget {
+    channel: Channel<Value>,
+    app: AppHandle,
+    project: String,
     media_dir: Option<PathBuf>,
+}
+
+#[cfg(desktop)]
+enum ReaderSink {
+    Standby { buffered: Vec<Vec<u8>> },
+    Attached { target: AttachedTarget },
+    Dropped,
+}
+
+#[cfg(desktop)]
+#[derive(Default)]
+struct WarmProbeState {
+    models_requested: bool,
+    models_done: bool,
+    models: Option<Vec<Value>>,
+    closed: bool,
+}
+
+#[cfg(desktop)]
+struct WarmProbe {
+    state: Mutex<WarmProbeState>,
+    changed: Condvar,
+}
+
+#[cfg(desktop)]
+impl WarmProbe {
+    fn new(models_requested: bool) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(WarmProbeState {
+                models_requested,
+                ..WarmProbeState::default()
+            }),
+            changed: Condvar::new(),
+        })
+    }
+
+    fn record_models(&self, models: Option<Vec<Value>>) {
+        if let Ok(mut guard) = self.state.lock() {
+            if models.is_some() {
+                guard.models = models;
+            }
+            guard.models_done = true;
+            self.changed.notify_all();
+        }
+    }
+
+    fn mark_closed(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.closed = true;
+            self.changed.notify_all();
+        }
+    }
+
+    fn wait_models(&self, timeout: Duration) -> Option<Vec<Value>> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.lock().ok()?;
+        while !guard.models_done && !guard.closed {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (next, _) = self.changed.wait_timeout(guard, remaining).ok()?;
+            guard = next;
+        }
+        guard.models.clone()
+    }
+}
+
+#[cfg(desktop)]
+enum ExitBinding {
+    Standby {
+        exited: bool,
+    },
+    Attached {
+        workers: Arc<Mutex<HashMap<String, Worker>>>,
+        watched_id: String,
+        shadow_connection_id: Option<String>,
+        on_event: Channel<Value>,
+        exit_app: AppHandle,
+    },
+    Dropped,
+}
+
+#[cfg(desktop)]
+fn emit_pi_record(
+    record: &[u8],
+    target: &AttachedTarget,
+    batch: &mut PiEventBatch,
+    drain_more: bool,
+) -> bool {
+    let send_batch = |events: Vec<Value>| {
+        target
+            .channel
+            .send(json!({"kind":"rpc-batch","payloads":events}))
+            .is_ok()
+    };
+    match serde_json::from_slice::<Value>(record) {
+        Ok(mut value) => {
+            crate::remote::publish_pi_event(&target.app, &target.project, &value);
+            if let Some(dir) = target.media_dir.as_deref() {
+                crate::media::offload_history(&mut value, dir);
+                if contains_image_marker(record) {
+                    crate::media::offload_live_images(&mut value, dir);
+                }
+            }
+            if is_pi_burst_event(&value) {
+                if let Some(events) = batch.push(value, drain_more) {
+                    if !send_batch(events) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if let Some(events) = batch.take() {
+                if !send_batch(events) {
+                    return false;
+                }
+            }
+            target
+                .channel
+                .send(json!({"kind":"rpc","payload":value}))
+                .is_ok()
+        }
+        Err(_) => {
+            if let Some(events) = batch.take() {
+                if !send_batch(events) {
+                    return false;
+                }
+            }
+            let _ = target
+                .channel
+                .send(json!({"kind":"protocol_error","message":"Pi 输出了无效 JSONL 记录"}));
+            true
+        }
+    }
+}
+
+/// Intercept responses to internal standby warm-up probes so they never leak to
+/// the frontend RPC layer, even if a standby is claimed mid-warmup.
+#[cfg(desktop)]
+fn handle_warm_probe_record(record: &[u8], warm: &WarmProbe) -> bool {
+    if !record.windows(WARM_STATE_PROBE_ID.len()).any(|w| w == WARM_STATE_PROBE_ID.as_bytes())
+        && !record.windows(WARM_MODELS_PROBE_ID.len()).any(|w| w == WARM_MODELS_PROBE_ID.as_bytes())
+    {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(record) else {
+        return false;
+    };
+    match value.get("id").and_then(Value::as_str) {
+        Some(WARM_STATE_PROBE_ID) => true,
+        Some(WARM_MODELS_PROBE_ID) => {
+            let models = value
+                .get("data")
+                .and_then(|data| data.get("models"))
+                .and_then(Value::as_array)
+                .filter(|items| !items.is_empty())
+                .cloned();
+            warm.record_models(models);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Pi's stdout pump: JSONL in, one Channel message per batch out.
+/// Supports seamless handoff from a pre-warmed standby sink to a live Channel.
+#[cfg(desktop)]
+fn pi_reader_loop_managed(
+    stdout: ChildStdout,
+    sink: Arc<Mutex<ReaderSink>>,
+    warm: Option<Arc<WarmProbe>>,
 ) {
     let mut reader = BufReader::new(stdout);
     let mut record = Vec::new();
     let mut batch = PiEventBatch::new(PI_EVENT_BATCH_MAX, PI_EVENT_BATCH_WINDOW);
-    // 一批 = 一条 Channel 消息。顺序与逐条发送完全一致：任何别的消息
-    // （非连发事件 / 协议错误 / 退出）之前都先把已攒的批冲掉。
-    let send_batch = |events: Vec<Value>| output_channel
-        .send(json!({"kind":"rpc-batch","payloads":events}))
-        .is_ok();
+    let mut attached: Option<AttachedTarget> = None;
     loop {
         record.clear();
         match reader.read_until(b'\n', &mut record) {
             Ok(0) => {
-                if let Some(events) = batch.take() {
-                    send_batch(events);
+                if let (Some(target), Some(events)) = (attached.as_ref(), batch.take()) {
+                    let _ = target
+                        .channel
+                        .send(json!({"kind":"rpc-batch","payloads":events}));
                 }
                 break;
             }
-            Ok(_) => match serde_json::from_slice::<Value>(&record) {
-                Ok(mut value) => {
-                    // 手机先拿到原样的 payload：它读不到本机路径，图片还是 base64。
-                    crate::remote::publish_pi_event(&remote_app, &remote_project, &value);
-                    if let Some(dir) = media_dir.as_deref() {
-                        crate::media::offload_history(&mut value, dir);
-                        // 活事件里的图片也要落盘。之前只处理 `get_messages`，于是
-                        // 一场 computer-use 会话的每张截图都以 base64 留在 transcript
-                        // 里（一张 5MB，一百张就是 500MB 的 JS 堆），越跑越卡。
-                        // 先用原始字节粗筛，避免对每条流式事件都走一次全量遍历。
-                        if contains_image_marker(&record) {
-                            crate::media::offload_live_images(&mut value, dir);
-                        }
-                    }
-                    if is_pi_burst_event(&value) {
-                        // BufReader 里还有没读完的整行，说明这一波还没结束，
-                        // 可以继续攒；缓冲空了就立刻冲刷，绝不把已到手的事件
-                        // 压在批里等下一行（首 token / 慢速逐字都不额外延后）。
-                        let drain_more = !reader.buffer().is_empty();
-                        if let Some(events) = batch.push(value, drain_more) {
-                            if !send_batch(events) {
-                                break;
-                            }
-                        }
+            Ok(_) => {
+                if let Some(probe) = warm.as_ref() {
+                    if handle_warm_probe_record(&record, probe) {
                         continue;
                     }
-                    if let Some(events) = batch.take() { if !send_batch(events) { break } }
-                    if output_channel
-                        .send(json!({"kind":"rpc","payload":value}))
-                        .is_err()
-                    {
+                }
+                if attached.is_none() {
+                    let Ok(mut guard) = sink.lock() else { break };
+                    match &mut *guard {
+                        ReaderSink::Dropped => break,
+                        ReaderSink::Standby { buffered } => {
+                            if buffered.len() < STANDBY_BUFFER_LIMIT {
+                                buffered.push(record.clone());
+                            }
+                            continue;
+                        }
+                        ReaderSink::Attached { target } => {
+                            attached = Some(target.clone());
+                        }
+                    }
+                }
+                if let Some(target) = attached.as_ref() {
+                    let drain_more = !reader.buffer().is_empty();
+                    if !emit_pi_record(&record, target, &mut batch, drain_more) {
                         break;
                     }
                 }
-                Err(_) => {
-                    if let Some(events) = batch.take() {
-                        if !send_batch(events) { break }
-                    }
-                    let _=output_channel.send(json!({"kind":"protocol_error","message":"Pi 输出了无效 JSONL 记录"}));
-                }
-            },
+            }
             Err(error) => {
-                if let Some(events) = batch.take() {
-                    send_batch(events);
+                if let Some(target) = attached.as_ref() {
+                    if let Some(events) = batch.take() {
+                        let _ = target
+                            .channel
+                            .send(json!({"kind":"rpc-batch","payloads":events}));
+                    }
+                    let _ = target
+                        .channel
+                        .send(json!({"kind":"protocol_error","message":error.to_string()}));
                 }
-                let _ = output_channel
-                    .send(json!({"kind":"protocol_error","message":error.to_string()}));
                 break;
             }
         }
+    }
+    if let Some(probe) = warm {
+        probe.mark_closed();
     }
 }
 
 /// Poll the child for exit, then publish the redacted diagnostic once. The
 /// stderr thread is joined first so its last lines are part of it.
 #[cfg(desktop)]
-#[allow(clippy::too_many_arguments)]
-fn spawn_exit_watcher(
+fn spawn_managed_exit_watcher(
     stderr_thread: thread::JoinHandle<()>,
-    workers: Arc<Mutex<HashMap<String, Worker>>>,
     watched_child: Arc<Mutex<Child>>,
-    watched_id: String,
-    on_event: Channel<Value>,
-    exit_app: AppHandle,
+    exit_binding: Arc<Mutex<ExitBinding>>,
     diagnostic_lines: Arc<Mutex<Vec<String>>>,
     diagnostic_home: PathBuf,
+    warm: Option<Arc<WarmProbe>>,
 ) {
     thread::spawn(move || loop {
         let status = watched_child
@@ -553,32 +723,64 @@ fn spawn_exit_watcher(
             .and_then(|mut c| c.try_wait().ok().flatten());
         if let Some(status) = status {
             let _ = stderr_thread.join();
-            let home = diagnostic_home.to_string_lossy().into_owned();
-            let diagnostic = diagnostic_lines
+            if let Some(probe) = warm {
+                probe.mark_closed();
+            }
+            let binding = exit_binding
                 .lock()
                 .ok()
-                .and_then(|lines| safe_pi_diagnostic(&lines, &diagnostic_home));
-            // The toast is a few lines; the log keeps the whole redacted tail,
-            // so a crash on a machine nobody can debug from still has a trace.
-            if status.code() != Some(0) {
-                if let Ok(lines) = diagnostic_lines.lock() {
-                    let tail = pi_stderr_tail(&lines, &home);
-                    if !tail.is_empty() {
-                        crate::filelog::write_from(
-                            "pi-exit",
-                            &format!("Pi 进程退出（{}）：{tail}", status.code().map_or("signal".to_string(), |code| code.to_string())),
-                            Some("error"),
-                        );
+                .map(|mut guard| {
+                    let current = std::mem::replace(&mut *guard, ExitBinding::Standby { exited: true });
+                    if !matches!(current, ExitBinding::Standby { .. }) {
+                        *guard = ExitBinding::Dropped;
+                    }
+                    current
+                });
+            if let Some(ExitBinding::Attached {
+                workers,
+                watched_id,
+                shadow_connection_id,
+                on_event,
+                exit_app,
+            }) = binding
+            {
+                let home = diagnostic_home.to_string_lossy().into_owned();
+                let diagnostic = diagnostic_lines
+                    .lock()
+                    .ok()
+                    .and_then(|lines| safe_pi_diagnostic(&lines, &diagnostic_home));
+                // The toast is a few lines; the log keeps the whole redacted tail,
+                // so a crash on a machine nobody can debug from still has a trace.
+                if status.code() != Some(0) {
+                    if let Ok(lines) = diagnostic_lines.lock() {
+                        let tail = pi_stderr_tail(&lines, &home);
+                        if !tail.is_empty() {
+                            crate::filelog::write_from(
+                                "pi-exit",
+                                &format!(
+                                    "Pi 进程退出（{}）：{tail}",
+                                    status
+                                        .code()
+                                        .map_or("signal".to_string(), |code| code.to_string())
+                                ),
+                                Some("error"),
+                            );
+                        }
                     }
                 }
-            }
-            let removed = remove_worker_if_current(&workers, &watched_id, &watched_child);
-            if removed {
-                #[cfg(desktop)]
-                crate::workspace_coordinator::coordinator().release_connection(&watched_id);
-                crate::remote::publish_connection_closed(&exit_app, &watched_id);
-                let _ = on_event
-                    .send(json!({"kind":"exit","code":status.code(),"message":diagnostic}));
+                let removed = remove_worker_if_current(&workers, &watched_id, &watched_child);
+                if removed {
+                    let coordinator = crate::workspace_coordinator::coordinator();
+                    coordinator.release_connection(&watched_id);
+                    if let Some(sid) = shadow_connection_id.as_deref() {
+                        if sid != watched_id {
+                            coordinator.release_connection(sid);
+                        }
+                    }
+                    crate::remote::publish_connection_closed(&exit_app, &watched_id);
+                    let _ = on_event
+                        .send(json!({"kind":"exit","code":status.code(),"message":diagnostic}));
+                }
             }
             break;
         }
@@ -785,6 +987,843 @@ pub(crate) fn pi_rpc_command(
     command
 }
 
+#[cfg(desktop)]
+type ConfigFingerprint = [(u64, u128); 3];
+
+#[cfg(desktop)]
+fn file_stamp(path: PathBuf) -> (u64, u128) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    (meta.len(), mtime)
+}
+
+#[cfg(desktop)]
+fn agent_config_fingerprint(agent_dir: &Path) -> ConfigFingerprint {
+    [
+        file_stamp(agent_dir.join("models.json")),
+        file_stamp(agent_dir.join("settings.json")),
+        file_stamp(agent_dir.join("auth.json")),
+    ]
+}
+
+#[cfg(desktop)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StandbyKey {
+    cwd: PathBuf,
+    roots: Vec<PathBuf>,
+    use_v3: bool,
+    generation: u64,
+    config: ConfigFingerprint,
+}
+
+#[cfg(desktop)]
+struct StandbyWorker {
+    key: StandbyKey,
+    standby_id: String,
+    pid: u32,
+    runtime: RuntimePaths,
+    v3_session_id: Option<String>,
+    v3_base: Option<PathBuf>,
+    session_file: Option<PathBuf>,
+    child: Arc<Mutex<Child>>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    sink: Arc<Mutex<ReaderSink>>,
+    exit_binding: Arc<Mutex<ExitBinding>>,
+    warm: Arc<WarmProbe>,
+}
+
+#[cfg(desktop)]
+impl StandbyWorker {
+    fn child_running(&self) -> bool {
+        self.child
+            .lock()
+            .ok()
+            .and_then(|mut child| child.try_wait().ok())
+            .is_some_and(|status| status.is_none())
+    }
+
+    fn is_alive(&self) -> bool {
+        let exited = self
+            .exit_binding
+            .lock()
+            .map(|guard| matches!(*guard, ExitBinding::Standby { exited: true } | ExitBinding::Dropped))
+            .unwrap_or(true);
+        if exited {
+            return false;
+        }
+        self.child_running()
+    }
+
+    fn discard(self, cleanup_worktree: bool) {
+        if let Ok(mut guard) = self.sink.lock() {
+            *guard = ReaderSink::Dropped;
+        }
+        if let Ok(mut guard) = self.exit_binding.lock() {
+            *guard = ExitBinding::Dropped;
+        }
+        self.warm.mark_closed();
+        drop(self.stdin);
+        if let Ok(mut child) = self.child.lock() {
+            #[cfg(windows)]
+            crate::windows::kill_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if cleanup_worktree {
+            let v3_cleanup = self.v3_base.zip(self.v3_session_id);
+            let session_file = self.session_file;
+            if v3_cleanup.is_some() || session_file.is_some() {
+                let _ = thread::Builder::new()
+                    .name("orbit-standby-cleanup".into())
+                    .spawn(move || {
+                        if let Some((base, session_id)) = v3_cleanup {
+                            let _ = crate::shadow_v3::remove_session(&base, &session_id, true);
+                            crate::shadow_v3::clear_standby_unclaimed(&base, &session_id);
+                        }
+                        if let Some(file) = session_file {
+                            crate::shadow_v3::remove_empty_standby_session_file(&file);
+                        }
+                    });
+            }
+        }
+    }
+
+    fn request_models_if_needed(&self) {
+        let should_send = self
+            .warm
+            .state
+            .lock()
+            .map(|mut guard| {
+                if guard.models_requested || guard.models_done || guard.closed {
+                    false
+                } else {
+                    guard.models_requested = true;
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if should_send {
+            if let Ok(mut stdin) = self.stdin.lock() {
+                let line = format!(
+                    "{{\"id\":\"{WARM_MODELS_PROBE_ID}\",\"type\":\"get_available_models\"}}\n"
+                );
+                let _ = stdin.write_all(line.as_bytes()).and_then(|_| stdin.flush());
+            }
+        }
+    }
+}
+
+#[cfg(desktop)]
+type StandbyResultCell = Arc<(Mutex<Option<Result<StandbyWorker, String>>>, Condvar)>;
+
+#[cfg(desktop)]
+struct PendingStandby {
+    key: StandbyKey,
+    cancelled: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
+    result: StandbyResultCell,
+}
+
+#[cfg(desktop)]
+enum StandbySlot {
+    Empty,
+    Preparing(PendingStandby),
+    Ready(StandbyWorker),
+}
+
+#[cfg(desktop)]
+static STANDBY_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(desktop)]
+static STANDBY_POOL: OnceLock<Mutex<StandbySlot>> = OnceLock::new();
+
+#[cfg(desktop)]
+fn standby_pool() -> &'static Mutex<StandbySlot> {
+    STANDBY_POOL.get_or_init(|| Mutex::new(StandbySlot::Empty))
+}
+
+#[cfg(desktop)]
+fn current_generation() -> u64 {
+    STANDBY_GENERATION.load(Ordering::SeqCst)
+}
+
+/// Invalidate any cached warm standby (e.g. after provider, model, MCP, or Pi
+/// runtime settings change) so the next new session boots with fresh config.
+pub(crate) fn invalidate_standby() {
+    #[cfg(desktop)]
+    {
+        STANDBY_GENERATION.fetch_add(1, Ordering::SeqCst);
+        let old = standby_pool()
+            .lock()
+            .ok()
+            .map(|mut guard| std::mem::replace(&mut *guard, StandbySlot::Empty));
+        match old {
+            Some(StandbySlot::Ready(worker)) => worker.discard(true),
+            Some(StandbySlot::Preparing(pending)) => pending.cancelled.store(true, Ordering::SeqCst),
+            _ => {}
+        }
+    }
+}
+
+/// Tear down any unclaimed standby worker on app exit without blocking shutdown
+/// on worktree deletion (unclaimed markers are pruned on next startup).
+pub(crate) fn shutdown_standby() {
+    #[cfg(desktop)]
+    {
+        STANDBY_GENERATION.fetch_add(1, Ordering::SeqCst);
+        let old = standby_pool()
+            .lock()
+            .ok()
+            .map(|mut guard| std::mem::replace(&mut *guard, StandbySlot::Empty));
+        match old {
+            Some(StandbySlot::Ready(worker)) => worker.discard(false),
+            Some(StandbySlot::Preparing(pending)) => pending.cancelled.store(true, Ordering::SeqCst),
+            _ => {}
+        }
+    }
+}
+
+#[cfg(desktop)]
+fn build_session_roots(path: &Path, extra_roots: Option<&[String]>) -> Vec<PathBuf> {
+    let mut session_roots: Vec<PathBuf> = vec![path.to_path_buf()];
+    if let Some(extra) = extra_roots {
+        for raw in extra {
+            let trim = raw.trim();
+            if trim.is_empty() {
+                continue;
+            }
+            let candidate = crate::git::expand_home(trim);
+            if crate::bridge::same_native_path(&candidate, path) {
+                continue;
+            }
+            if candidate.is_dir()
+                && !session_roots
+                    .iter()
+                    .any(|existing| crate::bridge::same_native_path(existing, &candidate))
+            {
+                session_roots.push(candidate);
+            }
+        }
+    }
+    session_roots
+}
+
+#[cfg(desktop)]
+fn should_use_v3(app: &AppHandle, runtime: &RuntimePaths, path: &Path) -> Result<bool, String> {
+    if launch_args_specify_session(&runtime.launch_args) {
+        return Ok(false);
+    }
+    let managed_checkout = crate::session_worktrees::project_worktrees(path)?
+        .iter()
+        .any(|record| crate::bridge::same_native_path(&record.cwd, path));
+    Ok(!managed_checkout && crate::shadow_v3::supports_root(app, path))
+}
+
+#[cfg(desktop)]
+fn build_standby_worker(
+    app: &AppHandle,
+    cwd_raw: &str,
+    path: &Path,
+    session_roots: &[PathBuf],
+    key: StandbyKey,
+    need_models: bool,
+    cancelled: &AtomicBool,
+) -> Result<StandbyWorker, String> {
+    if cancelled.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    let runtime = RuntimePaths::resolve(app, path)?;
+    repair_custom_model_costs(&runtime.agent_dir)?;
+    ensure_mcp_auto_codemode_default(&runtime.agent_dir)?;
+    if cancelled.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    let identity = uuid::Uuid::new_v4().to_string();
+    let standby_id = format!("orbit-standby-{identity}");
+    let base = crate::shadow_v3::app_base(app)?;
+    let use_v3 = key.use_v3 && crate::shadow_v3::supports_roots(&base, session_roots);
+    let mut session_file: Option<PathBuf> = None;
+    let v3_session = if use_v3 {
+        let session_dir = crate::sessions::encoded_sessions_dir(path);
+        let file = session_dir.join(format!("orbit-{identity}.jsonl"));
+        crate::shadow_v3::mark_standby_unclaimed(&base, &identity, Some(&file));
+        let session = match crate::shadow_v3::session_for_app(app, &identity, session_roots) {
+            Ok(session) => session,
+            Err(error) => {
+                crate::shadow_v3::clear_standby_unclaimed(&base, &identity);
+                return Err(error);
+            }
+        };
+        let Some(primary) = session
+            .roots
+            .iter()
+            .find(|root| crate::bridge::same_native_path(Path::new(&root.root_path), path))
+        else {
+            let _ = crate::shadow_v3::remove_session(&base, &identity, true);
+            crate::shadow_v3::clear_standby_unclaimed(&base, &identity);
+            return Err("V3 会话的主目录不匹配".into());
+        };
+        if let Err(error) = create_session_header(&file, &identity, Path::new(&primary.worktree_path)) {
+            let _ = crate::shadow_v3::remove_session(&base, &identity, true);
+            crate::shadow_v3::clear_standby_unclaimed(&base, &identity);
+            crate::shadow_v3::remove_empty_standby_session_file(&file);
+            return Err(error);
+        }
+        session_file = Some(file);
+        Some(session)
+    } else {
+        None
+    };
+    let cleanup_v3_on_abort = |file: Option<&PathBuf>| {
+        if v3_session.is_some() {
+            let _ = crate::shadow_v3::remove_session(&base, &identity, true);
+            crate::shadow_v3::clear_standby_unclaimed(&base, &identity);
+        }
+        if let Some(path) = file {
+            crate::shadow_v3::remove_empty_standby_session_file(path);
+        }
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        cleanup_v3_on_abort(session_file.as_ref());
+        return Err("cancelled".into());
+    }
+    let primary_worktree = v3_session.as_ref().and_then(|session| {
+        session
+            .roots
+            .iter()
+            .find(|root| crate::bridge::same_native_path(Path::new(&root.root_path), path))
+            .or_else(|| session.roots.first())
+            .map(|root| PathBuf::from(&root.worktree_path))
+    });
+    let worker_cwd = primary_worktree.unwrap_or_else(|| path.to_path_buf());
+    let mut command = pi_rpc_command(&runtime, &worker_cwd, session_file.as_deref());
+    let shadow_ipc = crate::shadow_ipc::ensure_server(app);
+    if v3_session.is_some() && shadow_ipc.is_none() {
+        cleanup_v3_on_abort(session_file.as_ref());
+        return Err("V3 Shadow IPC 不可用，已阻止启动以保护原目录".into());
+    }
+    if let Some(ipc) = shadow_ipc {
+        command
+            .env("ORBIT_SHADOW_IPC_PORT", ipc.port.to_string())
+            .env("ORBIT_SHADOW_IPC_TOKEN", &ipc.token)
+            .env("ORBIT_SHADOW_CONNECTION_ID", &standby_id);
+        if let Some(session) = &v3_session {
+            command.env("ORBIT_SHADOW_V3_SESSION_ID", &session.session_id);
+            let map: serde_json::Map<String, serde_json::Value> = session
+                .roots
+                .iter()
+                .map(|root| {
+                    (
+                        root.root_path.clone(),
+                        serde_json::Value::String(root.worktree_path.clone()),
+                    )
+                })
+                .collect();
+            command.env("ORBIT_SHADOW_V3_ROOT_MAP", serde_json::Value::Object(map).to_string());
+        }
+    }
+    let checkout = crate::session_worktree_remove::CHECKOUT_GATE
+        .read()
+        .map_err(|e| e.to_string())?;
+    if let Err(error) = crate::session_worktrees::verify_worker_cwd(Path::new(cwd_raw), &worker_cwd) {
+        cleanup_v3_on_abort(session_file.as_ref());
+        return Err(error);
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    let spawn_result = crate::windows::spawn_managed(&mut command);
+    #[cfg(not(windows))]
+    let spawn_result = command.spawn();
+    let mut child = match spawn_result {
+        Ok(child) => child,
+        Err(error) => {
+            cleanup_v3_on_abort(session_file.as_ref());
+            return Err(error.to_string());
+        }
+    };
+    drop(checkout);
+    let pid = child.id();
+    let mut stdin = child.stdin.take().ok_or("Pi stdin unavailable")?;
+    let stdout = child.stdout.take().ok_or("Pi stdout unavailable")?;
+    let stderr = child.stderr.take().ok_or("Pi stderr unavailable")?;
+
+    // Kick V8/extension initialization immediately while idle in standby.
+    let mut probe_payload = format!(
+        "{{\"id\":\"{WARM_STATE_PROBE_ID}\",\"type\":\"get_state\"}}\n"
+    );
+    if need_models {
+        probe_payload.push_str(&format!(
+            "{{\"id\":\"{WARM_MODELS_PROBE_ID}\",\"type\":\"get_available_models\"}}\n"
+        ));
+    }
+    let _ = stdin.write_all(probe_payload.as_bytes()).and_then(|_| stdin.flush());
+
+    let child = Arc::new(Mutex::new(child));
+    let stdin = Arc::new(Mutex::new(stdin));
+    let sink = Arc::new(Mutex::new(ReaderSink::Standby {
+        buffered: Vec::new(),
+    }));
+    let exit_binding = Arc::new(Mutex::new(ExitBinding::Standby { exited: false }));
+    let warm = WarmProbe::new(need_models);
+
+    let reader_sink = sink.clone();
+    let reader_warm = warm.clone();
+    thread::spawn(move || pi_reader_loop_managed(stdout, reader_sink, Some(reader_warm)));
+
+    let diagnostic_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stderr_lines = diagnostic_lines.clone();
+    let stderr_thread = thread::spawn(move || {
+        for record in BufReader::new(stderr).split(b'\n') {
+            let Ok(record) = record else { break };
+            let line = String::from_utf8_lossy(&record).trim().to_string();
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(mut lines) = stderr_lines.lock() {
+                lines.push(line);
+                let overflow = lines.len().saturating_sub(32);
+                if overflow > 0 {
+                    lines.drain(..overflow);
+                }
+            }
+        }
+    });
+    spawn_managed_exit_watcher(
+        stderr_thread,
+        child.clone(),
+        exit_binding.clone(),
+        diagnostic_lines,
+        runtime.home.clone(),
+        Some(warm.clone()),
+    );
+
+    Ok(StandbyWorker {
+        key,
+        standby_id,
+        pid,
+        runtime,
+        v3_session_id: v3_session.map(|_| identity),
+        v3_base: use_v3.then_some(base),
+        session_file,
+        child,
+        stdin,
+        sink,
+        exit_binding,
+        warm,
+    })
+}
+
+#[cfg(desktop)]
+fn start_standby_prepare(
+    app: AppHandle,
+    cwd_raw: String,
+    path: PathBuf,
+    session_roots: Vec<PathBuf>,
+    key: StandbyKey,
+    need_models: bool,
+) -> (Arc<AtomicBool>, StandbyResultCell) {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let result_cell: StandbyResultCell = Arc::new((Mutex::new(None), Condvar::new()));
+
+    let displaced = {
+        let mut pool = standby_pool().lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(
+            &mut *pool,
+            StandbySlot::Preparing(PendingStandby {
+                key: key.clone(),
+                cancelled: cancelled.clone(),
+                done: done.clone(),
+                result: result_cell.clone(),
+            }),
+        )
+    };
+    match displaced {
+        StandbySlot::Ready(worker) => worker.discard(true),
+        StandbySlot::Preparing(pending) => pending.cancelled.store(true, Ordering::SeqCst),
+        StandbySlot::Empty => {}
+    }
+
+    let bg_result = result_cell.clone();
+    let bg_cancelled = cancelled.clone();
+    let bg_done = done.clone();
+    let bg_key = key.clone();
+    let _ = thread::Builder::new()
+        .name("orbit-pi-prewarm".into())
+        .spawn(move || {
+            let built = build_standby_worker(
+                &app,
+                &cwd_raw,
+                &path,
+                &session_roots,
+                bg_key.clone(),
+                need_models,
+                &bg_cancelled,
+            );
+            let stale = bg_cancelled.load(Ordering::SeqCst)
+                || current_generation() != bg_key.generation;
+            let mut pool = standby_pool().lock().unwrap_or_else(|e| e.into_inner());
+            let still_in_pool = matches!(
+                &*pool,
+                StandbySlot::Preparing(pending) if Arc::ptr_eq(&pending.result, &bg_result)
+            );
+            if stale {
+                if still_in_pool {
+                    *pool = StandbySlot::Empty;
+                }
+                drop(pool);
+                if let Ok(worker) = built {
+                    worker.discard(true);
+                }
+                let (lock, cvar) = &*bg_result;
+                if let Ok(mut slot) = lock.lock() {
+                    *slot = Some(Err("cancelled".into()));
+                    bg_done.store(true, Ordering::SeqCst);
+                    cvar.notify_all();
+                }
+                return;
+            }
+            if still_in_pool {
+                match built {
+                    Ok(worker) => {
+                        *pool = StandbySlot::Ready(worker);
+                        drop(pool);
+                        let (lock, cvar) = &*bg_result;
+                        if let Ok(mut slot) = lock.lock() {
+                            *slot = Some(Err("stored_in_pool".into()));
+                            bg_done.store(true, Ordering::SeqCst);
+                            cvar.notify_all();
+                        }
+                    }
+                    Err(error) => {
+                        *pool = StandbySlot::Empty;
+                        drop(pool);
+                        let (lock, cvar) = &*bg_result;
+                        if let Ok(mut slot) = lock.lock() {
+                            *slot = Some(Err(error));
+                            bg_done.store(true, Ordering::SeqCst);
+                            cvar.notify_all();
+                        }
+                    }
+                }
+            } else {
+                // Claimed by `pi_connect` while preparing: deliver directly to the waiter.
+                drop(pool);
+                let (lock, cvar) = &*bg_result;
+                if let Ok(mut slot) = lock.lock() {
+                    *slot = Some(built);
+                    bg_done.store(true, Ordering::SeqCst);
+                    cvar.notify_all();
+                }
+            }
+        });
+
+    (done, result_cell)
+}
+
+#[cfg(desktop)]
+fn schedule_standby_replenish(app: AppHandle, cwd: String, roots: Option<Vec<String>>) {
+    let generation = current_generation();
+    let _ = thread::Builder::new()
+        .name("orbit-pi-replenish".into())
+        .spawn(move || {
+            thread::sleep(STANDBY_REPLENISH_DELAY);
+            if current_generation() != generation {
+                return;
+            }
+            let Ok(path) = project(&cwd) else { return };
+            let Ok(runtime) = RuntimePaths::resolve(&app, &path) else { return };
+            let Ok(use_v3) = should_use_v3(&app, &runtime, &path) else { return };
+            let session_roots = build_session_roots(&path, roots.as_deref());
+            let key = StandbyKey {
+                cwd: path.clone(),
+                roots: session_roots.clone(),
+                use_v3,
+                generation,
+                config: agent_config_fingerprint(&runtime.agent_dir),
+            };
+            {
+                let pool = standby_pool().lock().unwrap_or_else(|e| e.into_inner());
+                match &*pool {
+                    StandbySlot::Ready(worker) if worker.key == key && worker.is_alive() => return,
+                    StandbySlot::Preparing(pending) if pending.key == key => return,
+                    _ => {}
+                }
+            }
+            let _ = start_standby_prepare(app, cwd, path, session_roots, key, false);
+        });
+}
+
+#[cfg(desktop)]
+enum ClaimOutcome {
+    Claimed(StandbyWorker),
+    Failed(String),
+    Miss,
+}
+
+#[cfg(desktop)]
+fn take_or_join_standby(key: &StandbyKey) -> ClaimOutcome {
+    enum Action {
+        Ready(StandbyWorker),
+        Wait(StandbyResultCell),
+        Miss,
+    }
+    let action = {
+        let mut pool = standby_pool().lock().unwrap_or_else(|e| e.into_inner());
+        match &*pool {
+            StandbySlot::Ready(worker) if worker.key == *key => {
+                match std::mem::replace(&mut *pool, StandbySlot::Empty) {
+                    StandbySlot::Ready(worker) => Action::Ready(worker),
+                    _ => Action::Miss,
+                }
+            }
+            StandbySlot::Preparing(pending) if pending.key == *key => {
+                let result = pending.result.clone();
+                *pool = StandbySlot::Empty;
+                Action::Wait(result)
+            }
+            _ => Action::Miss,
+        }
+    };
+    match action {
+        Action::Ready(worker) => {
+            if worker.is_alive() {
+                ClaimOutcome::Claimed(worker)
+            } else {
+                worker.discard(true);
+                ClaimOutcome::Miss
+            }
+        }
+        Action::Wait(cell) => {
+            let (lock, cvar) = &*cell;
+            let Ok(mut guard) = lock.lock() else {
+                return ClaimOutcome::Miss;
+            };
+            while guard.is_none() {
+                let Ok(next) = cvar.wait(guard) else {
+                    return ClaimOutcome::Miss;
+                };
+                guard = next;
+            }
+            match guard.take() {
+                Some(Ok(worker)) if worker.is_alive() => ClaimOutcome::Claimed(worker),
+                Some(Ok(worker)) => {
+                    worker.discard(true);
+                    ClaimOutcome::Miss
+                }
+                Some(Err(err)) if err == "cancelled" || err == "stored_in_pool" => ClaimOutcome::Miss,
+                Some(Err(err)) => ClaimOutcome::Failed(err),
+                None => ClaimOutcome::Miss,
+            }
+        }
+        Action::Miss => ClaimOutcome::Miss,
+    }
+}
+
+#[cfg(desktop)]
+fn attach_standby_worker(
+    worker: StandbyWorker,
+    app: &AppHandle,
+    id: &str,
+    path: &Path,
+    on_event: Channel<Value>,
+    workers: &Arc<Mutex<HashMap<String, Worker>>>,
+) -> Result<Value, String> {
+    let review_worktrees = REVIEW_WORKTREES.lock().map_err(|error| error.to_string())?;
+    if review_worktrees
+        .iter()
+        .any(|p| crate::bridge::same_native_path(p, path))
+    {
+        drop(review_worktrees);
+        worker.discard(true);
+        return Err("原会话正在复核 GitLab MR，请稍后打开".into());
+    }
+    let shadow_connection_id = Some(worker.standby_id.clone());
+    let attached_ok = {
+        let mut exit_guard = worker.exit_binding.lock().map_err(|e| e.to_string())?;
+        // Check `child_running()` directly while holding `exit_guard` — never
+        // call `worker.is_alive()` here since it locks `exit_binding` again.
+        if matches!(*exit_guard, ExitBinding::Standby { exited: false }) && worker.child_running() {
+            *exit_guard = ExitBinding::Attached {
+                workers: workers.clone(),
+                watched_id: id.to_string(),
+                shadow_connection_id: shadow_connection_id.clone(),
+                on_event: on_event.clone(),
+                exit_app: app.clone(),
+            };
+            true
+        } else {
+            false
+        }
+    };
+    if !attached_ok {
+        drop(review_worktrees);
+        worker.discard(true);
+        return Err("STANDBY_EXITED".into());
+    }
+    if let (Some(base), Some(session_id)) = (&worker.v3_base, &worker.v3_session_id) {
+        crate::shadow_v3::clear_standby_unclaimed(base, session_id);
+    }
+    workers.lock().map_err(|e| e.to_string())?.insert(
+        id.to_string(),
+        Worker {
+            child: worker.child.clone(),
+            stdin: worker.stdin.clone(),
+            cwd: path.to_path_buf(),
+            v3_session_id: worker.v3_session_id.clone(),
+            shadow_connection_id,
+        },
+    );
+    drop(review_worktrees);
+
+    let target = AttachedTarget {
+        channel: on_event,
+        app: app.clone(),
+        project: id.to_string(),
+        media_dir: crate::media::session_media_dir(app),
+    };
+    let buffered = {
+        let mut sink_guard = worker.sink.lock().map_err(|e| e.to_string())?;
+        match std::mem::replace(&mut *sink_guard, ReaderSink::Attached { target: target.clone() }) {
+            ReaderSink::Standby { buffered } => buffered,
+            _ => Vec::new(),
+        }
+    };
+    if !buffered.is_empty() {
+        let mut batch = PiEventBatch::new(PI_EVENT_BATCH_MAX, PI_EVENT_BATCH_WINDOW);
+        for record in &buffered {
+            if !emit_pi_record(record, &target, &mut batch, false) {
+                break;
+            }
+        }
+        if let Some(events) = batch.take() {
+            let _ = target
+                .channel
+                .send(json!({"kind":"rpc-batch","payloads":events}));
+        }
+    }
+
+    Ok(json!({
+        "pid": worker.pid,
+        "cwd": path,
+        "pi": worker.runtime.pi,
+        "node": worker.runtime.node,
+        "piSource": worker.runtime.pi_source,
+        "piVersion": worker.runtime.pi_version,
+        "connectionId": id,
+        "v3SessionId": worker.v3_session_id,
+        "defaultModel": startup_default_model(&worker.runtime, path),
+        "warmStandby": true,
+    }))
+}
+
+/// Silently pre-warm a single standby Pi worker (and its V3 shadow worktree)
+/// for the active desktop project so opening a new session is near-instant.
+#[tauri::command]
+pub async fn pi_prewarm(
+    app: AppHandle,
+    cwd: String,
+    roots: Option<Vec<String>>,
+    need_models: Option<bool>,
+) -> Result<Value, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, cwd, roots, need_models);
+        return Ok(json!({ "warmed": false }));
+    }
+    #[cfg(desktop)]
+    {
+        let want_models = need_models.unwrap_or(false);
+        tauri::async_runtime::spawn_blocking(move || {
+            let path = project(&cwd)?;
+            let runtime = RuntimePaths::resolve(&app, &path)?;
+            let use_v3 = should_use_v3(&app, &runtime, &path)?;
+            let session_roots = build_session_roots(&path, roots.as_deref());
+            let key = StandbyKey {
+                cwd: path.clone(),
+                roots: session_roots.clone(),
+                use_v3,
+                generation: current_generation(),
+                config: agent_config_fingerprint(&runtime.agent_dir),
+            };
+            let existing_warm: Option<Arc<WarmProbe>> = {
+                let pool = standby_pool().lock().unwrap_or_else(|e| e.into_inner());
+                match &*pool {
+                    StandbySlot::Ready(worker) if worker.key == key && worker.is_alive() => {
+                        if want_models {
+                            worker.request_models_if_needed();
+                        }
+                        Some(worker.warm.clone())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(warm) = existing_warm {
+                let models = if want_models {
+                    warm.wait_models(Duration::from_secs(15))
+                } else {
+                    None
+                };
+                return Ok(json!({ "warmed": true, "models": models }));
+            }
+            let already_preparing = {
+                let pool = standby_pool().lock().unwrap_or_else(|e| e.into_inner());
+                match &*pool {
+                    StandbySlot::Preparing(pending) if pending.key == key => {
+                        Some((pending.done.clone(), pending.result.clone()))
+                    }
+                    _ => None,
+                }
+            };
+            let (done_flag, wait_cell) = match already_preparing {
+                Some(pair) => pair,
+                None => start_standby_prepare(app, cwd, path, session_roots, key.clone(), want_models),
+            };
+            if !want_models {
+                return Ok(json!({ "warmed": false, "started": true }));
+            }
+            // Wait for standby spawn to finish, then read the warm model catalog.
+            let (lock, cvar) = &*wait_cell;
+            let deadline = Instant::now() + Duration::from_secs(30);
+            if let Ok(mut guard) = lock.lock() {
+                while !done_flag.load(Ordering::SeqCst) && guard.is_none() {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let Ok((next, _)) = cvar.wait_timeout(guard, remaining) else {
+                        break;
+                    };
+                    guard = next;
+                }
+            }
+            let warm = {
+                let pool = standby_pool().lock().unwrap_or_else(|e| e.into_inner());
+                match &*pool {
+                    StandbySlot::Ready(worker) if worker.key == key && worker.is_alive() => {
+                        worker.request_models_if_needed();
+                        Some(worker.warm.clone())
+                    }
+                    _ => None,
+                }
+            };
+            let models = warm.and_then(|probe| probe.wait_models(Duration::from_secs(15)));
+            Ok(json!({ "warmed": models.is_some(), "models": models }))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+}
+
 #[tauri::command]
 pub async fn pi_connect(
     app: AppHandle,
@@ -802,180 +1841,233 @@ pub async fn pi_connect(
     }
     #[cfg(desktop)]
     {
-        let path = project(&cwd)?;
-        let runtime = RuntimePaths::resolve(&app, &path)?;
-        repair_custom_model_costs(&runtime.agent_dir)?;
-        ensure_mcp_auto_codemode_default(&runtime.agent_dir)?;
-        let pi = runtime.pi.clone();
-        let node = runtime.node.clone();
-        // Explicit executable paths also work when Finder's PATH lacks the Node version manager.
-        // Connection id lets one project keep multiple live Pi processes (one session each).
         let id = connection_id
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| cwd.clone());
-        // Serialize worker spawn/ownership, including opens through different connection IDs.
-        let _launch = SESSION_LAUNCH_GATE.lock().map_err(|e| e.to_string())?;
-        state.stop_project(&id);
-        let requested_session = session_path.as_deref().map(str::trim).filter(|value| !value.is_empty());
-        let managed_checkout = crate::session_worktrees::project_worktrees(&path)?.iter().any(|record| crate::bridge::same_native_path(&record.cwd, &path));
-        let use_v3 = !launch_args_specify_session(&runtime.launch_args) && !managed_checkout
-            && crate::shadow_v3::supports_root(&app, &path);
-        let mut initial_session = usable_initial_session(requested_session, &path, &runtime.launch_args);
-        let mut v3_id = None;
-        let mut session_roots: Vec<PathBuf> = Vec::new();
-        session_roots.push(path.clone());
-        if let Some(extra) = roots.as_ref() {
-            for raw in extra {
-                let trim = raw.trim();
-                if trim.is_empty() { continue; }
-                let candidate = crate::git::expand_home(trim);
-                if crate::bridge::same_native_path(&candidate, &path) { continue; }
-                if candidate.is_dir() && !session_roots.iter().any(|existing| crate::bridge::same_native_path(existing, &candidate)) {
-                    session_roots.push(candidate);
+        let workers = state.0.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            // Serialize worker spawn/ownership, including opens through different connection IDs.
+            let _launch = SESSION_LAUNCH_GATE.lock().map_err(|e| e.to_string())?;
+            crate::bridge::stop_worker_by_id(&workers, &id);
+            let path = project(&cwd)?;
+            let runtime = RuntimePaths::resolve(&app, &path)?;
+            repair_custom_model_costs(&runtime.agent_dir)?;
+            ensure_mcp_auto_codemode_default(&runtime.agent_dir)?;
+            let pi = runtime.pi.clone();
+            let node = runtime.node.clone();
+            let requested_session = session_path.as_deref().map(str::trim).filter(|value| !value.is_empty());
+            let use_v3 = should_use_v3(&app, &runtime, &path)?;
+            let mut initial_session = usable_initial_session(requested_session, &path, &runtime.launch_args);
+            let mut v3_id = None;
+            let session_roots = build_session_roots(&path, roots.as_deref());
+            let is_new_session = requested_session.is_none() && initial_session.is_none();
+
+            if is_new_session && !launch_args_specify_session(&runtime.launch_args) {
+                let key = StandbyKey {
+                    cwd: path.clone(),
+                    roots: session_roots.clone(),
+                    use_v3,
+                    generation: current_generation(),
+                    config: agent_config_fingerprint(&runtime.agent_dir),
+                };
+                match take_or_join_standby(&key) {
+                    ClaimOutcome::Claimed(standby) => {
+                        match attach_standby_worker(standby, &app, &id, &path, on_event.clone(), &workers) {
+                            Ok(payload) => {
+                                schedule_standby_replenish(app.clone(), cwd.clone(), roots.clone());
+                                return Ok(payload);
+                            }
+                            Err(err) if err == "STANDBY_EXITED" => {}
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    ClaimOutcome::Failed(err) => return Err(err),
+                    ClaimOutcome::Miss => {}
                 }
             }
-        }
-        let v3_session = if use_v3 {
-            let session_dir = crate::sessions::encoded_sessions_dir(&path);
-            let (identity, file) = if let Some(raw) = requested_session {
-                let file = dunce::canonicalize(raw).map_err(|_| "无法打开待迁移的会话文件")?;
-                let store = dunce::canonicalize(&runtime.sessions_dir).map_err(|_| "Pi 会话目录不可用")?;
-                if !file.starts_with(&store) || file.extension().and_then(|v| v.to_str()) != Some("jsonl") {
-                    return Err("只能迁移 Pi 会话目录中的 JSONL".into());
+
+            let v3_session = if use_v3 {
+                let session_dir = crate::sessions::encoded_sessions_dir(&path);
+                let (identity, file) = if let Some(raw) = requested_session {
+                    let file = dunce::canonicalize(raw).map_err(|_| "无法打开待迁移的会话文件")?;
+                    let store = dunce::canonicalize(&runtime.sessions_dir).map_err(|_| "Pi 会话目录不可用")?;
+                    if !file.starts_with(&store) || file.extension().and_then(|v| v.to_str()) != Some("jsonl") {
+                        return Err("只能迁移 Pi 会话目录中的 JSONL".into());
+                    }
+                    (session_header_id(&file)?, file)
+                } else {
+                    let identity = uuid::Uuid::new_v4().to_string();
+                    let file = session_dir.join(format!("orbit-{identity}.jsonl"));
+                    (identity, file)
+                };
+                if workers
+                    .lock()
+                    .map_err(|e| e.to_string())?
+                    .values()
+                    .any(|worker| worker.v3_session_id.as_deref() == Some(&identity))
+                {
+                    return Err("此 V3 会话已在另一连接上打开".into());
                 }
-                (session_header_id(&file)?, file)
+                // Validate the legacy cwd before creating a persistent branch for it.
+                if requested_session.is_some()
+                    && crate::shadow_v3::get_session(&crate::shadow_v3::app_base(&app)?, &identity).is_none()
+                    && initial_session.is_none()
+                {
+                    return Err("Pi 会话不属于此项目目录".into());
+                }
+                let session = crate::shadow_v3::session_for_app(&app, &identity, &session_roots)?;
+                let primary = session
+                    .roots
+                    .iter()
+                    .find(|root| crate::bridge::same_native_path(Path::new(&root.root_path), &path))
+                    .ok_or("V3 会话的主目录不匹配")?;
+                let worktree = Path::new(&primary.worktree_path);
+                if requested_session.is_some() {
+                    move_session_cwd(&file, &identity, &path, worktree)?;
+                } else {
+                    create_session_header(&file, &identity, worktree)?;
+                }
+                initial_session = Some(file);
+                v3_id = Some(identity);
+                Some(session)
             } else {
-                let identity = uuid::Uuid::new_v4().to_string();
-                let file = session_dir.join(format!("orbit-{identity}.jsonl"));
-                (identity, file)
+                None
             };
-            if state.0.lock().map_err(|e| e.to_string())?.values().any(|worker| worker.v3_session_id.as_deref() == Some(&identity)) {
-                return Err("此 V3 会话已在另一连接上打开".into());
+            let primary_worktree = v3_session.as_ref().and_then(|session| {
+                session
+                    .roots
+                    .iter()
+                    .find(|root| crate::bridge::same_native_path(Path::new(&root.root_path), &path))
+                    .or_else(|| session.roots.first())
+                    .map(|root| PathBuf::from(&root.worktree_path))
+            });
+            let worker_cwd = primary_worktree.clone().unwrap_or_else(|| path.clone());
+            let mut command = pi_rpc_command(&runtime, &worker_cwd, initial_session.as_deref());
+            let shadow_ipc = crate::shadow_ipc::ensure_server(&app);
+            if v3_session.is_some() && shadow_ipc.is_none() {
+                return Err("V3 Shadow IPC 不可用，已阻止启动以保护原目录".into());
             }
-            // Validate the legacy cwd before creating a persistent branch for it.
-            if requested_session.is_some()
-                && crate::shadow_v3::get_session(&crate::shadow_v3::app_base(&app)?, &identity).is_none()
-                && initial_session.is_none()
-            {
-                return Err("Pi 会话不属于此项目目录".into());
-            }
-            let session = crate::shadow_v3::session_for_app(&app, &identity, &session_roots)?;
-            let primary = session.roots.iter().find(|root| crate::bridge::same_native_path(Path::new(&root.root_path), &path)).ok_or("V3 会话的主目录不匹配")?;
-            let worktree = Path::new(&primary.worktree_path);
-            if requested_session.is_some() {
-                move_session_cwd(&file, &identity, &path, worktree)?;
-            } else {
-                create_session_header(&file, &identity, worktree)?;
-            }
-            initial_session = Some(file);
-            v3_id = Some(identity);
-            Some(session)
-        } else {
-            None
-        };
-        let primary_worktree = v3_session.as_ref().and_then(|session| {
-            session.roots.iter().find(|root| crate::bridge::same_native_path(Path::new(&root.root_path), &path))
-                .or_else(|| session.roots.first())
-                .map(|root| PathBuf::from(&root.worktree_path))
-        });
-        let worker_cwd = primary_worktree.clone().unwrap_or_else(|| path.clone());
-        let mut command = pi_rpc_command(&runtime, &worker_cwd, initial_session.as_deref());
-        let shadow_ipc = crate::shadow_ipc::ensure_server(&app);
-        if v3_session.is_some() && shadow_ipc.is_none() {
-            return Err("V3 Shadow IPC 不可用，已阻止启动以保护原目录".into());
-        }
-        if let Some(ipc) = shadow_ipc {
-            command
-                .env("ORBIT_SHADOW_IPC_PORT", ipc.port.to_string())
-                .env("ORBIT_SHADOW_IPC_TOKEN", &ipc.token)
-                .env("ORBIT_SHADOW_CONNECTION_ID", &id);
-            if let Some(session) = &v3_session {
-                command.env("ORBIT_SHADOW_V3_SESSION_ID", &session.session_id);
-                let map: serde_json::Map<String, serde_json::Value> = session.roots.iter().map(|root| {
-                    (root.root_path.clone(), serde_json::Value::String(root.worktree_path.clone()))
-                }).collect();
-                command.env("ORBIT_SHADOW_V3_ROOT_MAP", serde_json::Value::Object(map).to_string());
-            }
-        }
-        let checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
-        crate::session_worktrees::verify_worker_cwd(Path::new(&cwd), &worker_cwd)?;
-        let review_worktrees = REVIEW_WORKTREES.lock().map_err(|error| error.to_string())?;
-        if review_worktrees
-            .iter()
-            .any(|p| crate::bridge::same_native_path(p, &path))
-        {
-            return Err("原会话正在复核 GitLab MR，请稍后打开".into());
-        }
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        let spawn_result = crate::windows::spawn_managed(&mut command);
-        #[cfg(not(windows))]
-        let spawn_result = command.spawn();
-        let mut child = spawn_result.map_err(|e| e.to_string())?;
-        let pid = child.id();
-        let stdin = child.stdin.take().ok_or("Pi stdin unavailable")?;
-        let stdout = child.stdout.take().ok_or("Pi stdout unavailable")?;
-        let stderr = child.stderr.take().ok_or("Pi stderr unavailable")?;
-        let child = Arc::new(Mutex::new(child));
-        state.0.lock().map_err(|e| e.to_string())?.insert(
-            id.clone(),
-            Worker {
-                child: child.clone(),
-                stdin: Arc::new(Mutex::new(stdin)),
-                cwd: path.clone(),
-                v3_session_id: v3_id.clone(),
-            },
-        );
-        drop(review_worktrees);
-        drop(checkout);
-        let output_channel = on_event.clone();
-        let remote_app = app.clone();
-        let remote_project = id.clone();
-        let media_dir = crate::media::session_media_dir(&app);
-        thread::spawn(move || {
-            pi_reader_loop(stdout, output_channel, remote_app, remote_project, media_dir)
-        });
-        // Keep a small bounded buffer. Only a filtered, redacted summary may
-        // leave the native process when Pi exits.
-        let diagnostic_lines = Arc::new(Mutex::new(Vec::<String>::new()));
-        let stderr_lines = diagnostic_lines.clone();
-        let stderr_thread = thread::spawn(move || {
-            for record in BufReader::new(stderr).split(b'\n') {
-                let Ok(record) = record else { break };
-                let line = String::from_utf8_lossy(&record).trim().to_string();
-                if line.is_empty() {
-                    continue;
+            if let Some(ipc) = shadow_ipc {
+                command
+                    .env("ORBIT_SHADOW_IPC_PORT", ipc.port.to_string())
+                    .env("ORBIT_SHADOW_IPC_TOKEN", &ipc.token)
+                    .env("ORBIT_SHADOW_CONNECTION_ID", &id);
+                if let Some(session) = &v3_session {
+                    command.env("ORBIT_SHADOW_V3_SESSION_ID", &session.session_id);
+                    let map: serde_json::Map<String, serde_json::Value> = session
+                        .roots
+                        .iter()
+                        .map(|root| {
+                            (
+                                root.root_path.clone(),
+                                serde_json::Value::String(root.worktree_path.clone()),
+                            )
+                        })
+                        .collect();
+                    command.env(
+                        "ORBIT_SHADOW_V3_ROOT_MAP",
+                        serde_json::Value::Object(map).to_string(),
+                    );
                 }
-                if let Ok(mut lines) = stderr_lines.lock() {
-                    lines.push(line);
-                    let overflow = lines.len().saturating_sub(32);
-                    if overflow > 0 {
-                        lines.drain(..overflow);
+            }
+            let checkout = crate::session_worktree_remove::CHECKOUT_GATE
+                .read()
+                .map_err(|e| e.to_string())?;
+            crate::session_worktrees::verify_worker_cwd(Path::new(&cwd), &worker_cwd)?;
+            let review_worktrees = REVIEW_WORKTREES.lock().map_err(|error| error.to_string())?;
+            if review_worktrees
+                .iter()
+                .any(|p| crate::bridge::same_native_path(p, &path))
+            {
+                return Err("原会话正在复核 GitLab MR，请稍后打开".into());
+            }
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            #[cfg(windows)]
+            let spawn_result = crate::windows::spawn_managed(&mut command);
+            #[cfg(not(windows))]
+            let spawn_result = command.spawn();
+            let mut child = spawn_result.map_err(|e| e.to_string())?;
+            let pid = child.id();
+            let stdin = child.stdin.take().ok_or("Pi stdin unavailable")?;
+            let stdout = child.stdout.take().ok_or("Pi stdout unavailable")?;
+            let stderr = child.stderr.take().ok_or("Pi stderr unavailable")?;
+            let child = Arc::new(Mutex::new(child));
+            workers.lock().map_err(|e| e.to_string())?.insert(
+                id.clone(),
+                Worker {
+                    child: child.clone(),
+                    stdin: Arc::new(Mutex::new(stdin)),
+                    cwd: path.clone(),
+                    v3_session_id: v3_id.clone(),
+                    shadow_connection_id: None,
+                },
+            );
+            drop(review_worktrees);
+            drop(checkout);
+
+            let sink = Arc::new(Mutex::new(ReaderSink::Attached {
+                target: AttachedTarget {
+                    channel: on_event.clone(),
+                    app: app.clone(),
+                    project: id.clone(),
+                    media_dir: crate::media::session_media_dir(&app),
+                },
+            }));
+            thread::spawn(move || pi_reader_loop_managed(stdout, sink, None));
+
+            let diagnostic_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+            let stderr_lines = diagnostic_lines.clone();
+            let stderr_thread = thread::spawn(move || {
+                for record in BufReader::new(stderr).split(b'\n') {
+                    let Ok(record) = record else { break };
+                    let line = String::from_utf8_lossy(&record).trim().to_string();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut lines) = stderr_lines.lock() {
+                        lines.push(line);
+                        let overflow = lines.len().saturating_sub(32);
+                        if overflow > 0 {
+                            lines.drain(..overflow);
+                        }
                     }
                 }
+            });
+            let exit_binding = Arc::new(Mutex::new(ExitBinding::Attached {
+                workers,
+                watched_id: id.clone(),
+                shadow_connection_id: None,
+                on_event,
+                exit_app: app.clone(),
+            }));
+            spawn_managed_exit_watcher(
+                stderr_thread,
+                child,
+                exit_binding,
+                diagnostic_lines,
+                runtime.home.clone(),
+                None,
+            );
+            if is_new_session && !launch_args_specify_session(&runtime.launch_args) {
+                schedule_standby_replenish(app.clone(), cwd, roots);
             }
-        });
-        let workers = state.0.clone();
-        let watched_child = child.clone();
-        let watched_id = id.clone();
-        let exit_app = app.clone();
-        let diagnostic_home = runtime.home.clone();
-        spawn_exit_watcher(
-            stderr_thread,
-            workers,
-            watched_child,
-            watched_id,
-            on_event,
-            exit_app,
-            diagnostic_lines,
-            diagnostic_home,
-        );
-        Ok(
-            json!({"pid":pid,"cwd":path,"pi":pi,"node":node,"piSource":runtime.pi_source,"piVersion":runtime.pi_version,"connectionId":id,"v3SessionId":v3_id,"defaultModel":startup_default_model(&runtime, &path)}),
-        )
+            Ok(json!({
+                "pid": pid,
+                "cwd": path,
+                "pi": pi,
+                "node": node,
+                "piSource": runtime.pi_source,
+                "piVersion": runtime.pi_version,
+                "connectionId": id,
+                "v3SessionId": v3_id,
+                "defaultModel": startup_default_model(&runtime, &path),
+            }))
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 }
 
@@ -1062,6 +2154,7 @@ pub async fn open_pi_terminal(
     {
         let path = project(&cwd)?;
         let runtime = RuntimePaths::resolve(&app, &path)?;
+        let _ = ensure_mcp_auto_codemode_default(&runtime.agent_dir);
         let pi = runtime.pi.clone();
         let node = runtime.node.clone();
         let mut arguments = vec![
@@ -1188,7 +2281,7 @@ pub async fn open_pi_terminal(
 
 #[cfg(all(test, desktop))]
 mod tests {
-    use super::usable_initial_session;
+    use super::*;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1257,6 +2350,113 @@ mod tests {
         fs::write(&no_id, "{\"type\":\"session\"}\n").unwrap();
         assert_eq!(usable_initial_session(no_id.to_str(), &dir, &[]), None);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn warm_probe_intercepts_internal_responses_and_wakes_waiter() {
+        let probe = WarmProbe::new(true);
+        assert!(handle_warm_probe_record(
+            br#"{"id":"__orbit_warm_state__","type":"response","success":true,"data":{}}"#,
+            &probe
+        ));
+        assert!(!handle_warm_probe_record(
+            br#"{"id":"user-req-1","type":"response","success":true,"data":{}}"#,
+            &probe
+        ));
+        let waiter = probe.clone();
+        let handle = std::thread::spawn(move || waiter.wait_models(Duration::from_secs(2)));
+        assert!(handle_warm_probe_record(
+            br#"{"id":"__orbit_warm_models__","type":"response","success":true,"data":{"models":[{"provider":"deepseek","id":"deepseek-chat","name":"DeepSeek"}]}}"#,
+            &probe
+        ));
+        let models = handle.join().unwrap().expect("models recorded");
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0]["id"], "deepseek-chat");
+    }
+
+    #[test]
+    fn standby_child_running_check_never_relocks_exit_binding() {
+        let mut command = {
+            #[cfg(windows)]
+            {
+                let mut c = Command::new("cmd.exe");
+                c.args(["/C", "findstr", ".*"]);
+                crate::hide_window_console(&mut c);
+                c
+            }
+            #[cfg(not(windows))]
+            {
+                Command::new("cat")
+            }
+        };
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        let child = Arc::new(Mutex::new(child));
+        let exit_binding = Arc::new(Mutex::new(ExitBinding::Standby { exited: false }));
+        let dir = scratch_dir("standby-lock");
+        let runtime = RuntimePaths {
+            home: dir.clone(),
+            agent_dir: dir.clone(),
+            sessions_dir: dir.clone(),
+            resources_dir: dir.clone(),
+            node: dir.join("node"),
+            host_node: dir.join("node"),
+            node_version: "0.0.0".into(),
+            pi: dir.join("pi"),
+            pi_source: "test",
+            pi_executable: false,
+            launch_args: Vec::new(),
+            settings: crate::pi_runtime_settings::PiRuntimeSettings::default(),
+            pi_version: "0.0.0".into(),
+            probe: crate::bridge::ProbeOutcome {
+                ok: true,
+                version: Some("0.0.0".into()),
+                invocation: "test".into(),
+                elapsed_ms: 0,
+                exit_code: Some(0),
+                timed_out: false,
+                stdout_tail: String::new(),
+                stderr_tail: String::new(),
+                reason: None,
+            },
+            node_modules: dir.join("node_modules"),
+            extension: dir.join("ext.mjs"),
+            subagent_entry: None,
+        };
+        let worker = StandbyWorker {
+            key: StandbyKey {
+                cwd: dir.clone(),
+                roots: vec![dir.clone()],
+                use_v3: false,
+                generation: 1,
+                config: [(0, 0); 3],
+            },
+            standby_id: "orbit-standby-test".into(),
+            pid: 0,
+            runtime,
+            v3_session_id: None,
+            v3_base: None,
+            session_file: None,
+            child,
+            stdin: Arc::new(Mutex::new(stdin)),
+            sink: Arc::new(Mutex::new(ReaderSink::Standby { buffered: Vec::new() })),
+            exit_binding: exit_binding.clone(),
+            warm: WarmProbe::new(false),
+        };
+        assert!(worker.is_alive());
+        {
+            let guard = exit_binding.lock().unwrap();
+            assert!(matches!(*guard, ExitBinding::Standby { exited: false }));
+            // Must succeed without deadlocking while exit_binding is locked.
+            assert!(worker.child_running());
+        }
+        worker.discard(false);
         let _ = fs::remove_dir_all(&dir);
     }
 }

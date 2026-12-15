@@ -5,7 +5,8 @@ import { invoke } from "./native";
 import type { RpcCommand } from "@earendil-works/pi-coding-agent";
 import { useWorkspace, type WorkspaceMode } from "./store";
 import { configuredExtraRoots, normalizeProjectPath, sessionPathKey } from "./projects";
-import { reconnectKeepsTranscript, sameModel, transcriptLoading, withPendingModel, type Event, type RpcSessionState } from "./protocol";
+import { reconnectKeepsTranscript, sameModel, transcriptLoading, withPendingModel, type Event, type Model, type RpcSessionState } from "./protocol";
+import { recallCatalog, rememberCatalog } from "./model-catalog";
 import { findRemoteConnection, type RemoteConnection, type RemoteJson } from "./remote-protocol";
 import { persistDefaultModel } from "./rpc-projects";
 import {
@@ -71,12 +72,34 @@ import { mobileRuntime, native, report } from "./runtime";
 /** Connection lifecycle: start / activate / close a pi process, and the
  * workspace-tab wrappers the shell controller uses. */
 export { startConnection, activateConnection, closeConnection };
+const prewarmInFlight = new Map<string, Promise<void>>();
 /**
- * 新会话面只绑一条本地占位连接，不拉起 Pi 进程。
- *
- * 用户开一个新 tab 只是想要一块能立刻打字的空白：模型 chip/目录用上一份缓存，
- * 选中的模型先记在 pending 里；直到发送第一条消息（Composer 调 `openWorkspaceConnection`）
- * 才真正启动 Pi。`snapshots` 里存一份 offline 空快照，SessionScope 的面板照常渲染。
+ * 桌面端后台静默预热 1 个待命 Pi + V3 Worktree：用户正在看页面/打字时提前把
+ * Node/V8、扩展和工作树准备好；没有模型目录缓存时顺便拉一份写进 localStorage，
+ * 避免新标签点开模型选择器看到「Pi 尚未启动，暂时拿不到模型目录」。
+ */
+export function prewarmWorkspaceConnection(cwd: string) {
+ if (!native || mobileRuntime() || !cwd) return
+ const normalized = normalizeProjectPath(cwd)
+ if (!normalized || prewarmInFlight.has(normalized)) return
+ const needModels = !recallCatalog()?.length
+ const task = invoke<{ warmed?: boolean; models?: Model[] }>('pi_prewarm', {
+  cwd: normalized,
+  roots: [normalized, ...configuredExtraRoots(normalized)],
+  needModels,
+ })
+  .then((result) => {
+   if (result?.models?.length) rememberCatalog(result.models)
+  })
+  .catch(() => undefined)
+  .finally(() => {
+   if (prewarmInFlight.get(normalized) === task) prewarmInFlight.delete(normalized)
+  })
+ prewarmInFlight.set(normalized, task)
+}
+/**
+ * 新会话面只绑一条本地占位连接，不拉起前端连接态（也不上骨架屏）；
+ * 后台悄悄预热 1 个待命进程，用户发第一条消息或点模型目录时直接秒领。
  */
 export function activateEmptyConnection(id:string,cwd:string,workspaceMode:WorkspaceMode){
  const previous=useWorkspace.getState()
@@ -85,6 +108,7 @@ export function activateEmptyConnection(id:string,cwd:string,workspaceMode:Works
  const saved=snapshots.get(id)??fresh()
  snapshots.set(id,saved)
  useWorkspace.getState().set({...saved,cwd,workspaceMode,connectionId:id})
+ prewarmWorkspaceConnection(cwd)
 }
 function describeConnections(connections:readonly RemoteConnection[]){return connections.length?connections.map(item=>item.cwd).join('、'):'无'}
 function asConnection(value:RemoteJson|undefined):RemoteConnection|undefined{
@@ -212,10 +236,11 @@ async function applyDeferredThinkingLevel(id:string,live:RpcSessionState){
 async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:boolean;sessionPath?:string;keepTranscript?:boolean;background?:boolean;signal?:AbortSignal}){
  if(options?.signal?.aborted)throw new DOMException("Aborted","AbortError")
  const token=Symbol(id);connections.set(id,{token,cwd});if(!options?.background)projectActive.set(cwd,id)
- // `keepTranscript` is a recovery of the session already on screen: it goes
- // through the same attach and rehydrate, but does not blank what the user is
- // looking at while it does. See `reconnectKeepsTranscript`.
- patch(id,{connection:'connecting',error:null,transcript:transcriptLoading(current(id).transcript,options?.keepTranscript!==true)})
+ const initialSessionPath = options?.sessionPath ?? (options?.restoreLast ? (persistedSessionFile(cwd) || undefined) : undefined)
+ // 新会话没有任何历史消息要加载，绝不盖骨架屏；只有加载已有历史会话（或手机端重连）
+ // 且没有命中缓存/keepTranscript 时才置 loading。
+ const showLoading = options?.keepTranscript !== true && (mobileRuntime() || Boolean(initialSessionPath))
+ patch(id,{connection:'connecting',error:null,transcript:transcriptLoading(current(id).transcript,showLoading)})
  if(mobileRuntime()){
   try{
    await attachRemoteConnection(id)
@@ -279,7 +304,6 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   if(event.kind==='protocol_error')patch(id,{error:event.message})
  }
  try{
-  const initialSessionPath = options?.sessionPath ?? (options?.restoreLast ? (persistedSessionFile(cwd) || undefined) : undefined)
   // 打开的会话已知路径：先读文件把它画出来（~2ms），不必等 pi 启动完再 serialize
   // 一遍。缓存会记下文件戳与条数，随后 loadMessages 对账后直接采用或静默对齐。
   const beforeEarly=current(id).transcript
@@ -316,6 +340,8 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
    // 扩展可能在 Pi 选择初始模型后才注册目录。此时 RPC 已经能选中默认模型。
    try {
     await request({ type: 'set_model', provider: defaultModel.provider, modelId: defaultModel.id }, 30_000, id)
+    const confirmed = await request<RpcSessionState>({ type: 'get_state' }, 30_000, id)
+    if (connections.get(id)?.token === token) patch(id, { state: confirmed })
    } catch {
     patch(id, { notices: [`Pi 无法加载默认模型 ${defaultModel.provider}/${defaultModel.id}`] })
    }
@@ -334,7 +360,9 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   }
   if(!options?.background)await applyDeferredThinkingLevel(id,state).catch(report)
   if(connections.get(id)?.token!==token)return
-  await loadMessages(id,switchedTo,alreadyOnTarget?(current(id).state??state):undefined)
+  // 没发生 switch_session 时已有最新 state，直接传给 loadMessages 省一次 get_state（空新会话连 get_messages 一起省掉）。
+  const knownState = !targetSessionPath ? (current(id).state ?? state) : undefined
+  await loadMessages(id,switchedTo,knownState)
   if(connections.get(id)?.token!==token)return
   patch(id,{connection:'online'})
  }catch(error){
@@ -466,11 +494,12 @@ function rememberScope(cwd: string, mode: WorkspaceMode) {
  persistState("pi-gui.cwd", cwd)
  persistState("pi-gui.workspaceMode", mode)
 }
-/** 桌面 bootstrap：只确定当前范围，不启动 pi 进程。连接由 shell 的面上层按需拉起。 */
+/** 桌面 bootstrap：只确定当前范围，不把连接拉进前台；同时后台静默预热 1 个待命 Pi。 */
 export function setDesktopScope(cwd:string,workspaceMode:WorkspaceMode){
  const path=normalizeProjectPath(cwd)
  rememberScope(path, workspaceMode)
  useWorkspace.getState().set({cwd:path,workspaceMode})
+ prewarmWorkspaceConnection(path)
  return path
 }
 /**

@@ -14,8 +14,8 @@ import { restoreSession, useArchivedSessionPaths } from "../../../lib/session-ar
 import { sessionTitle } from "../../../lib/session-visual";
 import { mergeProjectSessions, sessionPathKey, useProjectSessionGroups } from "../../../hooks/use-project-sessions";
 import { useRuntimeDiscovery, type RuntimeDiscovery } from "../../../lib/runtime-diagnostics";
-import { clearSessionHistory, connect, deleteMcpServer, desktopRuntime, disconnect, getGuiSettings, getProjectTrustMode, imageConfig, listMcpServers, loadMessages, mcpConfigLocation, PI_NOTICE_KEYS, refresh, refreshCapabilities, report, request, saveImageConfig, saveMcpServer, setGuiSetting, setProjectTrustMode, type ImageConfigPatch, type McpServerView, type PiNoticeKey, type ProjectTrustMode } from "../../../lib/rpc";
-import { CACHE_WARMING_LABELS, CODEMODE_TOOL, MCP_EXPOSURE_LABELS, TOOL_SEARCH_TOOL, inactiveCapabilityTools, parseCapabilities, availableMediaModels } from "../../../lib/capabilities";
+import { clearSessionHistory, connect, deleteMcpServer, desktopRuntime, disconnect, getGuiSettings, getProjectTrustMode, imageConfig, listMcpServers, loadMessages, mcpConfigLocation, PI_NOTICE_KEYS, refresh, refreshCapabilities, report, request, saveImageConfig, saveMcpServer, setGuiSetting, setMcpAutoCodemode, setProjectTrustMode, type ImageConfigPatch, type McpServerView, type PiNoticeKey, type ProjectTrustMode } from "../../../lib/rpc";
+import { CACHE_WARMING_LABELS, CODEMODE_TOOL, MCP_EXPOSURE_LABELS, TOOL_SEARCH_TOOL, parseCapabilities, availableMediaModels } from "../../../lib/capabilities";
 import { persistState } from "../../../lib/persistent";
 import { setSteerMode, useSteerMode } from "../../../lib/steer-mode";
 import { getRemoteHost, relaySettingsStatus, rememberRemoteHostEnabled, saveRelaySettings, startRemoteHost, stopRemoteHost, type RelaySettingsStatus, type RemoteHostInfo } from "../../../lib/remote-host";
@@ -137,8 +137,6 @@ function PiCapabilitiesSettings({ desktop, online, running, tools }: { desktop: 
   const reload = () => mcpQuery.refetch();
   useEffect(() => { if (online && capabilitiesText === undefined) void refreshCapabilities().catch(report); }, [online, capabilitiesText]);
 
-  const missing = inactiveCapabilityTools(capabilities, tools.active);
-
   async function toggleTool(tool: string, enabled: boolean) {
     const next = new Set(tools.active);
     if (enabled) next.add(tool); else next.delete(tool);
@@ -147,6 +145,15 @@ function PiCapabilitiesSettings({ desktop, online, running, tools }: { desktop: 
       await refreshCapabilities();
       gooeyToast.success(`${tool} 已${enabled ? "启用" : "关闭"}`, { showTimestamp: false });
     } catch (error) { report(error); }
+  }
+  async function toggleAutoCodemode(enabled: boolean) {
+    setBusy(true);
+    try {
+      await setMcpAutoCodemode(enabled);
+      await reload();
+      gooeyToast.success(`MCP 自动启用 Codemode 已${enabled ? "开启" : "关闭"}`, { description: "新会话或运行 /reload 后生效", showTimestamp: false });
+    } catch (error) { report(error); }
+    finally { setBusy(false); }
   }
   async function addServer() {
     const raw = await ask({ title: "MCP 服务器配置（JSON）", initial: config?.servers.length ? "" : MCP_TEMPLATE, multiline: true });
@@ -209,13 +216,15 @@ function PiCapabilitiesSettings({ desktop, online, running, tools }: { desktop: 
     } catch (error) { report(error); }
   }
   return <>
-    <SettingRow title="Codemode" description={capabilities?.tools.codemode ? "模型写 JavaScript 调用工具（含 MCP），支持并行、图片生成和分类器。" : "当前 runtime 未提供 codemode 工具。"}>
+    <SettingRow title="Codemode" description={capabilities?.tools.codemode ? "当前会话中启用 Codemode：模型可写 JavaScript 调用工具（含 MCP）、并行、图片生成和分类器。默认关闭，按需开启。" : "当前 runtime 未提供 codemode 工具。"}>
       {capabilities?.tools.codemode ? <Toggle label="Codemode" on={tools.active.includes(CODEMODE_TOOL)} disabled={!online || running} onChange={checked => void toggleTool(CODEMODE_TOOL, checked)} /> : <span className="remote-settings-note">不可用</span>}
     </SettingRow>
+    {desktop && <SettingRow title="MCP 自动启用 Codemode" description="连接 codemode 暴露的 MCP 服务器（含扩展注册）时自动打开 Codemode。默认关闭，写入 ~/.pi/agent/mcp.json。">
+      <Toggle label="MCP 自动启用 Codemode" on={config?.autoEnableCodemode === true} disabled={busy || !config} onChange={checked => void toggleAutoCodemode(checked)} />
+    </SettingRow>}
     <SettingRow title="Tool Search" description={capabilities?.tools.toolSearch ? "按需把 deferred 工具（主要是 MCP）声明给模型，避免 prompt 膨胀。" : "当前 runtime 未提供 tool_search 工具。"}>
       {capabilities?.tools.toolSearch ? <Toggle label="Tool Search" on={tools.active.includes(TOOL_SEARCH_TOOL)} disabled={!online || running} onChange={checked => void toggleTool(TOOL_SEARCH_TOOL, checked)} /> : <span className="remote-settings-note">不可用</span>}
     </SettingRow>
-    {!!missing.length && <SettingRow title="建议启用" description={`${missing.join("、")} 已在目录中但未启用。`}><Button variant="outline" disabled={!online || running} onClick={() => void Promise.all(missing.map(tool => toggleTool(tool, true))).catch(report)}>一键启用</Button></SettingRow>}
     <SettingRow title="MCP 服务器" description={desktop ? (config ? `用户级配置：${config.path}` : "读取 ~/.pi/agent/mcp.json") : "MCP 服务器请在电脑端管理。"}>
       {desktop ? <div className="settings-directory-actions"><Button variant="ghost" disabled={busy} onClick={() => void showPaths()}>路径</Button><Button variant="outline" disabled={busy} onClick={() => void reload()}>刷新</Button><Button variant="default" disabled={busy} onClick={() => void addServer()}>添加</Button></div> : <span className="remote-settings-note">电脑端设置</span>}
     </SettingRow>
@@ -258,7 +267,7 @@ function PiCapabilitiesSettings({ desktop, online, running, tools }: { desktop: 
           disabled={!guiSettings.data || writingNotices} onChange={shown => void writeNotice(key, shown)} />
       </SettingRow>;
     })}
-    <SettingRow title="Codemode 模式" description="on：声明给模型的工具仅在 codemode 里被调用；only：其他工具全部隐藏，模型只能通过脚本调用。">
+    <SettingRow title="Codemode 模式" description="on：直接工具保持声明，同时允许在 codemode 脚本中调用；only：隐藏其他直接工具，模型只能通过脚本调用。">
       {desktop ? <Select label="Codemode 模式" value={guiSettings.data?.settings.codemode?.mode ?? ""} options={CODEMODE_MODE_OPTIONS} onChange={value => void writeSetting("codemode", value ? { mode: value, ...(guiSettings.data?.settings.codemode?.inlineBudget !== undefined ? { inlineBudget: guiSettings.data.settings.codemode.inlineBudget } : {}) } : null)} /> : <span className="remote-settings-note">电脑端设置</span>}
     </SettingRow>
     <SettingRow title="虚拟模型" description={capabilities?.virtualModels.length ? capabilities.virtualModels.map(model => `${model.provider}/${model.id}`).join("、") : "用 /gui-virtual-model 注册按请求路由的模型（如 router/auto）。"}><span className="remote-settings-note">{capabilities?.virtualModels.length ? `${capabilities.virtualModels.length} 个已注册` : "未注册"}</span></SettingRow>

@@ -74,13 +74,16 @@ function bridge(configuredModel?: { provider: string; id: string }, options?: { 
 
 const commands = () => sent.filter((command) => command.type !== "prompt").map((command) => command.type);
 
-it("applies a model chosen before Pi was up, then goes online with it", async () => {
+it("applies a model chosen before Pi was up, then goes online with it without showing a skeleton", async () => {
   bridge();
   deferModel(cwd, { provider: chosen.provider, id: chosen.id });
   expect(pendingModel(cwd)).toEqual({ provider: "fixture", id: "glm-5.4" });
-  await startConnection(cwd, id);
-  // get_state（连接）→ set_model → get_state（确认）→ get_state（装载历史）→ get_messages。
-  expect(commands()).toEqual(["get_state", "set_model", "get_state", "get_state", "get_messages"]);
+  const connecting = startConnection(cwd, id);
+  // 全新空会话连接期间绝不上骨架屏。
+  expect(current(id).transcript.loading).toBe(false);
+  await connecting;
+  // get_state（连接）→ set_model → get_state（确认），空新会话跳过多余的 get_state 和 get_messages。
+  expect(commands()).toEqual(["get_state", "set_model", "get_state"]);
   expect(sent[1]).toMatchObject({ type: "set_model", provider: "fixture", modelId: "glm-5.4" });
   expect(current(id).connection).toBe("online");
   expect(current(id).state?.model?.id).toBe("glm-5.4");

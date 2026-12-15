@@ -10,6 +10,7 @@ import { emptyTelemetry, observe } from "./telemetry";
 import {
   emptyTranscript,
   hydrate,
+  isQueuedPreview,
   reduceEvent,
   reduceEventBatch,
   sameModel,
@@ -883,6 +884,19 @@ async function runLoadMessages(id:string,hintSessionPath:string|undefined,genera
   }
   if(stale())return
   const sessionFile=state.sessionFile
+  // 全新空会话（非历史加载且 Pi 报告 0 条消息）：免去无意义的 sessionStamp /
+  // adoptProjection / get_messages 往返；如果用户在启动途中已经发出第一条消息的
+  // 乐观预览，保留该预览不被空列表冲掉。
+  if(!hintSessionPath&&state.messageCount===0&&!state.isStreaming&&!state.isCompacting){
+   ownTranscript(id,sessionFile)
+   const cur=current(id).transcript
+   if(cur.messages.some(isQueuedPreview)||cur.submitted){
+    if(cur.loading)patch(id,{transcript:transcriptLoading(cur,false)})
+   }else if(!sameHydratedTranscript(cur,emptyTranscript())){
+    patch(id,{transcript:emptyTranscript()})
+   }
+   return
+  }
   const readAuthoritative=async()=>{
    // Pi may be on either of two equal-length leaves. Its answer belongs to this
    // worker, not to every future opener of the same (unchanged) JSONL file.

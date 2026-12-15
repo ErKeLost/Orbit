@@ -367,36 +367,27 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
         }
         return;
       }
-      // 空会话面：按下发送才起 pi（页面本身不预先挂 runtime）。草稿先不动——起失败
-      // 的话它还得留在框里。连上之后 `owner.key` 会被搬到这条会话名下，所以下面
-      // 一律用它，而不是这次渲染时抓到的旧 key。
       let sendTarget = target;
       const startedConnection = !online;
-      if (startedConnection) {
-        if (!canStartConnection) return;
+      const hashAt = target.indexOf("#");
+      const placeholder = startedConnection && hashAt > 0 && normalizeProjectPath(target.slice(0, hashAt)) === normalizeProjectPath(scopeCwd);
+      if (startedConnection && !canStartConnection) return;
+      if (startedConnection && !placeholder) {
+        // 还没有绑定占位连接的空面：先连上拿到真实的 connectionId 再落预览。
         try {
-          const hashAt = target.indexOf("#");
-          const placeholder = hashAt > 0 && normalizeProjectPath(target.slice(0, hashAt)) === normalizeProjectPath(scopeCwd);
-          if (placeholder) {
-            // 新会话面已经绑了一条本地占位连接（`activateEmptyConnection`）：直接在这条
-            // id 上启动 Pi，不走 `connect()` 的项目路由 —— 路由可能指向同项目另一个
-            // 正在跑的标签页，复用那条连接会把两个 tab 搅进同一个会话。
-            await openWorkspaceConnection(scopeCwd, target);
-          } else {
-            await connect(scopeCwd, scopeMode);
-            // 这条面还没有连接，`connect` 起出来的那条在**全局投影**里（这条面的 scope 仍旧
-            // 是空的）。不把面绑过去的话，消息送出去了但面读的还是空投影——等于没发。
-            sendTarget = workspaceStore.getState().connectionId || scopeCwd;
-            bindEmptySurface(paneId, scopeCwd, sendTarget);
-          }
+          await connect(scopeCwd, scopeMode);
+          // 这条面还没有连接，`connect` 起出来的那条在**全局投影**里（这条面的 scope 仍旧
+          // 是空的）。不把面绑过去的话，消息送出去了但面读的还是空投影——等于没发。
+          sendTarget = workspaceStore.getState().connectionId || scopeCwd;
+          bindEmptySurface(paneId, scopeCwd, sendTarget);
         } catch (error) {
           report(error);
           return;
         }
       }
       const stillOwnsTarget = () => {
-        // 自己刚起的那条连接只存在于全局投影；已经绑定的面照旧读它自己的 scope。
-        const state = startedConnection ? workspaceStore.getState() : workspace.getState();
+        // 自己刚通过 `connect` 起出来的连接在全局投影里；已有占位/已绑定的面读它自己的 scope。
+        const state = startedConnection && !placeholder ? workspaceStore.getState() : workspace.getState();
         if ((state.connectionId || state.cwd) !== sendTarget) return false;
         // 会话 key 会从 pending 变成 session-file：那不是「用户切走了」。
         if (owner.key.startsWith("pending-")) return true;
@@ -426,7 +417,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
         }),
       ];
       // 话已经发出去了，就先在会话里出现（pi 确认时原地替换；撤回或发送失败再消失）。
-      // 没这一步，运行中发出的消息只会停在 composer 顶部那行排队条里，看着像“被收起来了”。
+      // 懒启动占位连接也立刻上乐观气泡（0ms 响应、无骨架屏），随后在后台起连接/认领预热进程。
       const showPreview = showsOptimisticPreview(previewContent.length);
       if (showPreview) {
         applyLocalEvent(sendTarget, {
@@ -434,13 +425,20 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
           id: previewId,
           message: { role: "user", content: previewUserMessage(message, previewContent), timestamp: Date.now() },
         });
-        onSubmitted();
+        if (!placeholder) onSubmitted();
       }
       try {
-        const payload = await Promise.all(images.map(async (item) => ({ type: "image" as const, data: await encodeBlobToBase64(item.blob), mimeType: item.mimeType })));
         const assertTarget = () => {
           if (!stillOwnsTarget() || isSessionReplacing(sendTarget)) throw new Error("会话已切换，请返回原会话重试");
         };
+        if (placeholder) {
+          // 新会话面已经绑了一条本地占位连接（`activateEmptyConnection`）：直接在这条
+          // id 上启动/认领 Pi，不走 `connect()` 的项目路由，且保留当前画面不出骨架屏。
+          await openWorkspaceConnection(scopeCwd, target, { keepTranscript: true });
+          assertTarget();
+          if (showPreview) onSubmitted();
+        }
+        const payload = await Promise.all(images.map(async (item) => ({ type: "image" as const, data: await encodeBlobToBase64(item.blob), mimeType: item.mimeType })));
         if (!running) {
           assertTarget();
           await ensureSessionModes(sendTarget);

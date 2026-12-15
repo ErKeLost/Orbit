@@ -125,6 +125,7 @@ const EXCLUDED: Record<string, string> = {
   set_keep_awake: "the wake assertion belongs to the machine it protects",
   automation_service_status: "reports this desktop's LaunchAgent state; the phone has no Orbit app to keep running",
   automation_service_set_enabled: "installs or removes a LaunchAgent on this desktop only",
+  pi_prewarm: "pre-warms a local desktop standby Pi process and shadow worktree; phones attach to desktop sessions instead",
   pi_connect: "hands out a webview-local event channel; phones attach instead",
   clipboard_file_paths: "reads the clipboard of the device in front of the user",
   read_file_attachment: "takes a path from a picker on this device",

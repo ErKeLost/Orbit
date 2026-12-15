@@ -69,10 +69,11 @@ export async function getProjectTrustMode():Promise<ProjectTrustMode> { if(!work
 // Pi reads `~/.pi/agent/mcp.json`; the GUI edits that file through Rust and
 // reads live connection state through the `gui-mcp` capability status.
 export type McpServerView={name:string;transport:'stdio'|'http'|'invalid';command:string|null;args:string[];url:string|null;envKeys:string[];headerKeys:string[];enabled:boolean;exposure:string|null;description:string|null;timeout:number|null}
-export type McpServerList={path:string;servers:McpServerView[];authenticated:string[]}
+export type McpServerList={path:string;servers:McpServerView[];authenticated:string[];autoEnableCodemode?:boolean}
 export async function listMcpServers():Promise<McpServerList> { if(!workspaceBackend()) throw new Error('MCP 服务器请在电脑端管理'); return invoke<McpServerList>('list_mcp_servers') }
 export async function saveMcpServer(name:string,config:Record<string,unknown>):Promise<McpServerView> { if(!workspaceBackend()) throw new Error('MCP 服务器请在电脑端管理'); return invoke<McpServerView>('save_mcp_server',{name,config}) }
 export async function deleteMcpServer(name:string):Promise<{name:string;deleted:boolean}> { if(!workspaceBackend()) throw new Error('MCP 服务器请在电脑端管理'); return invoke<{name:string;deleted:boolean}>('delete_mcp_server',{name}) }
+export async function setMcpAutoCodemode(enabled:boolean):Promise<{autoEnableCodemode:boolean}> { if(!workspaceBackend()) throw new Error('MCP 设置请在电脑端修改'); return invoke<{autoEnableCodemode:boolean}>('set_mcp_auto_codemode',{enabled}) }
 export async function mcpConfigLocation():Promise<{path:string;authPath:string;logPath:string}> { if(!workspaceBackend()) throw new Error('MCP 配置路径需要电脑端'); return invoke<{path:string;authPath:string;logPath:string}>('mcp_config_location') }
 /** Global Pi settings Orbit can write. */
 export const PI_NOTICE_KEYS=['cacheMisses','cacheWarming','compactionCosts','reasoningDrops'] as const

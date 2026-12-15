@@ -3,7 +3,7 @@ import { invoke } from "./native";
 import { sessionPathKey } from "./projects";
 import { currentPanelRevision, isSessionBusy, useWorkspace } from "./store";
 import { findBranchEntry, type BranchEntry } from "./session-branch";
-import { reduceEvent, transcriptLoading, type PiMessage, type UiRequest } from "./protocol";
+import { emptyTranscript, reduceEvent, transcriptLoading, type PiMessage, type UiRequest } from "./protocol";
 import { emptyTelemetry } from "./telemetry";
 import { runRemoteHostOperation } from "./remote-runtime";
 import {
@@ -286,7 +286,10 @@ async function changeSessionOnce(command:RpcCommand, keepPanel: boolean | undefi
  const cached=switchingTo?cachedPreviewTranscript(switchingTo):undefined
  let switchInFlight=true
  if(switching&&!swapsConnection){
-  if(cached&&switchingTo){ownTranscript(active,switchingTo,{pending:true});patch(active,{transcript:cached,error:null})}
+  if(command.type==='new_session'){
+   // 新建空白会话没有任何历史要拉，直接清空正文，绝不闪骨架屏。
+   patch(active,{transcript:emptyTranscript(),error:null})
+  }else if(cached&&switchingTo){ownTranscript(active,switchingTo,{pending:true});patch(active,{transcript:cached,error:null})}
   else {
    markSessionLoading(active)
    if(switchingTo&&!mobileRuntime()){
@@ -322,7 +325,7 @@ async function changeSessionOnce(command:RpcCommand, keepPanel: boolean | undefi
    // 还要留给用户：新进程没起来时投影要还给它。对账在这期间不能把它收养成别的标签页。
    beginConnectionHandoff(active)
    let opened:string
-   try{opened=await openWorkspaceConnection(cwd,id,command.type==='switch_session'?{sessionPath:command.sessionPath}:undefined)}
+   try{opened=await openWorkspaceConnection(cwd,id,command.type==='switch_session'?{sessionPath:command.sessionPath}:{keepTranscript:true})}
    catch(error){
     // `startConnection` 已经把 id 收掉（进程退出、快照离线）；屏幕上不能停在一条空的、离线的
     // 会话上 —— 把原连接的投影放回去，标签页会跟着投影改绑回它。用户已经切去别的面了就不动

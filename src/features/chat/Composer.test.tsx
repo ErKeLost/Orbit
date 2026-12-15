@@ -13,6 +13,7 @@ type NativeDrop = { payload: { type: "drop"; position: { x: number; y: number };
 const bridge = vi.hoisted(() => ({
   invoke: vi.fn(),
   connect: vi.fn(),
+  openWorkspaceConnection: vi.fn(),
   ensureSessionModes: vi.fn(),
   sendPrompt: vi.fn(),
   report: vi.fn(),
@@ -30,6 +31,7 @@ vi.mock("../../lib/native", () => ({ invoke: bridge.invoke }));
 vi.mock("../../lib/rpc", async (original) => ({
   ...await original<typeof import("../../lib/rpc")>(),
   connect: bridge.connect,
+  openWorkspaceConnection: bridge.openWorkspaceConnection,
   ensureSessionModes: bridge.ensureSessionModes,
   listProjectFiles: async () => [],
   request: async () => ({ commands: [] }),
@@ -53,6 +55,7 @@ beforeEach(() => {
   vi.stubGlobal("createImageBitmap", async () => ({ width: 8, height: 8, close: noop }));
   bridge.invoke.mockReset().mockResolvedValue(undefined);
   bridge.connect.mockReset();
+  bridge.openWorkspaceConnection.mockReset().mockResolvedValue("/repo#placeholder");
   bridge.ensureSessionModes.mockReset().mockResolvedValue(undefined);
   bridge.sendPrompt.mockReset();
   bridge.report.mockReset();
@@ -318,4 +321,31 @@ test("a phone cannot start a worker of its own, so the composer stays disabled",
   await pressEnter("phone");
   expect(bridge.connect).not.toHaveBeenCalled();
   expect(bridge.sendPrompt).not.toHaveBeenCalled();
+});
+
+test("placeholder lazy tab shows the user's message immediately without a skeleton while Pi connects", async () => {
+  const placeholderId = "/repo#lazy-1";
+  primeConnectionSnapshot(placeholderId);
+  patchConnectionSnapshot(placeholderId, { connection: "offline", cwd: "/repo", draft: "", state: null });
+  const ready = Promise.withResolvers<string>();
+  bridge.openWorkspaceConnection.mockReturnValue(ready.promise);
+
+  await render({ id: "lazy", connection: placeholderId });
+  await type("lazy", "马上出现，不要骨架屏");
+  await pressEnter("lazy");
+
+  // 连接尚未完成，但占位连接的草稿已清空、乐观气泡已写入且不显示骨架屏。
+  expect(bridge.openWorkspaceConnection).toHaveBeenCalledWith("/repo", placeholderId, { keepTranscript: true });
+  expect(field("lazy").value).toBe("");
+  const { connectionSnapshot } = await import("../../lib/rpc");
+  const snap = connectionSnapshot(placeholderId);
+  expect(snap?.transcript.loading).toBe(false);
+  expect(snap?.transcript.submitted).toBe(true);
+  expect(snap?.transcript.messages.length).toBe(1);
+
+  await act(async () => {
+    patchConnectionSnapshot(placeholderId, { connection: "online", state: session("lazy-1") });
+    ready.resolve(placeholderId);
+  });
+  expect(bridge.sendPrompt).toHaveBeenCalledOnce();
 });

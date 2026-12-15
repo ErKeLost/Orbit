@@ -34,6 +34,7 @@ pub(crate) struct Worker {
     pub(crate) stdin: Arc<Mutex<ChildStdin>>,
     pub(crate) cwd: PathBuf,
     pub(crate) v3_session_id: Option<String>,
+    pub(crate) shadow_connection_id: Option<String>,
 }
 #[derive(Default)]
 pub struct Bridge(pub(crate) Arc<Mutex<HashMap<String, Worker>>>);
@@ -139,26 +140,10 @@ impl Bridge {
     }
 
     pub fn stop_project(&self, project: &str) {
-        let worker = self
-            .0
-            .lock()
-            .ok()
-            .and_then(|mut workers| workers.remove(project));
-        // Do not hold the registry across process teardown: wait() can take
-        // arbitrarily long and other connections still need to make progress.
-        if let Some(worker) = worker {
-            drop(worker.stdin);
-            if let Ok(mut child) = worker.child.lock() {
-                #[cfg(windows)]
-                crate::windows::kill_tree(child.id());
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-        #[cfg(desktop)]
-        crate::workspace_coordinator::coordinator().release_connection(project);
+        stop_worker_by_id(&self.0, project);
     }
     pub fn stop(&self) {
+        crate::pi_session::shutdown_standby();
         let projects = self
             .0
             .lock()
@@ -168,6 +153,43 @@ impl Bridge {
             self.stop_project(&project);
         }
     }
+}
+
+pub(crate) fn stop_worker_by_id(
+    workers: &Arc<Mutex<HashMap<String, Worker>>>,
+    project: &str,
+) {
+    let worker = workers
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(project));
+    // Do not hold the registry across process teardown: wait() can take
+    // arbitrarily long and other connections still need to make progress.
+    let shadow_id = if let Some(worker) = worker {
+        let sid = worker.shadow_connection_id;
+        drop(worker.stdin);
+        if let Ok(mut child) = worker.child.lock() {
+            #[cfg(windows)]
+            crate::windows::kill_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        sid
+    } else {
+        None
+    };
+    #[cfg(desktop)]
+    {
+        let coordinator = crate::workspace_coordinator::coordinator();
+        coordinator.release_connection(project);
+        if let Some(sid) = shadow_id.as_deref() {
+            if sid != project {
+                coordinator.release_connection(sid);
+            }
+        }
+    }
+    #[cfg(not(desktop))]
+    let _ = shadow_id;
 }
 
 #[cfg(unix)]

@@ -2,9 +2,10 @@ import { memo, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { isSessionBusy, useWorkspace, useWorkspaceStore } from "../../lib/store";
 import { modelLabel } from "../../lib/model-meta";
-import { clearDeferredThinkingLevel, deferModel, deferThinkingLevel, expectModel, pendingModel, pendingThinkingLevel, persistDefaultModel, refresh, report, request, settleModel } from "../../lib/rpc";
+import { clearDeferredThinkingLevel, connect, deferModel, deferThinkingLevel, expectModel, openWorkspaceConnection, pendingModel, pendingThinkingLevel, persistDefaultModel, refresh, report, request, settleModel } from "../../lib/rpc";
+import { normalizeProjectPath } from "../../lib/projects";
 import { rememberThinkingLevel, useRecalledModel } from "../../lib/last-model";
-import { recallCatalog, rememberCatalog } from "../../lib/model-catalog";
+import { rememberCatalog, useRecalledCatalog } from "../../lib/model-catalog";
 import { clampThinkingLevel, recallThinkingLevels, rememberThinkingLevels, supportedThinkingLevels, type ThinkingLevel } from "../../lib/thinking-levels";
 import { sameModel, type Model, type RpcSessionState } from "../../lib/protocol";
 import { Popover } from "../../shared/ui/Popover";
@@ -64,11 +65,12 @@ function ModelPickerImpl() {
   const remembered = useRecalledModel();
   const recalled = !current && !online ? remembered : null;
   const shown = current ?? pending ?? recalled;
-  // 目录同理（见 `lib/model-catalog.ts`）：Pi 还没起来就先摆出上一份，用户此刻就能选。
-  const recalledCatalog = useMemo(() => {
-    const models = recallCatalog();
-    return models ? { models } : undefined;
-  }, []);
+  // 目录同理（见 `lib/model-catalog.ts`）：Pi 还没起来就先摆出上一份，后台预热拿到目录后立刻响应。
+  const recalledModels = useRecalledCatalog();
+  const recalledCatalog = useMemo(
+    () => (recalledModels ? { models: recalledModels } : undefined),
+    [recalledModels],
+  );
   const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
@@ -211,6 +213,18 @@ function ModelPickerImpl() {
     changingLevel.mutate(level);
   }
 
+  function wakePiForCatalog() {
+    if (runtimeTarget !== "desktop" || !project) return;
+    const live = workspace.getState();
+    if (live.connection !== "offline") return;
+    const hashAt = target.indexOf("#");
+    const placeholder = hashAt > 0 && normalizeProjectPath(target.slice(0, hashAt)) === normalizeProjectPath(project);
+    const task = placeholder
+      ? openWorkspaceConnection(project, target, { keepTranscript: true })
+      : connect(project, live.workspaceMode, { restoreLast: false });
+    void task.catch(report);
+  }
+
   return (
     <>
       <button
@@ -232,6 +246,9 @@ function ModelPickerImpl() {
           // one place the user can ask. `refetch` 不看 enabled，离线时别往 Pi 发请求。
           if (online && (models.isError || allModels.length === 0)) void models.refetch();
           if (online && levels.isError) void levels.refetch();
+          // 懒启动空面且本地完全没有目录缓存时，点开模型菜单按需拉起 Pi（认领预热进程），
+          // 避免死停在「Pi 尚未启动，暂时拿不到模型目录」。
+          if (!online && allModels.length === 0) wakePiForCatalog();
           setOpen(true);
         }}
         className="flex h-6.5 shrink-0 items-center gap-1 rounded-md px-1.5 text-ink-1 disabled:opacity-40"
@@ -287,12 +304,17 @@ function ModelPickerImpl() {
                 {search.trim()
                   ? `没有匹配“${search.trim()}”的模型`
                   : !online
-                    ? `${connection === "connecting" ? waiting : "Pi 尚未启动"}，暂时拿不到模型目录`
+                    ? connection === "connecting"
+                      ? "正在启动 Pi 并读取模型目录…"
+                      : "Pi 尚未启动，暂时拿不到模型目录"
                     : models.isError
                       ? `模型目录没有取到：${models.error instanceof Error ? models.error.message : String(models.error)}`
                       : models.isFetching
                         ? "正在从 Pi 读取模型目录…"
                         : "Pi 还没有报告任何可用模型"}
+                {!search.trim() && !online && connection === "offline" && runtimeTarget === "desktop" && project ? (
+                  <button type="button" className="composer-model-retry" onClick={wakePiForCatalog}>启动 Pi</button>
+                ) : null}
                 {!search.trim() && online && (models.isError || allModels.length === 0) ? (
                   <button type="button" className="composer-model-retry" onClick={() => void models.refetch()}>重试</button>
                 ) : null}

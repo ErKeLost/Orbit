@@ -7,10 +7,11 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 static PREPARATION_LOCK: Mutex<()> = Mutex::new(());
 
@@ -187,10 +188,18 @@ fn copy_modules(source: &Path, target: &Path) -> Result<(), String> {
     }
     let source = dunce::canonicalize(source).map_err(|e| e.to_string())?;
     let target = target.join("node_modules");
-    copy_dependency_tree(&source, &target, &source, &target)
+    let mut files = Vec::new();
+    collect_dependency_tree(&source, &target, &source, &target, &mut files)?;
+    copy_dependency_files(&files)
 }
 
-fn copy_dependency_tree(source: &Path, target: &Path, source_boundary: &Path, target_boundary: &Path) -> Result<(), String> {
+fn collect_dependency_tree(
+    source: &Path,
+    target: &Path,
+    source_boundary: &Path,
+    target_boundary: &Path,
+    files: &mut Vec<(PathBuf, PathBuf)>,
+) -> Result<(), String> {
     require_directory(source)?;
     match fs::symlink_metadata(target) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
@@ -211,12 +220,74 @@ fn copy_dependency_tree(source: &Path, target: &Path, source_boundary: &Path, ta
             if fs::symlink_metadata(&dst).is_ok() { continue; }
             create_symlink(&link, &dst, resolved.is_dir())?;
         } else if kind.is_dir() {
-            copy_dependency_tree(&src, &dst, source_boundary, target_boundary)?;
+            collect_dependency_tree(&src, &dst, source_boundary, target_boundary, files)?;
         } else if kind.is_file() {
-            copy_regular(&src, &dst)?;
+            if fs::symlink_metadata(&dst).is_ok() { continue; }
+            files.push((src, dst));
         } else {
             return Err(format!("依赖目录包含不支持的特殊文件：{}", src.display()));
         }
+    }
+    Ok(())
+}
+
+/// Copy collected dependency files in parallel using OS-native `fs::copy`
+/// (`CopyFileExW` on Windows, APFS CoW `fclonefileat` on macOS) instead of a
+/// single-threaded userspace read/write loop.
+fn copy_dependency_files(files: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let copy_one = |(src, dst): &(PathBuf, PathBuf)| -> Result<(), String> {
+        let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Err(format!("拒绝复制非普通文件：{}", src.display()));
+        }
+        if fs::symlink_metadata(dst).is_ok() {
+            return Ok(());
+        }
+        if let Err(error) = fs::copy(src, dst) {
+            let _ = fs::remove_file(dst);
+            return Err(format!("复制依赖文件失败 {}：{error}", src.display()));
+        }
+        Ok(())
+    };
+    if files.len() < 32 {
+        for pair in files {
+            copy_one(pair)?;
+        }
+        return Ok(());
+    }
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4)
+        .min(files.len());
+    let next = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let first_error: Mutex<Option<String>> = Mutex::new(None);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                if aborted.load(Ordering::Relaxed) {
+                    break;
+                }
+                let index = next.fetch_add(1, Ordering::Relaxed);
+                let Some(pair) = files.get(index) else {
+                    break;
+                };
+                if let Err(error) = copy_one(pair) {
+                    aborted.store(true, Ordering::Relaxed);
+                    let mut slot = first_error.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.is_none() {
+                        *slot = Some(error);
+                    }
+                    break;
+                }
+            });
+        }
+    });
+    if let Some(error) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(error);
     }
     Ok(())
 }
@@ -277,11 +348,16 @@ fn install_excludes(repo: &Path, patterns: &[String]) -> Result<(), String> {
     fs::create_dir_all(&info).map_err(|e| e.to_string())?;
     let path = info.join("exclude");
     let existing = fs::read_to_string(&path).unwrap_or_default();
+    let missing: Vec<&String> = patterns
+        .iter()
+        .filter(|pattern| !existing.lines().any(|line| line == pattern.as_str()))
+        .collect();
+    if missing.is_empty() && path.is_file() {
+        return Ok(());
+    }
     let mut output = OpenOptions::new().append(true).create(true).open(&path).map_err(|e| e.to_string())?;
-    for pattern in patterns {
-        if !existing.lines().any(|line| line == pattern) {
-            writeln!(output, "\n{pattern}").map_err(|e| e.to_string())?;
-        }
+    for pattern in missing {
+        writeln!(output, "\n{pattern}").map_err(|e| e.to_string())?;
     }
     output.sync_all().map_err(|e| e.to_string())
 }
@@ -299,7 +375,12 @@ fn run_setup(setup: &Setup, target: &Path, records: &Path) -> Result<(), String>
     #[cfg(unix)]
     let mut command = { let mut c = Command::new("sh"); c.args(["-c", &setup.command]); c };
     #[cfg(windows)]
-    let mut command = { let mut c = Command::new("cmd.exe"); c.args(["/D", "/S", "/C", &setup.command]); c };
+    let mut command = {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/D", "/S", "/C", &setup.command]);
+        crate::hide_window_console(&mut c);
+        c
+    };
     command.current_dir(target).stdin(Stdio::null()).stdout(log.try_clone().map_err(|e| e.to_string())?).stderr(log);
     #[cfg(unix)]
     {
@@ -321,7 +402,7 @@ fn run_setup(setup: &Setup, target: &Path, records: &Path) -> Result<(), String>
     unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL); }
     #[cfg(windows)]
     {
-        let _ = Command::new("taskkill").args(["/PID", &child.id().to_string(), "/T", "/F"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        crate::windows::kill_tree(child.id());
     }
     let _ = child.kill();
     let _ = child.wait();
@@ -474,5 +555,28 @@ mod tests {
         fs::remove_dir(source.join(".orbit")).unwrap();
         symlink(tree, source.join(".orbit")).unwrap();
         assert!(read_setup(source).unwrap_err().contains("符号链接"));
+    }
+
+    #[test]
+    fn parallel_dependency_copy_preserves_every_file_privately() {
+        let (_tmp, base, session) = fixture();
+        let source = Path::new(&session.roots[0].root_path);
+        let tree = Path::new(&session.roots[0].worktree_path);
+        for pkg in 0..8 {
+            let dir = source.join(format!("node_modules/pkg-{pkg}"));
+            fs::create_dir_all(&dir).unwrap();
+            for file in 0..8 {
+                fs::write(dir.join(format!("f-{file}.js")), format!("content-{pkg}-{file}")).unwrap();
+            }
+        }
+        prepare_with_authorization(&base, &session, false).unwrap();
+        for pkg in 0..8 {
+            for file in 0..8 {
+                let dst = tree.join(format!("node_modules/pkg-{pkg}/f-{file}.js"));
+                assert_eq!(fs::read_to_string(&dst).unwrap(), format!("content-{pkg}-{file}"));
+            }
+        }
+        fs::write(tree.join("node_modules/pkg-0/f-0.js"), "mutated").unwrap();
+        assert_eq!(fs::read_to_string(source.join("node_modules/pkg-0/f-0.js")).unwrap(), "content-0-0");
     }
 }

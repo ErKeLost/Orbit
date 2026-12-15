@@ -554,6 +554,7 @@ pub fn run() {
             text_gen::save_text_gen,
             text_gen::text_generate,
             pi_session::pi_oneshot,
+            pi_session::pi_prewarm,
             pi_session::pi_connect,
             pi_session::pi_send,
             pi_session::pi_disconnect,

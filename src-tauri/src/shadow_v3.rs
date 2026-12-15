@@ -323,7 +323,9 @@ fn git_repo_ok(repo: &Path, args: &[&str]) -> Result<String, String> {
 fn ensure_repo(base: &Path, root: &Path) -> Result<PathBuf, String> {
     let repo = repo_for(base, root);
     if repo.join("HEAD").is_file() {
-        if git_repo_ok(&repo, &["rev-parse", "--verify", "--quiet", MAIN_REF]).is_err() {
+        if !repo.join("refs").join("heads").join("main").is_file()
+            && git_repo_ok(&repo, &["rev-parse", "--verify", "--quiet", MAIN_REF]).is_err()
+        {
             if let Ok(old) = git_repo_ok(&repo, &["rev-parse", "--verify", "--quiet", "refs/heads/shadow"]) {
                 let old = old.trim();
                 if !old.is_empty() {
@@ -394,6 +396,8 @@ fn capture_tree_in_worktree(work_tree: &Path) -> Result<String, String> {
 }
 
 fn capture_tree_for_workspace(repo: &Path, work_tree: &Path) -> Result<String, String> {
+    let mutex = crate::shadow_git::repo_mutex(repo);
+    let _guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
     let repo_str = repo.to_string_lossy().into_owned();
     let wt_str = work_tree.to_string_lossy().into_owned();
     let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
@@ -424,10 +428,11 @@ fn git_checked_output(output: Output, action: &str) -> Result<String, String> {
 pub(crate) fn ensure_project(base: &Path, root: &Path) -> Result<String, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = canonical_root(root)?;
-    ensure_project_locked(base, &root)
+    let (_, commit) = ensure_project_locked(base, &root)?;
+    Ok(commit)
 }
 
-fn ensure_project_locked(base: &Path, root: &Path) -> Result<String, String> {
+fn ensure_project_locked(base: &Path, root: &Path) -> Result<(PathBuf, String), String> {
     if crate::shadow_git::is_unsafe_shadow_root(base, root) {
         return Err(format!("不支持为系统或宽泛目录建立 V3 worktree：{}", root.display()));
     }
@@ -436,11 +441,14 @@ fn ensure_project_locked(base: &Path, root: &Path) -> Result<String, String> {
     if let Ok(existing) = git_repo_ok(&repo, &["rev-parse", "--verify", "--quiet", MAIN_REF]) {
         let commit = existing.trim().to_string();
         if !commit.is_empty() {
-            let tree = git_repo_ok(&repo, &["rev-parse", &format!("{commit}^{{tree}}")]).unwrap_or_default().trim().to_string();
+            let root_key = root.to_string_lossy().into_owned();
             let mut sync = read_json::<SyncState>(&sync_file(base)).unwrap_or(SyncState { roots: Default::default() });
-            sync.roots.entry(root.to_string_lossy().into_owned()).or_insert(tree);
-            let _ = write_json(&sync_file(base), &sync);
-            return Ok(commit);
+            if !sync.roots.contains_key(&root_key) {
+                let tree = git_repo_ok(&repo, &["rev-parse", &format!("{commit}^{{tree}}")]).unwrap_or_default().trim().to_string();
+                sync.roots.insert(root_key, tree);
+                let _ = write_json(&sync_file(base), &sync);
+            }
+            return Ok((repo, commit));
         }
     }
     let tree = capture_tree_for_workspace(&repo, root)?;
@@ -449,7 +457,7 @@ fn ensure_project_locked(base: &Path, root: &Path) -> Result<String, String> {
     let mut sync = read_json::<SyncState>(&sync_file(base)).unwrap_or(SyncState { roots: Default::default() });
     sync.roots.insert(root.to_string_lossy().into_owned(), tree);
     write_json(&sync_file(base), &sync)?;
-    Ok(commit)
+    Ok((repo, commit))
 }
 
 fn main_commit(repo: &Path) -> Result<String, String> {
@@ -481,19 +489,27 @@ pub(crate) fn create_session(base: &Path, session_id: &str, roots: &[PathBuf]) -
     }
     let mut session_roots = Vec::new();
     for root in canonical {
-        let repo = ensure_repo(base, &root)?;
-        let main = ensure_project_locked(base, &root)?;
+        let (repo, main) = ensure_project_locked(base, &root)?;
         let branch = format!("session/{}", safe_session_id(session_id));
         let worktree = worktree_root(base, session_id, &root);
         if let Some(parent) = worktree.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         if !worktree.exists() {
-            if git_repo_ok(&repo, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_err() {
-                git_repo_ok(&repo, &["branch", &branch, &main])?;
-            }
             let wt_str = worktree.to_string_lossy().into_owned();
-            git_repo_ok(&repo, &["worktree", "add", "--force", &wt_str, &branch])?;
+            let branch_ref = format!("refs/heads/{branch}");
+            // Single `git worktree add -b` avoids two extra `git` subprocess spawns on Windows.
+            let created = if !repo.join("refs").join("heads").join(&branch).is_file() {
+                git_repo_ok(&repo, &["worktree", "add", "--force", "-b", &branch, &wt_str, &main])
+            } else {
+                Err(String::new())
+            };
+            if created.is_err() {
+                if git_repo_ok(&repo, &["rev-parse", "--verify", "--quiet", &branch_ref]).is_err() {
+                    git_repo_ok(&repo, &["branch", &branch, &main])?;
+                }
+                git_repo_ok(&repo, &["worktree", "add", "--force", &wt_str, &branch])?;
+            }
         }
         session_roots.push(SessionRoot {
             root_path: root.to_string_lossy().into_owned(),
@@ -1034,7 +1050,7 @@ fn worktree_git(worktree: &Path, args: &[&str]) -> Result<Output, String> {
     full.push(&wt);
     full.extend_from_slice(args);
     // Worktree has its own .git pointer; use plain git so its own index is used.
-    let output = git_command(None, &full[..], &[])?;
+    let output = git_command(None, &full[..], &identity_envs())?;
     Ok(output)
 }
 
@@ -1327,6 +1343,72 @@ pub fn shadow_v3_finish_run(app: tauri::AppHandle, session_id: String, run_id: S
 // ---------------------------------------------------------------------------
 
 #[allow(dead_code)]
+pub(crate) fn supports_roots(base: &Path, roots: &[PathBuf]) -> bool {
+    !roots.is_empty()
+        && roots
+            .iter()
+            .all(|root| !crate::shadow_git::is_unsafe_shadow_root(base, root))
+}
+
+fn standby_markers_dir(base: &Path) -> PathBuf {
+    base.join("v3").join("standby-unclaimed")
+}
+
+fn standby_marker_path(base: &Path, session_id: &str) -> PathBuf {
+    standby_markers_dir(base).join(format!("{}.marker", safe_session_id(session_id)))
+}
+
+/// Mark a pre-warmed standby session as unclaimed until `pi_connect` adopts it.
+pub(crate) fn mark_standby_unclaimed(base: &Path, session_id: &str, session_file: Option<&Path>) {
+    let dir = standby_markers_dir(base);
+    if fs::create_dir_all(&dir).is_ok() {
+        let payload = match session_file {
+            Some(file) => format!("{session_id}\n{}\n", file.to_string_lossy()),
+            None => format!("{session_id}\n"),
+        };
+        let _ = fs::write(standby_marker_path(base, session_id), payload.as_bytes());
+    }
+}
+
+/// Mark a pre-warmed standby session as claimed so startup recovery preserves it.
+pub(crate) fn clear_standby_unclaimed(base: &Path, session_id: &str) {
+    let _ = fs::remove_file(standby_marker_path(base, session_id));
+}
+
+/// Remove a pre-warmed session JSONL file only when it still contains at most the
+/// initial session header line (no messages were ever written to it).
+pub(crate) fn remove_empty_standby_session_file(file: &Path) {
+    let Ok(raw) = fs::read_to_string(file) else {
+        return;
+    };
+    let non_empty_lines = raw.lines().filter(|line| !line.trim().is_empty()).count();
+    if non_empty_lines <= 1 {
+        let _ = fs::remove_file(file);
+    }
+}
+
+/// Remove any unclaimed pre-warmed standby worktrees left behind by a prior run.
+pub(crate) fn prune_orphaned_standbys(base: &Path) {
+    let Ok(entries) = fs::read_dir(standby_markers_dir(base)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let marker = entry.path();
+        if let Ok(raw) = fs::read_to_string(&marker) {
+            let mut lines = raw.lines();
+            let session_id = lines.next().map(str::trim).unwrap_or("");
+            if !session_id.is_empty() {
+                let _ = remove_session(base, session_id, true);
+            }
+            if let Some(session_file) = lines.next().map(str::trim).filter(|p| !p.is_empty()) {
+                remove_empty_standby_session_file(Path::new(session_file));
+            }
+        }
+        let _ = fs::remove_file(&marker);
+    }
+}
+
+#[allow(dead_code)]
 pub(crate) fn session_for_app(app: &tauri::AppHandle, session_id: &str, roots: &[PathBuf]) -> Result<SessionWorkspace, String> {
     let base = app_base(app)?;
     let session = create_session(&base, session_id, roots)?;
@@ -1337,7 +1419,6 @@ pub(crate) fn session_for_app(app: &tauri::AppHandle, session_id: &str, roots: &
 pub(crate) fn supports_root(app: &tauri::AppHandle, root: &Path) -> bool {
     app_base(app).is_ok_and(|base| !crate::shadow_git::is_unsafe_shadow_root(&base, root))
 }
-
 pub(crate) fn app_base(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     use tauri::Manager;
     app.path().app_data_dir().map(|dir| dir.join("shadow-git")).map_err(|e| e.to_string())
@@ -1499,7 +1580,7 @@ mod tests {
         // Real repo should never be touched.
         git_ok(Some(&root), &["init", "-q"]).unwrap();
         git_ok(Some(&root), &["add", "-A"]).unwrap();
-        git_ok(Some(&root), &["commit", "-qm", "real base"]).unwrap();
+        git_ok(Some(&root), &["-c", "user.name=Test", "-c", "user.email=test@local", "commit", "-qm", "real base"]).unwrap();
         let real_head_before = git_ok(Some(&root), &["rev-parse", "HEAD"]).unwrap();
 
         let session_a = create_session(&base, "session-a", std::slice::from_ref(&root)).unwrap();
@@ -1765,5 +1846,38 @@ mod tests {
         assert_eq!(revert_run(&base, "run-2").unwrap().status, "reverted");
         assert_eq!(main_commit(&repo).unwrap(), main_after_revert);
         let _ = cp2;
+    }
+
+    #[test]
+    fn standby_markers_prune_only_unclaimed_and_recover_stale_index_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        assert!(supports_roots(&base, std::slice::from_ref(&root)));
+        assert!(!supports_roots(&base, &[tmp.path().to_path_buf()]));
+
+        // Simulate a stale index.lock left behind before ensure_project runs:
+        // V3 uses a private scratch index so stale repo.git/index.lock never blocks it.
+        let repo = ensure_repo(&base, &root).unwrap();
+        fs::write(repo.join("index.lock"), b"stale").unwrap();
+        let commit = ensure_project(&base, &root).unwrap();
+        assert!(!commit.is_empty());
+
+        // Create two standby sessions: claim one, leave the other unclaimed.
+        let orphan_file = tmp.path().join("orphan.jsonl");
+        fs::write(&orphan_file, "{\"type\":\"session\",\"id\":\"orbit-standby-orphan\"}\n").unwrap();
+        mark_standby_unclaimed(&base, "orbit-standby-claimed", None);
+        let claimed = create_session(&base, "orbit-standby-claimed", std::slice::from_ref(&root)).unwrap();
+        clear_standby_unclaimed(&base, "orbit-standby-claimed");
+
+        mark_standby_unclaimed(&base, "orbit-standby-orphan", Some(&orphan_file));
+        let orphan = create_session(&base, "orbit-standby-orphan", std::slice::from_ref(&root)).unwrap();
+
+        prune_orphaned_standbys(&base);
+        assert!(PathBuf::from(&claimed.roots[0].worktree_path).is_dir());
+        assert!(get_session(&base, "orbit-standby-claimed").is_some());
+        assert!(!PathBuf::from(&orphan.roots[0].worktree_path).exists());
+        assert!(get_session(&base, "orbit-standby-orphan").is_none());
+        assert!(!orphan_file.exists());
     }
 }

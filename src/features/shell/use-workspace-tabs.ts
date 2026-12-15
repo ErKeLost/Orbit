@@ -830,7 +830,7 @@ async function splitSession(paneId: string, dir: "right" | "down") {
   if (!newPaneId) return;
   const target = `${workspace.cwd}#${crypto.randomUUID()}`;
   shell.bindSessionConnection(workspace.id, newPaneId, target);
-  const actual = await openWorkspaceConnection(workspace.cwd, target, undefined, () => {
+  const actual = await openWorkspaceConnection(workspace.cwd, target, { keepTranscript: true }, () => {
     const state = useShell.getState();
     const active = state.workspaces.find(item => item.id === state.activeWorkspaceId);
     return active?.id === workspace.id && active.activePane === newPaneId && active.sessions[newPaneId]?.connectionId === target;

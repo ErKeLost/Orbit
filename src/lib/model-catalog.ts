@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from "react";
 import { readLocalState, writeLocalState } from "./local-state";
 import type { Model } from "./protocol";
 
@@ -14,6 +15,13 @@ import type { Model } from "./protocol";
  */
 const CATALOG_KEY = "pi-gui.modelCatalog.v1";
 let cache: { models: Model[]; source: unknown; json: string } | null | undefined;
+const listeners = new Set<() => void>();
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
 
 function parse(raw: string | null): Model[] | null {
   if (!raw) return null;
@@ -38,6 +46,7 @@ export function rememberCatalog(models: Model[]): void {
   }
   cache = { models, source: models, json };
   writeLocalState(CATALOG_KEY, json);
+  for (const listener of listeners) listener();
 }
 
 export function recallCatalog(): Model[] | null {
@@ -46,6 +55,11 @@ export function recallCatalog(): Model[] | null {
   const models = parse(raw);
   cache = models ? { models, source: null, json: raw ?? "" } : null;
   return models;
+}
+
+/** `recallCatalog()` 作为 React 快照：后台预热或其他面板拉到目录后，离线菜单立刻显示。 */
+export function useRecalledCatalog(): Model[] | null {
+  return useSyncExternalStore(subscribe, recallCatalog, recallCatalog);
 }
 
 /** 仅供测试：丢掉内存里的那一份，下一次重新读盘。 */

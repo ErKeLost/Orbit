@@ -127,17 +127,6 @@ export function parseCapabilities(raw: string | undefined): PiCapabilities | nul
   } catch { return null; }
 }
 
-/** Catalogued capability tools (`codemode`, `tool_search`) that are not active yet. */
-export function inactiveCapabilityTools(capabilities: PiCapabilities | null, active: string[]): string[] {
-  if (!capabilities) return [];
-  const current = new Set(active);
-  const offered = [
-    capabilities.tools.codemode ? CODEMODE_TOOL : null,
-    capabilities.tools.toolSearch ? TOOL_SEARCH_TOOL : null,
-  ];
-  return offered.filter((tool): tool is string => tool !== null && !current.has(tool));
-}
-
 export function availableMediaModels(models: MediaModelInfo[]): MediaModelInfo[] {
   return models.filter(model => model.available);
 }
