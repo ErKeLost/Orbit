@@ -152,7 +152,7 @@ export const ChatPane = memo(function ChatPane({
   }
   // WKWebView 会把原生选区的间隙涂满选区色；挂载后聊天区改用 Custom
   // Highlight API 只重绘文字（样式见 orbit.css 的 custom-selection-highlight）。
-  useSelectionHighlight(ref);
+  useSelectionHighlight(visible ? scrollerEl : null);
   // 选中回答文字后弹出浮动复制条（Orbit 同款交互）。
   const { selection: textSelection, dismissSelection: dismissTextSelection } = useTranscriptSelection(scrollerEl, true);
   const sessionFile = liveSessionFile ?? persistedSessionFile(project);

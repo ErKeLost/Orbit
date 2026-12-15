@@ -122,15 +122,24 @@ html.has-user-accent.theme-light {
  * ::selection is dropped by WebKit (falls back to the system color), so keep
  * an imperceptible tint on the native paint and let useSelectionHighlight
  * repaint the same ranges text-only via the Custom Highlight API.
+ *
+ * IMPORTANT: CSS Custom Highlight API Level 1 requires a standalone top-level
+ * `::highlight(chat-selection)` selector — descendant selectors like
+ * `.custom-selection-highlight ::highlight(...)` are ignored by WebKit.
  */
-.custom-selection-highlight ::selection,
-.custom-selection-highlight::selection {
-  background: color-mix(in srgb, var(--color-accent) 3%, transparent);
+::selection {
+  background: color-mix(in srgb, var(--color-accent) 32%, transparent);
   color: inherit;
 }
 
-.custom-selection-highlight ::highlight(chat-selection) {
-  background-color: color-mix(in srgb, var(--color-accent) 24%, transparent);
+.custom-selection-highlight ::selection,
+.custom-selection-highlight::selection {
+  background: color-mix(in srgb, var(--color-accent) 1%, transparent);
+  color: inherit;
+}
+
+::highlight(chat-selection) {
+  background-color: color-mix(in srgb, var(--color-accent) 34%, transparent);
 }
 
 /* ---- Markdown (shiki highlighting stays Orbit's own) --------------------- */
