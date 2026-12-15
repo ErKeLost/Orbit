@@ -61,10 +61,10 @@ export const TurnChangesCard = memo(function TurnChangesCard({ items, tools, ses
 
   if (!files.length) return null;
   const review = () => {
-    // Open the actual turn diff of the changed file(s), not the repository-wide
-    // source-control change list.
-    const first = files[0];
-    if (first) openTurnDiff(first);
+    const shell = useShell.getState();
+    shell.setSessionSidebarOpen(true);
+    shell.setSidebarTab("changes");
+    shell.openWorkbenchPanel("inspector", { inspectorTab: "history" });
   };
 
   return (
@@ -144,7 +144,7 @@ export const TurnChangesCard = memo(function TurnChangesCard({ items, tools, ses
           <button
             type="button"
             onClick={review}
-            title="查看本轮改动 (Diff)"
+            title="在源码管理的「变更」里查看"
             className="flex h-7 shrink-0 items-center gap-1 px-2 font-sans text-2xs text-ink-3 transition-colors duration-150 hover:bg-fill-strong hover:text-ink-1"
           >
             <Eye className="size-3" strokeWidth={1.75} />

@@ -143,19 +143,16 @@ describe("本轮改动卡", () => {
     expect(host.querySelector("[data-turn-changes]")).toBeNull();
   });
 
-  test("「查看改动」直接打开本轮对应文件的改动标签页", async () => {
+  test("「查看改动」把检视栏与侧边栏切到变更历史页", async () => {
+    useShell.setState({ sessionSidebarOpen: false, sidebarTab: "files", inspectorOpen: false, inspectorTab: "explorer" });
     await show();
     const buttons = [...host.querySelectorAll("button")];
     const review = buttons.find((button) => button.textContent?.includes("查看改动"));
     await act(async () => review?.click());
-    const tabs = openedTabs();
-    expect(tabs).toHaveLength(1);
-    expect(tabs[0]?.path).toBe("/work/app/src/a.ts");
-    expect(tabs[0]?.turn).toMatch(/^turn:\d+$/);
-    const snapshot = tabs[0]?.turn ? turnDiffSnapshot(tabs[0].turn) : undefined;
-    expect(snapshot?.changes).toHaveLength(1);
-    expect(snapshot?.additions).toBe(1);
-    expect(snapshot?.deletions).toBe(1);
+    expect(useShell.getState().sessionSidebarOpen).toBe(true);
+    expect(useShell.getState().sidebarTab).toBe("changes");
+    expect(useShell.getState().inspectorOpen).toBe(true);
+    expect(useShell.getState().inspectorTab).toBe("history");
   });
 
   test("tool 只用了 bash 改文件时，用 shadow checkpoint 的 tree diff 补上本轮改动", async () => {
