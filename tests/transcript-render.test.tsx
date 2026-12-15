@@ -85,18 +85,17 @@ describe("work fold rendering", () => {
     expect(visibleCount(html, "构建脚本")).toBe(0);
   });
 
-  test("a short prose-only phase prints once", () => {
+  test("a short non-assistant prose phase prints once", () => {
     const items = [
-      item("m1", {
-        role: "assistant",
-        stopReason: "toolUse",
+      item("n1", {
+        role: "custom",
         content: [
           { type: "text", text: "先看两条命令。" },
           { type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } },
         ],
       }),
-      item("m2", {
-        role: "assistant",
+      item("n2", {
+        role: "custom",
         stopReason: "toolUse",
         content: [
           { type: "text", text: "Summarize." },
