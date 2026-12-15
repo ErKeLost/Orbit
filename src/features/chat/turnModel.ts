@@ -26,6 +26,8 @@ export type TurnStep = {
   part?: Part;
   /** Owning assistant message index within the turn. */
   messageIndex: number;
+  /** Role of the message this step came from (assistant prose is a message, not fold narration). */
+  role: string;
   /** True while this step is the live tail of a streaming message. */
   live: boolean;
 };
@@ -120,24 +122,25 @@ function stripAgentEnvelope(text: string) {
 /** Steps for one assistant message: thinking, notes (non-final prose), tools. */
 function messageSteps(item: DisplayMessage, messageIndex: number, live: boolean, tools: Record<string, Tool>): TurnStep[] {
   const parts = contentParts(item.message);
+  const role = item.message.role ?? "";
   return parts.flatMap((part, partIndex): TurnStep[] => {
     const key = `${item.id}-${partIndex}`;
     const tail = live && partIndex === parts.length - 1;
     if (part.type === "thinking") {
       if (!part.thinking?.trim() && !(tail && !part.thinkingComplete)) return [];
-      return [{ key, kind: "think", text: part.thinking ?? "", messageIndex, live: tail && !part.thinkingComplete }];
+      return [{ key, kind: "think", text: part.thinking ?? "", messageIndex, role, live: tail && !part.thinkingComplete }];
     }
     if (part.type === "toolCall") {
-      return [{ key, kind: isImageTool(part, tools) ? "image" : "tool", part, messageIndex, live: Boolean(tools[part.id ?? ""]?.running) }];
+      return [{ key, kind: isImageTool(part, tools) ? "image" : "tool", part, messageIndex, role, live: Boolean(tools[part.id ?? ""]?.running) }];
     }
     if (part.type === "text") {
       const raw = part.text ?? "";
       const text = withoutRuntimeImageNotes(item.message.role === "custom" ? stripAgentEnvelope(raw) : raw);
       if (!text.trim()) return [];
-      return [{ key, kind: "note", text, messageIndex, live: tail }];
+      return [{ key, kind: "note", text, messageIndex, role, live: tail }];
     }
     if (part.type === "image") {
-      return [{ key, kind: "image", part, messageIndex, live: false }];
+      return [{ key, kind: "image", part, messageIndex, role, live: false }];
     }
     return [];
   });
@@ -163,7 +166,6 @@ export function projectTurn(
   const assistant = items.filter((item) => !SPECIAL_ROLES.has(item.message.role));
   const steps = assistant.flatMap((item, index) => messageSteps(item, index, streaming && index === assistant.length - 1, tools));
   const last = assistant.at(-1);
-  const lastIndex = assistant.length - 1;
   // The answer is the trailing run of prose in the final assistant message. The
   // walk itself is the whole test: a non-note step (a tool call) after the prose
   // means that prose was narration leading into the call, so it stays work.
@@ -185,18 +187,19 @@ export function projectTurn(
   );
   const imageKeys = new Set(imageSteps.map((step) => step.key));
   const workRest = steps.filter((step) => !imageKeys.has(step.key));
-  let split = workRest.length;
-  while (split > 0) {
-    const step = workRest[split - 1];
-    if (step.messageIndex !== lastIndex) break;
-    if (step.kind === "note" || (step.kind === "image" && step.part?.type === "image")) split -= 1;
-    else break;
-  }
+  // Assistant prose is a user-facing message, not fold narration. Anything the
+  // model writes to the user stays full-size even when a tool call follows it
+  // (the old trailing-only split hid pre-tool explanations inside the fold).
+  // Sub-agent envelopes / custom messages keep their fold behavior.
+  const answer = workRest.filter(
+    (step) => (step.kind === "note" && step.role === "assistant") || (step.kind === "image" && step.part?.type === "image"),
+  );
+  const answerKeys = new Set(answer.map((step) => step.key));
   return {
     items,
-    work: workRest.slice(0, split),
+    work: workRest.filter((step) => !answerKeys.has(step.key)),
     images: imageSteps,
-    answer: workRest.slice(split),
+    answer,
     specials,
     last,
   };
