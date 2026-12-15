@@ -602,6 +602,7 @@ pub fn run() {
             git::git_pr_create,
             #[cfg(desktop)]
             shadow_git::shadow_git_status,
+            #[cfg(desktop)]
             shadow_git::shadow_git_turn_changes,
             #[cfg(desktop)]
             session_worktree_remove::remove_session_worktree,
