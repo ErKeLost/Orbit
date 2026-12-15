@@ -71,7 +71,17 @@ export type AutomationRun = {
 
 type DueAutomationRun = { automation: Automation; run: AutomationRun };
 
+export type AutomationServiceStatus = {
+  supported: boolean;
+  enabled: boolean;
+  loaded: boolean;
+  label: string;
+  plistPath?: string | null;
+  detail?: string | null;
+};
+
 const AUTOMATIONS_CHANGED_EVENT = "orbit:automations-changed";
+export const AUTOMATION_SERVICE_CHANGED_EVENT = "orbit:automation-service-changed";
 
 export const automationsList = () => invoke<Automation[]>("automations_list");
 export const automationsUpsert = (input: AutomationUpsert, now = Date.now()) => invoke<Automation>("automations_upsert", { input, now });
@@ -83,6 +93,20 @@ export const automationsClaimDue = (automationId: string, expectedNextRunAt: num
   invoke<DueAutomationRun | null>("automations_claim_due", { automationId, expectedNextRunAt, nextRunAt, now });
 export const automationRunUpdate = (runId: string, status: AutomationRunStatus, sessionId?: string | null, error?: string | null, now = Date.now()) =>
   invoke<AutomationRun>("automation_run_update", { runId, status, sessionId: sessionId ?? null, error: error ?? null, now });
+export const automationServiceStatus = () => invoke<AutomationServiceStatus>("automation_service_status");
+export const automationServiceSetEnabled = (enabled: boolean) => invoke<AutomationServiceStatus>("automation_service_set_enabled", { enabled });
+
+/**
+ * The renderer only schedules automations itself when the system LaunchAgent
+ * is not installed. While the background worker is enabled it owns the
+ * schedule, recovery and execution, so two schedulers never race.
+ */
+export function shouldUseLocalScheduler(
+  runtimeTarget: string,
+  serviceEnabled: boolean | null | undefined,
+): boolean {
+  return runtimeTarget === "desktop" && serviceEnabled === false;
+}
 
 export const RUN_STATUS_LABEL: Record<AutomationRunStatus, string> = {
   pending: "等待中",

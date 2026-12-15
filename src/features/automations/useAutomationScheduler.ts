@@ -1,14 +1,17 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useWorkspace } from "../../lib/store";
 import { connectionSnapshot, report } from "../../lib/rpc";
 import { workspaceTabs } from "../shell/use-workspace-tabs";
 import {
+  AUTOMATION_SERVICE_CHANGED_EVENT,
   automationRunUpdate,
+  automationServiceStatus,
   automationsClaimDue,
   automationsList,
   automationScheduleLabel,
   automationRunsRecover,
   nextAutomationRunAt,
+  shouldUseLocalScheduler,
   type Automation,
   type AutomationRun,
 } from "../../lib/automations";
@@ -59,15 +62,43 @@ export function useAutomationScheduler() {
     return () => window.removeEventListener("orbit-turn-settled", settle);
   }, [runtimeTarget]);
 
-  // Crash recovery once per launch.
+  // Whether the system LaunchAgent owns scheduling. `null` until the first
+  // check resolves; never recover or tick before we know.
+  const [serviceEnabled, setServiceEnabled] = useState<boolean | null>(null);
   useEffect(() => {
     if (runtimeTarget !== "desktop") return;
-    void automationRunsRecover().catch(() => undefined);
+    let cancelled = false;
+    const refresh = () => {
+      void automationServiceStatus().then(
+        (status) => {
+          if (!cancelled) setServiceEnabled(status.enabled);
+        },
+        () => {
+          // If the host cannot report service status, keep the fallback alive.
+          if (!cancelled) setServiceEnabled(false);
+        },
+      );
+    };
+    refresh();
+    const timer = window.setInterval(refresh, 30_000);
+    window.addEventListener(AUTOMATION_SERVICE_CHANGED_EVENT, refresh);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener(AUTOMATION_SERVICE_CHANGED_EVENT, refresh);
+    };
   }, [runtimeTarget]);
+  const localScheduler = shouldUseLocalScheduler(runtimeTarget, serviceEnabled);
+
+  // Crash recovery once per launch (only when the renderer is the scheduler).
+  useEffect(() => {
+    if (!localScheduler) return;
+    void automationRunsRecover().catch(() => undefined);
+  }, [localScheduler]);
 
   // The tick: claim what is due right now.
   useEffect(() => {
-    if (runtimeTarget !== "desktop") return;
+    if (!localScheduler) return;
     let cancelled = false;
     const tick = async () => {
       try {
@@ -102,7 +133,7 @@ export function useAutomationScheduler() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [runtimeTarget]);
+  }, [localScheduler]);
 
   // Runs triggered by hand from the Automations screen.
   useEffect(() => {

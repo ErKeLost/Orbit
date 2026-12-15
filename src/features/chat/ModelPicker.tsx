@@ -2,9 +2,10 @@ import { memo, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { isSessionBusy, useWorkspace, useWorkspaceStore } from "../../lib/store";
 import { modelLabel } from "../../lib/model-meta";
-import { expectModel, deferModel, persistDefaultModel, pendingModel, refresh, report, request, settleModel } from "../../lib/rpc";
-import { useRecalledModel } from "../../lib/last-model";
+import { clearDeferredThinkingLevel, deferModel, deferThinkingLevel, expectModel, pendingModel, pendingThinkingLevel, persistDefaultModel, refresh, report, request, settleModel } from "../../lib/rpc";
+import { rememberThinkingLevel, useRecalledModel } from "../../lib/last-model";
 import { recallCatalog, rememberCatalog } from "../../lib/model-catalog";
+import { clampThinkingLevel, recallThinkingLevels, rememberThinkingLevels, supportedThinkingLevels, type ThinkingLevel } from "../../lib/thinking-levels";
 import { sameModel, type Model, type RpcSessionState } from "../../lib/protocol";
 import { Popover } from "../../shared/ui/Popover";
 import { Check, ChevronDown, Search } from "../../shared/ui/icons";
@@ -13,9 +14,7 @@ import { EffortSlider } from "../../components/chat/EffortSlider";
 import { effortLabel } from "../../components/chat/effort-slider-model";
 import { useSessionTarget } from "../shell/use-session-target";
 
-type ThinkingLevel = NonNullable<RpcSessionState["thinkingLevel"]>;
 type EffortLevels = { levels: ThinkingLevel[] };
-const emptyLevels: ThinkingLevel[] = [];
 const modelIdentity = (model?: Model) => [model?.provider, model?.id, model?.api, model?.baseUrl];
 
 const compactNumber = new Intl.NumberFormat("en-US", { maximumFractionDigits: 1, notation: "compact" });
@@ -51,13 +50,14 @@ function ModelPickerImpl() {
   const target = useSessionTarget();
   const workspace = useWorkspaceStore();
   const connection = useWorkspace((state) => state.connection);
+  const runtimeTarget = useWorkspace((state) => state.runtimeTarget);
   const online = connection === "online";
   const waiting = connection === "connecting" ? "Pi 还在启动" : "Pi 未连接";
   const sessionBusy = useWorkspace(isSessionBusy);
-  const locked = !online || sessionBusy;
+  const canDeferEffort = runtimeTarget !== "mobile";
   const state = useWorkspace((workspace) => workspace.state);
   const current = state?.model;
-  // Pi 进程冷启动到 `get_state` 回来要一两秒。这之前 chip 先画：用户刚选的（待 Pi 确认）优先，
+  // Pi 进程冷启动到 `get_state` 回来要几百毫秒到一两秒。这之前 chip 先画：用户刚选的（待 Pi 确认）优先，
   // 其次上一次记住的那个（见 `lib/last-model.ts`）；真实状态一到就换上。
   // 在线却没有模型不算预览：那是 Pi 真的没报告模型。
   const pending = current ? undefined : pendingModel(target);
@@ -72,6 +72,12 @@ function ModelPickerImpl() {
   const button = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
+  // 在线切模型往返期间（`set_model` 还没落定）：暂存新模型的完整元数据，既不让
+  // `get_available_thinking_levels` 抢跑撞上旧模型，又能立刻按新模型展示 Effort 档位。
+  const [switchingTo, setSwitchingTo] = useState<Model | null>(null);
+  // 离线空面（还没起 Pi）点选模型或调节 Effort 时只改 pending 缓存，不会触发 store 更新；
+  // 这里加一针让 chip 和滑块立刻换到刚选的那个。
+  const [, setChoiceRevision] = useState(0);
   const models = useQuery({
     queryKey: ["pi", "models", project, target],
     queryFn: async () => {
@@ -80,15 +86,22 @@ function ModelPickerImpl() {
       return result;
     },
     enabled: online,
+    staleTime: 5 * 60_000,
     placeholderData: recalledCatalog,
   });
   const levels = useQuery({
-    queryKey: ["pi", "levels", project, target, state?.sessionId, ...modelIdentity(current)],
-    enabled: online && !!current,
-    queryFn: () => request<EffortLevels>({ type: "get_available_thinking_levels" }, 30000, target),
+    queryKey: ["pi", "levels", ...modelIdentity(current)],
+    enabled: online && !!current && !switchingTo,
+    staleTime: 5 * 60_000,
+    queryFn: async () => {
+      const result = await request<EffortLevels>({ type: "get_available_thinking_levels" }, 30000, target);
+      if (current && result?.levels?.length) rememberThinkingLevels(current, result.levels);
+      return result;
+    },
   });
   const changingLevel = useMutation({
     mutationFn: async (level: ThinkingLevel) => {
+      clearDeferredThinkingLevel(target);
       await request({ type: "set_thinking_level", level }, 30000, target);
       const next = await refresh(target);
       if (next.thinkingLevel !== level) {
@@ -98,9 +111,14 @@ function ModelPickerImpl() {
     onError: (error) => report(new Error(`设置 Effort 失败：${error.message}`)),
   });
   const allModels = models.data?.models ?? emptyModels;
-  // 刚选的那个只有 provider/id：名字、是否推理模型从目录里查；记住的那个自带。
-  const picked = pending ? allModels.find((model) => sameModel(pending, model)) : undefined;
-  const shownName = current?.name ?? picked?.name ?? recalled?.name;
+  // 刚选的或离线记住的模型：从缓存目录补齐 `reasoning` / `thinkingLevelMap`，
+  // 这样 Pi 还没起、甚至懒启动空标签页下也能 0ms 画出准确的 Effort 档位。
+  const catalogMatch = useMemo(
+    () => (shown ? allModels.find((model) => sameModel(shown, model)) : undefined),
+    [allModels, shown],
+  );
+  const effectiveModel = switchingTo ?? (current ? (catalogMatch && !current.thinkingLevelMap ? { ...catalogMatch, ...current } : current) : catalogMatch ?? (recalled ? { ...recalled, reasoning: recalled.reasoning ?? false } : undefined));
+  const shownName = switchingTo?.name ?? current?.name ?? catalogMatch?.name ?? recalled?.name;
   // 没有 `state` 时按 chip 上画的那个模型分组：菜单一打开就是同一个 provider 的模型，和在线时一样。
   const activeProvider = shown?.provider ?? state?.model?.provider;
   const providerModels = useMemo(
@@ -133,9 +151,11 @@ function ModelPickerImpl() {
       // Pi 还没起来（或刚断、马上重连）：先记下用户要的，chip 立刻就是它；
       // 连接一上线由 `applyDeferredModel` 推给 Pi，再写默认模型。
       deferModel(target, { provider: model.provider, id: model.id });
+      setChoiceRevision((value) => value + 1);
       return;
     }
     const previous = live.state;
+    setSwitchingTo(model);
     expectModel(target, { provider: model.provider, id: model.id });
     try {
       await request({ type: "set_model", provider: model.provider, modelId: model.id }, 30000, target);
@@ -149,6 +169,8 @@ function ModelPickerImpl() {
       settleModel(target, previous ?? undefined);
       report(error);
       return;
+    } finally {
+      setSwitchingTo(null);
     }
     try {
       await persistDefaultModel(model.provider, model.id);
@@ -158,14 +180,36 @@ function ModelPickerImpl() {
   }
 
   const label = shown ? composerModelLabel(shown.id, shownName) : models.isLoading ? "Loading…" : "选择模型";
-  const namedLevels = levels.data?.levels ?? emptyLevels;
-  const showEffort = namedLevels.some(level => level !== "off") || (namedLevels.length > 0 && current?.reasoning);
-  // 预览期间档位表还没回来：按「是否推理模型 + 上次记住的档位」先把 Effort 标签画上，免得在线后宽度再跳一下。
-  // 档位属于会话不属于模型。
-  const previewReasoning = pending ? picked?.reasoning : recalled?.reasoning;
-  const previewEffort = !current && previewReasoning ? recalled?.thinkingLevel : undefined;
-  const effortDisabled = locked || changingLevel.isPending;
-  const effortStatus = levels.isLoading ? "正在从 Pi 读取 Effort 档位…" : null;
+  // 档位优先用 Pi 本次权威返回；未返回前（离线新标签 / 启动中 / 刚切模型）直接用
+  // 持久化缓存或按 `model.reasoning` + `thinkingLevelMap` 与 Pi 同口径本地推导，0ms 即时显示。
+  const liveLevels = !switchingTo && online && current ? levels.data?.levels : undefined;
+  const fallbackLevels = useMemo(
+    () => recallThinkingLevels(effectiveModel) ?? supportedThinkingLevels(effectiveModel),
+    [effectiveModel],
+  );
+  const namedLevels = liveLevels ?? fallbackLevels;
+  const showEffort = namedLevels.some(level => level !== "off") || (namedLevels.length > 0 && Boolean(effectiveModel?.reasoning));
+  const deferredLevel = pendingThinkingLevel(target);
+  const rawThinkingLevel = online && current && !switchingTo
+    ? (deferredLevel ?? state?.thinkingLevel)
+    : (deferredLevel ?? state?.thinkingLevel ?? recalled?.thinkingLevel);
+  const activeThinkingLevel = clampThinkingLevel(namedLevels, rawThinkingLevel);
+  const effortDisabled = sessionBusy || changingLevel.isPending || (!online && !canDeferEffort);
+  // 已有即时推导/缓存档位时不再展示“正在读取”占位文案。
+  const effortStatus = !showEffort && online && levels.isLoading ? "正在从 Pi 读取 Effort 档位…" : null;
+  const sliderKey = `${effectiveModel?.provider ?? ""}/${effectiveModel?.id ?? ""}/${namedLevels.join(",")}/${changingLevel.isError}`;
+
+  function chooseThinkingLevel(level: ThinkingLevel) {
+    const live = workspace.getState();
+    if (effortDisabled || isSessionBusy(live)) return;
+    if (live.connection !== "online") {
+      deferThinkingLevel(target, level);
+      rememberThinkingLevel(level);
+      setChoiceRevision((value) => value + 1);
+      return;
+    }
+    changingLevel.mutate(level);
+  }
 
   return (
     <>
@@ -194,8 +238,7 @@ function ModelPickerImpl() {
       >
         {shown ? <ModelLogo modelId={shown.id} size={16} /> : null}
         <span className="whitespace-nowrap text-2xs">{label}</span>
-        {showEffort ? <span className="shrink-0 text-2xs text-ink-3">{effortLabel(state?.thinkingLevel)}</span> : null}
-        {!showEffort && previewEffort ? <span className="shrink-0 text-2xs text-ink-3">{effortLabel(previewEffort)}</span> : null}
+        {showEffort ? <span className="shrink-0 text-2xs text-ink-3">{effortLabel(activeThinkingLevel)}</span> : null}
         <ChevronDown className={`size-3 shrink-0 text-ink-3 ${open ? "rotate-180" : ""}`} strokeWidth={1.75} />
       </button>
       {open ? (
@@ -218,7 +261,8 @@ function ModelPickerImpl() {
               <Search strokeWidth={1.75} />
               <input autoFocus value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索模型" />
             </label>
-            {!online && groups.length > 0 ? <p role="status" className="px-3 pb-2 text-2xs text-ink-3">{waiting}，现在选的模型连上后立即生效</p> : null}
+            {connection === "connecting" && groups.length > 0 ? <p role="status" className="px-3 pb-2 text-2xs text-ink-3">{waiting}，现在选的模型连上后立即生效</p> : null}
+            {connection === "offline" && groups.length > 0 ? <p role="status" className="px-3 pb-2 text-2xs text-ink-3">发送第一条消息时启动 Pi，现在选的模型立即生效</p> : null}
           </div>
           <div className="composer-model-groups">
             {groups.map((group) => (
@@ -243,7 +287,7 @@ function ModelPickerImpl() {
                 {search.trim()
                   ? `没有匹配“${search.trim()}”的模型`
                   : !online
-                    ? `${waiting}，暂时拿不到模型目录`
+                    ? `${connection === "connecting" ? waiting : "Pi 尚未启动"}，暂时拿不到模型目录`
                     : models.isError
                       ? `模型目录没有取到：${models.error instanceof Error ? models.error.message : String(models.error)}`
                       : models.isFetching
@@ -255,19 +299,16 @@ function ModelPickerImpl() {
               </p>
             ) : null}
           </div>
-          {current && (showEffort || effortStatus || levels.error) ? (
+          {effectiveModel && (showEffort || effortStatus || levels.error) ? (
             <div className="composer-effort-footer">
               {effortStatus ? <p role="status" className="text-2xs text-ink-3">{effortStatus}</p> : null}
               {showEffort ? (
                 <EffortSlider
-                  key={`${current.provider}/${current.id}/${namedLevels.join(",")}/${changingLevel.isError}`}
+                  key={sliderKey}
                   levels={namedLevels}
-                  value={state?.thinkingLevel}
+                  value={activeThinkingLevel}
                   disabled={effortDisabled}
-                  onChange={(level) => {
-                    const live = workspace.getState();
-                    if (!effortDisabled && !isSessionBusy(live) && live.connection === "online") changingLevel.mutate(level);
-                  }}
+                  onChange={chooseThinkingLevel}
                 />
               ) : null}
               {levels.error ? <p role="alert" className="composer-model-error mt-1 text-2xs">{levels.error.message}</p> : null}

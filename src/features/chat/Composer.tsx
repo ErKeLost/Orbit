@@ -5,7 +5,7 @@ import { forkSession } from "../../lib/fork";
 import { workspaceTabs } from "../shell/use-workspace-tabs";
 import { useBtwStore } from "./btwStore";
 import { perfMarkSend } from "../../lib/perf-log";
-import { applyLocalEvent, connect, ensureSessionModes, isSessionReplacing, recallQueue, report, request, sendPrompt, setBrowserUseMode, setComputerUseMode, setMultiAgentMode, steerFollowUp, stop } from "../../lib/rpc";
+import { applyLocalEvent, connect, ensureSessionModes, isSessionReplacing, openWorkspaceConnection, recallQueue, report, request, sendPrompt, setBrowserUseMode, setComputerUseMode, setMultiAgentMode, steerFollowUp, stop } from "../../lib/rpc";
 import { useSessionTarget } from "../shell/use-session-target";
 import { CHAT_PANE_ID, useActiveWorkspace, useShell } from "../shell/shellStore";
 import { encodeBlobToBase64 } from "../../lib/image-encode";
@@ -116,22 +116,20 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   const instanceId = useId();
   const pendingKey = connectionId ? `pending-connection:${connectionId}` : `pending-composer:${instanceId}`;
   const key = sessionKey ?? pendingKey;
+  // owner 按 key 换新对象（在途的异步操作继续用发起时的旧 key），但不再给输入框
+  // 换 React key 重挂载：连接拿到 sessionFile 时把 textarea 拆掉重建，会把用户正在
+  // 打的字、IME 组合和焦点全部打断（看起来就是“突然重渲染”）。
+  // 草稿搬迁放在 layout effect 里（绘制前同步完成，无空帧且不在 render 期触发 store 通知）。
   const owner = useMemo<DraftOwner>(() => ({ key }), [key]);
-  const previousOwner = useRef<DraftOwner | null>(null);
+  const previousKey = useRef(key);
   useLayoutEffect(() => {
-    const pending = previousOwner.current;
-    // 会话出现时把草稿搬到会话名下。搬的是**上一次真正用的那个 key**：连上之前它可能是
-    // `pending-composer:<instance>`（还没有连接），连上之后按现在的规则重算会得到
-    // `pending-connection:<id>`，两者不相等——按重算值比就永远搬不动，用户刚打的话
-    // 会留在一个没人再读的 key 上。
-    if (sessionKey && pending && pending.key !== sessionKey && pending.key.startsWith("pending-")) {
-      const from = pending.key;
-      pending.key = sessionKey;
-      moveComposerDraft(from, sessionKey);
+    const previous = previousKey.current;
+    previousKey.current = key;
+    if (sessionKey && previous !== key && previous.startsWith("pending-")) {
+      moveComposerDraft(previous, key);
     }
-    previousOwner.current = owner;
-  }, [owner, pendingKey, sessionKey]);
-  return <SessionComposer key={key} owner={owner} {...props} />;
+  }, [key, sessionKey]);
+  return <SessionComposer owner={owner} {...props} />;
 });
 
 function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_PANE_ID, visible = true }: ComposerProps & { owner: DraftOwner }) {
@@ -377,15 +375,24 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
       if (startedConnection) {
         if (!canStartConnection) return;
         try {
-          await connect(scopeCwd, scopeMode);
+          const hashAt = target.indexOf("#");
+          const placeholder = hashAt > 0 && normalizeProjectPath(target.slice(0, hashAt)) === normalizeProjectPath(scopeCwd);
+          if (placeholder) {
+            // 新会话面已经绑了一条本地占位连接（`activateEmptyConnection`）：直接在这条
+            // id 上启动 Pi，不走 `connect()` 的项目路由 —— 路由可能指向同项目另一个
+            // 正在跑的标签页，复用那条连接会把两个 tab 搅进同一个会话。
+            await openWorkspaceConnection(scopeCwd, target);
+          } else {
+            await connect(scopeCwd, scopeMode);
+            // 这条面还没有连接，`connect` 起出来的那条在**全局投影**里（这条面的 scope 仍旧
+            // 是空的）。不把面绑过去的话，消息送出去了但面读的还是空投影——等于没发。
+            sendTarget = workspaceStore.getState().connectionId || scopeCwd;
+            bindEmptySurface(paneId, scopeCwd, sendTarget);
+          }
         } catch (error) {
           report(error);
           return;
         }
-        // 这条面还没有连接，`connect` 起出来的那条在**全局投影**里（这条面的 scope 仍旧
-        // 是空的）。不把面绑过去的话，消息送出去了但面读的还是空投影——等于没发。
-        sendTarget = workspaceStore.getState().connectionId || scopeCwd;
-        bindEmptySurface(paneId, scopeCwd, sendTarget);
       }
       const stillOwnsTarget = () => {
         // 自己刚起的那条连接只存在于全局投影；已经绑定的面照旧读它自己的 scope。

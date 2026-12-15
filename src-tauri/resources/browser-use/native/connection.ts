@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto"
-import { chromium, type Browser, type Page } from "playwright-core"
+import type { Browser, Page } from "playwright-core"
 import { WebSocket, WebSocketServer } from "ws"
 import { createCdpRelayConnection } from "./cdp-relay.ts"
 import { PageDriver } from "./page.ts"
@@ -129,6 +129,9 @@ export class NativePage {
         else { gateway!.once("listening", done); gateway!.once("error", reject) }
       })
       const port = (gateway.address() as { port: number }).port
+      // playwright-core 首次 import 要 170ms（整个 coreBundle 求值），但只有真正连接
+      // 浏览器时才用得上。放在这里懒加载，Pi 启动（注册 browser 工具）不再为它买单。
+      const { chromium } = await import("playwright-core")
       const browser = await chromium.connectOverCDP(`ws://127.0.0.1:${port}/${ticket}`, { timeout: 10000, noDefaults: true })
       const page = browser.contexts().flatMap(context => context.pages())[0]
       if (!page) { await browser.close(); throw new Error("Native Chromium target did not expose a page") }

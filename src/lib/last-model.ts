@@ -69,6 +69,16 @@ export function rememberModel(state: RpcSessionState | null | undefined): void {
   for (const listener of listeners) listener();
 }
 
+export function rememberThinkingLevel(level: RpcSessionState["thinkingLevel"]): void {
+  if (!level) return;
+  const current = recallModel();
+  if (!current || current.thinkingLevel === level) return;
+  const next: LastModel = { ...current, thinkingLevel: level };
+  cache = next;
+  writeLocalState(LAST_MODEL_KEY, JSON.stringify(next));
+  for (const listener of listeners) listener();
+}
+
 export function recallModel(): LastModel | null {
   if (cache !== undefined) return cache;
   cache = parse(readLocalState(LAST_MODEL_KEY));

@@ -108,6 +108,8 @@ const EXCLUDED: Record<string, string> = {
   session_project: "projects this machine's session JSONL; the phone uses the Host's session.list/get_messages",
   session_image: "reads one image out of this machine's session JSONL",
   set_keep_awake: "the wake assertion belongs to the machine it protects",
+  automation_service_status: "reports this desktop's LaunchAgent state; the phone has no Orbit app to keep running",
+  automation_service_set_enabled: "installs or removes a LaunchAgent on this desktop only",
   pi_connect: "hands out a webview-local event channel; phones attach instead",
   clipboard_file_paths: "reads the clipboard of the device in front of the user",
   read_file_attachment: "takes a path from a picker on this device",

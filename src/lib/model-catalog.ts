@@ -41,9 +41,10 @@ export function rememberCatalog(models: Model[]): void {
 }
 
 export function recallCatalog(): Model[] | null {
-  if (cache !== undefined) return cache?.models ?? null;
-  const models = parse(readLocalState(CATALOG_KEY));
-  cache = models ? { models, source: null, json: "" } : null;
+  const raw = readLocalState(CATALOG_KEY);
+  if (cache !== undefined && (cache?.json ?? null) === raw) return cache?.models ?? null;
+  const models = parse(raw);
+  cache = models ? { models, source: null, json: raw ?? "" } : null;
   return models;
 }
 

@@ -406,3 +406,80 @@ fn remove_jsonl_files_clears_nested_session_history_only() {
     assert!(nested.join("keep.txt").exists());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn bundled_manifest_fast_paths_verify_node_size_and_pi_version() {
+    let root = temporary_root("manifest-fast-paths");
+    let node_dir = root.join("node-runtime");
+    let pi_dir = root.join("pi-runtime");
+    fs::create_dir_all(&node_dir).unwrap();
+    fs::create_dir_all(&pi_dir).unwrap();
+
+    let node = node_dir.join("node");
+    fs::write(&node, b"fake-node-binary").unwrap();
+    fs::write(
+        node_dir.join("runtime.json"),
+        serde_json::json!({ "version": "22.20.0", "bytes": 16 }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(
+        bundled_node_manifest_version(&node).as_deref(),
+        Some("22.20.0")
+    );
+
+    // Mismatched byte size must reject the manifest and force a live probe.
+    fs::write(
+        node_dir.join("runtime.json"),
+        serde_json::json!({ "version": "22.20.0", "bytes": 999 }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(bundled_node_manifest_version(&node), None);
+
+    // Too-old Node version must also be rejected.
+    fs::write(
+        node_dir.join("runtime.json"),
+        serde_json::json!({ "version": "20.10.0", "bytes": 16 }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(bundled_node_manifest_version(&node), None);
+
+    let cli = pi_dir.join("cli.js");
+    fs::write(&cli, "// cli").unwrap();
+    fs::write(
+        pi_dir.join("package.json"),
+        serde_json::json!({ "name": "orbit-pi-runtime", "version": "1.9.0" }).to_string(),
+    )
+    .unwrap();
+    let probe = bundled_pi_manifest_probe(&cli).expect("bundled pi manifest should resolve");
+    assert!(probe.ok);
+    assert_eq!(probe.version.as_deref(), Some("1.9.0"));
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn gui_extension_path_prefers_prebuilt_mjs_when_present_and_fresh() {
+    let root = temporary_root("prebuilt-ext");
+    let pi_dir = root.join("pi-runtime");
+    let subagents_dir = root.join("subagents");
+    fs::create_dir_all(&pi_dir).unwrap();
+    fs::create_dir_all(&subagents_dir).unwrap();
+
+    let ts_ext = root.join("gui-extension.ts");
+    let ts_sub = subagents_dir.join("entry.ts");
+    fs::write(&ts_ext, "export default function() {}").unwrap();
+    fs::write(&ts_sub, "export default function() {}").unwrap();
+    // Before bundling, falls back to TypeScript entry.
+    assert_eq!(gui_extension_path(&root), ts_ext);
+    assert_eq!(subagent_entry_path(&root), None);
+
+    // After bundling, prefers pre-bundled ESM entries.
+    let mjs_ext = pi_dir.join("gui-extension.mjs");
+    let mjs_sub = pi_dir.join("subagent-entry.mjs");
+    fs::write(&mjs_ext, "export default function() {}").unwrap();
+    fs::write(&mjs_sub, "export default function() {}").unwrap();
+    assert_eq!(gui_extension_path(&root), mjs_ext);
+    assert_eq!(subagent_entry_path(&root).as_deref(), Some(mjs_sub.as_path()));
+
+    fs::remove_dir_all(root).unwrap();
+}

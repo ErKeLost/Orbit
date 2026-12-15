@@ -739,7 +739,7 @@ pub(crate) fn read_runtime_catalog(runtime: &RuntimePaths, cwd: &std::path::Path
     let mut command = runtime.command();
     if extensions { command.args(&runtime.launch_args); } else { command.arg("--no-extensions"); }
     command.current_dir(cwd).args(["--mode", "rpc", "--offline", "--no-session", "--no-tools", "--no-skills", "--no-context-files"]);
-    command.env("NODE_PATH", &runtime.node_modules).env("JITI_FS_CACHE", "false");
+    command.env("NODE_PATH", &runtime.node_modules);
     let output = crate::channels::cli_process::run_command_with_stdin(&mut command, Stdio::from(input), Duration::from_secs(12))?;
     if output.timed_out { return Err("读取 Pi 运行时模型目录超时".into()); }
     parse_runtime_catalog(&output.stdout)
