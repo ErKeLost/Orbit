@@ -249,6 +249,10 @@ fn dispatch(base: &Path, coordinator: &WorkspaceCoordinator, request: &Value) ->
 fn capture_error_response(error: String) -> Value {
     let code = if error.starts_with("GIT_UNAVAILABLE") {
         "GIT_UNAVAILABLE"
+    } else if error.starts_with("UNSUPPORTED_ROOT") {
+        "UNSUPPORTED_ROOT"
+    } else if error.starts_with("CAPTURE_TIMEOUT") {
+        "CAPTURE_TIMEOUT"
     } else {
         "CAPTURE_FAILED"
     };

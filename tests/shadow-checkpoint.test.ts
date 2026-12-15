@@ -1,6 +1,8 @@
 import net from "node:net"
+import os from "node:os"
+import path from "node:path"
 import { describe, expect, test } from "bun:test"
-import { registerShadowCheckpoint, toolNeedsWorkspaceWriteLock } from "../src-tauri/resources/shadow-checkpoint.ts"
+import { isUnsupportedShadowRoot, registerShadowCheckpoint, toolNeedsWorkspaceWriteLock } from "../src-tauri/resources/shadow-checkpoint.ts"
 
 describe("shadow checkpoint tool classification", () => {
   test("read-only built-ins and read-only custom tools never take the write lock", () => {
@@ -90,5 +92,15 @@ describe("shadow checkpoint concurrent sessions", () => {
       else process.env.ORBIT_SHADOW_IPC_TOKEN = prevToken
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
+  })
+
+  test("skips home, desktop, and filesystem root immediately without touching shadow IPC", () => {
+    const home = os.homedir()
+    expect(isUnsupportedShadowRoot(home)).toBe(true)
+    expect(isUnsupportedShadowRoot(path.dirname(home))).toBe(true)
+    expect(isUnsupportedShadowRoot(path.join(home, "Desktop"))).toBe(true)
+    expect(isUnsupportedShadowRoot(path.join(home, "Downloads"))).toBe(true)
+    expect(isUnsupportedShadowRoot(path.parse(home).root)).toBe(true)
+    expect(isUnsupportedShadowRoot(path.join(home, "work", "my-project"))).toBe(false)
   })
 })
