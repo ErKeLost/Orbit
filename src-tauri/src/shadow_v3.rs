@@ -58,6 +58,8 @@ pub struct RunState {
     /// running | merging | conflict | merged | syncing | completed | failed | cancelled
     pub status: String,
     pub roots: Vec<RunRoot>,
+    #[serde(default)]
+    pub conflict_attempts: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -489,7 +491,7 @@ pub(crate) fn begin_run(base: &Path, session_id: &str, run_id: &str) -> Result<R
             merged_main_commit: None,
         });
     }
-    let run = RunState { run_id: run_id.to_string(), session_id: session_id.to_string(), status: "running".into(), roots, error: None };
+    let run = RunState { run_id: run_id.to_string(), session_id: session_id.to_string(), status: "running".into(), roots, conflict_attempts: 0, error: None };
     write_json(&run_file(base, run_id), &run)?;
     Ok(run)
 }
@@ -957,6 +959,85 @@ pub(crate) fn recover_transactions(base: &Path) -> Result<usize, String> {
     Ok(recovered)
 }
 
+
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinishRunOutcome {
+    pub status: String,
+    pub merged: bool,
+    pub synced: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub attempts: u8,
+}
+
+pub(crate) fn conflict_message(run: &RunState, incoming_main: &str, files: &[String]) -> String {
+    let base = run.roots.first().map(|r| r.base_commit.as_str()).unwrap_or("");
+    let end = run.roots.first().and_then(|r| r.end_commit.as_deref()).unwrap_or("");
+    format!(
+        "MERGE_CONFLICT\n\nYour changes conflict with the latest Shadow Main.\n\nRun ID: {}\nBase Commit: {}\nIncoming Main Commit: {}\nRun End Commit: {}\n\nConflicting files:\n{}\n\nResolve the conflicts in your current worktree.\nPreserve the valid changes from both sides.\nRun relevant tests before finishing.\n\nThe runtime will retry the merge automatically.",
+        run.run_id,
+        base,
+        incoming_main,
+        end,
+        files.iter().map(|f| format!("- {f}")).collect::<Vec<_>>().join("\n")
+    )
+}
+
+/// Host-owned run completion: merge -> sync; on conflict record attempts and
+/// return a structured message for the original session agent to resolve.
+pub(crate) fn finish_run(base: &Path, session_id: &str, run_id: &str, max_attempts: u8) -> Result<FinishRunOutcome, String> {
+    let merge = merge_run(base, session_id, run_id)?;
+    let mut run = read_json::<RunState>(&run_file(base, run_id)).ok_or_else(|| "run 不存在".to_string())?;
+    if merge.status == "conflict" {
+        run.conflict_attempts = run.conflict_attempts.saturating_add(1);
+        if run.conflict_attempts > max_attempts {
+            run.status = "merge_failed".into();
+            run.error = Some(format!("merge conflict retries exceeded ({max_attempts})"));
+            write_json(&run_file(base, run_id), &run)?;
+            return Ok(FinishRunOutcome {
+                status: "merge_failed".into(),
+                merged: false,
+                synced: false,
+                conflict_files: merge.conflict_files,
+                message: None,
+                attempts: run.conflict_attempts,
+            });
+        }
+        write_json(&run_file(base, run_id), &run)?;
+        let incoming = run.roots.first().and_then(|r| r.merged_main_commit.clone()).unwrap_or_default();
+        let message = conflict_message(&run, &incoming, &merge.conflict_files);
+        return Ok(FinishRunOutcome {
+            status: "conflict".into(),
+            merged: false,
+            synced: false,
+            conflict_files: merge.conflict_files,
+            message: Some(message),
+            attempts: run.conflict_attempts,
+        });
+    }
+    if !merge.merged {
+        return Ok(FinishRunOutcome { status: merge.status, merged: false, synced: false, conflict_files: merge.conflict_files, message: None, attempts: run.conflict_attempts });
+    }
+    let sync = sync_run(base, session_id, run_id)?;
+    let status = if sync.synced { "completed".to_string() } else { "sync_failed".to_string() };
+    Ok(FinishRunOutcome {
+        status,
+        merged: true,
+        synced: sync.synced,
+        conflict_files: Vec::new(),
+        message: None,
+        attempts: run.conflict_attempts,
+    })
+}
+
+#[tauri::command]
+pub fn shadow_v3_finish_run(app: tauri::AppHandle, session_id: String, run_id: String, max_attempts: Option<u8>) -> Result<FinishRunOutcome, String> {
+    finish_run(&app_base(&app)?, &session_id, &run_id, max_attempts.unwrap_or(3))
+}
 
 // ---------------------------------------------------------------------------
 // Tauri command surface (UI wiring can follow; backend APIs are ready)

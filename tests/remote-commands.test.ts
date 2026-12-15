@@ -85,6 +85,7 @@ const EXCLUDED: Record<string, string> = {
   shadow_v3_fork_from_checkpoint: "desktop shadow Git V3 checkpoint fork",
   shadow_v3_revert_run: "desktop shadow Git V3 run revert",
   shadow_v3_recover_transactions: "desktop shadow Git V3 transaction journal recovery",
+  shadow_v3_finish_run: "desktop shadow Git V3 host-owned merge/sync/conflict completion",
   list_provider_auth: "local Provider settings and account management; remote setup is not exposed",
   logout_provider: "local Provider settings and account management; remote setup is not exposed",
   start_provider_login: "local Provider settings and account management; remote setup is not exposed",

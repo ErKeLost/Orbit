@@ -638,6 +638,8 @@ pub fn run() {
             #[cfg(desktop)]
             shadow_v3::shadow_v3_recover_transactions,
             #[cfg(desktop)]
+            shadow_v3::shadow_v3_finish_run,
+            #[cfg(desktop)]
             session_worktree_remove::remove_session_worktree,
             #[cfg(desktop)]
             session_worktrees::create_session_worktree,

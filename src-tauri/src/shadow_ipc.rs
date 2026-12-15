@@ -41,6 +41,7 @@ pub(crate) fn ensure_server(app: &tauri::AppHandle) -> Option<IpcInfo> {
                 .ok()
                 .map(|dir| dir.join("shadow-git"))?;
             shadow_git::start_recovery(base.clone());
+            let _ = crate::shadow_v3::recover_transactions(&base);
             let listener = match TcpListener::bind(("127.0.0.1", 0)) {
                 Ok(listener) => listener,
                 Err(error) => {
@@ -241,6 +242,41 @@ fn dispatch(base: &Path, coordinator: &WorkspaceCoordinator, request: &Value) ->
                 .filter_map(|(id, outcome)| outcome.err().map(|error| json!({"id": id, "error": error})))
                 .collect();
             json!({"ok": failures.is_empty(), "result": {"failures": failures}})
+        }
+        "v3.session.ensure" => {
+            let session_id = request.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            let paths = match request_roots(request) { Ok(paths) => paths, Err(error) => return json!({"ok": false, "code": "BAD_REQUEST", "message": error}) };
+            match crate::shadow_v3::create_session(base, session_id, &paths) {
+                Ok(session) => json!({"ok": true, "result": session}),
+                Err(error) => json!({"ok": false, "code": "V3_SESSION_FAILED", "message": error}),
+            }
+        }
+        "v3.run.begin" => {
+            let session_id = request.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            let run_id = request.get("runId").and_then(Value::as_str).unwrap_or("");
+            match crate::shadow_v3::begin_run(base, session_id, run_id) {
+                Ok(run) => json!({"ok": true, "result": run}),
+                Err(error) => json!({"ok": false, "code": "V3_RUN_FAILED", "message": error}),
+            }
+        }
+        "v3.checkpoint" => {
+            let session_id = request.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            let run_id = request.get("runId").and_then(Value::as_str).unwrap_or("");
+            let iteration_id = request.get("iterationId").and_then(Value::as_str).unwrap_or("");
+            let message_id = request.get("messageId").and_then(Value::as_str);
+            match crate::shadow_v3::checkpoint_iteration(base, session_id, run_id, iteration_id, message_id) {
+                Ok(cp) => json!({"ok": true, "result": cp}),
+                Err(error) => json!({"ok": false, "code": "V3_CHECKPOINT_FAILED", "message": error}),
+            }
+        }
+        "v3.run.finish" => {
+            let session_id = request.get("sessionId").and_then(Value::as_str).unwrap_or("");
+            let run_id = request.get("runId").and_then(Value::as_str).unwrap_or("");
+            let max_attempts = request.get("maxAttempts").and_then(Value::as_u64).unwrap_or(3) as u8;
+            match crate::shadow_v3::finish_run(base, session_id, run_id, max_attempts) {
+                Ok(outcome) => json!({"ok": true, "result": outcome}),
+                Err(error) => json!({"ok": false, "code": "V3_MERGE_FAILED", "message": error}),
+            }
         }
         other => json!({"ok": false, "code": "UNKNOWN_OP", "message": format!("unknown op: {other}")}),
     }
