@@ -6,6 +6,19 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.141
+
+- **恢复同工作区多会话并发执行（不再因 `WORKSPACE_BUSY` 强行中止其他标签页）**：
+  - 影子 Git 检查点（`shadow-checkpoint.ts`）改为纯观测模式：当工作区快照租约被另一个正在运行的会话持有时，并发会话不再拦截工具调用、不再调用 `ctx.abort()` 中止本轮运行或弹出告警，而是自动跳过本次影子快照继续并发执行，仍通过工具级改动汇总呈现本轮文件改动；`write_text_file` 编辑器保存同步改为非阻塞尽力加锁。
+- **彻底解决 Effort 档位初始不显示与切模型加载慢（0ms 即时响应）**：
+  - 新增与 Pi 同口径的本地同步推导与按模型持久化缓存（`thinking-levels.ts`），并补齐 `deferThinkingLevel` / `applyDeferredThinkingLevel` 延迟下发链路：无论是在懒启动空标签页（offline）、冷启动连接中（connecting），还是在线切换模型往返期间，Effort 滑块与芯片标签都 0ms 即时显示且可直接拖动调节，不再抢跑撞上旧模型。
+- **大幅压缩应用与 Pi 初始化启动耗时（Pi 启动 2.55s → 0.56s，约 4.5× 提速）**：
+  - 将预编译的 ESM 扩展（`pi-runtime/gui-extension.mjs` 与 `subagent-entry.mjs`）正式接入 `bridge.rs` 与 `ORBIT_SUBAGENT_ENTRY`（跳过每次 ~815ms 的 Babel/jiti 转译），移除禁用 `JITI_FS_CACHE`（对用户全局 `.ts` 扩展再省 ~1,180ms），并懒加载 `playwright-core`。
+  - `RuntimePaths::resolve` 对内置 Node 与内置 Pi 通过 manifest 校验快速读取版本号，冷启动 `discover` 跳过同步拉起 `node --version` + `cli.js --version`（~400–1,000ms → ~2ms）；新建标签页与切换项目采用懒启动占位连接，并修复 `Composer` render 期草稿迁移、离线 `⌘N` / 会话页按钮状态及 `launchctl` 主线程阻塞。
+- **修复聊天正文选中文字高亮几乎看不见的问题**：
+  - 将 `orbit.css` 中被 WebKit 忽略的后代选择器 `.custom-selection-highlight ::highlight(chat-selection)` 改为 CSS Custom Highlight API 规范要求的顶层 `::highlight(chat-selection)`，并适当提高选中高亮对比度（34% 强调色）；同时重构 `useSelectionHighlight` 改接真实 `scrollerEl` 并使用跨保活标签页共享同步器，避免隐藏的保活标签把当前标签的选中高亮删掉。
+- **内置后台自动化常驻 worker 与 macOS LaunchAgent 服务**：支持在关闭 Orbit 后按计划在后台继续运行自动化任务，应用启动与每 30 秒的状态轮询移至后台线程不阻塞 UI。
+
 ## v1.0.140
 
 - **恢复「查看改动」按钮原有行为**：保留本轮改动卡文件行点击打开对应文件「本轮改动」Diff 的能力；卡片底部「查看改动」按钮恢复为打开源码管理的「变更」历史页（v1.0.139 误改的部分已回滚）。其余 WORKSPACE_BUSY 提示、被拦截 Edit/Write diff 隐藏与并发终止区分保持不变。
