@@ -15,6 +15,8 @@
  */
 
 import net from "node:net"
+import os from "node:os"
+import path from "node:path"
 import { existsSync, readFileSync } from "node:fs"
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
 import { storedRoots } from "./workspace.ts"
@@ -95,7 +97,34 @@ function ipcEnabled(): boolean {
   return Number.isFinite(port) && port > 0 && ipcToken().length > 0
 }
 
-function callHost(payload: Record<string, unknown>, timeoutMs = 120_000): Promise<RpcReply> {
+const SHADOW_IPC_TIMEOUT_MS = 5_000
+
+function normalizeRootForCompare(dir: string): string {
+  return path.resolve(dir).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase()
+}
+
+/**
+ * Skip shadow-git snapshots on the user's home directory, filesystem root, or
+ * broad OS user folders (`Desktop`, `Downloads`, `Documents`, `Library`):
+ * snapshotting them copies gigabytes and blocks tool execution & mid-turn
+ * steering delivery.
+ */
+export function isUnsupportedShadowRoot(dir: string): boolean {
+  if (!dir.trim()) return true
+  const resolved = path.resolve(dir)
+  if (path.dirname(resolved) === resolved) return true
+  const norm = normalizeRootForCompare(resolved)
+  const home = normalizeRootForCompare(os.homedir())
+  if (home && (norm === home || home.startsWith(`${norm}/`))) return true
+  if (home) {
+    for (const broad of ["desktop", "documents", "downloads", "library", "pictures", "movies", "music"]) {
+      if (norm === `${home}/${broad}`) return true
+    }
+  }
+  return false
+}
+
+function callHost(payload: Record<string, unknown>, timeoutMs = SHADOW_IPC_TIMEOUT_MS): Promise<RpcReply> {
   if (!ipcEnabled()) return Promise.resolve({ ok: false, code: "IPC_DISABLED", message: "shadow IPC disabled" })
   const port = ipcPort()
   const token = ipcToken()
@@ -240,7 +269,7 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
   })
 
   pi.on("tool_call", async (event, ctx) => {
-    if (!ipcEnabled()) return undefined
+    if (!ipcEnabled() || gitUnavailable) return undefined
     if (!sessionId) sessionId = ctx.sessionManager.getSessionId()
     if (!runId) runId = `${sessionId}:bootstrap`
     if (!iterationId) iterationId = `${runId}:${currentTurnIndex}`
@@ -249,6 +278,10 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     if (lock && lock.owner.iterationId === iterationId) return undefined
 
     const roots = workspaceRoots(ctx)
+    if (roots.some(isUnsupportedShadowRoot)) {
+      gitUnavailable = true
+      return undefined
+    }
     const reply = await callHost({
       op: "lock.acquire",
       roots,
@@ -294,8 +327,9 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     // hold the workspace lock, so this capture is coordinated and synchronous.
     const baseline = await callHost({ op: "baseline.ensure", roots, owner: lock.owner })
     if (!baseline.ok) {
-      if (baseline.code === "GIT_UNAVAILABLE") {
+      if (baseline.code === "GIT_UNAVAILABLE" || baseline.code === "UNSUPPORTED_ROOT" || baseline.code === "CAPTURE_TIMEOUT" || baseline.code === "IPC_TIMEOUT") {
         gitUnavailable = true
+        await releaseLock(`baseline_${baseline.code.toLowerCase()}`)
       } else {
         console.error(`[orbit-shadow] baseline failed: ${baseline.code ?? ""} ${baseline.message ?? ""}`)
         reportDiagnostic(ctx, { status: "baseline_failed", error: baseline.message ?? baseline.code ?? "baseline failed" })
@@ -320,9 +354,9 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
           timestamp: Date.now(),
         })
         if (!reply.ok) {
-          if (reply.code === "GIT_UNAVAILABLE") {
+          if (reply.code === "GIT_UNAVAILABLE" || reply.code === "UNSUPPORTED_ROOT" || reply.code === "CAPTURE_TIMEOUT" || reply.code === "IPC_TIMEOUT") {
             gitUnavailable = true
-            reportDiagnostic(ctx, { status: "git_unavailable" })
+            reportDiagnostic(ctx, { status: reply.code.toLowerCase() })
           } else {
             console.error(`[orbit-shadow] capture failed: ${reply.code ?? ""} ${reply.message ?? ""}`)
             reportDiagnostic(ctx, { status: "capture_failed", error: reply.message ?? reply.code ?? "capture failed" })

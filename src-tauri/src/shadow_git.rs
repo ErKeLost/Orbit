@@ -18,11 +18,15 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
+
+const CAPTURE_GIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SHADOW_REF: &str = "refs/heads/shadow";
 const SHADOW_VERSION: u32 = 2;
@@ -151,6 +155,9 @@ pub(crate) fn baseline_ensure_at(
         return Err("GIT_UNAVAILABLE".into());
     }
     let canonical_roots = canonical_roots(roots)?;
+    if canonical_roots.iter().any(|root| is_unsafe_shadow_root(base, root)) {
+        return Err("UNSUPPORTED_ROOT: 跳过主目录或系统目录的影子快照".into());
+    }
     let capture_guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _journal_guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut journal = load_journal(base);
@@ -218,10 +225,16 @@ pub(crate) fn capture_at(
     if git_version().is_none() {
         return Err("GIT_UNAVAILABLE".into());
     }
+    let preflight = canonical_roots(roots);
+    if let Ok(resolved) = &preflight {
+        if resolved.iter().any(|root| is_unsafe_shadow_root(base, root)) {
+            return Err("UNSUPPORTED_ROOT: 跳过主目录或系统目录的影子快照".into());
+        }
+    }
     let _capture_guard = CAPTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _journal_guard = JOURNAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut journal = load_journal(base);
-    let canonical_roots = match canonical_roots(roots) {
+    let canonical_roots = match preflight {
         Ok(roots) => roots,
         Err(error) => {
             record_capture_failed(
@@ -808,10 +821,160 @@ fn git_at_ok(repo: &Path, work_tree: Option<&Path>, config_args: &[&str], args: 
     git_at_ok_env(repo, work_tree, config_args, args, &[])
 }
 
+fn canonical_existing_ancestor(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(canonical) = dunce::canonicalize(&current) {
+            return canonical;
+        }
+        if !current.pop() {
+            return path.to_path_buf();
+        }
+    }
+}
+
+/// Never run `git add -A` against the user's home directory, filesystem root,
+/// broad OS user folders (`Desktop`, `Downloads`, `Documents`, `Library`), or
+/// any directory that contains the shadow-git storage directory itself. Doing
+/// so recursively copies gigabytes into `shadow-git/` and stalls tool calls and
+/// steering delivery for minutes.
+fn is_unsafe_shadow_root(base: &Path, root: &Path) -> bool {
+    let root = dunce::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if root.parent().is_none() {
+        return true;
+    }
+    let base_anchor = canonical_existing_ancestor(base);
+    if base_anchor.starts_with(&root) {
+        return true;
+    }
+    if let Ok(home) = crate::bridge::home_dir() {
+        let home = dunce::canonicalize(&home).unwrap_or(home);
+        if home == root || home.starts_with(&root) {
+            return true;
+        }
+        for broad in ["Desktop", "Documents", "Downloads", "Library", "Pictures", "Movies", "Music"] {
+            let candidate = home.join(broad);
+            if candidate == root {
+                return true;
+            }
+            if let Ok(canonical) = dunce::canonicalize(&candidate) {
+                if canonical == root {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        for system in ["/tmp", "/private/tmp", "/var", "/private/var", "/etc", "/private/etc", "/Applications", "/Users", "/home"] {
+            if Path::new(system) == root {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn git_at_output_timed(
+    repo: &Path,
+    work_tree: Option<&Path>,
+    args: &[&str],
+    envs: &[(&str, String)],
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    let mut command = crate::git::git_cmd();
+    for config in [
+        "core.autocrlf=false",
+        "core.safecrlf=false",
+        "core.fileMode=false",
+        "core.quotepath=false",
+    ] {
+        command.arg("-c").arg(config);
+    }
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    command.env("GIT_TERMINAL_PROMPT", "0");
+    command.arg("--git-dir").arg(repo);
+    if let Some(tree) = work_tree {
+        command.arg("--work-tree").arg(tree);
+        command.current_dir(tree);
+    }
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| format!("无法运行 git：{error}"))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_thread.join();
+                    let _ = stderr_thread.join();
+                    return Err(format!(
+                        "CAPTURE_TIMEOUT: git {} 超过 {}s 未完成，已中止快照",
+                        args.first().copied().unwrap_or(""),
+                        timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_thread.join();
+                let _ = stderr_thread.join();
+                return Err(format!("等待 git 进程失败：{error}"));
+            }
+        }
+    };
+    let stdout = stdout_thread.join().unwrap_or_default();
+    let stderr = stderr_thread.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 fn capture_tree(repo: &Path, root: &Path) -> Result<String, String> {
-    git_at_ok(repo, Some(root), &[], &["add", "-A"])?;
-    let tree = git_at_ok(repo, Some(root), &[], &["write-tree"])?;
-    let tree = tree.trim().to_string();
+    let add = git_at_output_timed(repo, Some(root), &["add", "-A"], &[], CAPTURE_GIT_TIMEOUT)?;
+    if !add.status.success() {
+        return Err(format!(
+            "git add 失败：{}",
+            String::from_utf8_lossy(&add.stderr).trim()
+        ));
+    }
+    let write = git_at_output_timed(repo, Some(root), &["write-tree"], &[], CAPTURE_GIT_TIMEOUT)?;
+    if !write.status.success() {
+        return Err(format!(
+            "git write-tree 失败：{}",
+            String::from_utf8_lossy(&write.stderr).trim()
+        ));
+    }
+    let tree = String::from_utf8_lossy(&write.stdout).trim().to_string();
     if tree.is_empty() {
         return Err("git write-tree 未返回 tree".into());
     }
@@ -1684,5 +1847,27 @@ mod tests {
         // An unknown session or a later `since` yields no files, never errors.
         assert!(turn_changes_at(&base, "other-session", 500_000).unwrap().is_empty());
         assert!(turn_changes_at(&base, "s-turn", 9_000_000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn unsafe_roots_like_home_and_base_ancestors_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let nested_base = tmp.path().join("app-data/shadow-git");
+        let project = project(tmp.path(), "real-project");
+
+        // An ancestor containing the shadow-git storage directory must be rejected.
+        assert!(is_unsafe_shadow_root(&nested_base, tmp.path()));
+        // A normal project sibling directory is eligible.
+        assert!(!is_unsafe_shadow_root(&nested_base, &project));
+        // The user's home directory and filesystem root must always be rejected.
+        if let Ok(home) = crate::bridge::home_dir() {
+            let home = dunce::canonicalize(&home).unwrap_or(home);
+            assert!(is_unsafe_shadow_root(&nested_base, &home));
+            if let Some(parent) = home.parent() {
+                assert!(is_unsafe_shadow_root(&nested_base, parent));
+            }
+            let err = baseline_ensure_at(&nested_base, "ws-home", "s1", "r1", &[home]).unwrap_err();
+            assert!(err.starts_with("UNSUPPORTED_ROOT"));
+        }
     }
 }
