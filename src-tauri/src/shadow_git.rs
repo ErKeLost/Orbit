@@ -142,8 +142,11 @@ static FINALIZER: OnceLock<Option<Sender<PathBuf>>> = OnceLock::new();
 // Capture and finalization
 // ---------------------------------------------------------------------------
 
-/// Ensure a baseline checkpoint exists for a workspace. Must be called while
-/// the caller holds the workspace lock. Idempotent for an existing workspace.
+/// Ensure a baseline checkpoint exists for this run. Must be called while the
+/// caller holds the workspace lock. Idempotent for an existing (session, run),
+/// but a new run captures a fresh baseline: the workspace may have changed
+/// outside any session (git rebase/commit, another tool) since the last run,
+/// and the turn-diff card must not attribute that drift to the new turn.
 pub(crate) fn baseline_ensure_at(
     base: &Path,
     workspace_id: &str,
@@ -167,6 +170,9 @@ pub(crate) fn baseline_ensure_at(
         .rev()
         .find(|checkpoint| {
             checkpoint.workspace_id == workspace_id
+                && checkpoint.session_id == session_id
+                && checkpoint.run_id == run_id
+                && checkpoint.iteration_id == "baseline"
                 && checkpoint.status != CheckpointStatus::CaptureFailed
                 && !checkpoint.roots.is_empty()
         })
@@ -1136,8 +1142,6 @@ pub struct TurnDiffFile {
     pub patch: String,
 }
 
-const EMPTY_TREE_HASH: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
 /// Compute file-level changes for one user turn from the durable checkpoint
 /// journal, using the same baseline/parent trees the checkpoint captured. This
 /// is independent of which tool (edit/write/bash/script/MCP) wrote the files.
@@ -1176,10 +1180,15 @@ pub(crate) fn turn_changes_at(base: &Path, session_id: &str, since_ms: i64) -> R
     window.sort_by_key(|checkpoint| checkpoint.created_at);
     let first = window[0];
     let last = window[window.len() - 1];
+    // Only a parent captured for the same session and run is a valid turn
+    // baseline. A checkpoint from an earlier session/run may be arbitrarily
+    // stale (the repo can be rebased or committed while no agent is running),
+    // and diffing against it paints those external changes as this turn's.
     let start_roots: HashMap<String, String> = first
         .parent_checkpoint_id
         .as_deref()
         .and_then(|parent_id| journal.checkpoints.iter().find(|checkpoint| checkpoint.id == parent_id))
+        .filter(|parent| parent.session_id == first.session_id && parent.run_id == first.run_id)
         .map(|parent| {
             parent
                 .roots
@@ -1188,14 +1197,22 @@ pub(crate) fn turn_changes_at(base: &Path, session_id: &str, since_ms: i64) -> R
                 .collect()
         })
         .unwrap_or_default();
+    // Without a trusted baseline, start from this window's earliest captured
+    // tree rather than an empty tree: an empty baseline would report the whole
+    // repository as added. A missing root is skipped for the same reason.
+    let first_roots: HashMap<String, String> = first
+        .roots
+        .iter()
+        .map(|root| (root_key(Path::new(&root.root_path)), root.tree_hash.clone()))
+        .collect();
 
     let mut files = Vec::new();
     for root in &last.roots {
         let end_tree = root.tree_hash.as_str();
-        let start_tree = start_roots
-            .get(&root_key(Path::new(&root.root_path)))
-            .map(String::as_str)
-            .unwrap_or(EMPTY_TREE_HASH);
+        let key = root_key(Path::new(&root.root_path));
+        let Some(start_tree) = start_roots.get(&key).or_else(|| first_roots.get(&key)).map(String::as_str) else {
+            continue;
+        };
         if start_tree == end_tree {
             continue;
         }
@@ -1847,6 +1864,67 @@ mod tests {
         // An unknown session or a later `since` yields no files, never errors.
         assert!(turn_changes_at(&base, "other-session", 500_000).unwrap().is_empty());
         assert!(turn_changes_at(&base, "s-turn", 9_000_000).unwrap().is_empty());
+    }
+
+    #[test]
+    fn new_session_turn_ignores_changes_made_before_the_turn() {
+        if git_version().is_none() {
+            return;
+        }
+        let (_tmp, base, root) = temp_root();
+        let ws = workspace_id(&[root.clone()]);
+
+        // Session A ends with a checkpoint.
+        let old_baseline = baseline_ensure_at(&base, &ws, "s-a", "r-a", &[root.clone()]).unwrap();
+        fs::write(root.join("a.txt"), "session-a\n").unwrap();
+        let mut a_meta = meta("a-1");
+        a_meta.timestamp_ms = Some(1_000_000);
+        capture_at(&base, &ws, "s-a", "r-a", "r-a:1", &a_meta, &[root.clone()]).unwrap();
+        finalize_pending_at(&base, false);
+
+        // The repo changes outside any session (git rebase/commit, another tool).
+        fs::write(root.join("a.txt"), "outside\n").unwrap();
+        fs::write(root.join("external.txt"), "added outside\n").unwrap();
+
+        // New session gets its own baseline instead of inheriting session A's tree.
+        let baseline = baseline_ensure_at(&base, &ws, "s-b", "r-b", &[root.clone()]).unwrap();
+        assert_eq!(baseline.iteration_id, "baseline");
+        assert_ne!(baseline.roots[0].tree_hash, old_baseline.roots[0].tree_hash);
+        let again = baseline_ensure_at(&base, &ws, "s-b", "r-b", &[root.clone()]).unwrap();
+        assert_eq!(again.id, baseline.id);
+
+        // Read-only iteration still records a checkpoint, using the fresh baseline.
+        let mut b_meta = meta("b-1");
+        b_meta.timestamp_ms = Some(2_000_000);
+        capture_at(&base, &ws, "s-b", "r-b", "r-b:1", &b_meta, &[root.clone()]).unwrap();
+        finalize_pending_at(&base, false);
+        let files = turn_changes_at(&base, "s-b", 1_500_000).unwrap();
+        assert!(
+            files.is_empty(),
+            "external changes leaked into the new turn: {:?}",
+            files.iter().map(|file| &file.path).collect::<Vec<_>>()
+        );
+
+        // A real change during session B's turn is still reported.
+        fs::write(root.join("a.txt"), "agent-b\n").unwrap();
+        let mut b2_meta = meta("b-2");
+        b2_meta.timestamp_ms = Some(2_500_000);
+        capture_at(&base, &ws, "s-b", "r-b", "r-b:2", &b2_meta, &[root.clone()]).unwrap();
+        finalize_pending_at(&base, false);
+        let files = turn_changes_at(&base, "s-b", 1_500_000).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].path.ends_with("a.txt"));
+        assert_eq!(files[0].additions, 1);
+        assert_eq!(files[0].deletions, 1);
+
+        // Old journals without a per-run baseline must not diff a new session's
+        // first checkpoint against another session's tree.
+        fs::write(root.join("a.txt"), "detached\n").unwrap();
+        let mut c_meta = meta("c-1");
+        c_meta.timestamp_ms = Some(3_000_000);
+        capture_at(&base, &ws, "s-c", "r-c", "r-c:1", &c_meta, &[root.clone()]).unwrap();
+        finalize_pending_at(&base, false);
+        assert!(turn_changes_at(&base, "s-c", 2_900_000).unwrap().is_empty());
     }
 
     #[test]
