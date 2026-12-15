@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.135
+
+- **Workspace 级 Shadow Git Checkpoint V2**：新增 Rust Workspace Coordinator，以 canonical workspace roots 为单位管理跨会话/跨 worktree 的写锁；同一 iteration 的并行工具共享 ownership，只读工具不拿锁；锁冲突时 `WORKSPACE_BUSY` 直接中止当前 run 而不等待。每个 mutating iteration 在 Pi `turn_end` barrier 同步执行 `git add -A` + `write-tree`，把不可变 tree hash、临时保护 ref 与完整 checkpoint journal 持久化后才释放锁，后台再异步 `commit-tree` / `update-ref` / 更新 state，支持崩溃恢复、GC 保护和 tree 未变化时复用 commit 映射。
+- **所有 Orbit Pi Agent（含子 Agent）接入同一 Workspace 锁**：主会话、子 Agent、孙 Agent 与 workflow worker 都会加载 checkpoint 扩展；`spawn_agent` / `send_message` / `followup_task` 等委托工具不再绕开协调，子 Agent 写入时自行申请同一 workspace 锁；Orbit 编辑器保存也接入同一把锁。
+- **修复「这一轮改了什么」卡片在 bash / 脚本改文件时为空**：新增 checkpoint tree diff 接口（`shadow_git_turn_changes`），本轮文件改动优先由 shadow checkpoint 的前后 tree diff 计算，覆盖 `edit`/`write` 之外的 bash、脚本、MCP 等写入方式；checkpoint 不可用时仍回退到原有工具调用解析。
+
 ## v1.0.134
 
 - **大幅优化打开与切换历史会话的加载速度（首帧秒开，不再长时间卡在骨架屏）**：
