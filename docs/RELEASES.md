@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.143
+
+- **修复新会话的「本轮改动」卡片误报整个仓库改动**：
+  - 根因：`baseline.ensure` 对整个工作区只维护一个基线，新会话/新一轮仍复用上个会话的 checkpoint；若期间仓库发生过 rebase/commit 等外部变化，`turn_changes_at` 把旧 parent tree 当成本轮起点，导致没有改任何文件的新会话也显示几十个文件改动。
+  - 修复：每个 `(session, run)` 独立捕获基线，`turn_changes_at` 只信任同 session、同 run 的父 checkpoint；缺少可信基线时从本轮最早捕获的 tree 开始比较，不再用空 tree 或跨会话旧基线，历史旧 journal 数据也一并止血。
+
 ## v1.0.142
 
 - **彻底修复「无项目对话」（主目录）工具执行与中途插话（steer）卡死 2–4 分钟的严重问题**：
