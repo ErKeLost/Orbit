@@ -4,12 +4,15 @@ import { useWorkspace } from "../../lib/store";
 import { normalizeProjectPath, useProjects } from "../../lib/projects";
 import { report } from "../../lib/rpc";
 import {
+  AUTOMATION_SERVICE_CHANGED_EVENT,
   AUTOMATION_WEEKDAYS,
   RUNTIME_MODE_LABEL,
   RUN_STATUS_LABEL,
   automationRunsList,
   automationRunNow,
   automationScheduleLabel,
+  automationServiceSetEnabled,
+  automationServiceStatus,
   automationsDelete,
   automationsList,
   automationsUpsert,
@@ -129,12 +132,14 @@ export function AutomationsView() {
   const [filter, setFilter] = useState("");
   const [category, setCategory] = useState<(typeof AUTOMATION_TEMPLATE_CATEGORIES)[number]["id"]>("popular");
   const [saving, setSaving] = useState(false);
+  const [serviceBusy, setServiceBusy] = useState(false);
   const [deleting, setDeleting] = useState<Automation | null>(null);
   const [history, setHistory] = useState<AutomationRun[]>([]);
   const lockOverscroll = useLockOverscroll<HTMLDivElement>();
 
   const project = workspaceMode === "project" && cwd && (!homeDir || normalizeProjectPath(cwd) !== normalizeProjectPath(homeDir)) ? cwd : "";
   const automations = useQuery({ queryKey: ["automations"], queryFn: automationsList, refetchInterval: 30_000 });
+  const service = useQuery({ queryKey: ["automation-service"], queryFn: automationServiceStatus, refetchInterval: 30_000 });
   const items = automations.data ?? [];
 
   // The Rust store is the single source of truth; it broadcasts every change.
@@ -226,6 +231,24 @@ export function AutomationsView() {
       toast.success("已触发运行", { description: automation.name });
     } catch (error) {
       report(error);
+    }
+  };
+
+  const toggleService = async (enabled: boolean) => {
+    setServiceBusy(true);
+    try {
+      const status = await automationServiceSetEnabled(enabled);
+      queryClient.setQueryData(["automation-service"], status);
+      window.dispatchEvent(new Event(AUTOMATION_SERVICE_CHANGED_EVENT));
+      if (enabled && !status.loaded) {
+        toast.warning("后台常驻已配置但尚未运行", { description: status.detail ?? undefined });
+      } else {
+        toast.success(enabled ? "后台常驻已开启" : "后台常驻已关闭", { description: status.detail ?? undefined });
+      }
+    } catch (error) {
+      report(error);
+    } finally {
+      setServiceBusy(false);
     }
   };
 
@@ -321,6 +344,29 @@ export function AutomationsView() {
                 );
               })}
             </div>
+          </div>
+          <div className="shrink-0 border-t border-stroke px-2.5 py-2.5">
+            <div className="flex items-start justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-ink-1">后台常驻</p>
+                <p className="mt-0.5 text-2xs leading-relaxed text-ink-3">
+                  {service.isError
+                    ? "无法读取后台服务状态"
+                    : service.data?.supported
+                      ? "关闭 Orbit 后仍按计划运行自动化"
+                      : "仅 macOS 支持系统级后台运行"}
+                </p>
+              </div>
+              <Toggle
+                label="后台常驻"
+                on={Boolean(service.data?.enabled)}
+                disabled={!service.data?.supported || serviceBusy}
+                onChange={(on) => void toggleService(on)}
+              />
+            </div>
+            {service.data?.enabled && !service.data.loaded ? (
+              <p className="mt-1.5 text-2xs leading-relaxed text-negative">后台任务已安装但尚未运行，可关闭后再开启或查看日志。</p>
+            ) : null}
           </div>
         </div>
 

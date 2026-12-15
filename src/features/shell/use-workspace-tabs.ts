@@ -5,6 +5,7 @@ import { isSessionBusy, useWorkspace, type WorkspaceMode } from "../../lib/store
 import { normalizeProjectPath, sessionPathKey } from "../../lib/projects";
 import { useArchivedSessionPaths } from "../../lib/session-archive";
 import {
+  activateEmptyConnection,
   cachedPreviewTranscript,
   changeSession,
   connect,
@@ -260,6 +261,17 @@ async function runShow(id: string, cwd: string, requestedTarget: string) {
   // 首页和标签页用同一套规则：能复用就复用，否则开一条新的。用随机 id 而不是
   // 固定 `<cwd>#home`，避免首页被升格成标签页后，新首页和它抢同一个连接。
   const target = foreignLive ? `${workspace.cwd}#${crypto.randomUUID()}` : requestedTarget;
+
+  // 新会话面（新建 tab / 首页 / 刚切项目）不在这里起 Pi：先绑一条本地占位连接，
+  // 输入框和模型目录立刻可用；直到用户发出第一条消息，Composer 才真正启动进程。
+  // 已有正文 / 正在跑 / 要复活旧会话的面不走这里。
+  const emptySurface = !revivePath && !foreignLive && !workspace.sessionPath && !connectionHasWork(bound);
+  if (emptySurface) {
+    shell.bindWorkspaceConnection(id, target);
+    primeConnectionSnapshot(target);
+    activateEmptyConnection(target, workspace.cwd, sameProject(workspace.cwd, useWorkspace.getState().homeDir) ? "home" : "project");
+    return;
+  }
 
   // 同一个 target 已经在被别人拉起：只聚焦，等它连上，不再起第二条进程。
   const pending = transitions.pendingStart(target);
@@ -1114,11 +1126,9 @@ export function useWorkspaceTabsEffects() {
     }
     if (!cwd) return;
     if (useShell.getState().activeWorkspaceId !== HOME_WORKSPACE_ID) return;
-    const current = useShell.getState().workspaces.find((item) => item.id === HOME_WORKSPACE_ID);
-    if (current?.connectionId && hasWorkspaceConnection(current.connectionId) && sameProject(connectionCwd(current.connectionId), current.cwd)) return;
-    const key = `${HOME_WORKSPACE_ID}:${normalizeProjectPath(current?.cwd || cwd)}:${current?.connectionId ?? ""}`;
-    if (transitions.isShowing(key)) return;
-    void show(HOME_WORKSPACE_ID).catch(report);
+    // 首页是空的新会话面时不再自动 `show()`：以前这一步会在每次启动 / 新建 tab
+    // 立刻拉起一个 Pi 进程，用户只能等它初始化完。空面已经绑了本地占位连接，
+    // 第一次发送时由 Composer 起进程（`activateEmptyConnection` / `openWorkspaceConnection`）。
   }, [activeWorkspaceId, cwd, homeHasSession]);
 }
 

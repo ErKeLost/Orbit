@@ -313,7 +313,7 @@ export function useWorkspaceShortcuts(
       }
       if (pressed("Session: New", event)) {
         event.preventDefault();
-        if (online) void workspaceTabs.create().catch(report);
+        if (online || useWorkspace.getState().runtimeTarget === "desktop") void workspaceTabs.create().catch(report);
       }
       if (pressed("Pane: Close", event) || pressed("Pane: Close Editors", event)) {
         // Orbit's ⌘W closes the focused pane (⌘⇧W closes every editor pane).

@@ -11,9 +11,10 @@ const bun = process.env.ORBIT_BUN_PATH
   || (process.env.BUN_INSTALL ? resolve(process.env.BUN_INSTALL, "bin", process.platform === "win32" ? "bun.exe" : "bun") : "bun");
 const marker = resolve(output, "package.json");
 const current = existsSync(marker) ? JSON.parse(readFileSync(marker, "utf8")) : null;
-const buildFormat = 8;
+const buildFormat = 9;
 const runtimeSource = resolve(root, "scripts/pi-runtime");
-const requiredRuntimeFiles = ["cli.js", "index.js", "provider-auth.js", "terminal.js", "codemode-worker.js"];
+const extensionSource = resolve(root, "src-tauri/resources");
+const requiredRuntimeFiles = ["cli.js", "index.js", "provider-auth.js", "terminal.js", "codemode-worker.js", "gui-extension.mjs", "subagent-entry.mjs"];
 const upstreamResources = ["README.md", "CHANGELOG.md", "docs", "examples"];
 
 function assertRuntimeBundle() {
@@ -30,7 +31,40 @@ const sourceHash = createHash("sha256");
 for (const file of readdirSync(runtimeSource).sort()) {
   sourceHash.update(file).update(readFileSync(resolve(runtimeSource, file)));
 }
+// 预编译的 GUI 扩展也进安装包：扩展源码（resources 下的 .ts）变化时必须重建。
+function hashExtensionSources(dir, relative = "") {
+  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (entry.name === "node_modules" || entry.name === "pi-runtime") continue;
+    const path = resolve(dir, entry.name);
+    const rel = relative ? `${relative}/${entry.name}` : entry.name;
+    if (entry.isDirectory()) hashExtensionSources(path, rel);
+    else if (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx")) sourceHash.update(rel).update(readFileSync(path));
+  }
+}
+hashExtensionSources(extensionSource);
 const sourceDigest = sourceHash.digest("hex");
+
+/**
+ * Pi loads extensions through jiti. With a TypeScript entry every launch pays
+ * Babel transpilation of gui-extension.ts and everything it imports (~700ms).
+ * Pre-bundling to a single ESM .mjs lets jiti take its native async-import path
+ * (the extension only has type imports of Pi APIs), so startup stays ~300ms.
+ * The `subagent-entry.mjs` sibling powers the separate child-agent extension.
+ */
+function bundleExtension(entry, name) {
+  const result = spawnSync(bun, [
+    "build",
+    entry,
+    "--target=node",
+    "--format=esm",
+    `--outfile=${resolve(output, name)}`,
+    "--external=@typesafe-ai/sdk",
+    "--external=playwright-core",
+    "--sourcemap=none",
+  ], { cwd: root, stdio: "inherit" });
+  if (result.error) console.error(`无法打包 ${name}: ${result.error.message}`);
+  if (result.status !== 0) process.exit(result.status ?? 1);
+}
 
 /** The sandbox compiles this wasm at runtime; it must sit where the bundled
  * runtime's createRequire can resolve `quickjs-wasi/quickjs.wasm`. */
@@ -97,6 +131,11 @@ const workerBuild = spawnSync(bun, [
 
 if (workerBuild.error) console.error(`无法启动 Bun 打包 codemode worker: ${workerBuild.error.message}`);
 if (workerBuild.status !== 0) process.exit(workerBuild.status ?? 1);
+
+// Precompiled extensions (see bundleExtension above). They live next to the
+// runtime so `resources/node_modules` resolves @typesafe-ai/sdk / playwright-core.
+bundleExtension(resolve(extensionSource, "gui-extension.ts"), "gui-extension.mjs");
+bundleExtension(resolve(extensionSource, "subagents/entry.ts"), "subagent-entry.mjs");
 
 for (const name of upstreamResources) {
   cpSync(resolve(packageRoot, name), resolve(output, name), { recursive: true });

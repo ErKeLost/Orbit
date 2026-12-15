@@ -80,6 +80,9 @@ mod artifacts;
 mod notes;
 mod quick_composer;
 mod automations;
+#[cfg(desktop)]
+pub mod automation_worker;
+mod automation_service;
 // 频道（钉钉 / 抖音）：以用户本人身份在消息平台上收话回话。依赖桌面专属的进程与窗口生命周期。
 #[cfg(desktop)]
 mod channels;
@@ -717,6 +720,8 @@ pub fn run() {
             automations::automation_run_now,
             automations::automations_claim_due,
             automations::automation_run_update,
+            automation_service::automation_service_status,
+            automation_service::automation_service_set_enabled,
             #[cfg(desktop)]
             dingtalk::dingtalk_status,
             #[cfg(desktop)]

@@ -179,8 +179,11 @@ async function resolveWorker(): Promise<string> {
     // Tauri dev/build resources live under target/<profile>/resources; the
     // worker binary is a sibling of resources in that profile directory.
     resolve(here, "../../ax_control"),
-    // Bundled worker ships inside the computer-use resources directory.
+    // Bundled worker ships inside the computer-use resources directory; when
+    // gui-extension.mjs is pre-bundled into resources/pi-runtime, look up one
+    // level into resources/computer-use as well.
     resolve(here, "ax_control"),
+    resolve(here, "../computer-use/ax_control"),
     resolve(here, "../../target/debug/ax_control"),
     resolve(here, "../../../target/debug/ax_control"),
   ].filter((item): item is string => Boolean(item))

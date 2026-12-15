@@ -4,10 +4,23 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import type { RpcSessionState } from "../../lib/protocol";
 import { useWorkspace } from "../../lib/store";
+import { forgetRecalledModel } from "../../lib/last-model";
+import { forgetCatalog } from "../../lib/model-catalog";
+import { forgetThinkingLevels } from "../../lib/thinking-levels";
 import { ModelPicker } from "./ModelPicker";
 
 const rpc = vi.hoisted(() => ({
-  request: vi.fn(), refresh: vi.fn(), expectModel: vi.fn(), settleModel: vi.fn(), report: vi.fn(), persistDefaultModel: vi.fn(), deferModel: vi.fn(), pendingModel: vi.fn(),
+  request: vi.fn(),
+  refresh: vi.fn(),
+  expectModel: vi.fn(),
+  settleModel: vi.fn(),
+  report: vi.fn(),
+  persistDefaultModel: vi.fn(),
+  deferModel: vi.fn(),
+  pendingModel: vi.fn(),
+  deferThinkingLevel: vi.fn(),
+  pendingThinkingLevel: vi.fn(),
+  clearDeferredThinkingLevel: vi.fn(),
 }));
 vi.mock("../../lib/rpc", () => rpc);
 vi.mock("../../components/ModelMeta", () => ({ ModelLogo: () => null }));
@@ -66,6 +79,9 @@ afterEach(async () => {
   useWorkspace.setState({ state: null, connection: "offline", connectionId: "", runtimeTarget: "unknown", transcript: useWorkspace.getInitialState().transcript });
   vi.unstubAllGlobals();
   localStorage.clear();
+  forgetCatalog();
+  forgetRecalledModel();
+  forgetThinkingLevels();
 });
 
 test("shows the remembered model while Pi is still starting, then the live one", async () => {
@@ -245,4 +261,69 @@ test("uses Pi's reported levels for keyboard navigation", async () => {
   await waitForSlider("Minimal");
   await act(async () => slider()!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })));
   await waitForSlider("XHigh");
+});
+
+test("shows and adjusts Effort immediately while offline on a lazy new tab", async () => {
+  const deepseek = {
+    ...model,
+    provider: "deepseek",
+    id: "deepseek-flash",
+    name: "DeepSeek Flash",
+    reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null, low: "low", medium: null, high: "high", max: "max" },
+  };
+  localStorage.setItem("pi-gui.modelCatalog.v1", JSON.stringify([deepseek]));
+  localStorage.setItem("pi-gui.lastModel.v1", JSON.stringify({ provider: "deepseek", id: "deepseek-flash", name: "DeepSeek Flash", reasoning: true, thinkingLevel: "max" }));
+  useWorkspace.setState({ state: null, connection: "offline", runtimeTarget: "desktop" });
+
+  await openPicker();
+  expect(slider()).not.toBeNull();
+  expect(slider()?.disabled).toBe(false);
+  expect(slider()?.max).toBe("2");
+  expect(slider()?.getAttribute("aria-valuetext")).toBe("Max");
+  expect(rpc.request).not.toHaveBeenCalled();
+
+  await act(async () => slider()!.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true })));
+  expect(rpc.deferThinkingLevel).toHaveBeenCalledWith("connection-1", "high");
+  expect(rpc.request).not.toHaveBeenCalled();
+});
+
+test("derives Effort immediately during a model switch without racing set_model", async () => {
+  const proModel = {
+    ...otherModel,
+    id: "deepseek-v4-pro",
+    name: "DeepSeek V4 Pro",
+    reasoning: true,
+    thinkingLevelMap: { off: null, minimal: null, low: null, medium: null, high: "high", max: "max" },
+  };
+  let releaseSetModel: (() => void) | null = null;
+  levels = ["low", "high", "max"];
+  session = { ...session, thinkingLevel: "max" };
+  useWorkspace.setState({ state: session });
+  rpc.request.mockImplementation(async (command: Command) => {
+    switch (command.type) {
+      case "get_available_models": return { models: [model, proModel] };
+      case "get_available_thinking_levels": return { levels };
+      case "set_model":
+        await new Promise<void>((resolve) => { releaseSetModel = resolve; });
+        session = { ...session, model: proModel, thinkingLevel: "max" };
+        return;
+      case "get_state": return session;
+      default: throw new Error(`Unexpected RPC ${command.type}`);
+    }
+  });
+  await openPicker();
+  await waitForSlider("Max");
+  const initialCalls = rpc.request.mock.calls.filter(([cmd]) => cmd.type === "get_available_thinking_levels").length;
+
+  const rows = document.querySelectorAll<HTMLButtonElement>(".composer-model-row");
+  await act(async () => rows[1].click());
+  // Reopen while set_model is still in flight: Effort renders immediately for the new model without racing Pi.
+  await act(async () => host.querySelector<HTMLButtonElement>("[data-model-control]")!.click());
+  expect(slider()?.max).toBe("1");
+  expect(slider()?.getAttribute("aria-valuetext")).toBe("Max");
+  const midSwitchCalls = rpc.request.mock.calls.filter(([cmd]) => cmd.type === "get_available_thinking_levels").length;
+  expect(midSwitchCalls).toBe(initialCalls);
+
+  await act(async () => { releaseSetModel?.(); });
 });

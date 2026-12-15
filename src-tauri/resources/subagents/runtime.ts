@@ -149,7 +149,10 @@ const TERMINAL_STATUSES = new Set<AgentStatus>(["completed", "failed", "aborted"
 export const MAX_ACTIVE_CHILDREN = 8
 /** Workers kept alive for follow-up work; settled ones are evicted oldest-first. */
 const MAX_LIVE_CHILDREN = 12
-const CHILD_EXTENSION = join(dirname(fileURLToPath(import.meta.url)), "entry.ts")
+const RUNTIME_DIR = dirname(fileURLToPath(import.meta.url))
+const CHILD_EXTENSION =
+  process.env.ORBIT_SUBAGENT_ENTRY?.trim()
+  || (existsSync(join(RUNTIME_DIR, "subagent-entry.mjs")) ? join(RUNTIME_DIR, "subagent-entry.mjs") : join(RUNTIME_DIR, "entry.ts"))
 /** Shared tree budget: children inherit the directory and the limit through the environment. */
 const TREE_DIR_ENV = "PI_GUI_AGENT_TREE_DIR"
 const TREE_LIMIT_ENV = "PI_GUI_AGENT_TREE_LIMIT"

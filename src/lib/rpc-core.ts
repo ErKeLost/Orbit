@@ -158,6 +158,23 @@ export function deferModel(target:string,model:PendingModel){
  deferredModels.set(modelIntentKey(target),model)
  expectModel(target,model)
 }
+/**
+ * Pi 还没起来时用户调好的 Effort 档位：与 `deferModel` 同理，连接上线（且如有
+ * 延迟模型切换则在切换之后）由 `applyDeferredThinkingLevel` 推给 Pi，保证第一轮生效。
+ */
+const deferredThinkingLevels=new Map<string,NonNullable<RpcSessionState['thinkingLevel']>>()
+export function deferThinkingLevel(target:string,level:NonNullable<RpcSessionState['thinkingLevel']>){
+ deferredThinkingLevels.set(modelIntentKey(target),level)
+}
+export function pendingThinkingLevel(target:string){
+ const key=modelIntentKey(target),projKey=projectKey(target)
+ return deferredThinkingLevels.get(key)??(key!==projKey?deferredThinkingLevels.get(projKey):undefined)
+}
+export function clearDeferredThinkingLevel(target:string){
+ const key=modelIntentKey(target),projKey=projectKey(target)
+ deferredThinkingLevels.delete(key)
+ if(key!==projKey)deferredThinkingLevels.delete(projKey)
+}
 const REMOTE_CONNECTION_KEY='orbit.remote.connection.v1'
 const fresh=():Snapshot=>({transcript:emptyTranscript(),telemetry:emptyTelemetry(),state:null,connection:'offline',error:null,draft:'',dialogs:[],notices:[],statuses:{},widgets:{},agents:null})
 function snapshot():Snapshot{const s=useWorkspace.getState();return {transcript:s.transcript,telemetry:s.telemetry,state:s.state,connection:s.connection,error:s.error,draft:s.draft,dialogs:s.dialogs,notices:s.notices,statuses:s.statuses,widgets:s.widgets,agents:s.agents}}
@@ -922,6 +939,7 @@ export {
   reconnectingProjects,
   pendingModels,
   deferredModels,
+  deferredThinkingLevels,
   projectKey,
   fresh,
   snapshot,

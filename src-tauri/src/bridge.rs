@@ -301,25 +301,36 @@ fn bundled_pi_path(cwd: &std::path::Path) -> Option<PathBuf> {
     None
 }
 
-fn app_pi_path(app: &AppHandle) -> Option<PathBuf> {
+pub(crate) fn app_resources_dir(app: &AppHandle) -> Result<PathBuf, String> {
+    // `resource_dir()` is unavailable in some Tauri dev runners (it returns
+    // the opaque `unknown path` error). Resolve the same directory through
+    // the resource base first, then keep the packaged-app fallback.
     app.path()
-        .resolve("resources/pi-runtime/cli.js", BaseDirectory::Resource)
-        .ok()
+        .resolve("resources", BaseDirectory::Resource)
+        .or_else(|_| app.path().resource_dir().map(|path| path.join("resources")))
         .map(|path| native_path(&path))
-        .filter(|path| path.is_file())
+        .map_err(|error| format!("无法定位 Orbit resources：{error}"))
 }
 
-fn pi_path_for_project(
-    app: Option<&AppHandle>,
+fn pi_path_for_resources(
+    resources_dir: Option<&Path>,
     cwd: &std::path::Path,
 ) -> Result<(PathBuf, &'static str), String> {
-    if let Some(path) = app.and_then(app_pi_path) {
+    if let Some(path) = resources_dir.map(|dir| native_path(&dir.join("pi-runtime/cli.js"))).filter(|path| path.is_file()) {
         return Ok((path, "bundled"));
     }
     if let Some(path) = bundled_pi_path(cwd) {
         return Ok((path, "project"));
     }
     Ok((pi_path()?, "global"))
+}
+
+fn pi_path_for_project(
+    app: Option<&AppHandle>,
+    cwd: &std::path::Path,
+) -> Result<(PathBuf, &'static str), String> {
+    let resources = app.map(app_resources_dir).transpose()?;
+    pi_path_for_resources(resources.as_deref(), cwd)
 }
 
 /// Everything the app knows about one `pi --version` attempt.
@@ -565,6 +576,102 @@ fn binary_fingerprint(path: &Path) -> BinaryFingerprint {
 static NODE_VERSION_CACHE: std::sync::LazyLock<Mutex<HashMap<BinaryFingerprint, String>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+fn node_version_meets_minimum(version: &str) -> bool {
+    const REQUIRED: (u32, u32) = (22, 19);
+    let mut parts = version
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .filter_map(|part| part.parse::<u32>().ok());
+    let detected = (
+        parts.next().unwrap_or_default(),
+        parts.next().unwrap_or_default(),
+    );
+    detected >= REQUIRED
+}
+
+/// Fast-path for Orbit's bundled `node-runtime/runtime.json` manifest: avoids
+/// spawning `node --version` (~90ms) on app startup when the binary size still
+/// matches the manifest written by `sync-node-runtime.mjs`.
+fn bundled_node_manifest_version(node: &Path) -> Option<String> {
+    let marker_path = node.parent()?.join("runtime.json");
+    let text = fs::read_to_string(marker_path).ok()?;
+    let marker: Value = serde_json::from_str(&text).ok()?;
+    let expected_bytes = marker["bytes"].as_u64()?;
+    let actual_bytes = fs::metadata(node).ok()?.len();
+    if actual_bytes != expected_bytes {
+        return None;
+    }
+    let version = marker["version"]
+        .as_str()?
+        .trim()
+        .trim_start_matches('v')
+        .to_string();
+    node_version_meets_minimum(&version).then_some(version)
+}
+
+/// Fast-path for Orbit's bundled `pi-runtime/package.json` manifest: avoids
+/// spawning `node pi-runtime/cli.js --version` (~300–800ms) during startup
+/// `discover` and first `pi_connect`. Custom binaries and `runtime_health`
+/// still execute a live subprocess probe.
+fn bundled_pi_manifest_probe(pi: &Path) -> Option<ProbeOutcome> {
+    let manifest_path = pi.parent()?.join("package.json");
+    let text = fs::read_to_string(&manifest_path).ok()?;
+    let manifest: Value = serde_json::from_str(&text).ok()?;
+    let version = manifest["version"]
+        .as_str()
+        .and_then(parse_pi_version)?;
+    Some(ProbeOutcome {
+        ok: true,
+        version: Some(version),
+        invocation: format!("manifest {}", manifest_path.display()),
+        elapsed_ms: 0,
+        exit_code: Some(0),
+        timed_out: false,
+        stdout_tail: String::new(),
+        stderr_tail: String::new(),
+        reason: None,
+    })
+}
+
+fn prebuilt_extension_fresh(bundled: &Path, source: &Path) -> bool {
+    if !bundled.is_file() {
+        return false;
+    }
+    #[cfg(debug_assertions)]
+    {
+        if let (Ok(bm), Ok(sm)) = (
+            fs::metadata(bundled).and_then(|m| m.modified()),
+            fs::metadata(source).and_then(|m| m.modified()),
+        ) {
+            if sm > bm {
+                return false;
+            }
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = source;
+    }
+    true
+}
+
+fn gui_extension_path(resources_dir: &Path) -> PathBuf {
+    let bundled = resources_dir.join("pi-runtime/gui-extension.mjs");
+    let source = resources_dir.join("gui-extension.ts");
+    if prebuilt_extension_fresh(&bundled, &source) {
+        bundled
+    } else {
+        source
+    }
+}
+
+fn subagent_entry_path(resources_dir: &Path) -> Option<PathBuf> {
+    let bundled = resources_dir.join("pi-runtime/subagent-entry.mjs");
+    let source = resources_dir.join("subagents/entry.ts");
+    prebuilt_extension_fresh(&bundled, &source).then_some(bundled)
+}
+
 fn cached_node_version(node: &Path) -> Result<String, String> {
     let key = binary_fingerprint(node);
     if let Ok(guard) = NODE_VERSION_CACHE.lock() {
@@ -572,7 +679,10 @@ fn cached_node_version(node: &Path) -> Result<String, String> {
             return Ok(version.clone());
         }
     }
-    let version = node_version(node)?;
+    let version = match bundled_node_manifest_version(node) {
+        Some(version) => version,
+        None => node_version(node)?,
+    };
     if let Ok(mut guard) = NODE_VERSION_CACHE.lock() {
         guard.insert(key, version.clone());
     }
@@ -698,19 +808,17 @@ fn node_version(node: &Path) -> Result<String, String> {
     Ok(version)
 }
 
-fn bundled_node_path(app: &AppHandle) -> Result<PathBuf, String> {
+fn bundled_node_path_in(resources_dir: &Path) -> Result<PathBuf, String> {
     let name = if cfg!(windows) { "node.exe" } else { "node" };
-    app.path()
-        .resolve(
-            format!("resources/node-runtime/{name}"),
-            BaseDirectory::Resource,
-        )
-        .map_err(|error| format!("无法定位 Orbit 内置 Node：{error}"))
-        .and_then(|path| {
-            path.is_file()
-                .then_some(native_path(&path))
-                .ok_or_else(|| "Orbit 内置 Node 缺失，请重新安装应用".into())
-        })
+    let path = resources_dir.join("node-runtime").join(name);
+    path.is_file()
+        .then_some(native_path(&path))
+        .ok_or_else(|| "Orbit 内置 Node 缺失，请重新安装应用".into())
+}
+
+fn bundled_node_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let resources_dir = app_resources_dir(app)?;
+    bundled_node_path_in(&resources_dir)
 }
 
 fn require_file(path: &Path, label: &str) -> Result<(), String> {
@@ -829,6 +937,7 @@ pub(crate) struct RuntimePaths {
     pub(crate) probe: ProbeOutcome,
     pub(crate) node_modules: PathBuf,
     pub(crate) extension: PathBuf,
+    pub(crate) subagent_entry: Option<PathBuf>,
 }
 
 impl RuntimePaths {
@@ -837,33 +946,55 @@ impl RuntimePaths {
     }
 
     pub(crate) fn resolve_with_settings(app: &AppHandle, cwd: &Path, settings: crate::pi_runtime_settings::PiRuntimeSettings) -> Result<Self, String> {
+        let resources_dir = app_resources_dir(app)?;
+        let app_data_dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|error| format!("无法定位 Orbit 应用目录：{error}"))?;
+        Self::resolve_in(resources_dir, app_data_dir, cwd, settings)
+    }
+
+    /// Resolve the same runtime without a Tauri `AppHandle`: the background
+    /// automation worker runs as its own process with explicit directories.
+    pub(crate) fn resolve_headless(
+        resources_dir: &Path,
+        app_data_dir: &Path,
+        cwd: &Path,
+    ) -> Result<Self, String> {
+        Self::resolve_in(
+            native_path(resources_dir),
+            app_data_dir.to_path_buf(),
+            cwd,
+            crate::pi_runtime_settings::load()?,
+        )
+    }
+
+    fn resolve_in(
+        resources_dir: PathBuf,
+        app_data_dir: PathBuf,
+        cwd: &Path,
+        settings: crate::pi_runtime_settings::PiRuntimeSettings,
+    ) -> Result<Self, String> {
         let home = home_dir()?;
         let agent_dir = settings.agent_dir()?;
         let launch_args = settings.arguments()?;
         let sessions_dir = agent_dir.join("sessions");
-        // `resource_dir()` is unavailable in some Tauri dev runners (it
-        // returns the opaque `unknown path` error). Resolve the same directory
-        // through the resource base first, then keep the packaged-app fallback.
-        let resources_dir = app
-            .path()
-            .resolve("resources", BaseDirectory::Resource)
-            .or_else(|_| app.path().resource_dir().map(|path| path.join("resources")))
-            .map_err(|error| format!("无法定位 Orbit resources：{error}"))?;
         // 下面所有 Pi/Node 参数都从这里派生，先去掉 Windows 的 `\\?\` 前缀。
         let resources_dir = native_path(&resources_dir);
-        let host_node = bundled_node_path(app)?;
+        let host_node = bundled_node_path_in(&resources_dir)?;
         let node_version = cached_node_version(&host_node)?;
-        let node = orbit_process_node(host_node.clone(), app, &node_version)?;
+        let node = orbit_process_node_in(host_node.clone(), &app_data_dir, &node_version)?;
         let (pi, pi_source) = if let Some(configured) = settings.resolved_binary()? {
             (configured, "configured")
         } else {
-            let (pi, source) = pi_path_for_project(Some(app), cwd)?;
+            let (pi, source) = pi_path_for_resources(Some(&resources_dir), cwd)?;
             if source != "bundled" { return Err("Orbit 内置 Pi runtime 缺失，请重新安装应用".into()); }
             (pi, source)
         };
         let pi_executable = pi_is_executable(&pi);
         let node_modules = resources_dir.join("node_modules");
-        let extension = resources_dir.join("gui-extension.ts");
+        let extension = gui_extension_path(&resources_dir);
+        let subagent_entry = subagent_entry_path(&resources_dir);
         require_file(&pi, "Pi CLI")?;
         for (path, label) in required_resources(&resources_dir, &node_modules, &extension) {
             require_file(&path, label)?;
@@ -877,7 +1008,12 @@ impl RuntimePaths {
         // used to make the whole application unusable with a single opaque
         // toast; the diagnostics page now shows the real reason, and a session
         // that really cannot start fails with Pi's own stderr attached.
-        let probe = cached_pi_version(&node, &pi, pi_executable, &settings);
+        let probe = if pi_source == "bundled" {
+            bundled_pi_manifest_probe(&pi)
+                .unwrap_or_else(|| cached_pi_version(&node, &pi, pi_executable, &settings))
+        } else {
+            cached_pi_version(&node, &pi, pi_executable, &settings)
+        };
         let pi_version = probe
             .version
             .clone()
@@ -899,6 +1035,7 @@ impl RuntimePaths {
             pi_version,
             node_modules,
             extension,
+            subagent_entry,
         })
     }
 
@@ -914,6 +1051,9 @@ impl RuntimePaths {
         self.settings.apply_environment(command);
         command.env("PI_CODING_AGENT_DIR", &self.agent_dir)
             .env("ORBIT_PI_EXECUTABLE", if self.pi_executable { "1" } else { "0" });
+        if let Some(entry) = &self.subagent_entry {
+            command.env("ORBIT_SUBAGENT_ENTRY", entry);
+        }
     }
 
     pub(crate) fn diagnostics(&self, cwd: &Path) -> Value {
@@ -963,7 +1103,7 @@ pub(crate) fn runtime_health(
     let extension = resources_dir
         .as_ref()
         .ok()
-        .map(|dir| dir.join("gui-extension.ts"));
+        .map(|dir| gui_extension_path(dir));
 
     // Node: the version check is the first thing a broken install fails.
     let host_node = bundled_node_path(app);
@@ -1059,20 +1199,20 @@ pub(crate) fn runtime_health(
     })
 }
 
-fn orbit_process_node(node: PathBuf, app: &AppHandle, version: &str) -> Result<PathBuf, String> {
+fn orbit_process_node_in(node: PathBuf, app_data_dir: &Path, version: &str) -> Result<PathBuf, String> {
     #[cfg(target_os = "macos")]
     {
-        macos_orbit_agent(&node, app, version)
+        macos_orbit_agent_in(&node, app_data_dir, version)
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let _ = app;
+        let _ = (app_data_dir, version);
         Ok(node)
     }
 }
 
 #[cfg(target_os = "macos")]
-fn macos_orbit_agent(node: &Path, app: &AppHandle, version: &str) -> Result<PathBuf, String> {
+fn macos_orbit_agent_in(node: &Path, app_data_dir: &Path, version: &str) -> Result<PathBuf, String> {
     static SETUP: Mutex<()> = Mutex::new(());
     if node.file_name().is_some_and(|name| name == "Orbit Agent") {
         return Ok(node.to_path_buf());
@@ -1085,11 +1225,7 @@ fn macos_orbit_agent(node: &Path, app: &AppHandle, version: &str) -> Result<Path
     } else {
         "Orbit Agent.app"
     };
-    let app = app
-        .path()
-        .app_data_dir()
-        .map_err(|error| format!("无法定位 Orbit 应用目录：{error}"))?
-        .join(format!("runtime/{bundle_name}"));
+    let app = app_data_dir.join(format!("runtime/{bundle_name}"));
     let executable = app.join("Contents/MacOS/Orbit Agent");
     let plist = app.join("Contents/Info.plist");
     let marker = app.join("Contents/Resources/orbit-node-version");
@@ -1184,8 +1320,7 @@ pub(crate) fn apply_orbit_runtime_env(
         .env("ORBIT_AGENT_BUNDLE_ID", "ai.pi.gui.agent")
         .env("ORBIT_PI_CLI_PATH", pi)
         .env("ORBIT_PI_NODE_PATH", node)
-        .env("ORBIT_PI_SOURCE", pi_source)
-        .env("JITI_FS_CACHE", "false");
+        .env("ORBIT_PI_SOURCE", pi_source);
     command.env("ORBIT_PI_VERSION", pi_version);
     // Browser Use: the Pi extension drives the same Chrome the dock shows, and
     // it gets there by running this binary with `--browser-ensure` (browser.rs).

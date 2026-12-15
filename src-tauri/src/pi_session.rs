@@ -77,7 +77,7 @@ fn is_error_header(line: &str) -> bool {
 }
 
 /// The whole redacted stderr tail of a Pi process, one log line.
-fn pi_stderr_tail(lines: &[String], home: &str) -> String {
+pub(crate) fn pi_stderr_tail(lines: &[String], home: &str) -> String {
     lines
         .iter()
         .filter_map(|line| redacted_pi_line(line, home))
@@ -680,6 +680,58 @@ fn usable_initial_session(
     }
 }
 
+/// Build the `pi --mode rpc` worker command for a session or a headless
+/// automation run. The same launch path (bundled Node, Orbit Agent disclaim on
+/// macOS, configured environment, extension) is shared so headless runs behave
+/// like sessions opened from the UI.
+#[cfg(desktop)]
+pub(crate) fn pi_rpc_command(
+    runtime: &RuntimePaths,
+    cwd: &Path,
+    initial_session: Option<&Path>,
+) -> Command {
+    let pi = runtime.pi.clone();
+    let node = runtime.node.clone();
+    // macOS: start Pi through Orbit's disclaim launcher so the stable
+    // Orbit Agent runtime, not Orbit itself, owns Accessibility (see
+    // disclaim.rs). Falls back to a direct spawn if the path is unknown.
+    let launch_program = if runtime.pi_executable { &pi } else { &node };
+    #[cfg(target_os = "macos")]
+    let mut command = match std::env::current_exe() {
+        Ok(orbit) => {
+            let mut command = Command::new(orbit);
+            command.arg(crate::disclaim::FLAG).arg(launch_program);
+            command
+        }
+        Err(_) => Command::new(launch_program),
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut command = Command::new(launch_program);
+    if !runtime.pi_executable { command.arg(&pi); }
+    runtime.apply_environment(&mut command);
+    command.args(&runtime.launch_args).args(["--mode", "rpc", "--offline"]);
+    if let Some(session) = initial_session {
+        command.arg("--session").arg(session);
+    }
+    command
+        .arg("--extension")
+        .arg(&runtime.extension)
+        .current_dir(cwd);
+    apply_orbit_runtime_env(
+        &mut command,
+        &node,
+        &pi,
+        runtime.pi_source,
+        &runtime.pi_version,
+        &runtime.node_modules,
+    );
+    // Windows: without CREATE_NO_WINDOW every Pi worker gets its own console, and
+    // with Windows Terminal as the default terminal that is one popped-up window
+    // per session/tab click.
+    crate::hide_window_console(&mut command);
+    command
+}
+
 #[tauri::command]
 pub async fn pi_connect(
     app: AppHandle,
@@ -708,51 +760,15 @@ pub async fn pi_connect(
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| cwd.clone());
         state.stop_project(&id);
-        // macOS: start Pi through Orbit's disclaim launcher so the stable
-        // Orbit Agent runtime, not Orbit itself, owns Accessibility (see
-        // disclaim.rs). Falls back to a direct spawn if the path is unknown.
-        let launch_program = if runtime.pi_executable { &pi } else { &node };
-        #[cfg(target_os = "macos")]
-        let mut command = match std::env::current_exe() {
-            Ok(orbit) => {
-                let mut command = Command::new(orbit);
-                command.arg(crate::disclaim::FLAG).arg(launch_program);
-                command
-            }
-            Err(_) => Command::new(launch_program),
-        };
-        #[cfg(not(target_os = "macos"))]
-        let mut command = Command::new(launch_program);
-        if !runtime.pi_executable { command.arg(&pi); }
-        runtime.apply_environment(&mut command);
-        command.args(&runtime.launch_args).args(["--mode", "rpc", "--offline"]);
-        if let Some(initial_session) =
-            usable_initial_session(session_path.as_deref(), &path, &runtime.launch_args)
-        {
-            command.arg("--session").arg(&initial_session);
-        }
-        command
-            .arg("--extension")
-            .arg(&runtime.extension)
-            .current_dir(&path);
-        apply_orbit_runtime_env(
-            &mut command,
-            &node,
-            &pi,
-            runtime.pi_source,
-            &runtime.pi_version,
-            &runtime.node_modules,
-        );
+        let initial_session =
+            usable_initial_session(session_path.as_deref(), &path, &runtime.launch_args);
+        let mut command = pi_rpc_command(&runtime, &path, initial_session.as_deref());
         if let Some(ipc) = crate::shadow_ipc::ensure_server(&app) {
             command
                 .env("ORBIT_SHADOW_IPC_PORT", ipc.port.to_string())
                 .env("ORBIT_SHADOW_IPC_TOKEN", &ipc.token)
                 .env("ORBIT_SHADOW_CONNECTION_ID", &id);
         }
-        // Windows: without CREATE_NO_WINDOW every Pi worker gets its own console, and
-        // with Windows Terminal as the default terminal that is one popped-up window
-        // per session/tab click.
-        crate::hide_window_console(&mut command);
         let checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
         crate::session_worktrees::verify_worker_cwd(Path::new(&cwd), &path)?;
         let review_worktrees = REVIEW_WORKTREES.lock().map_err(|error| error.to_string())?;

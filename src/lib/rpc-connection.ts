@@ -61,6 +61,7 @@ import {
   closingConnections,
   transcriptOwners,
   deferredModels,
+  deferredThinkingLevels,
   type Snapshot,
   activeTarget,
   writeSessionFiles,
@@ -70,6 +71,21 @@ import { mobileRuntime, native, report } from "./runtime";
 /** Connection lifecycle: start / activate / close a pi process, and the
  * workspace-tab wrappers the shell controller uses. */
 export { startConnection, activateConnection, closeConnection };
+/**
+ * 新会话面只绑一条本地占位连接，不拉起 Pi 进程。
+ *
+ * 用户开一个新 tab 只是想要一块能立刻打字的空白：模型 chip/目录用上一份缓存，
+ * 选中的模型先记在 pending 里；直到发送第一条消息（Composer 调 `openWorkspaceConnection`）
+ * 才真正启动 Pi。`snapshots` 里存一份 offline 空快照，SessionScope 的面板照常渲染。
+ */
+export function activateEmptyConnection(id:string,cwd:string,workspaceMode:WorkspaceMode){
+ const previous=useWorkspace.getState()
+ if(previous.connectionId&&previous.connectionId!==id&&(connections.has(previous.connectionId)||snapshots.has(previous.connectionId)))snapshots.set(previous.connectionId,snapshot())
+ projectActive.set(cwd,id)
+ const saved=snapshots.get(id)??fresh()
+ snapshots.set(id,saved)
+ useWorkspace.getState().set({...saved,cwd,workspaceMode,connectionId:id})
+}
 function describeConnections(connections:readonly RemoteConnection[]){return connections.length?connections.map(item=>item.cwd).join('、'):'无'}
 function asConnection(value:RemoteJson|undefined):RemoteConnection|undefined{
  if(typeof value!=='object'||value===null||Array.isArray(value))return undefined
@@ -90,7 +106,7 @@ function closeConnection(id:string,message='连接已关闭'){
 async function runCloseConnection(id:string,message='连接已关闭'){
  const cwd=connections.get(id)?.cwd,s=current(id)
  if(s.transcript.running){try{await request({type:'clear_queue'},30000,id);await request({type:'abort'},60000,id)}catch{/* process may already be gone */}}
- clearEvents(id);syncedModes.delete(id);pendingModels.delete(id);deferredModels.delete(id);connections.delete(id);transcriptOwners.delete(id);connectionHandoffs.delete(id);loadGenerations.delete(id);failPending(id,message);patch(id,{connection:'offline'});snapshots.delete(id);notifySnapshot(id)
+ clearEvents(id);syncedModes.delete(id);pendingModels.delete(id);deferredModels.delete(id);deferredThinkingLevels.delete(id);connections.delete(id);transcriptOwners.delete(id);connectionHandoffs.delete(id);loadGenerations.delete(id);failPending(id,message);patch(id,{connection:'offline'});snapshots.delete(id);notifySnapshot(id)
  if(cwd&&projectActive.get(cwd)===id)projectActive.delete(cwd)
  for(const [file,owner] of [...sessionOwners]) if(owner===id) sessionOwners.delete(file)
  if(mobileRuntime()){if(useWorkspace.getState().connectionId===id){useWorkspace.getState().set({connection:'offline',connectionId:''})};syncLiveSessions();return}
@@ -179,6 +195,23 @@ async function applyDeferredModel(id:string,live:RpcSessionState){
  // 和在线时选模型一样：Pi 确认了才写 settings.json，下一次冷启动就是它。
  void persistDefaultModel(wanted.provider,wanted.id).catch(report)
 }
+/**
+ * Pi 还没起来时用户调好的 Effort 档位（`deferThinkingLevel`）：在模型切换与会话切换
+ * 之后落到 Pi 上，保证发出的第一轮对话就用用户选好的档位。失败不挡连接。
+ */
+async function applyDeferredThinkingLevel(id:string,live:RpcSessionState){
+ const projKey=projectKey(id)
+ const key=deferredThinkingLevels.has(id)?id:deferredThinkingLevels.has(projKey)?projKey:null
+ if(!key)return
+ const wanted=deferredThinkingLevels.get(key)!
+ deferredThinkingLevels.delete(key)
+ const latest=current(id).state??live
+ if(latest.thinkingLevel===wanted)return
+ await request({type:'set_thinking_level',level:wanted},30000,id)
+ const next=await request<RpcSessionState>({type:'get_state'},30000,id)
+ patch(id,{state:next})
+ queryClient.setQueryData(['pi','live-state',id],next)
+}
 async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:boolean;sessionPath?:string;keepTranscript?:boolean;background?:boolean;signal?:AbortSignal}){
  if(options?.signal?.aborted)throw new DOMException("Aborted","AbortError")
  const token=Symbol(id);connections.set(id,{token,cwd});if(!options?.background)projectActive.set(cwd,id)
@@ -194,6 +227,7 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
    if(connections.get(id)?.token!==token)return
    patch(id,{state})
    await applyDeferredModel(id,state).catch(report)
+   await applyDeferredThinkingLevel(id,state).catch(report)
    if(connections.get(id)?.token!==token)return
    patch(id,{connection:'online'})
    // 手机点的是列表里那条会话：连上之后还要真的切过去，否则屏幕上是这条连接
@@ -232,6 +266,7 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
    syncedModes.delete(id)
    pendingModels.delete(id)
    deferredModels.delete(id)
+   deferredThinkingLevels.delete(id)
    connections.delete(id)
    transcriptOwners.delete(id)
    connectionHandoffs.delete(id)
@@ -274,7 +309,8 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   // 即将立刻 switch_session 到目标会话时，跳过把启动临时空会话 state 先写进快照：
   // 否则 `rpc-core` 会把预加载的目标正文判成 orphaned 并清成骨架屏，随后 switch_session 完再整屏重渲第二次。
   if(!targetSessionPath)patch(id,{state})
-  const deferred = !options?.background && deferredModels.has(projectKey(id))
+  const deferredKey = deferredModels.has(id) ? id : deferredModels.has(projectKey(id)) ? projectKey(id) : null
+  const deferred = !options?.background && deferredKey !== null
   // 不把新会话的默认模型应用到从历史打开的会话。
   if (defaultModel && !deferred && !options?.sessionPath && !(options?.restoreLast && persistedSessionFile(cwd)) && !sameModel(defaultModel, state.model)) {
    // 扩展可能在 Pi 选择初始模型后才注册目录。此时 RPC 已经能选中默认模型。
@@ -295,6 +331,8 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
    try{await request({type:'switch_session',sessionPath:targetSessionPath},45000,id);switchedTo=targetSessionPath}
    catch{patch(id,{notices:[options?.sessionPath?'会话无法读取，已打开新会话':'上次会话无法读取，已打开新会话']})}
   }
+  if(!options?.background)await applyDeferredThinkingLevel(id,state).catch(report)
+  if(connections.get(id)?.token!==token)return
   await loadMessages(id,switchedTo,alreadyOnTarget?(current(id).state??state):undefined)
   if(connections.get(id)?.token!==token)return
   patch(id,{connection:'online'})

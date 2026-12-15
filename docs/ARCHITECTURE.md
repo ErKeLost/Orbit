@@ -56,7 +56,8 @@ diff 解析，`components/Icon.tsx` 引用 `features/shell/FileTypeIcon`。这�
 | `history.rs` | 从 JSONL 复现 Pi 的叶路径投影；图片按行偏移引用 |
 | `media.rs` | 媒体元数据、asset protocol 直读、历史图片落盘去重与上限 |
 | `git.rs` / `github_inbox.rs` / `gitlab.rs` | 工作区 Git、GitHub/GitLab 收件箱 |
-| `notes.rs` / `automations.rs` / `search.rs` | 笔记、定时任务、文件与会话搜索 |
+| `notes.rs` / `automations.rs` / `search.rs` | 笔记、定时任务存储、文件与会话搜索 |
+| `automation_worker.rs` / `automation_service.rs` | `--automation-worker` 无界面调度与 Pi 执行；macOS LaunchAgent 的安装/状态/卸载 |
 | `channels/`（桌面） | 频道共用层：收件箱记录与状态、出站过滤、跑外部 CLI 的规矩（进程组、超时整组杀） |
 | `dingtalk/`（桌面） | 钉钉频道适配器：以用户身份监听 `dws` 事件流、群 ↔ 项目绑定、发送；会话那半在网页端（`features/dingtalk/`，见 `docs/DINGTALK.md`） |
 | `douyin/`（桌面） | 抖音频道适配器：定时拉作品评论、作品 ↔ 项目绑定、发送、扫码登录、官方 CLI 安装；网页端在 `features/douyin/` + `features/channels/`（见 `docs/DOUYIN.md`） |

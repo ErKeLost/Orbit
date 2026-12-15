@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { RpcSessionState } from "./protocol";
 import { useWorkspace } from "./store";
-import { current, deferModel, pendingModel } from "./rpc-core";
+import { current, deferModel, deferThinkingLevel, pendingModel, pendingThinkingLevel } from "./rpc-core";
 import { startConnection } from "./rpc-connection";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
@@ -21,8 +21,9 @@ const defaultModel = { provider: "fixture", id: "pi-default", name: "Pi Default"
 const chosen = { provider: "fixture", id: "glm-5.4", name: "GLM 5.4", reasoning: true, contextWindow: 1, maxTokens: 1 };
 /** Pi 此刻真正在用的模型：`set_model` 成功才会变。 */
 let piModel = defaultModel;
+let piThinkingLevel: NonNullable<RpcSessionState["thinkingLevel"]> = "off";
 /** Pi 收到的命令，按顺序。 */
-const sent: { type: string; modelId?: string }[] = [];
+const sent: { type: string; modelId?: string; level?: string }[] = [];
 let refuseSetModel = false;
 let piSessionFile: string | undefined;
 
@@ -30,6 +31,7 @@ beforeEach(() => {
   sent.length = 0;
   refuseSetModel = false;
   piModel = defaultModel;
+  piThinkingLevel = "off";
   piSessionFile = undefined;
   useWorkspace.setState({ connectionId: id, runtimeTarget: "desktop", connection: "offline", state: null, error: null });
 });
@@ -40,7 +42,7 @@ afterEach(() => {
 
 function piState(): RpcSessionState {
   return {
-    model: piModel, thinkingLevel: "off", isStreaming: false, isCompacting: false, steeringMode: "one-at-a-time", followUpMode: "one-at-a-time",
+    model: piModel, thinkingLevel: piThinkingLevel, isStreaming: false, isCompacting: false, steeringMode: "one-at-a-time", followUpMode: "one-at-a-time",
     sessionId: "session-1", ...(piSessionFile ? { sessionFile: piSessionFile } : {}), autoCompactionEnabled: false, messageCount: 0, pendingMessageCount: 0,
   };
 }
@@ -64,6 +66,7 @@ function bridge(configuredModel?: { provider: string; id: string }, options?: { 
     sent.push(command);
     const refused = command.type === "set_model" && refuseSetModel;
     if (command.type === "set_model" && !refused) piModel = { ...chosen, id: command.modelId };
+    if (command.type === "set_thinking_level") piThinkingLevel = command.level;
     const data = command.type === "get_state" ? piState() : command.type === "get_messages" ? { messages: [] } : {};
     channel.onmessage({ kind: "rpc", payload: { type: "response", id: command.id, command: command.type, success: !refused, data, error: refused ? "unknown model" : undefined } });
   });
@@ -130,4 +133,19 @@ it("rolls back and reports when Pi refuses the choice, but still comes online", 
   expect(pendingModel(cwd)).toBeUndefined();
   expect(useWorkspace.getState().error).toContain("unknown model");
   expect(invoke).not.toHaveBeenCalledWith("set_default_model", expect.anything());
+});
+
+it("applies a deferred thinking level after deferred model switch before going online", async () => {
+  bridge();
+  deferModel(id, { provider: chosen.provider, id: chosen.id });
+  deferThinkingLevel(id, "max");
+  expect(pendingThinkingLevel(id)).toBe("max");
+  await startConnection(cwd, id);
+  const setModelAt = sent.findIndex((item) => item.type === "set_model");
+  const setLevelAt = sent.findIndex((item) => item.type === "set_thinking_level");
+  expect(setModelAt).toBeGreaterThan(-1);
+  expect(setLevelAt).toBeGreaterThan(setModelAt);
+  expect(sent[setLevelAt]).toMatchObject({ type: "set_thinking_level", level: "max" });
+  expect(current(id).state?.thinkingLevel).toBe("max");
+  expect(pendingThinkingLevel(id)).toBeUndefined();
 });

@@ -12,5 +12,11 @@ fn main() {
     // Must run before any app setup: this invocation only execs the Pi runtime.
     #[cfg(target_os = "macos")]
     app_lib::disclaim::exec_if_requested();
+    // Background automation worker: no window, no WebView, no single-instance
+    // plugin — launchd starts this same binary with --automation-worker.
+    #[cfg(desktop)]
+    if app_lib::automation_worker::is_worker_invocation() {
+        std::process::exit(app_lib::automation_worker::run_cli());
+    }
     app_lib::run();
 }

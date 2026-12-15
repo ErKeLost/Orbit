@@ -23,6 +23,8 @@
 //! * `remote_host_*` / relay settings: the pairing host's own lifecycle. A phone
 //!   that could stop the Host would be cutting the branch it sits on;
 //! * `set_keep_awake`: the wake assertion belongs to the machine it protects;
+//! * `automation_service_*`: installs/removes the desktop's launchd agent, which
+//!   only exists on the Mac itself;
 //! * `pi_connect`: it hands out a Tauri event channel, which exists only inside
 //!   one webview (the phone attaches over `connection.attach` instead).
 //!
