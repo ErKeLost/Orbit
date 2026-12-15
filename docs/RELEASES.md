@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.138
+
+- **修复 v1.0.137 遗漏的单元测试**：同步更新 transcript 布局与 phase 测试以匹配「所有 assistant 正文都按消息完整展示、不再折进 Working 折叠区」的新行为（子 Agent envelope 仍保留折叠），修复 Web CI 的 8 个单测失败。
+
 ## v1.0.137
 
 - **修复助手正文被折叠**：模型在调用工具前写出的正文（例如「刚才我看错了对象……我现在直接查报价工具」）之前只作为折叠区里的阶段标题且被截断，回合结束后跟着「Working for…」一起收起。现在所有 assistant 文本都按正常消息完整展示（子 Agent envelope 仍在折叠区），不再被 `proseSummary` 截断或隐藏。
