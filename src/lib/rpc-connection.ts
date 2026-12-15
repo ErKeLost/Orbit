@@ -4,7 +4,7 @@ import { Channel } from "@tauri-apps/api/core";
 import { invoke } from "./native";
 import type { RpcCommand } from "@earendil-works/pi-coding-agent";
 import { useWorkspace, type WorkspaceMode } from "./store";
-import { normalizeProjectPath, sessionPathKey } from "./projects";
+import { configuredExtraRoots, normalizeProjectPath, sessionPathKey } from "./projects";
 import { reconnectKeepsTranscript, sameModel, transcriptLoading, withPendingModel, type Event, type RpcSessionState } from "./protocol";
 import { findRemoteConnection, type RemoteConnection, type RemoteJson } from "./remote-protocol";
 import { persistDefaultModel } from "./rpc-projects";
@@ -297,7 +297,8 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
     patch(id,{transcript:primed.transcript})
    }).catch(()=>undefined)
   }
-  const launch = await invoke<{ defaultModel?: { provider: string; id: string } | null }>('pi_connect',{cwd,onEvent,connectionId:id,...(initialSessionPath?{sessionPath:initialSessionPath}:{})})
+  const projectRootsForLaunch = [cwd, ...configuredExtraRoots(cwd)]
+  const launch = await invoke<{ defaultModel?: { provider: string; id: string } | null }>('pi_connect',{cwd,roots:projectRootsForLaunch,onEvent,connectionId:id,...(initialSessionPath?{sessionPath:initialSessionPath}:{})})
   const defaultModel = launch?.defaultModel
   if(options?.signal?.aborted){await invoke('pi_disconnect',{project:id}).catch(()=>{});throw new DOMException("Aborted","AbortError")}
   const state=await request<RpcSessionState>({type:'get_state'},45000,id)

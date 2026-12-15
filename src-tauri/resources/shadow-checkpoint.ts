@@ -35,6 +35,32 @@ function connectionId(): string {
 
 const V3_SESSION_ID = process.env.ORBIT_SHADOW_V3_SESSION_ID ?? ""
 const V3_MAX_CONFLICT_ATTEMPTS = 3
+const V3_ROOT_REWRITES: Array<[string, string]> = (() => {
+  try {
+    const raw = JSON.parse(process.env.ORBIT_SHADOW_V3_ROOT_MAP ?? "{}") as Record<string, unknown>
+    return Object.entries(raw)
+      .filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[0].length > 1)
+      .map(([from, to]) => [from.replace(/\\/g, "/"), to.replace(/\\/g, "/")] as [string, string])
+      .sort((a, b) => b[0].length - a[0].length)
+  } catch {
+    return []
+  }
+})()
+function rewriteV3Paths(value: unknown): unknown {
+  if (!V3_ROOT_REWRITES.length) return value
+  if (typeof value === "string") {
+    let next = value
+    for (const [from, to] of V3_ROOT_REWRITES) { if (next.includes(from)) next = next.split(from).join(to) }
+    return next
+  }
+  if (Array.isArray(value)) return value.map(rewriteV3Paths)
+  if (value && typeof value === "object") {
+    const out: Record<string, unknown> = {}
+    for (const [key, item] of Object.entries(value)) out[key] = rewriteV3Paths(item)
+    return out
+  }
+  return value
+}
 
 /** Tools that cannot write the workspace. Unknown/custom tools are conservative. */
 const READ_ONLY_TOOLS = new Set([
@@ -297,7 +323,14 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
   })
 
   pi.on("tool_call", async (event, ctx) => {
-    if (V3_SESSION_ID) return undefined
+    if (V3_SESSION_ID) {
+      if (V3_ROOT_REWRITES.length && event.input && typeof event.input === "object") {
+        const rewritten = rewriteV3Paths(event.input) as Record<string, unknown>
+        for (const key of Object.keys(event.input)) delete (event.input as Record<string, unknown>)[key]
+        Object.assign(event.input, rewritten)
+      }
+      return undefined
+    }
     if (!ipcEnabled() || gitUnavailable) return undefined
     if (!sessionId) sessionId = ctx.sessionManager.getSessionId()
     if (!runId) runId = `${sessionId}:bootstrap`

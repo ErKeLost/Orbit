@@ -740,10 +740,11 @@ pub async fn pi_connect(
     state: State<'_, Bridge>,
     connection_id: Option<String>,
     session_path: Option<String>,
+    roots: Option<Vec<String>>,
 ) -> Result<Value, String> {
     #[cfg(mobile)]
     {
-        let _ = (app, cwd, on_event, state, connection_id, session_path);
+        let _ = (app, cwd, on_event, state, connection_id, session_path, roots);
         return Err("移动端通过 Orbit Host 连接 Pi，不能启动本地 Pi 进程".into());
     }
     #[cfg(desktop)]
@@ -762,22 +763,42 @@ pub async fn pi_connect(
         state.stop_project(&id);
         let initial_session =
             usable_initial_session(session_path.as_deref(), &path, &runtime.launch_args);
-        let v3_worktree = if initial_session.is_none() && session_path.as_deref().map(str::trim).unwrap_or("").is_empty() {
-            crate::shadow_v3::session_for_app(&app, &id, std::slice::from_ref(&path))
-                .ok()
-                .and_then(|session| session.roots.into_iter().next().map(|root| PathBuf::from(root.worktree_path)))
+        let mut session_roots: Vec<PathBuf> = Vec::new();
+        session_roots.push(path.clone());
+        if let Some(extra) = roots.as_ref() {
+            for raw in extra {
+                let trim = raw.trim();
+                if trim.is_empty() { continue; }
+                let candidate = crate::git::expand_home(trim);
+                if crate::bridge::same_native_path(&candidate, &path) { continue; }
+                if candidate.is_dir() && !session_roots.iter().any(|existing| crate::bridge::same_native_path(existing, &candidate)) {
+                    session_roots.push(candidate);
+                }
+            }
+        }
+        let v3_session = if initial_session.is_none() && session_path.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            crate::shadow_v3::session_for_app(&app, &id, &session_roots).ok()
         } else {
             None
         };
-        let worker_cwd = v3_worktree.clone().unwrap_or_else(|| path.clone());
+        let primary_worktree = v3_session.as_ref().and_then(|session| {
+            session.roots.iter().find(|root| crate::bridge::same_native_path(Path::new(&root.root_path), &path))
+                .or_else(|| session.roots.first())
+                .map(|root| PathBuf::from(&root.worktree_path))
+        });
+        let worker_cwd = primary_worktree.clone().unwrap_or_else(|| path.clone());
         let mut command = pi_rpc_command(&runtime, &worker_cwd, initial_session.as_deref());
         if let Some(ipc) = crate::shadow_ipc::ensure_server(&app) {
             command
                 .env("ORBIT_SHADOW_IPC_PORT", ipc.port.to_string())
                 .env("ORBIT_SHADOW_IPC_TOKEN", &ipc.token)
                 .env("ORBIT_SHADOW_CONNECTION_ID", &id);
-            if v3_worktree.is_some() {
+            if let Some(session) = &v3_session {
                 command.env("ORBIT_SHADOW_V3_SESSION_ID", &id);
+                let map: serde_json::Map<String, serde_json::Value> = session.roots.iter().map(|root| {
+                    (root.root_path.clone(), serde_json::Value::String(root.worktree_path.clone()))
+                }).collect();
+                command.env("ORBIT_SHADOW_V3_ROOT_MAP", serde_json::Value::Object(map).to_string());
             }
         }
         let checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
