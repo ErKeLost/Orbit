@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.140
+
+- **恢复「查看改动」按钮原有行为**：保留本轮改动卡文件行点击打开对应文件「本轮改动」Diff 的能力；卡片底部「查看改动」按钮恢复为打开源码管理的「变更」历史页（v1.0.139 误改的部分已回滚）。其余 WORKSPACE_BUSY 提示、被拦截 Edit/Write diff 隐藏与并发终止区分保持不变。
+
 ## v1.0.139
 
 - **明确显示 WORKSPACE_BUSY 并区分并发终止与普通失败**：工作区被其他 Session 占用时，会话内展示 `WORKSPACE_BUSY · 当前工作区被其他 Session 占用` 提示条，说明本轮已终止且被拦截的修改未写入；同批次因并发中止的工具标记为「并发终止 / 未执行」，不再和普通工具失败混在一起。扩展通知同步改为中文提示。
