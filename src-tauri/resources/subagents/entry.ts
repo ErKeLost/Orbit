@@ -9,6 +9,7 @@ import { CURRENT_DATE_SECTION, currentDateSection } from "../current-date.ts"
 import { applyRequestBudget, resolveRequestBudgetSettings, type BudgetMessage } from "../request-budget.ts"
 import { extraRoots, readRootContext, workspacePrompt } from "../workspace.ts"
 import { registerGitArchaeology } from "../git-archaeology.ts"
+import { registerShadowCheckpoint } from "../shadow-checkpoint.ts"
 
 export interface ChildAgentConfig {
   role?: string
@@ -65,6 +66,10 @@ export default function (pi: ExtensionAPI): void {
     registerSubagentTools(pi)
   }
   registerGitArchaeology(pi)
+  // Every child worker shares the workspace coordinator with the parent: a
+  // sub-agent started in the same workspace (or resumed via followup_task /
+  // send_message) acquires and releases the same write lock when it edits.
+  registerShadowCheckpoint(pi)
 
   pi.on("session_start", () => {
     enableFastSearchTools(pi)

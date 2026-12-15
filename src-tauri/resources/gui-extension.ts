@@ -12,6 +12,7 @@ import {registerOrchestratorRouter} from './orchestrator-router.ts'
 import {registerWorkspaceLearn} from './workspace-learn.ts'
 import {registerPlanMode} from './plan-mode.ts'
 import {registerWorkspace} from './workspace.ts'
+import {registerShadowCheckpoint} from './shadow-checkpoint.ts'
 import {registerSessionGuard} from './session-guard.ts'
 import {registerGitArchaeology} from './git-archaeology.ts'
 import {registerChannelContext} from './channel-context.ts'
@@ -1166,6 +1167,7 @@ export default async function (pi: ExtensionAPI) {
   registerWorkspaceLearn(pi)
   registerPlanMode(pi)
   registerWorkspace(pi)
+  registerShadowCheckpoint(pi)
   registerSessionGuard(pi)
   registerGitArchaeology(pi)
   registerChannelContext(pi)

@@ -145,6 +145,8 @@ impl Bridge {
                 let _ = child.wait();
             }
         }
+        #[cfg(desktop)]
+        crate::workspace_coordinator::coordinator().release_connection(project);
     }
     pub fn stop(&self) {
         let projects = self

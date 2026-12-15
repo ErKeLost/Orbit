@@ -40,6 +40,12 @@ mod sessions;
 mod sessions_cmd;
 mod session_fork;
 #[cfg(desktop)]
+mod shadow_git;
+#[cfg(desktop)]
+mod shadow_ipc;
+#[cfg(desktop)]
+mod workspace_coordinator;
+#[cfg(desktop)]
 mod session_worktrees;
 #[cfg(desktop)]
 mod session_worktree_remove;
@@ -412,6 +418,10 @@ pub fn run() {
                 filelog::install(&dir);
             }
             lap!("log");
+            #[cfg(desktop)]
+            if let Ok(dir) = app.path().app_data_dir() {
+                shadow_git::start_recovery(dir.join("shadow-git"));
+            }
             // The screen channel pushes status changes to the UI instead of
             // being polled, and the pipeline thread — not the webview — is what
             // knows them.
@@ -590,6 +600,9 @@ pub fn run() {
             git::git_range_context,
             git::git_pr_status,
             git::git_pr_create,
+            #[cfg(desktop)]
+            shadow_git::shadow_git_status,
+            shadow_git::shadow_git_turn_changes,
             #[cfg(desktop)]
             session_worktree_remove::remove_session_worktree,
             #[cfg(desktop)]

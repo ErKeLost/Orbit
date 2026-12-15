@@ -574,6 +574,8 @@ fn spawn_exit_watcher(
             }
             let removed = remove_worker_if_current(&workers, &watched_id, &watched_child);
             if removed {
+                #[cfg(desktop)]
+                crate::workspace_coordinator::coordinator().release_connection(&watched_id);
                 crate::remote::publish_connection_closed(&exit_app, &watched_id);
                 let _ = on_event
                     .send(json!({"kind":"exit","code":status.code(),"message":diagnostic}));
@@ -741,6 +743,12 @@ pub async fn pi_connect(
             &runtime.pi_version,
             &runtime.node_modules,
         );
+        if let Some(ipc) = crate::shadow_ipc::ensure_server(&app) {
+            command
+                .env("ORBIT_SHADOW_IPC_PORT", ipc.port.to_string())
+                .env("ORBIT_SHADOW_IPC_TOKEN", &ipc.token)
+                .env("ORBIT_SHADOW_CONNECTION_ID", &id);
+        }
         // Windows: without CREATE_NO_WINDOW every Pi worker gets its own console, and
         // with Windows Terminal as the default terminal that is one popped-up window
         // per session/tab click.

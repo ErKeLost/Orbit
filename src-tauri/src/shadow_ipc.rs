@@ -1,0 +1,433 @@
+//! Local IPC bridge between the built-in Pi workspace extension and the
+//! Orbit Rust Host.
+//!
+//! Pi extensions have no synchronous request/response channel to the Host:
+//! `ctx.ui.setStatus` is one-way and commands are triggered by Rust prompts.
+//! For the checkpoint barrier the extension must ask the Host for a workspace
+//! lock and synchronously capture tree hashes before Pi continues. This module
+//! starts a loopback-only, token-authenticated TCP server (one request per line
+//! of JSON) and dispatches lock/capture operations to the Coordinator and
+//! Shadow Git service. The port and token travel to the Pi worker via explicit
+//! environment variables in `pi_connect`.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::Duration;
+use tauri::Manager;
+
+use crate::shadow_git::{self, CaptureMeta};
+use crate::workspace_coordinator::{
+    coordinator, LockOwnerInput, WorkspaceCoordinator, WorkspaceLockOwner,
+};
+
+#[derive(Debug, Clone)]
+pub(crate) struct IpcInfo {
+    pub port: u16,
+    pub token: String,
+}
+
+static IPC_INFO: OnceLock<Option<IpcInfo>> = OnceLock::new();
+
+/// Start the loopback IPC server once and return its connection info.
+pub(crate) fn ensure_server(app: &tauri::AppHandle) -> Option<IpcInfo> {
+    IPC_INFO
+        .get_or_init(|| {
+            let base = app
+                .path()
+                .app_data_dir()
+                .ok()
+                .map(|dir| dir.join("shadow-git"))?;
+            shadow_git::start_recovery(base.clone());
+            let listener = match TcpListener::bind(("127.0.0.1", 0)) {
+                Ok(listener) => listener,
+                Err(error) => {
+                    log::warn!("[shadow-ipc] 无法绑定本地 IPC 端口：{error}");
+                    return None;
+                }
+            };
+            let port = listener.local_addr().ok()?.port();
+            let token = uuid::Uuid::new_v4().to_string();
+            let server_token = token.clone();
+            let spawned = std::thread::Builder::new()
+                .name("orbit-shadow-ipc".into())
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(stream) = stream else { continue };
+                        let base = base.clone();
+                        let token = server_token.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("orbit-shadow-ipc-conn".into())
+                            .spawn(move || {
+                                handle_connection(stream, &base, &token);
+                            });
+                    }
+                });
+            match spawned {
+                Ok(_) => Some(IpcInfo { port, token }),
+                Err(error) => {
+                    log::warn!("[shadow-ipc] 无法启动本地 IPC 线程：{error}");
+                    None
+                }
+            }
+        })
+        .clone()
+}
+
+fn handle_connection(mut stream: TcpStream, base: &Path, expected_token: &str) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+    let reader_stream = match stream.try_clone() {
+        Ok(stream) => stream,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(reader_stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                let request: Value = match serde_json::from_str(line.trim()) {
+                    Ok(value) => value,
+                    Err(_) => {
+                        let _ = writeln!(
+                            stream,
+                            "{}",
+                            json!({"ok": false, "code": "BAD_REQUEST", "message": "invalid JSON"})
+                        );
+                        break;
+                    }
+                };
+                let token = request.get("token").and_then(Value::as_str).unwrap_or("");
+                let response = if token != expected_token {
+                    json!({"ok": false, "code": "UNAUTHORIZED", "message": "invalid token"})
+                } else {
+                    dispatch(base, &coordinator(), &request)
+                };
+                if writeln!(stream, "{response}").is_err() {
+                    break;
+                }
+                if stream.flush().is_err() {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn dispatch(base: &Path, coordinator: &WorkspaceCoordinator, request: &Value) -> Value {
+    let op = request.get("op").and_then(Value::as_str).unwrap_or("");
+    match op {
+        "lock.acquire" => {
+            let input = match parse_owner_input(request) {
+                Ok(input) => input,
+                Err(error) => return json!({"ok": false, "code": "BAD_REQUEST", "message": error}),
+            };
+            let paths = match request_roots(request) {
+                Ok(paths) => paths,
+                Err(error) => return json!({"ok": false, "code": "BAD_REQUEST", "message": error}),
+            };
+            let connection_id = request
+                .get("connectionId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty());
+            let result = coordinator.try_acquire(&paths, &input, connection_id);
+            json!({"ok": true, "result": result})
+        }
+        "lock.release" => {
+            let owner: WorkspaceLockOwner = match request.get("owner").cloned().map(serde_json::from_value) {
+                Some(Ok(owner)) => owner,
+                _ => return json!({"ok": false, "code": "BAD_REQUEST", "message": "missing owner"}),
+            };
+            let result = coordinator.release(&owner);
+            json!({"ok": true, "result": result})
+        }
+        "lock.status" => {
+            let status = if let Some(workspace_id) = request.get("workspaceId").and_then(Value::as_str) {
+                Ok(coordinator.status(workspace_id))
+            } else {
+                match request_roots(request) {
+                    Ok(paths) => coordinator.status_for_roots(&paths),
+                    Err(error) => Err(error),
+                }
+            };
+            match status {
+                Ok(status) => json!({"ok": true, "result": status}),
+                Err(message) => json!({"ok": false, "code": "BAD_REQUEST", "message": message}),
+            }
+        }
+        "baseline.ensure" => {
+            let owner: WorkspaceLockOwner = match request.get("owner").cloned().map(serde_json::from_value) {
+                Some(Ok(owner)) => owner,
+                _ => return json!({"ok": false, "code": "BAD_REQUEST", "message": "missing owner"}),
+            };
+            let paths = match request_roots(request) {
+                Ok(paths) => paths,
+                Err(error) => return json!({"ok": false, "code": "BAD_REQUEST", "message": error}),
+            };
+            if let Err(error) = coordinator.verify_owner(&owner, &paths) {
+                return json!({"ok": false, "code": "LOCK_NOT_HELD", "message": error});
+            }
+            match shadow_git::baseline_ensure_at(
+                base,
+                &owner.workspace_id,
+                &owner.session_id,
+                &owner.run_id,
+                &paths,
+            ) {
+                Ok(checkpoint) => json!({"ok": true, "result": checkpoint}),
+                Err(error) => capture_error_response(error),
+            }
+        }
+        "checkpoint.capture" => {
+            let owner: WorkspaceLockOwner = match request.get("owner").cloned().map(serde_json::from_value) {
+                Some(Ok(owner)) => owner,
+                _ => return json!({"ok": false, "code": "BAD_REQUEST", "message": "missing owner"}),
+            };
+            let paths = match request_roots(request) {
+                Ok(paths) => paths,
+                Err(error) => return json!({"ok": false, "code": "BAD_REQUEST", "message": error}),
+            };
+            if let Err(error) = coordinator.verify_owner(&owner, &paths) {
+                // If the owner still holds an active lock, the path itself
+                // became unusable (deleted/renamed) between acquisition and
+                // capture: let capture record a capture_failed checkpoint.
+                if !coordinator.owns_active_lock(&owner) {
+                    return json!({"ok": false, "code": "LOCK_NOT_HELD", "message": error});
+                }
+            }
+            let meta = CaptureMeta {
+                message_id: request
+                    .get("messageId")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned),
+                tool_result_entry_ids: request
+                    .get("toolResultEntryIds")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                turn_index: request.get("turnIndex").and_then(Value::as_i64),
+                outcome: request.get("outcome").and_then(Value::as_str).map(str::to_owned),
+                timestamp_ms: request.get("timestamp").and_then(Value::as_i64),
+            };
+            match shadow_git::capture_at(
+                base,
+                &owner.workspace_id,
+                &owner.session_id,
+                &owner.run_id,
+                &owner.iteration_id,
+                &meta,
+                &paths,
+            ) {
+                Ok(checkpoint) => json!({"ok": true, "result": checkpoint}),
+                Err(error) => capture_error_response(error),
+            }
+        }
+        "checkpoint.finalize.pending" => {
+            let results = shadow_git::finalize_pending_at(base, true);
+            let failures: Vec<Value> = results
+                .into_iter()
+                .filter_map(|(id, outcome)| outcome.err().map(|error| json!({"id": id, "error": error})))
+                .collect();
+            json!({"ok": failures.is_empty(), "result": {"failures": failures}})
+        }
+        other => json!({"ok": false, "code": "UNKNOWN_OP", "message": format!("unknown op: {other}")}),
+    }
+}
+
+fn capture_error_response(error: String) -> Value {
+    let code = if error.starts_with("GIT_UNAVAILABLE") {
+        "GIT_UNAVAILABLE"
+    } else {
+        "CAPTURE_FAILED"
+    };
+    json!({"ok": false, "code": code, "message": error})
+}
+
+fn parse_owner_input(request: &Value) -> Result<LockOwnerInput, String> {
+    let field = |name: &str| {
+        request
+            .get(name)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("missing {name}"))
+    };
+    Ok(LockOwnerInput {
+        session_id: field("sessionId")?.to_string(),
+        run_id: field("runId")?.to_string(),
+        iteration_id: field("iterationId")?.to_string(),
+    })
+}
+
+fn request_roots(request: &Value) -> Result<Vec<PathBuf>, String> {
+    let mut roots: Vec<PathBuf> = request
+        .get("roots")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default();
+    if roots.is_empty() {
+        if let Some(cwd) = request.get("cwd").and_then(Value::as_str).filter(|value| !value.trim().is_empty()) {
+            roots.push(PathBuf::from(cwd));
+        }
+    }
+    if roots.is_empty() {
+        return Err("missing roots".into());
+    }
+    Ok(roots)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn project(tmp: &Path, name: &str) -> PathBuf {
+        let root = tmp.join(name);
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("a.txt"), "one\n").unwrap();
+        root
+    }
+
+    #[test]
+    fn dispatch_acquires_captures_and_releases() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = project(tmp.path(), "project");
+        let root_text = root.to_string_lossy().into_owned();
+        let acquire = dispatch(
+            &base,
+            &coordinator(),
+            &json!({
+                "op": "lock.acquire",
+                "roots": [root_text],
+                "sessionId": "ipc-session",
+                "runId": "ipc-run",
+                "iterationId": "ipc-it-1",
+                "connectionId": "ipc-conn"
+            }),
+        );
+        assert_eq!(acquire["ok"], true);
+        assert_eq!(acquire["result"]["ok"], true);
+        let owner = acquire["result"]["owner"].clone();
+        let baseline = dispatch(
+            &base,
+            &coordinator(),
+            &json!({
+                "op": "baseline.ensure",
+                "roots": [root_text],
+                "owner": owner
+            }),
+        );
+        assert_eq!(baseline["ok"], true, "{baseline}");
+        assert_eq!(baseline["result"]["status"], "finalized");
+
+        fs::write(root.join("a.txt"), "two\n").unwrap();
+        let capture = dispatch(
+            &base,
+            &coordinator(),
+            &json!({
+                "op": "checkpoint.capture",
+                "roots": [root_text],
+                "owner": owner,
+                "messageId": "msg-1",
+                "toolResultEntryIds": ["entry-1"],
+                "turnIndex": 1,
+                "outcome": "completed",
+                "timestamp": 1_700_000_000_000_i64
+            }),
+        );
+        assert_eq!(capture["ok"], true, "{capture}");
+        assert_eq!(capture["result"]["status"], "captured");
+        assert_eq!(capture["result"]["messageId"], "msg-1");
+        shadow_git::finalize_pending_at(&base, false);
+        let checkpoints = shadow_git::checkpoints_at(&base);
+        assert!(checkpoints.iter().any(|item| item.status == shadow_git::CheckpointStatus::Finalized && item.message_id.as_deref() == Some("msg-1")));
+
+        let release = dispatch(
+            &base,
+            &coordinator(),
+            &json!({"op": "lock.release", "owner": owner}),
+        );
+        assert_eq!(release["ok"], true);
+        assert_eq!(release["result"]["released"], true);
+        let status = dispatch(&base, &coordinator(), &json!({"op": "lock.status", "roots": [root_text]}));
+        assert_eq!(status["result"]["locked"], false);
+    }
+
+    #[test]
+    fn capture_requires_lock_and_capture_failure_is_reported_without_dropping_ownership() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = project(tmp.path(), "project");
+        let root_text = root.to_string_lossy().into_owned();
+        let acquire = dispatch(
+            &base,
+            &coordinator(),
+            &json!({
+                "op": "lock.acquire",
+                "roots": [root_text],
+                "sessionId": "ipc-session-2",
+                "runId": "ipc-run-2",
+                "iterationId": "ipc-it-2",
+                "connectionId": "ipc-conn-2"
+            }),
+        );
+        let owner = acquire["result"]["owner"].clone();
+        let mut other_owner = owner.clone();
+        other_owner["iterationId"] = json!("other-iteration");
+        let without_lock = dispatch(
+            &base,
+            &coordinator(),
+            &json!({
+                "op": "checkpoint.capture",
+                "roots": [root_text],
+                "owner": other_owner
+            }),
+        );
+        assert_eq!(without_lock["ok"], false);
+        assert_eq!(without_lock["code"], "LOCK_NOT_HELD");
+
+        // Make the workspace disappear after lock acquisition: capture fails
+        // open, records capture_failed, and the owner still holds/release the lock.
+        fs::remove_dir_all(&root).unwrap();
+        let failed = dispatch(
+            &base,
+            &coordinator(),
+            &json!({
+                "op": "checkpoint.capture",
+                "roots": [root_text],
+                "owner": owner
+            }),
+        );
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["code"], "CAPTURE_FAILED");
+        assert!(shadow_git::checkpoints_at(&base)
+            .iter()
+            .any(|item| item.status == shadow_git::CheckpointStatus::CaptureFailed));
+        // The extension releases in `finally`; verify ownership survives until
+        // release and is then freed.
+        let still_held = dispatch(&base, &coordinator(), &json!({"op": "lock.status", "workspaceId": owner["workspaceId"]}));
+        assert_eq!(still_held["result"]["locked"], true);
+        dispatch(&base, &coordinator(), &json!({"op": "lock.release", "owner": owner}));
+        let released = dispatch(&base, &coordinator(), &json!({"op": "lock.status", "workspaceId": owner["workspaceId"]}));
+        assert_eq!(released["result"]["locked"], false);
+    }
+}
