@@ -261,16 +261,15 @@ test('prose that follows a tool call in the same message is the answer',()=>{
  ],{},false)
  expect(turn.answer.map(step=>step.text)).toEqual(['总结：两处都已修复。'])
 })
-test('prose that leads into a pending tool call stays in the work fold',()=>{
- // The walk stops at the tool call: this prose is narration, not an answer.
+test('assistant prose before a tool call remains a visible message, not folded narration',()=>{
  const turn=projectTurn([
   {id:'m',message:{role:'assistant',stopReason:'toolUse',content:[
    {type:'text',text:'我先看一下这个文件。'},
    {type:'toolCall',id:'c1',name:'read',arguments:{}},
   ]}},
  ],{},false)
- expect(turn.answer).toHaveLength(0)
- expect(turn.work.map(step=>step.kind)).toEqual(['note','tool'])
+ expect(turn.answer.map(step=>step.text)).toEqual(['我先看一下这个文件。'])
+ expect(turn.work.map(step=>step.kind)).toEqual(['tool'])
 })
 test('a sub-agent result is not promoted to the answer',()=>{
  const envelope='Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/reviewer\nStatus: completed\nPayload:\nAll checks pass.'
@@ -279,7 +278,8 @@ test('a sub-agent result is not promoted to the answer',()=>{
   {id:'result',message:{role:'custom',customType:'subagent_result',content:[{type:'text',text:envelope}]}},
   {id:'answer',message:{role:'assistant',content:[{type:'text',text:'the reviewer found nothing.'}]}},
  ],{},false)
- expect(turn.answer.map(step=>step.text)).toEqual(['the reviewer found nothing.'])
+ // Assistant prose stays visible as messages; the sub-agent envelope itself stays in the fold.
+ expect(turn.answer.map(step=>step.text)).toEqual(['spawning a reviewer','the reviewer found nothing.'])
  // The envelope is stripped for display; the payload is what the fold holds.
  expect(turn.work.map(step=>step.text)).toContain('All checks pass.')
 })

@@ -105,7 +105,7 @@ fn handle_connection(mut stream: TcpStream, base: &Path, expected_token: &str) {
                 let response = if token != expected_token {
                     json!({"ok": false, "code": "UNAUTHORIZED", "message": "invalid token"})
                 } else {
-                    dispatch(base, &coordinator(), &request)
+                    dispatch(base, coordinator(), &request)
                 };
                 if writeln!(stream, "{response}").is_err() {
                     break;

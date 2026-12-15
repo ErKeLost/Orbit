@@ -599,6 +599,7 @@ fn finalize_one_in_journal(base: &Path, journal: &mut Journal, checkpoint_id: &s
 }
 
 /// Startup/journal recovery: retry captured and previously failed checkpoints.
+#[cfg(test)]
 pub(crate) fn recover_at(base: &Path) {
     let results = finalize_pending_at(base, true);
     for (id, result) in results {
@@ -612,6 +613,7 @@ pub(crate) fn start_recovery(base: PathBuf) {
     wake_finalizer(&base);
 }
 
+#[cfg(test)]
 pub(crate) fn checkpoints_at(base: &Path) -> Vec<Checkpoint> {
     load_journal(base).checkpoints
 }
@@ -1199,7 +1201,7 @@ pub fn shadow_git_status(app: AppHandle, root: String) -> ShadowGitStatus {
         }
     };
     let workspace_id = crate::workspace_coordinator::WorkspaceCoordinator::new()
-        .status_for_roots(&[canonical_root.clone()])
+        .status_for_roots(std::slice::from_ref(&canonical_root))
         .map(|status| status.workspace_id)
         .unwrap_or_default();
     let layout = ShadowLayout::for_root(&base, &canonical_root);
