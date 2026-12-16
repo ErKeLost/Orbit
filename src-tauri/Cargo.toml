@@ -30,6 +30,7 @@ tauri-build = { version = "=2.6.3", features = [] }
 
 [dependencies]
 tempfile = "3"
+notify = "8"
 portable-pty = { version = "0.9", path = "../vendor/portable-pty" }
 computer-use-core = { path = "../crates/computer-use-core" }
 base64 = "=0.22.1"

@@ -7,6 +7,7 @@
 //! and never touch the project's real `.git`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
@@ -95,11 +96,76 @@ pub struct LogicalCheckpoint {
     pub created_at: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct SyncState {
     #[serde(default)]
-    roots: std::collections::HashMap<String, String>,
+    roots: HashMap<String, String>,
+    /// Last synced / reconciled Shadow Main commit for each root. The tree
+    /// map is kept for backwards compatibility with existing V3 metadata.
+    #[serde(default)]
+    commits: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExternalRefUpdate {
+    root: String,
+    repo_dir: String,
+    old_main: String,
+    new_main: String,
+    base_tree: String,
+    original_tree: String,
+    target_tree: String,
+}
+
+fn external_transaction_kind() -> String {
+    "external".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ExternalMergeTransaction {
+    #[serde(default = "external_transaction_kind")]
+    kind: String,
+    transaction_id: String,
+    updates: Vec<ExternalRefUpdate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ExternalConflictRecord {
+    root: String,
+    base_tree: String,
+    main_tree: String,
+    original_tree: String,
+    files: Vec<String>,
+    created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconcileRootOutcome {
+    pub root: String,
+    pub status: String,
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReconcileOutcome {
+    pub status: String,
+    pub roots: Vec<ReconcileRootOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflict_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,6 +249,45 @@ fn transaction_file(base: &Path, run_id: &str) -> PathBuf {
     v3_dir(base).join("transactions").join(format!("{}.json", safe_session_id(run_id)))
 }
 
+fn external_transactions_dir(base: &Path) -> PathBuf {
+    v3_dir(base).join("transactions").join("external")
+}
+
+fn external_transaction_file(base: &Path, transaction_id: &str) -> PathBuf {
+    external_transactions_dir(base).join(format!("{}.json", safe_session_id(transaction_id)))
+}
+
+fn external_transactions(base: &Path) -> Result<Vec<ExternalMergeTransaction>, String> {
+    let dir = external_transactions_dir(base);
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut pending = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            pending.push(read_json(&path).ok_or_else(|| format!("损坏的 V3 外部事务：{}", path.display()))?);
+        }
+    }
+    Ok(pending)
+}
+
+fn conflict_file(base: &Path, root: &Path) -> PathBuf {
+    let key = format!("{:016x}", fnv1a64(root.to_string_lossy().replace('\\', "/").to_lowercase().as_bytes()));
+    v3_dir(base).join("conflicts").join(format!("{key}.json"))
+}
+
+pub(crate) fn external_conflicts(base: &Path) -> Vec<ExternalConflictRecord> {
+    let dir = v3_dir(base).join("conflicts");
+    let Ok(entries) = fs::read_dir(dir) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|entry| read_json::<ExternalConflictRecord>(&entry.path()))
+        .collect()
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RefUpdate {
@@ -218,17 +323,37 @@ fn transactions(base: &Path) -> Result<Vec<MergeTransaction>, String> {
     Ok(pending)
 }
 
-fn check_pending(base: &Path, roots: &[SessionRoot], allowed_run: &str) -> Result<(), String> {
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+fn check_pending_paths(base: &Path, roots: &[PathBuf], allowed_run: &str, allowed_external: &str) -> Result<(), String> {
     for transaction in transactions(base)? {
-        if transaction.run_id != allowed_run && transaction.updates.iter().any(|update| roots.iter().any(|root| {
-            let left = Path::new(&root.root_path);
-            let right = Path::new(&update.root);
-            left.starts_with(right) || right.starts_with(left)
-        })) {
+        if transaction.run_id != allowed_run
+            && transaction.updates.iter().any(|update| {
+                let right = Path::new(&update.root);
+                roots.iter().any(|root| paths_overlap(root, right))
+            })
+        {
             return Err(format!("V3 事务 {} 尚未同步；请先恢复该事务", transaction.run_id));
         }
     }
+    for transaction in external_transactions(base)? {
+        if transaction.transaction_id != allowed_external
+            && transaction.updates.iter().any(|update| {
+                let right = Path::new(&update.root);
+                roots.iter().any(|root| paths_overlap(root, right))
+            })
+        {
+            return Err(format!("V3 外部事务 {} 尚未完成；请先恢复该事务", transaction.transaction_id));
+        }
+    }
     Ok(())
+}
+
+fn check_pending(base: &Path, roots: &[SessionRoot], allowed_run: &str) -> Result<(), String> {
+    let paths: Vec<PathBuf> = roots.iter().map(|root| PathBuf::from(&root.root_path)).collect();
+    check_pending_paths(base, &paths, allowed_run, "")
 }
 
 fn sync_file(base: &Path) -> PathBuf {
@@ -424,12 +549,307 @@ fn git_checked_output(output: Output, action: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
+fn tracked_ignored_paths(repo: &Path) -> Result<Vec<String>, String> {
+    let output = git_repo(repo, &["ls-tree", "-r", "--name-only", "-z", MAIN_REF])?;
+    if !output.status.success() {
+        return Err(format!("git ls-tree 失败：{}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect())
+}
+
+fn ensure_workspace_watcher(root: &Path, repo: &Path) {
+    if let Err(error) = crate::shadow_v3_watcher::ensure_watcher(root) {
+        log::warn!("[shadow-v3] 文件监听不可用（{}）：{error}", root.display());
+    }
+    if let Ok(paths) = tracked_ignored_paths(repo) {
+        crate::shadow_v3_watcher::set_tracked_ignored(root, paths);
+    }
+}
+
+fn external_commit_message(transaction_id: &str, root: &str, base: &str) -> String {
+    format!(
+        "external workspace sync {transaction_id}\n\nOrigin: external\nRoot: {root}\nBase: {base}\nTransaction: {transaction_id}"
+    )
+}
+
+fn remove_conflict_record(base: &Path, root: &Path) {
+    let _ = fs::remove_file(conflict_file(base, root));
+}
+
+struct ReconcilePlan {
+    root: PathBuf,
+    repo: PathBuf,
+    root_key: String,
+    generation: u64,
+    main: String,
+    main_tree: String,
+    base_tree: String,
+    original_tree: String,
+    target_tree: String,
+    status: &'static str,
+    conflict_files: Vec<String>,
+}
+
+/// Lazy Original Workspace reconciliation. Called at safe lifecycle boundaries
+/// (session open / run start / merge / sync / startup). The watcher fast path
+/// skips all Git captures when no relevant event occurred; merge/sync still
+/// performs its own reliable state check separately.
+pub(crate) fn reconcile_workspace(base: &Path, roots: &[PathBuf]) -> Result<ReconcileOutcome, String> {
+    let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reconcile_roots_locked(base, roots)
+}
+
+pub(crate) fn reconcile_session(base: &Path, session_id: &str) -> Result<ReconcileOutcome, String> {
+    let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let session = get_session(base, session_id).ok_or("session 不存在")?;
+    let roots: Vec<PathBuf> = session.roots.iter().map(|root| PathBuf::from(&root.root_path)).collect();
+    reconcile_roots_locked(base, &roots)
+}
+
+fn reconcile_roots_locked(base: &Path, roots: &[PathBuf]) -> Result<ReconcileOutcome, String> {
+    reconcile_roots_locked_with(base, roots, true)
+}
+
+fn reconcile_roots_locked_with(base: &Path, roots: &[PathBuf], recover_pending: bool) -> Result<ReconcileOutcome, String> {
+    if roots.is_empty() {
+        return Ok(ReconcileOutcome { status: "clean".into(), roots: Vec::new(), conflict_files: Vec::new(), message: None });
+    }
+    let mut canonical_roots = Vec::new();
+    for raw in roots {
+        let root = canonical_root(raw)?;
+        if root.is_dir() && !crate::shadow_git::is_unsafe_shadow_root(base, &root) && !canonical_roots.contains(&root) {
+            canonical_roots.push(root);
+        }
+    }
+    if canonical_roots.is_empty() {
+        return Ok(ReconcileOutcome { status: "clean".into(), roots: Vec::new(), conflict_files: Vec::new(), message: None });
+    }
+    if recover_pending && (!transactions(base)?.is_empty() || !external_transactions(base)?.is_empty()) {
+        recover_transactions_locked(base)?;
+    }
+    let sync_state = read_json::<SyncState>(&sync_file(base)).unwrap_or_default();
+    let mut outcomes = Vec::new();
+    let mut plans = Vec::new();
+    for root in canonical_roots {
+        let (repo, _) = ensure_project_locked(base, &root)?;
+        ensure_workspace_watcher(&root, &repo);
+        let root_key = root.to_string_lossy().into_owned();
+        let captured = crate::shadow_v3_watcher::snapshot(&root).unwrap_or(crate::shadow_v3_watcher::WorkspaceSnapshot {
+            root_id: root_key.clone(),
+            change_generation: 1,
+            reconciled_generation: 0,
+            watcher_healthy: false,
+            requires_full_scan: true,
+            pending_paths: Vec::new(),
+        });
+        if crate::shadow_v3_watcher::is_fresh(&root) && sync_state.roots.contains_key(&root_key) {
+            outcomes.push(ReconcileRootOutcome {
+                root: root_key,
+                status: "skipped".into(),
+                generation: captured.reconciled_generation,
+                tree: sync_state.roots.get(&root.to_string_lossy().into_owned()).cloned(),
+                commit: sync_state.commits.get(&root.to_string_lossy().into_owned()).cloned(),
+                conflict_files: Vec::new(),
+            });
+            continue;
+        }
+        let generation = captured.change_generation;
+        let main = main_commit(&repo)?;
+        let main_tree = git_repo_ok(&repo, &["rev-parse", &format!("{main}^{{tree}}")])?.trim().to_string();
+        let original_tree = capture_tree_for_workspace(&repo, &root)?;
+        let base_tree = sync_state.roots.get(&root_key).cloned().unwrap_or_else(|| {
+            git_repo_ok(&repo, &["rev-parse", &format!("{main}~1^{{tree}}")]).unwrap_or_else(|_| main_tree.clone()).trim().to_string()
+        });
+        if original_tree == base_tree {
+            plans.push(ReconcilePlan {
+                root, repo, root_key, generation, main, main_tree, base_tree, original_tree: original_tree.clone(),
+                target_tree: original_tree, status: "no_change", conflict_files: Vec::new(),
+            });
+            continue;
+        }
+        if original_tree == main_tree {
+            plans.push(ReconcilePlan {
+                root, repo, root_key, generation, main, main_tree, base_tree, original_tree: original_tree.clone(),
+                target_tree: original_tree, status: "already_main", conflict_files: Vec::new(),
+            });
+            continue;
+        }
+        let output = git_repo(&repo, &["merge-tree", "--write-tree", "--name-only", "-z", "--merge-base", &base_tree, &main_tree, &original_tree])?;
+        if !matches!(output.status.code(), Some(0 | 1)) {
+            return Err(format!("Shadow Git external merge-tree failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+        }
+        let stdout = std::str::from_utf8(&output.stdout).map_err(|_| "Shadow Git external merge output is not UTF-8")?;
+        let mut fields = stdout.split('\0');
+        let merged_tree = fields.next().filter(|field| !field.is_empty()).ok_or("external merge-tree did not return a tree")?.to_owned();
+        let conflicted = !output.status.success();
+        let conflict_files: Vec<String> = if conflicted {
+            fields.take_while(|field| !field.is_empty()).map(|file| root.join(file).to_string_lossy().into_owned()).collect()
+        } else {
+            Vec::new()
+        };
+        plans.push(ReconcilePlan {
+            root, repo, root_key, generation, main, main_tree, base_tree, original_tree, target_tree: merged_tree,
+            status: if conflicted { "conflict" } else { "external" }, conflict_files,
+        });
+    }
+    let mut all_conflicts: Vec<String> = plans.iter().flat_map(|plan| plan.conflict_files.clone()).collect();
+    all_conflicts.sort();
+    all_conflicts.dedup();
+    if !all_conflicts.is_empty() {
+        for plan in &plans {
+            if plan.status == "conflict" {
+                let record = ExternalConflictRecord {
+                    root: plan.root_key.clone(),
+                    base_tree: plan.base_tree.clone(),
+                    main_tree: plan.main_tree.clone(),
+                    original_tree: plan.original_tree.clone(),
+                    files: plan.conflict_files.clone(),
+                    created_at: now_ms(),
+                };
+                let _ = write_json(&conflict_file(base, &plan.root), &record);
+            } else {
+                remove_conflict_record(base, &plan.root);
+            }
+        }
+        for plan in &plans {
+            outcomes.push(ReconcileRootOutcome {
+                root: plan.root_key.clone(),
+                status: plan.status.into(),
+                generation: plan.generation,
+                tree: Some(plan.original_tree.clone()),
+                commit: Some(plan.main.clone()),
+                conflict_files: plan.conflict_files.clone(),
+            });
+        }
+        return Ok(ReconcileOutcome {
+            status: "conflict".into(),
+            roots: outcomes,
+            conflict_files: all_conflicts.clone(),
+            message: Some(format!("External changes conflict with Shadow Main; original workspace and Shadow Main were left unchanged. Resolve these files manually:\n{}", all_conflicts.iter().map(|file| format!("- {file}")).collect::<Vec<_>>().join("\n"))),
+        });
+    }
+    let transaction_id = format!("external-{}", uuid::Uuid::new_v4());
+    let mut updates = Vec::new();
+    let mut planned_commits = HashMap::new();
+    for plan in &plans {
+        if plan.status == "no_change" {
+            continue;
+        }
+        let new_main = if plan.status == "external" {
+            let base_ref = sync_state.commits.get(&plan.root_key).cloned().unwrap_or_else(|| plan.base_tree.clone());
+            let message = external_commit_message(&transaction_id, &plan.root_key, &base_ref);
+            let commit = commit_tree(&plan.repo, &plan.target_tree, Some(&plan.main), &message)?;
+            git_repo_ok(&plan.repo, &["update-ref", &transaction_ref(&transaction_id), &commit])?;
+            commit
+        } else {
+            git_repo_ok(&plan.repo, &["update-ref", &transaction_ref(&transaction_id), &plan.main])?;
+            plan.main.clone()
+        };
+        planned_commits.insert(plan.root_key.clone(), new_main.clone());
+        updates.push(ExternalRefUpdate {
+            root: plan.root_key.clone(),
+            repo_dir: plan.repo.to_string_lossy().into_owned(),
+            old_main: plan.main.clone(),
+            new_main,
+            base_tree: plan.base_tree.clone(),
+            original_tree: plan.original_tree.clone(),
+            target_tree: plan.target_tree.clone(),
+        });
+    }
+    if !updates.is_empty() {
+        let transaction = ExternalMergeTransaction { kind: external_transaction_kind(), transaction_id: transaction_id.clone(), updates };
+        write_json(&external_transaction_file(base, &transaction_id), &transaction)?;
+        recover_external_transaction_locked(base, &transaction_id)?;
+    }
+    let mut any_updated = false;
+    for plan in &plans {
+        remove_conflict_record(base, &plan.root);
+        crate::shadow_v3_watcher::mark_reconciled(&plan.root, plan.generation);
+        if let Ok(paths) = tracked_ignored_paths(&plan.repo) {
+            crate::shadow_v3_watcher::set_tracked_ignored(&plan.root, paths);
+        }
+        let updated = plan.status != "no_change";
+        any_updated |= updated;
+        outcomes.push(ReconcileRootOutcome {
+            root: plan.root_key.clone(),
+            status: if updated { "updated".into() } else { "clean".into() },
+            generation: plan.generation,
+            tree: Some(plan.target_tree.clone()),
+            commit: planned_commits.get(&plan.root_key).cloned().or_else(|| Some(plan.main.clone())),
+            conflict_files: Vec::new(),
+        });
+    }
+    Ok(ReconcileOutcome {
+        status: if any_updated { "updated".into() } else if outcomes.iter().all(|outcome| outcome.status == "skipped") { "skipped".into() } else { "clean".into() },
+        roots: outcomes,
+        conflict_files: Vec::new(),
+        message: None,
+    })
+}
+
+fn recover_external_transaction_locked(base: &Path, transaction_id: &str) -> Result<(), String> {
+    let path = external_transaction_file(base, transaction_id);
+    let transaction: ExternalMergeTransaction = read_json(&path).ok_or("损坏的 V3 外部事务")?;
+    // Check all roots before touching any Main ref, including crash replay.
+    for update in &transaction.updates {
+        let repo = Path::new(&update.repo_dir);
+        let current = main_commit(repo)?;
+        if current != update.old_main && current != update.new_main {
+            return Err(format!("外部事务 {} 的 Main 已偏离，拒绝覆盖", transaction.transaction_id));
+        }
+        git_repo_ok(repo, &["cat-file", "-e", &format!("{}^{{commit}}", update.new_main)])?;
+        let root = Path::new(&update.root);
+        let current_tree = capture_tree_for_workspace(repo, root)?;
+        if current_tree != update.original_tree && current_tree != update.target_tree {
+            return Err(format!("外部工作区在协调过程中发生变化：{}", root.display()));
+        }
+    }
+    for update in &transaction.updates {
+        let repo = Path::new(&update.repo_dir);
+        if main_commit(repo)? != update.new_main {
+            git_repo_ok(repo, &["update-ref", MAIN_REF, &update.new_main, &update.old_main])?;
+        }
+    }
+    let mut sync_state = read_json::<SyncState>(&sync_file(base)).unwrap_or_default();
+    for update in &transaction.updates {
+        let repo = Path::new(&update.repo_dir);
+        let root = Path::new(&update.root);
+        let current_tree = capture_tree_for_workspace(repo, root)?;
+        if current_tree != update.target_tree {
+            if current_tree != update.original_tree {
+                return Err(format!("外部工作区在同步前发生变化：{}", root.display()));
+            }
+            sync_workspace_tree(repo, root, &update.original_tree, &update.target_tree, false)?;
+            if capture_tree_for_workspace(repo, root)? != update.target_tree {
+                return Err(format!("外部同步后目录验证失败：{}", root.display()));
+            }
+        }
+        sync_state.roots.insert(update.root.clone(), update.target_tree.clone());
+        sync_state.commits.insert(update.root.clone(), update.new_main.clone());
+    }
+    write_json(&sync_file(base), &sync_state)?;
+    for update in &transaction.updates {
+        git_repo_ok(Path::new(&update.repo_dir), &["update-ref", "-d", &transaction_ref(&transaction.transaction_id)])?;
+    }
+    fs::remove_file(&path).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 #[allow(dead_code)]
 pub(crate) fn ensure_project(base: &Path, root: &Path) -> Result<String, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let root = canonical_root(root)?;
-    let (_, commit) = ensure_project_locked(base, &root)?;
-    Ok(commit)
+    let (repo, _) = ensure_project_locked(base, &root)?;
+    ensure_workspace_watcher(&root, &repo);
+    let reconciled = reconcile_roots_locked(base, std::slice::from_ref(&root))?;
+    if reconciled.status == "conflict" {
+        return Err(reconciled.message.unwrap_or_else(|| "外部修改与 Shadow Main 冲突".into()));
+    }
+    main_commit(&repo)
 }
 
 fn ensure_project_locked(base: &Path, root: &Path) -> Result<(PathBuf, String), String> {
@@ -442,10 +862,11 @@ fn ensure_project_locked(base: &Path, root: &Path) -> Result<(PathBuf, String), 
         let commit = existing.trim().to_string();
         if !commit.is_empty() {
             let root_key = root.to_string_lossy().into_owned();
-            let mut sync = read_json::<SyncState>(&sync_file(base)).unwrap_or(SyncState { roots: Default::default() });
+            let mut sync = read_json::<SyncState>(&sync_file(base)).unwrap_or_default();
             if !sync.roots.contains_key(&root_key) {
                 let tree = git_repo_ok(&repo, &["rev-parse", &format!("{commit}^{{tree}}")]).unwrap_or_default().trim().to_string();
-                sync.roots.insert(root_key, tree);
+                sync.roots.insert(root_key.clone(), tree);
+                sync.commits.entry(root_key).or_insert_with(|| commit.clone());
                 let _ = write_json(&sync_file(base), &sync);
             }
             return Ok((repo, commit));
@@ -454,8 +875,10 @@ fn ensure_project_locked(base: &Path, root: &Path) -> Result<(PathBuf, String), 
     let tree = capture_tree_for_workspace(&repo, root)?;
     let commit = commit_tree(&repo, &tree, None, "orbit main baseline")?;
     git_repo_ok(&repo, &["update-ref", MAIN_REF, &commit])?;
-    let mut sync = read_json::<SyncState>(&sync_file(base)).unwrap_or(SyncState { roots: Default::default() });
-    sync.roots.insert(root.to_string_lossy().into_owned(), tree);
+    let mut sync = read_json::<SyncState>(&sync_file(base)).unwrap_or_default();
+    let root_key = root.to_string_lossy().into_owned();
+    sync.roots.insert(root_key.clone(), tree);
+    sync.commits.insert(root_key, commit.clone());
     write_json(&sync_file(base), &sync)?;
     Ok((repo, commit))
 }
@@ -485,7 +908,28 @@ pub(crate) fn create_session(base: &Path, session_id: &str, roots: &[PathBuf]) -
         if existing.roots.len() != canonical.len() || existing.roots.iter().any(|root| !canonical.contains(&PathBuf::from(&root.root_path))) {
             return Err("项目根目录与持久会话不匹配；不能重用其他目录的 worktree".into());
         }
-        return restore_session(base, existing);
+        let mut restored = restore_session(base, existing)?;
+        if !restored.isolated {
+            let roots: Vec<PathBuf> = restored.roots.iter().map(|root| PathBuf::from(&root.root_path)).collect();
+            let reconciled = reconcile_roots_locked(base, &roots)?;
+            if reconciled.status == "conflict" {
+                return Err(reconciled.message.unwrap_or_else(|| "外部修改与 Shadow Main 冲突".into()));
+            }
+            let mut changed = false;
+            for root in &mut restored.roots {
+                let (updated, entry_changed) = align_session_root_locked(root)?;
+                *root = updated;
+                changed |= entry_changed;
+            }
+            if changed {
+                write_json(&path, &restored)?;
+            }
+        }
+        return Ok(restored);
+    }
+    let reconciled = reconcile_roots_locked(base, &canonical)?;
+    if reconciled.status == "conflict" {
+        return Err(reconciled.message.unwrap_or_else(|| "外部修改与 Shadow Main 冲突".into()));
     }
     let mut session_roots = Vec::new();
     for root in canonical {
@@ -531,6 +975,72 @@ pub(crate) fn create_session(base: &Path, session_id: &str, roots: &[PathBuf]) -
     Ok(session)
 }
 
+/// Bring a clean Session Worktree up to latest Shadow Main when it has no
+/// unmerged session changes. If it has unmerged changes, preserve them and
+/// attempt a clean three-way Main merge; conflicts are left untouched for the
+/// existing run merge conflict flow.
+fn align_session_root_locked(entry: &SessionRoot) -> Result<(SessionRoot, bool), String> {
+    let repo = PathBuf::from(&entry.repo_dir);
+    let worktree = Path::new(&entry.worktree_path);
+    if !worktree.exists() {
+        return Ok((entry.clone(), false));
+    }
+    let main = main_commit(&repo)?;
+    let branch_ref = format!("refs/heads/{}", entry.branch);
+    let branch_head = git_repo_ok(&repo, &["rev-parse", "--verify", &branch_ref]).unwrap_or_default().trim().to_string();
+    if branch_head.is_empty() {
+        return Ok((entry.clone(), false));
+    }
+    let branch_tree = git_repo_ok(&repo, &["rev-parse", &format!("{branch_head}^{{tree}}")])?.trim().to_string();
+    let main_tree = git_repo_ok(&repo, &["rev-parse", &format!("{main}^{{tree}}")])?.trim().to_string();
+    let clean = git_ok(Some(worktree), &["status", "--porcelain", "--untracked-files=all"])?.trim().is_empty();
+    if !clean {
+        return Ok((entry.clone(), false));
+    }
+    let base_tree = git_repo_ok(&repo, &["rev-parse", &format!("{}^{{tree}}", entry.base_commit)]).ok().map(|tree| tree.trim().to_string());
+    let no_unmerged_changes = entry.last_merged_commit.as_deref() == Some(branch_head.as_str())
+        || branch_tree == main_tree
+        || base_tree.as_deref() == Some(branch_tree.as_str());
+    if no_unmerged_changes {
+        let mut updated = entry.clone();
+        let mut changed = false;
+        if branch_head != main {
+            git_ok(Some(worktree), &["reset", "--hard", &main])?;
+            changed = true;
+        }
+        if updated.base_commit != main {
+            updated.base_commit = main.clone();
+            changed = true;
+        }
+        if updated.last_merged_commit.as_deref() != Some(main.as_str()) {
+            updated.last_merged_commit = Some(main);
+            changed = true;
+        }
+        return Ok((updated, changed));
+    }
+    // Unmerged session changes exist. Never reset them away: perform a clean
+    // three-way merge of latest Main into this branch when possible.
+    let base_out = git_repo(&repo, &["merge-base", &branch_head, &main])?;
+    if base_out.status.success() {
+        let merge_base = String::from_utf8_lossy(&base_out.stdout).trim().to_string();
+        if !merge_base.is_empty() {
+            let output = git_repo(&repo, &["merge-tree", "--write-tree", "--name-only", "-z", "--merge-base", &merge_base, &branch_head, &main])?;
+            if output.status.success() {
+                let merged_tree = String::from_utf8_lossy(&output.stdout).split('\0').next().unwrap_or("").trim().to_string();
+                if !merged_tree.is_empty() && merged_tree != branch_tree {
+                    let commit = commit_tree(&repo, &merged_tree, Some(&branch_head), &format!("sync shadow main {main} into session"))?;
+                    git_repo_ok(&repo, &["update-ref", &branch_ref, &commit, &branch_head])?;
+                    git_ok(Some(worktree), &["reset", "--hard", &commit])?;
+                    let mut updated = entry.clone();
+                    updated.base_commit = main;
+                    return Ok((updated, true));
+                }
+            }
+        }
+    }
+    Ok((entry.clone(), false))
+}
+
 fn restore_session(base: &Path, session: SessionWorkspace) -> Result<SessionWorkspace, String> {
     for entry in &session.roots {
         let repo = PathBuf::from(&entry.repo_dir);
@@ -556,7 +1066,26 @@ fn restore_session(base: &Path, session: SessionWorkspace) -> Result<SessionWork
 pub(crate) fn restore_session_by_id(base: &Path, session_id: &str) -> Result<Option<SessionWorkspace>, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     match read_json::<SessionWorkspace>(&session_file(base, session_id)) {
-        Some(session) => Ok(Some(restore_session(base, session)?)),
+        Some(session) => {
+            let mut restored = restore_session(base, session)?;
+            if !restored.isolated {
+                let roots: Vec<PathBuf> = restored.roots.iter().map(|root| PathBuf::from(&root.root_path)).collect();
+                let reconciled = reconcile_roots_locked(base, &roots)?;
+                if reconciled.status == "conflict" {
+                    return Err(reconciled.message.unwrap_or_else(|| "外部修改与 Shadow Main 冲突".into()));
+                }
+                let mut changed = false;
+                for root in &mut restored.roots {
+                    let (updated, entry_changed) = align_session_root_locked(root)?;
+                    *root = updated;
+                    changed |= entry_changed;
+                }
+                if changed {
+                    write_json(&session_file(base, session_id), &restored)?;
+                }
+            }
+            Ok(Some(restored))
+        }
         None => Ok(None),
     }
 }
@@ -662,13 +1191,29 @@ pub(crate) fn remove_session(base: &Path, session_id: &str, force: bool) -> Resu
 
 pub(crate) fn begin_run(base: &Path, session_id: &str, run_id: &str) -> Result<RunState, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let session = get_session(base, session_id).ok_or_else(|| "session 尚未创建 shadow worktree".to_string())?;
+    let mut session = get_session(base, session_id).ok_or_else(|| "session 尚未创建 shadow worktree".to_string())?;
     if run_id.trim().is_empty() { return Err("run ID 不能为空".into()); }
     if let Some(existing) = read_json::<RunState>(&run_file(base, run_id)) {
         if existing.session_id != session_id || !matches!(existing.status.as_str(), "running" | "conflict") {
             return Err("不能重用已结束或其他会话的 run".into());
         }
         return Ok(existing);
+    }
+    if !session.isolated {
+        let root_paths: Vec<PathBuf> = session.roots.iter().map(|root| PathBuf::from(&root.root_path)).collect();
+        let reconciled = reconcile_roots_locked(base, &root_paths)?;
+        if reconciled.status == "conflict" {
+            return Err(reconciled.message.unwrap_or_else(|| "外部修改与 Shadow Main 冲突，请先处理".into()));
+        }
+        let mut changed = false;
+        for root in &mut session.roots {
+            let (updated, entry_changed) = align_session_root_locked(root)?;
+            *root = updated;
+            changed |= entry_changed;
+        }
+        if changed {
+            write_json(&session_file(base, session_id), &session)?;
+        }
     }
     let mut roots = Vec::new();
     for entry in &session.roots {
@@ -831,6 +1376,11 @@ fn merge_run_locked(base: &Path, session_id: &str, run_id: &str, repair_limit: O
         return Ok(MergeOutcome { merged: false, status: run.status, conflict_files: Vec::new() });
     }
     check_pending(base, &session.roots, run_id)?;
+    let root_paths: Vec<PathBuf> = session.roots.iter().map(|root| PathBuf::from(&root.root_path)).collect();
+    let reconciled = reconcile_roots_locked(base, &root_paths)?;
+    if reconciled.status == "conflict" {
+        return Ok(MergeOutcome { merged: false, status: "external_conflict".into(), conflict_files: reconciled.conflict_files });
+    }
     let mut plans = Vec::new();
     let mut conflict_files = Vec::new();
     let mut unresolved = false;
@@ -978,7 +1528,7 @@ fn sync_run_locked(base: &Path, session_id: &str, run_id: &str) -> Result<SyncOu
         session_id: session_id.into(), run_id: run_id.into(), iteration_id: "shadow-v3-sync".into(),
     }, None);
     let _lease = SyncLease(lease.owner.ok_or_else(|| lease.message.unwrap_or_else(|| "原工作区正在使用，未同步".into()))?);
-    let mut sync_state = read_json::<SyncState>(&sync_file(base)).unwrap_or(SyncState { roots: Default::default() });
+    let mut sync_state = read_json::<SyncState>(&sync_file(base)).unwrap_or_default();
     let mut prepared = Vec::new();
     let mut external_files = Vec::new();
     for entry in &session.roots {
@@ -993,6 +1543,7 @@ fn sync_run_locked(base: &Path, session_id: &str, run_id: &str) -> Result<SyncOu
             git_repo_ok(&repo, &["rev-parse", &format!("{main}~1^{{tree}}")]).unwrap_or_default().trim().to_string()
         });
         if current_tree != last_synced && current_tree != main_tree {
+            crate::shadow_v3_watcher::force_full_scan(&root);
             let old = last_synced;
             let diff = git_repo_ok(&repo, &["diff-tree", "-r", "--name-only", "-z", &old, &current_tree])?;
             external_files.extend(diff.split('\0').filter(|line| !line.is_empty()).map(|line| root.join(line).to_string_lossy().into_owned()));
@@ -1001,7 +1552,7 @@ fn sync_run_locked(base: &Path, session_id: &str, run_id: &str) -> Result<SyncOu
         if current_tree != main_tree {
             sync_workspace_tree(&repo, &root, &current_tree, &main_tree, true)?;
         }
-        prepared.push((entry.root_path.clone(), repo, root, main_tree, current_tree));
+        prepared.push((entry.root_path.clone(), repo, root, main, main_tree, current_tree));
     }
     if !external_files.is_empty() {
         run.status = "syncing".into();
@@ -1009,7 +1560,7 @@ fn sync_run_locked(base: &Path, session_id: &str, run_id: &str) -> Result<SyncOu
         write_json(&run_file(base, run_id), &run)?;
         return Ok(SyncOutcome { synced: false, status: "sync_failed".into(), external_files });
     }
-    for (root_key, repo, root, main_tree, old_tree) in prepared {
+    for (root_key, repo, root, main, main_tree, old_tree) in prepared {
         if old_tree != main_tree {
             if capture_tree_for_workspace(&repo, &root)? != old_tree {
                 return Err(format!("同步前工作目录已变化：{}", root.display()));
@@ -1019,7 +1570,8 @@ fn sync_run_locked(base: &Path, session_id: &str, run_id: &str) -> Result<SyncOu
                 return Err(format!("同步后目录验证失败：{}", root.display()));
             }
         }
-        sync_state.roots.insert(root_key, main_tree);
+        sync_state.roots.insert(root_key.clone(), main_tree);
+        sync_state.commits.insert(root_key, main);
     }
     write_json(&sync_file(base), &sync_state)?;
     run.status = "completed".into();
@@ -1295,7 +1847,12 @@ pub(crate) fn fork_from_checkpoint(base: &Path, source_session_id: &str, checkpo
 /// that were durably journaled before a crash.
 pub(crate) fn recover_transactions(base: &Path) -> Result<usize, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    recover_transactions_locked(base)
+}
+
+fn recover_transactions_locked(base: &Path) -> Result<usize, String> {
     let pending = transactions(base)?;
+    let pending_external = external_transactions(base)?;
     let mut recovered = 0;
     let mut failures = Vec::new();
     for transaction in &pending {
@@ -1303,11 +1860,83 @@ pub(crate) fn recover_transactions(base: &Path) -> Result<usize, String> {
             .and_then(|()| sync_run_locked(base, &transaction.session_id, &transaction.run_id));
         match result {
             Ok(outcome) if outcome.synced => recovered += 1,
-            Ok(outcome) => failures.push(format!("{}: {}", transaction.run_id, outcome.external_files.join(", "))),
+            Ok(_outcome) => {
+                // New external edits appeared between merge and sync. Merge
+                // them on top of the already-updated Shadow Main, then retry
+                // the pending run sync; never overwrite or discard either side.
+                let roots: Vec<PathBuf> = get_session(base, &transaction.session_id)
+                    .map(|session| session.roots.into_iter().map(|root| PathBuf::from(root.root_path)).collect())
+                    .unwrap_or_default();
+                for root in &roots {
+                    crate::shadow_v3_watcher::force_full_scan(root);
+                }
+                match reconcile_roots_locked_with(base, &roots, false) {
+                    Ok(reconciled) if reconciled.status != "conflict" => {
+                        match sync_run_locked(base, &transaction.session_id, &transaction.run_id) {
+                            Ok(retry) if retry.synced => recovered += 1,
+                            Ok(retry) => failures.push(format!("{}: {}", transaction.run_id, retry.external_files.join(", "))),
+                            Err(error) => failures.push(format!("{}: {error}", transaction.run_id)),
+                        }
+                    }
+                    Ok(reconciled) => failures.push(format!("{}: external conflict: {}", transaction.run_id, reconciled.conflict_files.join(", "))),
+                    Err(error) => failures.push(format!("{}: {error}", transaction.run_id)),
+                }
+            }
             Err(error) => failures.push(format!("{}: {error}", transaction.run_id)),
         }
     }
+    for transaction in &pending_external {
+        match recover_external_transaction_locked(base, &transaction.transaction_id) {
+            Ok(()) => recovered += 1,
+            Err(error) => failures.push(format!("{}: {error}", transaction.transaction_id)),
+        }
+    }
     if failures.is_empty() { Ok(recovered) } else { Err(failures.join("; ")) }
+}
+
+fn known_workspace_roots(base: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let dir = v3_dir(base).join("sessions");
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let Some(session) = read_json::<SessionWorkspace>(&entry.path()) else { continue };
+            for root in session.roots {
+                let path = PathBuf::from(root.root_path);
+                if let Ok(canonical) = canonical_root(&path) {
+                    if canonical.is_dir()
+                        && !crate::shadow_git::is_unsafe_shadow_root(base, &canonical)
+                        && !roots.contains(&canonical)
+                    {
+                        roots.push(canonical);
+                    }
+                }
+            }
+        }
+    }
+    roots.sort();
+    roots
+}
+
+/// Host startup entry: finish durable transactions, recover watchers and run a
+/// full original-workspace check in the background (restart invalidates
+/// runtime watcher generations).
+pub(crate) fn on_host_start(base: &Path) -> Result<usize, String> {
+    let recovered = recover_transactions(base)?;
+    let roots = known_workspace_roots(base);
+    for root in &roots {
+        if let Ok(repo) = ensure_repo(base, root) {
+            ensure_workspace_watcher(root, &repo);
+        }
+    }
+    if !roots.is_empty() {
+        let background_base = base.to_path_buf();
+        std::thread::spawn(move || {
+            if let Err(error) = reconcile_workspace(&background_base, &roots) {
+                log::warn!("[shadow-v3] 启动时外部工作区检查未完成：{error}");
+            }
+        });
+    }
+    Ok(recovered)
 }
 
 
@@ -1355,6 +1984,19 @@ pub(crate) fn finish_run(base: &Path, session_id: &str, run_id: &str, max_attemp
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let merge = merge_run_locked(base, session_id, run_id, Some(max_attempts))?;
     let run = load_run(base, session_id, run_id)?;
+    if merge.status == "external_conflict" {
+        return Ok(FinishRunOutcome {
+            status: "external_conflict".into(),
+            merged: false,
+            synced: false,
+            conflict_files: merge.conflict_files.clone(),
+            message: Some(format!(
+                "外部修改与 Shadow Main 冲突，原目录和 Shadow Main 都已保留，未自动覆盖。请手动处理这些文件后重试：\n{}",
+                merge.conflict_files.iter().map(|file| format!("- {file}")).collect::<Vec<_>>().join("\n")
+            )),
+            attempts: run.conflict_attempts,
+        });
+    }
     if merge.status == "conflict" {
         let incoming = run.roots.iter().map(|root| format!("{}: {}", root.root_path, root.base_commit)).collect::<Vec<_>>().join("\n");
         let mut message = conflict_message(&run, &incoming, &merge.conflict_files);
@@ -1593,17 +2235,19 @@ mod tests {
         git_repo_ok(repo, &["update-ref", MAIN_REF, &interrupted.main, &interrupted.commit]).unwrap();
         fs::write(roots[0].join("a.txt"), "changed\n").unwrap();
         fs::write(roots[1].join("b.txt"), "external\n").unwrap();
-        assert!(recover_transactions(&base).is_err());
-        assert!(journal.is_file());
-        assert!(remove_session(&base, "s", true).is_err());
-        assert_eq!(fs::read_to_string(roots[1].join("a.txt")).unwrap(), "one\n");
-        assert_eq!(fs::read_to_string(roots[1].join("b.txt")).unwrap(), "external\n");
-        fs::write(roots[1].join("b.txt"), "two\n").unwrap();
+        crate::shadow_v3_watcher::force_full_scan(&roots[1]);
+        // External edits during an interrupted sync are reconciled onto the
+        // journaled Main commit, preserving both sides and completing sync.
         assert_eq!(recover_transactions(&base).unwrap(), 1);
         assert_eq!(recover_transactions(&base).unwrap(), 0);
-        assert_eq!(main_commit(repo).unwrap(), interrupted.commit);
-        assert_eq!(fs::read_to_string(roots[1].join("a.txt")).unwrap(), "changed\n");
         assert!(!journal.exists());
+        assert!(git_repo(repo, &["merge-base", "--is-ancestor", &interrupted.commit, MAIN_REF]).unwrap().status.success());
+        let main = main_commit(repo).unwrap();
+        let tree = git_repo_ok(repo, &["rev-parse", &format!("{main}^{{tree}}")]).unwrap();
+        assert_eq!(git_repo_ok(repo, &["show", &format!("{}:a.txt", tree.trim())]).unwrap(), "changed\n");
+        assert_eq!(git_repo_ok(repo, &["show", &format!("{}:b.txt", tree.trim())]).unwrap(), "external\n");
+        assert_eq!(fs::read_to_string(roots[1].join("a.txt")).unwrap(), "changed\n");
+        assert_eq!(fs::read_to_string(roots[1].join("b.txt")).unwrap(), "external\n");
     }
 
     #[test]
@@ -1950,4 +2594,321 @@ mod tests {
                 && owner["project"].as_str() == Some(canonical_root.to_string_lossy().as_ref())
         }));
     }
+
+    #[test]
+    fn external_changes_merge_with_shadow_main_and_sync_without_losing_either_side() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        fs::write(root.join("a.py"), "1\n").unwrap();
+        fs::write(root.join("b.py"), "1\n").unwrap();
+        let _session = create_session(&base, "session-a", std::slice::from_ref(&root)).unwrap();
+        let repo = repo_for(&base, &canonical_root(&root).unwrap());
+
+        // Make an agent change on Shadow Main but pretend its sync is still
+        // outstanding: last-synced tree remains the original baseline.
+        begin_run(&base, "session-a", "run-a").unwrap();
+        fs::write(Path::new(&_session.roots[0].worktree_path).join("a.py"), "2\n").unwrap();
+        checkpoint_iteration(&base, "session-a", "run-a", "turn", Some("entry")).unwrap();
+        assert!(merge_run(&base, "session-a", "run-a").unwrap().merged);
+        let run_tx = transaction_file(&base, "run-a");
+        if run_tx.exists() { fs::remove_file(&run_tx).unwrap(); }
+        let _ = git_repo_ok(&repo, &["update-ref", "-d", &transaction_ref("run-a")]);
+        let main_before_external = main_commit(&repo).unwrap();
+
+        // External user edits a different file in Original Workspace.
+        fs::write(root.join("b.py"), "3\n").unwrap();
+        crate::shadow_v3_watcher::force_full_scan(&root);
+        let outcome = reconcile_workspace(&base, std::slice::from_ref(&root)).unwrap();
+        assert_eq!(outcome.status, "updated", "{outcome:?}");
+        assert!(outcome.conflict_files.is_empty());
+        let main = main_commit(&repo).unwrap();
+        assert_ne!(main, main_before_external);
+        let main_tree = git_repo_ok(&repo, &["rev-parse", &format!("{main}^{{tree}}")]).unwrap();
+        assert_eq!(git_repo_ok(&repo, &["show", &format!("{}:a.py", main_tree.trim())]).unwrap(), "2\n");
+        assert_eq!(git_repo_ok(&repo, &["show", &format!("{}:b.py", main_tree.trim())]).unwrap(), "3\n");
+        assert_eq!(fs::read_to_string(root.join("a.py")).unwrap(), "2\n");
+        assert_eq!(fs::read_to_string(root.join("b.py")).unwrap(), "3\n");
+        let message = git_repo_ok(&repo, &["log", "-1", "--format=%B", &main]).unwrap();
+        assert!(message.contains("Origin: external"));
+        assert!(message.contains("Transaction: external-"));
+        assert!(!message.contains("Session:"));
+        assert!(!message.contains("Run:"));
+
+        // Self-generated sync events are deduplicated by generation + tree
+        // comparison (clean, no new commit). Once the watcher settles, the
+        // next reconciliation takes the fast path and skips all Git captures.
+        let mut skipped: Option<ReconcileOutcome> = None;
+        for _ in 0..80 {
+            let outcome = reconcile_workspace(&base, std::slice::from_ref(&root)).unwrap();
+            assert!(matches!(outcome.status.as_str(), "clean" | "skipped"), "{outcome:?}");
+            if outcome.status == "skipped" {
+                skipped = Some(outcome);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(skipped.is_some(), "watcher fast path never became fresh");
+        assert_eq!(main_commit(&repo).unwrap(), main);
+        assert_eq!(count_commits(&repo, MAIN_REF), 3, "baseline + agent merge + one external commit");
+        let sync_state = read_json::<SyncState>(&sync_file(&base)).unwrap();
+        let canonical_key = canonical_root(&root).unwrap().to_string_lossy().into_owned();
+        assert_eq!(sync_state.roots.get(&canonical_key).map(String::as_str), Some(main_tree.trim()));
+        assert_eq!(sync_state.commits.get(&canonical_key).map(String::as_str), Some(main.as_str()));
+    }
+
+    #[test]
+    fn external_conflict_preserves_both_workspaces_until_user_resolves() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        fs::write(root.join("a.txt"), "base\n").unwrap();
+        let session = create_session(&base, "session-c", std::slice::from_ref(&root)).unwrap();
+        let repo = repo_for(&base, &canonical_root(&root).unwrap());
+        begin_run(&base, "session-c", "run-c").unwrap();
+        fs::write(Path::new(&session.roots[0].worktree_path).join("a.txt"), "agent\n").unwrap();
+        checkpoint_iteration(&base, "session-c", "run-c", "turn", Some("entry")).unwrap();
+        assert!(merge_run(&base, "session-c", "run-c").unwrap().merged);
+        let tx = transaction_file(&base, "run-c");
+        if tx.exists() { fs::remove_file(&tx).unwrap(); }
+        let _ = git_repo_ok(&repo, &["update-ref", "-d", &transaction_ref("run-c")]);
+        let main_before = main_commit(&repo).unwrap();
+
+        fs::write(root.join("a.txt"), "external\n").unwrap();
+        crate::shadow_v3_watcher::force_full_scan(&root);
+        let conflict = reconcile_workspace(&base, std::slice::from_ref(&root)).unwrap();
+        assert_eq!(conflict.status, "conflict", "{conflict:?}");
+        assert!(conflict.conflict_files.iter().any(|path| path.ends_with("a.txt")));
+        assert_eq!(main_commit(&repo).unwrap(), main_before);
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "external\n");
+        assert_eq!(external_conflicts(&base).len(), 1);
+        assert!(transactions(&base).unwrap().is_empty());
+        assert!(external_transactions(&base).unwrap().is_empty());
+
+        // Resolving the original side to match Main clears the conflict.
+        fs::write(root.join("a.txt"), "agent\n").unwrap();
+        crate::shadow_v3_watcher::force_full_scan(&root);
+        let resolved = reconcile_workspace(&base, std::slice::from_ref(&root)).unwrap();
+        assert_eq!(resolved.status, "updated", "{resolved:?}");
+        assert!(external_conflicts(&base).is_empty());
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "agent\n");
+        assert_eq!(main_commit(&repo).unwrap(), main_before);
+    }
+
+    #[test]
+    fn multi_root_external_reconcile_updates_all_roots_and_recovers_partial_transaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root_a = workspace(tmp.path(), "first");
+        let root_b = workspace(tmp.path(), "second");
+        fs::write(root_a.join("a.txt"), "one\n").unwrap();
+        fs::write(root_b.join("a.txt"), "one\n").unwrap();
+        let session = create_session(&base, "session-multi", &[root_a.clone(), root_b.clone()]).unwrap();
+        let repo_a = repo_for(&base, &canonical_root(&root_a).unwrap());
+        let repo_b = repo_for(&base, &canonical_root(&root_b).unwrap());
+        let main_a = main_commit(&repo_a).unwrap();
+        let main_b = main_commit(&repo_b).unwrap();
+        fs::write(root_a.join("a.txt"), "external-a\n").unwrap();
+        fs::write(root_b.join("a.txt"), "external-b\n").unwrap();
+        crate::shadow_v3_watcher::force_full_scan(&root_a);
+        crate::shadow_v3_watcher::force_full_scan(&root_b);
+        let outcome = reconcile_workspace(&base, &[root_a.clone(), root_b.clone()]).unwrap();
+        assert_eq!(outcome.status, "updated", "{outcome:?}");
+        assert_ne!(main_commit(&repo_a).unwrap(), main_a);
+        assert_ne!(main_commit(&repo_b).unwrap(), main_b);
+        assert_eq!(fs::read_to_string(root_a.join("a.txt")).unwrap(), "external-a\n");
+        assert_eq!(fs::read_to_string(root_b.join("a.txt")).unwrap(), "external-b\n");
+        assert!(external_transactions(&base).unwrap().is_empty());
+        assert!(transactions(&base).unwrap().is_empty());
+
+        // Build a second external transaction by hand, apply only root A's
+        // ref/sync, then replay recovery: it must finish root B without a
+        // duplicate commit on root A.
+        fs::write(root_a.join("a.txt"), "external-a-2\n").unwrap();
+        fs::write(root_b.join("a.txt"), "external-b-2\n").unwrap();
+        let tree_a = capture_tree_for_workspace(&repo_a, &root_a).unwrap();
+        let tree_b = capture_tree_for_workspace(&repo_b, &root_b).unwrap();
+        let old_a = main_commit(&repo_a).unwrap();
+        let old_b = main_commit(&repo_b).unwrap();
+        let new_a = commit_tree(&repo_a, &tree_a, Some(&old_a), "external crash test a").unwrap();
+        let new_b = commit_tree(&repo_b, &tree_b, Some(&old_b), "external crash test b").unwrap();
+        let transaction_id = "external-crash-replay";
+        git_repo_ok(&repo_a, &["update-ref", &transaction_ref(transaction_id), &new_a]).unwrap();
+        git_repo_ok(&repo_b, &["update-ref", &transaction_ref(transaction_id), &new_b]).unwrap();
+        let old_tree_a = git_repo_ok(&repo_a, &["rev-parse", &format!("{old_a}^{{tree}}")]).unwrap().trim().to_string();
+        let old_tree_b = git_repo_ok(&repo_b, &["rev-parse", &format!("{old_b}^{{tree}}")]).unwrap().trim().to_string();
+        let transaction = ExternalMergeTransaction {
+            kind: external_transaction_kind(),
+            transaction_id: transaction_id.into(),
+            updates: vec![
+                ExternalRefUpdate { root: canonical_root(&root_a).unwrap().to_string_lossy().into_owned(), repo_dir: repo_a.to_string_lossy().into_owned(), old_main: old_a.clone(), new_main: new_a.clone(), base_tree: old_tree_a.clone(), original_tree: tree_a.clone(), target_tree: tree_a.clone() },
+                ExternalRefUpdate { root: canonical_root(&root_b).unwrap().to_string_lossy().into_owned(), repo_dir: repo_b.to_string_lossy().into_owned(), old_main: old_b.clone(), new_main: new_b.clone(), base_tree: old_tree_b.clone(), original_tree: tree_b.clone(), target_tree: tree_b.clone() },
+            ],
+        };
+        write_json(&external_transaction_file(&base, transaction_id), &transaction).unwrap();
+        git_repo_ok(&repo_a, &["update-ref", MAIN_REF, &new_a, &old_a]).unwrap();
+        let mut sync_state = read_json::<SyncState>(&sync_file(&base)).unwrap();
+        sync_state.roots.insert(transaction.updates[0].root.clone(), tree_a.clone());
+        sync_state.commits.insert(transaction.updates[0].root.clone(), new_a.clone());
+        write_json(&sync_file(&base), &sync_state).unwrap();
+        assert_eq!(recover_transactions(&base).unwrap(), 1);
+        assert_eq!(main_commit(&repo_a).unwrap(), new_a);
+        assert_eq!(main_commit(&repo_b).unwrap(), new_b);
+        assert_eq!(fs::read_to_string(root_a.join("a.txt")).unwrap(), "external-a-2\n");
+        assert_eq!(fs::read_to_string(root_b.join("a.txt")).unwrap(), "external-b-2\n");
+        assert!(external_transactions(&base).unwrap().is_empty());
+        let sync_state = read_json::<SyncState>(&sync_file(&base)).unwrap();
+        assert_eq!(sync_state.commits.get(&transaction.updates[1].root).map(String::as_str), Some(new_b.as_str()));
+        let _ = session;
+    }
+
+    #[test]
+    fn run_start_aligns_clean_session_worktree_and_preserves_external_and_agent_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        let session = create_session(&base, "session-sync", std::slice::from_ref(&root)).unwrap();
+        let worktree = PathBuf::from(&session.roots[0].worktree_path);
+        let repo = repo_for(&base, &canonical_root(&root).unwrap());
+
+        // External change lands while no run is active.
+        fs::write(root.join("external.txt"), "from editor\n").unwrap();
+        crate::shadow_v3_watcher::force_full_scan(&root);
+        let reconciled = reconcile_workspace(&base, std::slice::from_ref(&root)).unwrap();
+        assert_eq!(reconciled.status, "updated");
+
+        // Reopening aligns the persistent worktree; Run Start picks up Main.
+        let reopened = create_session(&base, "session-sync", std::slice::from_ref(&root)).unwrap();
+        assert_eq!(reopened.roots[0].worktree_path, session.roots[0].worktree_path);
+        assert_eq!(fs::read_to_string(worktree.join("external.txt")).unwrap(), "from editor\n");
+        begin_run(&base, "session-sync", "run-sync").unwrap();
+        fs::write(worktree.join("agent.txt"), "from agent\n").unwrap();
+        checkpoint_iteration(&base, "session-sync", "run-sync", "turn", Some("entry")).unwrap();
+        let finished = finish_run(&base, "session-sync", "run-sync", 3).unwrap();
+        assert_eq!(finished.status, "completed", "{finished:?}");
+        assert_eq!(fs::read_to_string(root.join("external.txt")).unwrap(), "from editor\n");
+        assert_eq!(fs::read_to_string(root.join("agent.txt")).unwrap(), "from agent\n");
+        assert_eq!(main_commit(&repo).unwrap(), load_run(&base, "session-sync", "run-sync").unwrap().roots[0].merged_main_commit.clone().unwrap());
+    }
+
+    #[test]
+    fn external_changes_do_not_auto_update_isolated_fork() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        let session = create_session(&base, "session-main", std::slice::from_ref(&root)).unwrap();
+        let worktree = PathBuf::from(&session.roots[0].worktree_path);
+        begin_run(&base, "session-main", "run-1").unwrap();
+        fs::write(worktree.join("a.txt"), "one-agent\n").unwrap();
+        let checkpoint = checkpoint_iteration(&base, "session-main", "run-1", "turn", None).unwrap();
+        assert!(merge_run(&base, "session-main", "run-1").unwrap().merged);
+        sync_run(&base, "session-main", "run-1").unwrap();
+
+        let fork = fork_from_checkpoint(&base, "session-main", &checkpoint.checkpoint_id, "session-fork").unwrap();
+        let fork_worktree = PathBuf::from(&fork.roots[0].worktree_path);
+        assert_eq!(fs::read_to_string(fork_worktree.join("a.txt")).unwrap(), "one-agent\n");
+        let main_before = main_commit(&repo_for(&base, &canonical_root(&root).unwrap())).unwrap();
+
+        fs::write(root.join("b.txt"), "external\n").unwrap();
+        crate::shadow_v3_watcher::force_full_scan(&root);
+        let outcome = reconcile_workspace(&base, std::slice::from_ref(&root)).unwrap();
+        assert_eq!(outcome.status, "updated");
+        let repo = repo_for(&base, &canonical_root(&root).unwrap());
+        assert_ne!(main_commit(&repo).unwrap(), main_before);
+        assert_eq!(fs::read_to_string(fork_worktree.join("b.txt")).unwrap(), "two\n");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "external\n");
+
+        begin_run(&base, "session-fork", "fork-local").unwrap();
+        fs::write(fork_worktree.join("fork.txt"), "isolated\n").unwrap();
+        checkpoint_iteration(&base, "session-fork", "fork-local", "turn", Some("entry")).unwrap();
+        let local = finish_run(&base, "session-fork", "fork-local", 3).unwrap();
+        assert_eq!(local.status, "isolated");
+        assert!(!root.join("fork.txt").exists());
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "external\n");
+    }
+
+
+    #[test]
+    fn external_change_during_active_run_merges_with_agent_delta() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        let session = create_session(&base, "session-busy", std::slice::from_ref(&root)).unwrap();
+        let worktree = PathBuf::from(&session.roots[0].worktree_path);
+        let repo = repo_for(&base, &canonical_root(&root).unwrap());
+        begin_run(&base, "session-busy", "run-busy").unwrap();
+        fs::write(worktree.join("agent.txt"), "agent\n").unwrap();
+        fs::write(root.join("external.txt"), "external\n").unwrap();
+        crate::shadow_v3_watcher::force_full_scan(&root);
+        checkpoint_iteration(&base, "session-busy", "run-busy", "turn", Some("entry")).unwrap();
+        let outcome = finish_run(&base, "session-busy", "run-busy", 3).unwrap();
+        assert_eq!(outcome.status, "completed", "{outcome:?}");
+        assert_eq!(fs::read_to_string(root.join("agent.txt")).unwrap(), "agent\n");
+        assert_eq!(fs::read_to_string(root.join("external.txt")).unwrap(), "external\n");
+        // Agent worktree is still isolated from Original until sync; after
+        // finish its own file was synced through Main as well.
+        assert_eq!(fs::read_to_string(worktree.join("external.txt")).unwrap_or_default(), "");
+        let main = main_commit(&repo).unwrap();
+        let main_tree = git_repo_ok(&repo, &["rev-parse", &format!("{main}^{{tree}}")]).unwrap();
+        assert_eq!(git_repo_ok(&repo, &["show", &format!("{}:agent.txt", main_tree.trim())]).unwrap(), "agent\n");
+        assert_eq!(git_repo_ok(&repo, &["show", &format!("{}:external.txt", main_tree.trim())]).unwrap(), "external\n");
+    }
+
+    #[test]
+    fn external_conflict_with_active_run_is_repaired_by_same_session_and_run_id() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        let session = create_session(&base, "session-repair", std::slice::from_ref(&root)).unwrap();
+        let worktree = PathBuf::from(&session.roots[0].worktree_path);
+        begin_run(&base, "session-repair", "run-shared").unwrap();
+        fs::write(worktree.join("a.txt"), "agent\n").unwrap();
+        fs::write(root.join("a.txt"), "external\n").unwrap();
+        crate::shadow_v3_watcher::force_full_scan(&root);
+        checkpoint_iteration(&base, "session-repair", "run-shared", "turn-1", Some("entry-1")).unwrap();
+        let first = finish_run(&base, "session-repair", "run-shared", 3).unwrap();
+        assert_eq!(first.status, "conflict", "{first:?}");
+        assert!(first.message.as_deref().unwrap_or("").contains("MERGE_CONFLICT"));
+        assert!(fs::read_to_string(worktree.join("a.txt")).unwrap().contains("<<<<<<<"));
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "external\n");
+
+        fs::write(worktree.join("a.txt"), "external + agent\n").unwrap();
+        checkpoint_iteration(&base, "session-repair", "run-shared", "turn-2", Some("entry-2")).unwrap();
+        let second = finish_run(&base, "session-repair", "run-shared", 3).unwrap();
+        assert_eq!(second.status, "completed", "{second:?}");
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "external + agent\n");
+        assert_eq!(load_run(&base, "session-repair", "run-shared").unwrap().run_id, "run-shared");
+    }
+
+
+    #[test]
+    fn pending_merge_sync_race_reconciles_external_change_and_finishes_idempotently() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        let session = create_session(&base, "session-race", std::slice::from_ref(&root)).unwrap();
+        let worktree = PathBuf::from(&session.roots[0].worktree_path);
+        let repo = repo_for(&base, &canonical_root(&root).unwrap());
+        begin_run(&base, "session-race", "run-race").unwrap();
+        fs::write(worktree.join("a.txt"), "agent\n").unwrap();
+        checkpoint_iteration(&base, "session-race", "run-race", "turn", Some("entry")).unwrap();
+        assert!(merge_run(&base, "session-race", "run-race").unwrap().merged);
+
+        // Original changes after Main merge but before Original sync.
+        fs::write(root.join("b.txt"), "external-during-sync\n").unwrap();
+        crate::shadow_v3_watcher::force_full_scan(&root);
+        assert_eq!(recover_transactions(&base).unwrap(), 1);
+        assert_eq!(recover_transactions(&base).unwrap(), 0);
+        assert_eq!(fs::read_to_string(root.join("a.txt")).unwrap(), "agent\n");
+        assert_eq!(fs::read_to_string(root.join("b.txt")).unwrap(), "external-during-sync\n");
+        let run = load_run(&base, "session-race", "run-race").unwrap();
+        assert_eq!(run.status, "completed");
+        let main = main_commit(&repo).unwrap();
+        let main_tree = git_repo_ok(&repo, &["rev-parse", &format!("{main}^{{tree}}")]).unwrap();
+        assert_eq!(git_repo_ok(&repo, &["show", &format!("{}:a.txt", main_tree.trim())]).unwrap(), "agent\n");
+        assert_eq!(git_repo_ok(&repo, &["show", &format!("{}:b.txt", main_tree.trim())]).unwrap(), "external-during-sync\n");
+        assert!(transactions(&base).unwrap().is_empty());
+        assert!(external_transactions(&base).unwrap().is_empty());
+    }
+
 }

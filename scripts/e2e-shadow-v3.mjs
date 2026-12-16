@@ -88,6 +88,10 @@ try {
   assert.equal(bash.output.trim(),fixture.sessions[0].roots[0].worktreePath);
   await b.request({type:'prompt',message:'unique-session-B'});
   await Promise.race([bWrote,waitFor(b, shadowStatus('begin_failed')).then(()=>{throw new Error('Run begin failed');})]);
+  // External editor change while B's run is active: Watcher must record it
+  // without blocking B, and A's repeated run must reconcile it into Main.
+  writeFileSync(join(fixture.original,'external-live.txt'),'during active run\n');
+  await new Promise(resolve=>setTimeout(resolve,700));
   await a.request({type:'prompt',message:'unique-session-A'});
   await waitFor(a,shadowStatus('completed'));
   assert.equal(requests.A,2,'normal merge must not trigger extra inference');
@@ -97,6 +101,17 @@ try {
   await waitFor(b,shadowStatus('completed'));
   assert.equal(requests.B,4);
   assert.equal(readFileSync(join(fixture.original,'a.txt'),'utf8'),'A + B\n');
+  assert.equal(readFileSync(join(fixture.original,'external-live.txt'),'utf8'),'during active run\n');
+  // A further user message on A takes the startup/Session Open reconciliation
+  // path: its Worktree aligns to latest Main including the external file, and
+  // a no-op turn adds no extra inference.
+  const completedBefore=a.events.filter(shadowStatus('completed')).length;
+  await a.request({type:'prompt',message:'check external reconciliation'});
+  await waitFor(a, event=>shadowStatus('completed')(event)&&a.events.filter(shadowStatus('completed')).indexOf(event)>=completedBefore);
+  assert.equal(requests.A,3,'external reconciliation must not add model calls');
+  const external=await a.request({type:'bash',command:'cat external-live.txt',excludeFromContext:true});
+  assert.equal(external.output.trim(),'during active run');
+  assert.equal(readFileSync(join(fixture.original,'external-live.txt'),'utf8'),'during active run\n');
   b.child.stdin.end();await once(b.child,'exit');
   const reopened=launch(fixture.sessions[1],fixture.files[1]);
   assert.equal((await reopened.request({type:'get_state'})).sessionId,fixture.sessions[1].sessionId);

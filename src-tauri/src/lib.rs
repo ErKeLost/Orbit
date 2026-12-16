@@ -45,6 +45,7 @@ mod shadow_git;
 mod shadow_ipc;
 #[cfg(desktop)]
 mod shadow_v3;
+mod shadow_v3_watcher;
 #[cfg(desktop)]
 mod shadow_v3_environment;
 #[cfg(desktop)]
@@ -428,10 +429,14 @@ pub fn run() {
             #[cfg(desktop)]
             if let Ok(dir) = app.path().app_data_dir() {
                 let boot_app = app.handle().clone();
+                let shadow_base = dir.join("shadow-git");
                 shadow_git::start_recovery_with_after(
-                    dir.join("shadow-git"),
+                    shadow_base.clone(),
                     Some(Box::new(move || pi_session::prewarm_boot_scope(boot_app))),
                 );
+                if let Err(error) = shadow_v3::on_host_start(&shadow_base) {
+                    log::error!("[shadow-v3] 启动恢复未完成：{error}");
+                }
             }
             // The screen channel pushes status changes to the UI instead of
             // being polled, and the pipeline thread — not the webview — is what

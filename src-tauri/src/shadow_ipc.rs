@@ -343,6 +343,20 @@ fn dispatch(base: &Path, coordinator: &WorkspaceCoordinator, request: &Value) ->
                 Err(error) => json!({"ok": false, "code": "V3_SESSION_FAILED", "message": error}),
             }
         }
+        "v3.workspace.reconcile" => {
+            let result = if let Some(session_id) = request.get("sessionId").and_then(Value::as_str).filter(|id| !id.trim().is_empty()) {
+                crate::shadow_v3::reconcile_session(base, session_id)
+            } else {
+                match request_roots(request) {
+                    Ok(roots) => crate::shadow_v3::reconcile_workspace(base, &roots),
+                    Err(error) => return json!({"ok": false, "code": "BAD_REQUEST", "message": error}),
+                }
+            };
+            match result {
+                Ok(outcome) => json!({"ok": true, "result": outcome}),
+                Err(error) => json!({"ok": false, "code": "V3_RECONCILE_FAILED", "message": error}),
+            }
+        }
         "v3.run.begin" => {
             let session_id = request.get("sessionId").and_then(Value::as_str).unwrap_or("");
             let run_id = request.get("runId").and_then(Value::as_str).unwrap_or("");

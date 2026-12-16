@@ -562,6 +562,20 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
       return
     }
     const outcome = reply.result as { status: string; merged: boolean; synced: boolean; message?: string; conflictFiles?: string[]; attempts?: number }
+    if (outcome.status === "external_conflict") {
+      reportDiagnostic(ctx, { status: "external_conflict", conflictFiles: outcome.conflictFiles ?? [], message: outcome.message ?? null })
+      try {
+        pi.sendMessage({
+          customType: "orbit-external-conflict",
+          content: outcome.message ?? "外部修改与 Shadow Main 冲突，请手动处理。",
+          display: true,
+          details: { conflictFiles: outcome.conflictFiles ?? [] },
+        })
+      } catch (error) {
+        console.error(`[orbit-shadow-v3] inject external conflict notice failed: ${String(error)}`)
+      }
+      return
+    }
     if (outcome.status === "conflict" && outcome.message) {
       v3ConflictRunId = settledRunId
       reportDiagnostic(ctx, { status: "conflict_resolving", conflictFiles: outcome.conflictFiles ?? [], attempts: outcome.attempts ?? 1 })
