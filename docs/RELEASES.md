@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.159
+
+- **运行中发出的引导（steer）不再立即画成用户气泡**：v1.0.111 起一发就画气泡，和已送达的消息长得一模一样，排队条又把这行过滤掉，于是「当前步骤结束后插入」那一行连同撤回按钮一起消失，看着像直接发进了会话。现在回到原来的规则：steer 只停在输入框顶部的排队行，等 Pi 在当前工具调用结束后真正消费（`message_start`）才在会话里出现；空闲发送（含懒启动占位连接）和 follow-up 照旧一发送就有气泡。投递逻辑没变。
+
 ## v1.0.158
 
 - **修复 Release 工作流被 macOS runner 容量卡住**：v1.0.157 的 macOS Apple Silicon job 因 GitHub hosted runner 长时间无法分配（`The job was not acquired by Runner of type hosted even after multiple attempts`）被取消，后续 Publish 被跳过，Release 停在 Draft。新增 `release-retry.yml`：当失败 job 属于“从未分配到 runner”（`runner_id` 为空且没有步骤）时，自动等待后通过 `workflow_dispatch` 只重建缺失平台并复用同一 Draft 已有资产发布，最多尝试 4 次；真实构建失败不会自动重试。
