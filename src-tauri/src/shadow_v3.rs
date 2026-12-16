@@ -1312,17 +1312,42 @@ pub(crate) fn turn_changes_at(base: &Path, session_id: &str, since_ms: i64) -> R
     let Some(last) = checkpoint_list.iter().rev().find(|cp| cp.message_id.is_some() && cp.created_at >= since_ms) else {
         return Ok(Vec::new());
     };
-    let run = load_run(base, session_id, &last.run_id)?;
-    let previous = if since_ms > 0 {
-        checkpoint_list.iter().rev().find(|cp| cp.run_id == run.run_id && cp.created_at < since_ms)
+    let last_run = load_run(base, session_id, &last.run_id)?;
+    // A single user turn may span multiple Host Runs: delayed subagent result
+    // notifications trigger new Runs after the first Run already merged the
+    // file edits. Keep the turn's baseline from the first Run/checkpoint in
+    // this user turn, while using the last checkpoint as the end state, so the
+    // "本轮改动" card does not disappear when a later no-edit notification Run
+    // arrives. (Within one Run this is identical to the previous behavior.)
+    let first = if since_ms > 0 {
+        checkpoint_list
+            .iter()
+            .find(|cp| cp.message_id.is_some() && cp.created_at >= since_ms)
+            .unwrap_or(last)
     } else {
-        checkpoint_list.iter().find(|cp| Some(cp.checkpoint_id.as_str()) == last.parent_checkpoint_id.as_deref() && cp.run_id == run.run_id)
+        last
+    };
+    let first_run = if first.run_id == last.run_id {
+        last_run.clone()
+    } else {
+        load_run(base, session_id, &first.run_id)?
+    };
+    let previous = if since_ms > 0 {
+        checkpoint_list.iter().rev().find(|cp| cp.run_id == first_run.run_id && cp.created_at < since_ms)
+    } else {
+        checkpoint_list.iter().find(|cp| Some(cp.checkpoint_id.as_str()) == last.parent_checkpoint_id.as_deref() && cp.run_id == last.run_id)
     };
     let mut files = Vec::new();
     for end in &last.roots {
-        let Some(root) = run.roots.iter().find(|r| r.root_path == end.root_path) else { continue };
-        let start = previous.and_then(|cp| cp.roots.iter().find(|r| r.root_path == end.root_path)).map(|r| r.commit.as_str())
-            .or(root.initial_commit.as_deref()).unwrap_or(&root.base_commit);
+        let Some(root) = last_run.roots.iter().find(|r| r.root_path == end.root_path) else { continue };
+        let first_root = first_run.roots.iter().find(|r| r.root_path == end.root_path);
+        let start = previous
+            .and_then(|cp| cp.roots.iter().find(|r| r.root_path == end.root_path))
+            .map(|r| r.commit.as_str())
+            .or_else(|| first_root.and_then(|r| r.initial_commit.as_deref()))
+            .or_else(|| first_root.map(|r| r.base_commit.as_str()))
+            .or(root.initial_commit.as_deref())
+            .unwrap_or(&root.base_commit);
         let repo = Path::new(&root.repo_dir);
         let stat = git_repo_ok(repo, &["diff-tree", "-r", "--no-commit-id", "--no-renames", "--numstat", "-z", start, &end.commit])?;
         for entry in stat.split('\0').filter(|entry| !entry.is_empty()) {
@@ -2978,6 +3003,40 @@ mod tests {
         assert!(!should_hide_prewarm_session(&base, "standby-orphan", &orphan));
         remove_empty_standby_session_file(&orphan);
         assert!(orphan.exists(), "a session containing a real message must never be treated as empty");
+    }
+
+
+    #[test]
+    fn turn_changes_survive_later_notification_runs_without_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        let session = create_session(&base, "session-turn", std::slice::from_ref(&root)).unwrap();
+        let worktree = PathBuf::from(&session.roots[0].worktree_path);
+        let since_user_message = now_ms();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        begin_run(&base, "session-turn", "run-edit").unwrap();
+        fs::write(worktree.join("a.txt"), "changed-by-subagent\n").unwrap();
+        checkpoint_iteration(&base, "session-turn", "run-edit", "turn-1", Some("assistant-1")).unwrap();
+        assert_eq!(finish_run(&base, "session-turn", "run-edit", 3).unwrap().status, "completed");
+
+        // A delayed subagent notification starts a new Host Run after the
+        // first Run already merged the edits; this Run changes nothing.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        begin_run(&base, "session-turn", "run-notification").unwrap();
+        checkpoint_iteration(&base, "session-turn", "run-notification", "turn-1", Some("assistant-2")).unwrap();
+        assert_eq!(finish_run(&base, "session-turn", "run-notification", 3).unwrap().status, "completed");
+        let files = turn_changes_at(&base, "session-turn", since_user_message).unwrap();
+        assert!(files.iter().any(|file| file.path.ends_with("a.txt") && file.additions >= 1), "{files:?}");
+
+        // A later user turn with no edits starts a fresh card window and must
+        // not show the previous turn's files.
+        let next_user_message = now_ms();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        begin_run(&base, "session-turn", "run-noop").unwrap();
+        checkpoint_iteration(&base, "session-turn", "run-noop", "turn-1", Some("assistant-3")).unwrap();
+        assert_eq!(finish_run(&base, "session-turn", "run-noop", 3).unwrap().status, "completed");
+        assert!(turn_changes_at(&base, "session-turn", next_user_message).unwrap().is_empty());
     }
 
 }
