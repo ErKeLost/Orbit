@@ -263,15 +263,20 @@ test('prose that follows a tool call in the same message is the answer',()=>{
  ],{},false)
  expect(turn.answer.map(step=>step.text)).toEqual(['总结：两处都已修复。'])
 })
-test('assistant prose before a tool call remains a visible message, not folded narration',()=>{
+test('assistant prose before a tool call stays on the work timeline as narration',()=>{
+ // It used to be hoisted below the fold with the answer, away from the steps
+ // it introduces; before that it was only a truncated phase title. Now it is
+ // the phase's headline: on the rail, in full, and it stays there when the
+ // tool rows fold.
  const turn=projectTurn([
   {id:'m',message:{role:'assistant',stopReason:'toolUse',content:[
    {type:'text',text:'我先看一下这个文件。'},
    {type:'toolCall',id:'c1',name:'read',arguments:{}},
   ]}},
  ],{},false)
- expect(turn.answer.map(step=>step.text)).toEqual(['我先看一下这个文件。'])
- expect(turn.work.map(step=>step.kind)).toEqual(['tool'])
+ expect(turn.answer).toEqual([])
+ expect(turn.work.map(step=>step.kind)).toEqual(['note','tool'])
+ expect(turn.work[0]?.text).toBe('我先看一下这个文件。')
 })
 test('a sub-agent result is not promoted to the answer',()=>{
  const envelope='Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/reviewer\nStatus: completed\nPayload:\nAll checks pass.'
@@ -280,8 +285,10 @@ test('a sub-agent result is not promoted to the answer',()=>{
   {id:'result',message:{role:'custom',customType:'subagent_result',content:[{type:'text',text:envelope}]}},
   {id:'answer',message:{role:'assistant',content:[{type:'text',text:'the reviewer found nothing.'}]}},
  ],{},false)
- // Assistant prose stays visible as messages; the sub-agent envelope itself stays in the fold.
- expect(turn.answer.map(step=>step.text)).toEqual(['spawning a reviewer','the reviewer found nothing.'])
+ // Only the trailing assistant prose is the answer; the earlier line is
+ // narration on the timeline, and the sub-agent envelope stays in the fold.
+ expect(turn.answer.map(step=>step.text)).toEqual(['the reviewer found nothing.'])
+ expect(turn.work.map(step=>step.text)).toContain('spawning a reviewer')
  // The envelope is stripped for display; the payload is what the fold holds.
  expect(turn.work.map(step=>step.text)).toContain('All checks pass.')
 })

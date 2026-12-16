@@ -214,9 +214,9 @@ export function projectTurn(
   //   thing a reader needs most in that case.
   // - the message had to contain no tool call at all, which also suppressed
   //   prose that came *after* a call in the same message.
-  // Streaming prose is promoted as it arrives and drops back behind the fold
-  // when a tool call follows it; that is the one accepted transition, and it is
-  // the same rule at the end of the turn as in the middle of it.
+  // Streaming prose is promoted as it arrives and drops back onto the work
+  // timeline when a tool call follows it; that is the one accepted transition,
+  // and it is the same rule at the end of the turn as in the middle of it.
   // Successful image generations are content, not process (Orbit appends them
   // as first-class image blocks): lift them out of the work steps so they render
   // outside the fold. Failed calls stay behind as ordinary tool rows.
@@ -225,13 +225,19 @@ export function projectTurn(
   );
   const imageKeys = new Set(imageSteps.map((step) => step.key));
   const workRest = steps.filter((step) => !imageKeys.has(step.key));
-  // Assistant prose is a user-facing message, not fold narration. Anything the
-  // model writes to the user stays full-size even when a tool call follows it
-  // (the old trailing-only split hid pre-tool explanations inside the fold).
-  // Sub-agent envelopes / custom messages keep their fold behavior.
-  const answer = workRest.filter(
-    (step) => (step.kind === "note" && step.role === "assistant") || (step.kind === "image" && step.part?.type === "image"),
-  );
+  // The answer is the trailing prose of the turn: what the model wrote after
+  // its last tool call. Prose that leads into a call is narration for the work
+  // that follows, so it stays on the timeline as the headline of its own phase
+  // (rendered in full, never truncated) instead of being hoisted below the
+  // fold away from the steps it introduces. Streaming prose is the tail of the
+  // turn the moment it arrives, so it is promoted at once (the rule above).
+  // Inline images are content wherever they sit; sub-agent envelopes / custom
+  // messages keep their fold behavior.
+  const isContent = (step: TurnStep) =>
+    isNarration(step) || (step.kind === "image" && step.part?.type === "image");
+  let cut = workRest.length;
+  while (cut > 0 && isContent(workRest[cut - 1]!)) cut -= 1;
+  const answer = workRest.filter((step, index) => index >= cut || (step.kind === "image" && step.part?.type === "image"));
   const answerKeys = new Set(answer.map((step) => step.key));
   return {
     items,
@@ -241,6 +247,14 @@ export function projectTurn(
     specials,
     last,
   };
+}
+
+/**
+ * The agent's own prose on the work timeline: narration that titles its phase
+ * and stays on the rail in full. Sub-agent envelopes (role `custom`) are not.
+ */
+export function isNarration(step: Pick<TurnStep, "kind" | "role">) {
+  return step.kind === "note" && step.role === "assistant";
 }
 
 /**
@@ -257,7 +271,10 @@ export function buildPhases(steps: TurnStep[], tools: Record<string, Tool>): Pha
   };
   for (const step of steps) {
     if (step.kind === "think") {
-      if (!current) current = open("think");
+      // Thinking that follows a tool call belongs to the next thing the agent
+      // writes (the narration and the call it introduces), not to the step that
+      // just ran: it opens a fresh phase, which that narration then titles.
+      if (!current || current.steps.some((earlier) => earlier.kind === "tool" || earlier.kind === "image")) current = open("think");
       current.steps.push(step);
       if (!current.key) current.key = step.key;
       continue;
