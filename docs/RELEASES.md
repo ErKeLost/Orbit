@@ -6,6 +6,15 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.147
+
+- **启动即预热并恢复首页正常自动建连**：
+  - 桌面端在 Rust 窗口初始化恢复完 Shadow Git 锁与孤儿待命后，立即在后台与 WebView 加载并行预热上次工作区的 Pi 进程、V3 Worktree 与模型列表，并在首页认领热备进程时直接回填模型列表缓存。
+  - 移除首页与新会话的假离线占位状态，恢复打开首页和新建会话自动建连（无骨架屏闪动），并保留暖待命池秒领与后台自动补热，修复冷启动首页模型选择器卡死及模式按钮置灰的问题。
+  - 桌面端空新会话在连接收尾期间也可立即发送首条消息并直接切换模式开关。
+- **清理模型选择器与切换提示的内部术语**：
+  - 移除模型下拉中的「启动 Pi」「Pi 尚未启动」「模型目录」等内部文案，统一简化为清晰的「加载中…」「加载失败 / 重试」等面向用户的提示。
+
 ## v1.0.146
 
 - **彻底修复 Windows 下启动与新会话频繁弹出 Git / 终端窗口的问题**：
