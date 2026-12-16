@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.150
+
+- 修复选择项目后恢复旧标签页，输入框仍显示 Shadow Git 工作树目录名的问题。历史列表、首页和新建会话现在使用原项目目录。
+- 启动及后台预热会解析旧工作树路径，避免在私有工作树内再创建工作树。待命进程的临时会话不会出现在桌面历史列表中。
+
 ## v1.0.149
 
 - 修复桌面端将 Shadow Git V3 会话显示为数字项目的问题。启动时恢复所属项目，并合并已保存的重复项目条目。

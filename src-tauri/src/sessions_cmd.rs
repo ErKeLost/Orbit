@@ -69,17 +69,23 @@ pub async fn list_sessions(app: AppHandle, cwd: String) -> Result<Value, String>
     #[cfg(desktop)]
     let base = crate::shadow_v3::app_base(&app).ok();
     #[cfg(not(desktop))]
-    let base: Option<PathBuf> = {
-        let _ = &app;
-        None
-    };
+    let _ = app;
     tauri::async_runtime::spawn_blocking(move || {
-        let path = project(&cwd)?;
         #[cfg(desktop)]
-        let path = base
-            .and_then(|base| crate::shadow_v3::owning_root(&base, &path))
-            .unwrap_or(path);
-        let sessions = crate::sessions::list_project_sessions(&path)?;
+        let owner = base.as_ref().and_then(|base| crate::shadow_v3::owning_root(base, Path::new(&cwd)));
+        #[cfg(desktop)]
+        let cwd = owner.map_or(cwd, |path| path.to_string_lossy().into_owned());
+        let sessions = crate::sessions::list_project_sessions(&project(&cwd)?)?;
+        #[cfg(desktop)]
+        let sessions = sessions.into_iter().filter_map(|mut row| {
+            if let Some(base) = &base {
+                if row.id.as_deref().is_some_and(|id| crate::shadow_v3::is_unclaimed(base, id)) { return None; }
+                if let Some(owner) = crate::shadow_v3::owning_root(base, Path::new(&row.cwd)) {
+                    row.cwd = owner.to_string_lossy().into_owned();
+                }
+            }
+            Some(row)
+        }).collect::<Vec<_>>();
         Ok(Value::Array(sessions.iter().map(crate::sessions::summary_to_value).collect()))
     })
     .await

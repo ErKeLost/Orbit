@@ -448,6 +448,21 @@ describe("多 session 后台运行", () => {
     expect(alive()).toEqual([connectionId])
   })
 
+  test("restores a saved V3 tab under its original project and creates the next session there", async () => {
+    const { rememberWorktreeProjects } = await import("../src/lib/worktree-projects")
+    const checkout = "/shadow/old-session/274bdf"
+    rememberWorktreeProjects([{ cwd: checkout, project: "/p", shadow: true }])
+    const saved = useShell.getState().newWorkspace(checkout, "", { background: true })
+    const path = "/sessions/history.jsonl"
+    useShell.getState().updateWorkspace(saved.id, { sessionPath: path })
+    const tabs = useWorkspaceTabs()
+    await tabs.openSession({ path, cwd: checkout })
+    expect(useWorkspace.getState().cwd).toBe("/p")
+    expect(snap(useWorkspace.getState().connectionId).state?.sessionFile).toBe(path)
+    await tabs.create()
+    expect(useWorkspace.getState().cwd).toBe("/p")
+  })
+
   test("可以打开已落盘但尚未发消息的独立工作树会话", async () => {
     const tabs = useWorkspaceTabs()
     const path = "/sessions/empty-worktree.jsonl"

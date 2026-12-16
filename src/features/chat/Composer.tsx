@@ -1,3 +1,4 @@
+import { sessionProject } from "../../lib/worktree-projects";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent } from "react";
 import { useWorkspace, useWorkspaceStore, workspaceStore } from "../../lib/store";
@@ -368,7 +369,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
       let sendTarget = target;
       const startedConnection = !online;
       const hashAt = target.indexOf("#");
-      const placeholder = startedConnection && hashAt > 0 && normalizeProjectPath(target.slice(0, hashAt)) === normalizeProjectPath(scopeCwd);
+      const placeholder = startedConnection && hashAt > 0 && normalizeProjectPath(sessionProject(target.slice(0, hashAt))) === normalizeProjectPath(sessionProject(scopeCwd));
       if (startedConnection && !canStartConnection) return;
       if (startedConnection && !placeholder) {
         // 还没有绑定占位连接的空面：先连上拿到真实的 connectionId 再落预览。

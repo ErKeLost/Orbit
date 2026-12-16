@@ -1,3 +1,4 @@
+import { sessionProject } from "../../lib/worktree-projects";
 import { useEffect } from "react";
 import type { Session } from "../../lib/protocol";
 import { isQueuedPreview } from "../../lib/protocol/grouping";
@@ -167,9 +168,14 @@ function retireConnection(id: string, message: string): Promise<void> {
  */
 async function show(id: string) {
   const shell = useShell.getState();
-  const workspace = shell.workspaces.find((item) => item.id === id);
+  let workspace = shell.workspaces.find((item) => item.id === id);
   // 范围还没确定（bootstrap 之前）时不启动进程，否则会拿空 cwd 去连。
   if (!workspace || !workspace.cwd) return;
+  const project = sessionProject(workspace.cwd);
+  if (project !== workspace.cwd) {
+    shell.setWorkspaceCwd(id, project);
+    workspace = { ...workspace, cwd: project };
+  }
   if (isDetachedEmptyTab(workspace)) {
     await close(id);
     return;
@@ -342,6 +348,7 @@ async function runShow(id: string, cwd: string, requestedTarget: string) {
  */
 async function showHomeScope(path: string, mode: WorkspaceMode) {
   const shell = useShell.getState();
+  path = sessionProject(path);
   const home = shell.workspaces.find(isHomeWorkspace);
   if (!home) return;
   // 范围真的变了才动连接：同一个范围重复「新建会话」直接复用首页那条空连接，
@@ -741,7 +748,7 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string }
     return;
   }
   const rawCwd = session.cwd ?? useWorkspace.getState().cwd;
-  const cwd = rawCwd ? normalizeProjectPath(rawCwd) : "";
+  const cwd = rawCwd ? normalizeProjectPath(sessionProject(rawCwd)) : "";
   const homeDir = useWorkspace.getState().homeDir;
   const mode: WorkspaceMode = sameProject(cwd, homeDir) ? "home" : "project";
 
@@ -987,7 +994,7 @@ async function openSessionInSplit(paneId: string, sessionPath: string, sessionCw
     await openSession({ path: sessionPath, cwd: sessionCwd });
     return;
   }
-  const cwd = sessionCwd || workspace.cwd;
+  const cwd = sessionProject(sessionCwd || workspace.cwd);
   const target = `${cwd}#${crypto.randomUUID()}`;
   shell.bindSessionConnection(workspace.id, newPaneId, target);
   const actual = await openWorkspaceConnection(cwd, target, { sessionPath }, () => {

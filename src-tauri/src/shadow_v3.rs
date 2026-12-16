@@ -586,6 +586,7 @@ pub(crate) fn project_owners(base: &Path) -> Vec<serde_json::Value> {
             owners.push(serde_json::json!({
                 "cwd": root.worktree_path,
                 "project": root.root_path,
+                "shadow": true,
             }));
         }
     }
@@ -594,25 +595,24 @@ pub(crate) fn project_owners(base: &Path) -> Vec<serde_json::Value> {
 
 /// Resolve a V3 worktree path back to the root it was created for.
 pub(crate) fn owning_root(base: &Path, path: &Path) -> Option<PathBuf> {
-    let dir = v3_dir(base).join("sessions");
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        let file = entry.path();
-        if file.extension().is_none_or(|ext| ext != "json") {
-            continue;
-        }
-        let Some(session) = read_json::<SessionWorkspace>(&file) else {
-            continue;
-        };
-        if let Some(root) = session
-            .roots
-            .into_iter()
-            .find(|root| crate::bridge::same_native_path(Path::new(&root.worktree_path), path))
-        {
-            return Some(PathBuf::from(root.root_path));
-        }
+    let trees = v3_dir(base).join("worktrees");
+    let mut current = path.to_path_buf();
+    let mut visited = std::collections::HashSet::new();
+    while let Ok(relative) = current.strip_prefix(&trees) {
+        // A private checkout is worktrees/<session key>/<root key>. Follow
+        // recorded parents for checkouts nested by previous releases.
+        let group = relative.parent()?.file_name()?;
+        if relative.components().count() != 2 || !visited.insert(current.clone()) { return None; }
+        let file = v3_dir(base).join("sessions").join(group).with_extension("json");
+        let record = read_json::<SessionWorkspace>(&file)?;
+        let root = record.roots.into_iter().find(|r| crate::bridge::same_native_path(Path::new(&r.worktree_path), &current))?;
+        current = PathBuf::from(root.root_path);
     }
-    None
+    (!visited.is_empty()).then_some(current)
+}
+
+pub(crate) fn is_unclaimed(base: &Path, session_id: &str) -> bool {
+    standby_marker_path(base, session_id).is_file()
 }
 
 pub(crate) fn remove_session(base: &Path, session_id: &str, force: bool) -> Result<RemoveOutcome, String> {

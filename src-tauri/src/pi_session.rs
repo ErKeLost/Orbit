@@ -1388,7 +1388,15 @@ pub(crate) fn shutdown_standby() {
 }
 
 #[cfg(desktop)]
-fn build_session_roots(path: &Path, extra_roots: Option<&[String]>) -> Vec<PathBuf> {
+fn launch_project(base: &Path, cwd: &str) -> Result<PathBuf, String> {
+    let root = crate::shadow_v3::owning_root(base, Path::new(cwd));
+    let path = root.as_deref().unwrap_or(Path::new(cwd));
+    if path.starts_with(base) { return Err("此 Shadow 工作树缺少有效的项目记录，请重新选择原项目".into()); }
+    project(&path.to_string_lossy())
+}
+
+#[cfg(desktop)]
+fn build_session_roots(base: &Path, path: &Path, extra_roots: Option<&[String]>) -> Vec<PathBuf> {
     let mut session_roots: Vec<PathBuf> = vec![path.to_path_buf()];
     if let Some(extra) = extra_roots {
         for raw in extra {
@@ -1397,7 +1405,8 @@ fn build_session_roots(path: &Path, extra_roots: Option<&[String]>) -> Vec<PathB
                 continue;
             }
             let candidate = crate::git::expand_home(trim);
-            if crate::bridge::same_native_path(&candidate, path) {
+            let candidate = crate::shadow_v3::owning_root(base, &candidate).unwrap_or(candidate);
+            if candidate.starts_with(base) || crate::bridge::same_native_path(&candidate, path) {
                 continue;
             }
             if candidate.is_dir()
@@ -1738,10 +1747,11 @@ fn schedule_standby_replenish(app: AppHandle, cwd: String, roots: Option<Vec<Str
             if current_generation() != generation {
                 return;
             }
-            let Ok(path) = project(&cwd) else { return };
+            let Ok(base) = crate::shadow_v3::app_base(&app) else { return };
+            let Ok(path) = launch_project(&base, &cwd) else { return };
             let Ok(runtime) = RuntimePaths::resolve(&app, &path) else { return };
             let Ok(use_v3) = should_use_v3(&app, &runtime, &path) else { return };
-            let session_roots = build_session_roots(&path, roots.as_deref());
+            let session_roots = build_session_roots(&base, &path, roots.as_deref());
             let key = StandbyKey {
                 cwd: path.clone(),
                 roots: session_roots.clone(),
@@ -2401,7 +2411,8 @@ pub(crate) fn prewarm_boot_scope(app: AppHandle) {
         return;
     };
     let cwd_raw = target.to_string_lossy().into_owned();
-    let Ok(path) = project(&cwd_raw) else {
+    let Ok(base) = crate::shadow_v3::app_base(&app) else { return };
+    let Ok(path) = launch_project(&base, &cwd_raw) else {
         return;
     };
     let Ok(runtime) = RuntimePaths::resolve(&app, &path) else {
@@ -2413,7 +2424,7 @@ pub(crate) fn prewarm_boot_scope(app: AppHandle) {
     let Ok(use_v3) = should_use_v3(&app, &runtime, &path) else {
         return;
     };
-    let session_roots = build_session_roots(&path, None);
+    let session_roots = build_session_roots(&base, &path, None);
     let key = StandbyKey {
         cwd: path.clone(),
         roots: session_roots.clone(),
@@ -2450,10 +2461,11 @@ pub async fn pi_prewarm(
     {
         let want_models = need_models.unwrap_or(false);
         tauri::async_runtime::spawn_blocking(move || {
-            let path = project(&cwd)?;
+            let base = crate::shadow_v3::app_base(&app)?;
+            let path = launch_project(&base, &cwd)?;
             let runtime = RuntimePaths::resolve(&app, &path)?;
             let use_v3 = should_use_v3(&app, &runtime, &path)?;
-            let session_roots = build_session_roots(&path, roots.as_deref());
+            let session_roots = build_session_roots(&base, &path, roots.as_deref());
             let key = StandbyKey {
                 cwd: path.clone(),
                 roots: session_roots.clone(),
@@ -2555,11 +2567,8 @@ pub async fn pi_connect(
             // Serialize worker spawn/ownership, including opens through different connection IDs.
             let _launch = SESSION_LAUNCH_GATE.lock().map_err(|e| e.to_string())?;
             crate::bridge::stop_worker_by_id(&workers, &id);
-            let requested_path = project(&cwd)?;
-            let path = crate::shadow_v3::app_base(&app)
-                .ok()
-                .and_then(|base| crate::shadow_v3::owning_root(&base, &requested_path))
-                .unwrap_or_else(|| requested_path.clone());
+            let base = crate::shadow_v3::app_base(&app)?;
+            let path = launch_project(&base, &cwd)?;
             let runtime = RuntimePaths::resolve(&app, &path)?;
             repair_custom_model_costs(&runtime.agent_dir)?;
             ensure_mcp_auto_codemode_default(&runtime.agent_dir)?;
@@ -2569,7 +2578,7 @@ pub async fn pi_connect(
             let use_v3 = should_use_v3(&app, &runtime, &path)?;
             let mut initial_session = usable_initial_session(requested_session, &path, &runtime.launch_args);
             let mut v3_id = None;
-            let mut session_roots = build_session_roots(&path, roots.as_deref());
+            let mut session_roots = build_session_roots(&base, &path, roots.as_deref());
             let is_new_session = requested_session.is_none() && initial_session.is_none();
 
             if is_new_session && !launch_args_specify_session(&runtime.launch_args) {
