@@ -268,14 +268,14 @@ function ProviderSettingsEditor({
   async function probe() {
     if (selected?.dynamic && !editorOpen) {
       if (!online || !cwd) {
-        gooeyToast.warning("Pi 尚未连接，连接后再刷新运行时模型目录", { showTimestamp: false });
+        gooeyToast.warning("服务连接中，请稍后再试", { showTimestamp: false });
         return;
       }
       update({ busy: "probe" });
       try {
         const live = await onRefreshRuntimeCatalog();
         const count = live.filter((model) => model.provider === selected.id).length;
-        gooeyToast.success(`已加载 ${count} 个模型`, { description: "Pi 运行时模型目录已更新", showTimestamp: false });
+        gooeyToast.success(`已加载 ${count} 个模型`, { description: "模型列表已更新", showTimestamp: false });
       } catch (error) { report(error); } finally { update({ busy: null }); }
       return;
     }

@@ -44,11 +44,7 @@ const patch = (id: string, value: Partial<Snap>) => model.snapshots.set(id, { ..
 let currentCwd = "/p"
 
 mock.module("../src/lib/rpc", () => ({
-  activateEmptyConnection(id: string, cwd: string, mode: string) {
-    model.snapshots.set(id, fresh())
-    model.projectActive.set(cwd, id)
-    useWorkspace.getState().set({ ...fresh(), cwd, workspaceMode: mode, connectionId: id } as never)
-  },
+  prewarmWorkspaceConnection() {},
   cachedPreviewTranscript: () => undefined,
   cachedTranscript: () => undefined,
   async changeSession(command: { type: string; sessionPath?: string }) {
@@ -199,25 +195,22 @@ describe("多 session 后台运行", () => {
     }
   })
 
-  test("慢连接启动收尾时不会把已经点开的会话面拽回去", async () => {
+  test("初始化还在拉首页连接时点开会话，收尾不会把画面拽回首页", async () => {
     const tabs = useWorkspaceTabs()
-    // 一条正在复活的休眠标签页（有 sessionPath 才会真正起进程）。
-    const dormant = useShell.getState().newWorkspace("/p", "", { background: true })
-    useShell.getState().updateWorkspace(dormant.id, { sessionPath: "/p/slow.jsonl" })
     model.deferOpen = true
-    const slowShow = tabs.show(dormant.id)
+    const homeShow = tabs.show(HOME_WORKSPACE_ID)
     expect(model.openGates).toHaveLength(1)
-    const slowGate = model.openGates[0]
-    // 会话这边不再堵住，让它先连上；慢的那次最后才收尾。
+    const homeGate = model.openGates[0]
+    // 会话这边不再堵住，让它先连上。首页那次初始化最后才收尾。
     model.deferOpen = false
     await tabs.openSession({ path: "/p/a.jsonl", cwd: "/p" })
     const active = useShell.getState().activeWorkspaceId
     const sessionConn = useWorkspace.getState().connectionId
-    expect(active).not.toBe(dormant.id)
+    expect(active).not.toBe(HOME_WORKSPACE_ID)
     expect(sessionConn).toBeTruthy()
 
-    slowGate()
-    await slowShow
+    homeGate()
+    await homeShow
 
     expect(useShell.getState().activeWorkspaceId).toBe(active)
     expect(useWorkspace.getState().connectionId).toBe(sessionConn)
@@ -244,17 +237,21 @@ describe("多 session 后台运行", () => {
     expect(model.opened).toHaveLength(2)
   })
 
-  test("切项目 / 新建会话是懒启动：不在打开时空起 pi，范围 A → B → A 只保留最后那个占位面", async () => {
+  test("首页范围 A → B → A 时，旧请求的远程 ID 不能覆盖新连接", async () => {
     const tabs = useWorkspaceTabs()
-    await tabs.openScope("/a", "project")
+    model.returnHostId = true
+    model.deferOpen = true
+    const first = tabs.openScope("/a", "project")
+    model.deferOpen = false
     await tabs.openScope("/b", "project")
-    await tabs.openScope("/a", "project")
-    expect(model.opened).toEqual([])
-    const home = useShell.getState().workspaces.find(tab => tab.id === HOME_WORKSPACE_ID)!
-    expect(home.cwd).toBe("/a")
-    expect(home.connectionId.startsWith("/a#")).toBe(true)
-    expect(useWorkspace.getState().connectionId).toBe(home.connectionId)
-    expect(useWorkspace.getState().connection).toBe("offline")
+    const latest = tabs.openScope("/a", "project")
+    const started = model.opened.length
+    model.openGates[0]()
+    await Promise.all([first, latest])
+    const expected = `host:${model.opened[2]}`
+    expect(started).toBe(3)
+    expect(useShell.getState().workspaces.find(tab => tab.id === HOME_WORKSPACE_ID)?.connectionId).toBe(expected)
+    expect(useWorkspace.getState().connectionId).toBe(expected)
   })
 
   test("旧项目的连接收尾时保留用户随后选中的项目", async () => {
@@ -325,9 +322,6 @@ describe("多 session 后台运行", () => {
     const tabs = useWorkspaceTabs()
     await tabs.show(HOME_WORKSPACE_ID)
     const homeConn = useWorkspace.getState().connectionId
-    const { openWorkspaceConnection } = await import("../src/lib/rpc")
-    await openWorkspaceConnection("/p", homeConn)
-    useWorkspace.getState().set({ ...snap(homeConn), connectionId: homeConn, cwd: "/p" } as never)
     snap(homeConn).transcript.messages = [{ message: { role: "user" } }]
     snap(homeConn).transcript.running = true
 
@@ -348,9 +342,6 @@ describe("多 session 后台运行", () => {
     // 回到首页并让它真的在跑
     await tabs.create()
     const homeConn = useWorkspace.getState().connectionId
-    const { openWorkspaceConnection } = await import("../src/lib/rpc")
-    await openWorkspaceConnection("/p", homeConn)
-    useWorkspace.getState().set({ ...snap(homeConn), connectionId: homeConn, cwd: "/p" } as never)
     snap(homeConn).transcript.messages = [{ message: { role: "user" } }]
     snap(homeConn).transcript.running = true
 
@@ -591,23 +582,20 @@ describe("多 session 后台运行", () => {
     expect(useWorkspace.getState().connectionId).toBe(aConn)
   })
 
-  test("新建会话（+）不影响任何已在跑的会话，也不启动新 pi", async () => {
+  test("新建会话（+）不影响任何已在跑的会话，并立即连上新 Pi 会话", async () => {
     const tabs = useWorkspaceTabs()
     await tabs.show(HOME_WORKSPACE_ID)
     await tabs.openSession({ path: "/p/a.jsonl", cwd: "/p" })
     const aConn = useWorkspace.getState().connectionId
     snap(aConn).transcript.running = true
-    const openedBefore = model.opened.length
 
     await tabs.create()
 
     expect(model.closed).toEqual([])
     expect(alive()).toContain(aConn)
-    // 新 tab 只拿本地占位连接：毫秒级出现，等第一条消息再起进程。
-    expect(model.opened).toHaveLength(openedBefore)
     const home = useShell.getState().workspaces.find(w => w.id === HOME_WORKSPACE_ID)!
     expect(home.connectionId.startsWith("/p#")).toBe(true)
-    expect(useWorkspace.getState().connection).toBe("offline")
+    expect(useWorkspace.getState().connection).toBe("online")
   })
 
   test("切项目带出那个项目上次的会话（header 上的会话是挂项目的）", async () => {

@@ -14,6 +14,7 @@ const rpc = vi.hoisted(() => ({
   refresh: vi.fn(),
   connect: vi.fn(),
   openWorkspaceConnection: vi.fn(),
+  primeConnectionSnapshot: vi.fn(),
   expectModel: vi.fn(),
   settleModel: vi.fn(),
   report: vi.fn(),
@@ -124,7 +125,8 @@ test("while Pi is still starting, opens the cached catalog and defers the choice
   // 分组跟着 chip 上画的模型：没有 state 时也要只列同一个 provider 的。
   expect(rows).toHaveLength(2);
   expect([...rows].every((row) => !row.disabled)).toBe(true);
-  expect(document.body.textContent).toContain("Pi 还在启动，现在选的模型连上后立即生效");
+  expect(document.body.textContent).not.toContain("启动 Pi");
+  expect(document.body.textContent).not.toContain("Pi 尚未启动");
 
   await act(async () => rows[1].click());
   expect(rpc.deferModel).toHaveBeenCalledWith("connection-1", { provider: "fixture", id: "other-model" });
@@ -332,30 +334,50 @@ test("derives Effort immediately during a model switch without racing set_model"
   await act(async () => { releaseSetModel?.(); });
 });
 
-test("opening the picker offline with no cached catalog wakes Pi on demand instead of dead-ending", async () => {
+test("opening the picker while disconnected silently reconnects without showing internal jargon", async () => {
   useWorkspace.setState({
     state: null,
     connection: "offline",
+    error: null,
     cwd: "/fixture",
-    connectionId: "/fixture#lazy-tab",
+    connectionId: "/fixture#tab-1",
     runtimeTarget: "desktop",
   });
   await openPicker();
-  expect(rpc.openWorkspaceConnection).toHaveBeenCalledWith("/fixture", "/fixture#lazy-tab", { keepTranscript: true });
-  expect(document.body.textContent).toContain("启动 Pi");
+  expect(rpc.openWorkspaceConnection).toHaveBeenCalledWith("/fixture", "/fixture#tab-1", { keepTranscript: true });
+  expect(document.body.textContent).toContain("加载中…");
+  expect(document.body.textContent).not.toContain("Pi");
+  expect(document.body.textContent).not.toContain("目录");
 });
 
-test("re-renders an open offline picker as soon as background prewarm populates the catalog cache", async () => {
+test("shows a clean retry state when offline with a connection error", async () => {
+  useWorkspace.setState({
+    state: null,
+    connection: "offline",
+    error: "Pi 进程已退出（1）",
+    cwd: "/fixture",
+    connectionId: "/fixture#tab-2",
+    runtimeTarget: "desktop",
+  });
+  await openPicker();
+  expect(document.body.textContent).toContain("加载失败");
+  expect(document.body.textContent).toContain("重试");
+  expect(document.body.textContent).not.toContain("Pi");
+});
+
+test("re-renders an open connecting picker as soon as warm standby populates the catalog cache", async () => {
   const { rememberCatalog } = await import("../../lib/model-catalog");
   useWorkspace.setState({
     state: null,
     connection: "connecting",
+    error: null,
     cwd: "/fixture",
-    connectionId: "/fixture#lazy-tab",
+    connectionId: "/fixture#tab-3",
     runtimeTarget: "desktop",
   });
   await openPicker();
-  expect(document.body.textContent).toContain("正在启动 Pi 并读取模型目录…");
+  expect(document.body.textContent).toContain("加载中…");
+  expect(document.body.textContent).not.toContain("Pi");
 
   await act(async () => {
     rememberCatalog([model, otherModel]);

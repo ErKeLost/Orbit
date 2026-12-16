@@ -522,6 +522,10 @@ impl WarmProbe {
         }
     }
 
+    fn cached_models(&self) -> Option<Vec<Value>> {
+        self.state.lock().ok().and_then(|guard| guard.models.clone())
+    }
+
     fn wait_models(&self, timeout: Duration) -> Option<Vec<Value>> {
         let deadline = Instant::now() + timeout;
         let mut guard = self.state.lock().ok()?;
@@ -1712,6 +1716,7 @@ fn attach_standby_worker(
         }
     }
 
+    let warm_models = worker.warm.cached_models();
     Ok(json!({
         "pid": worker.pid,
         "cwd": path,
@@ -1723,7 +1728,87 @@ fn attach_standby_worker(
         "v3SessionId": worker.v3_session_id,
         "defaultModel": startup_default_model(&worker.runtime, path),
         "warmStandby": true,
+        "models": warm_models,
     }))
+}
+
+#[cfg(desktop)]
+fn resolve_boot_prewarm_cwd(app_data_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
+    let fallback = home.filter(|dir| dir.is_dir()).map(Path::to_path_buf);
+    let Ok(raw) = std::fs::read_to_string(app_data_dir.join("orbit-state.json")) else {
+        return fallback;
+    };
+    let Ok(state) = serde_json::from_str::<Value>(&raw) else {
+        return fallback;
+    };
+    if state.get("pi-gui.workspaceMode").and_then(Value::as_str) == Some("home") {
+        return fallback;
+    }
+    if let Some(cwd) = state
+        .get("pi-gui.cwd")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let expanded = crate::git::expand_home(cwd);
+        if expanded.is_dir() {
+            return Some(expanded);
+        }
+    }
+    fallback
+}
+
+/// Start warming a standby Pi worker as soon as desktop startup finishes
+/// recovering shadow-git state, overlapping Node/V8/worktree boot with WebView
+/// initialization so the home session connects almost immediately.
+#[cfg(desktop)]
+pub(crate) fn prewarm_boot_scope(app: AppHandle) {
+    use tauri::Manager;
+    // If the frontend already entered `pi_connect`, let it own the launch and
+    // trigger standby replenishment afterwards rather than competing for CPU.
+    let Ok(_launch_probe) = SESSION_LAUNCH_GATE.try_lock() else {
+        return;
+    };
+    drop(_launch_probe);
+    let Ok(app_data_dir) = app.path().app_data_dir() else {
+        return;
+    };
+    let home = crate::bridge::home_dir().ok();
+    let Some(target) = resolve_boot_prewarm_cwd(&app_data_dir, home.as_deref())
+        .or_else(|| home.filter(|dir| dir.is_dir()))
+    else {
+        return;
+    };
+    let cwd_raw = target.to_string_lossy().into_owned();
+    let Ok(path) = project(&cwd_raw) else {
+        return;
+    };
+    let Ok(runtime) = RuntimePaths::resolve(&app, &path) else {
+        return;
+    };
+    if launch_args_specify_session(&runtime.launch_args) {
+        return;
+    }
+    let Ok(use_v3) = should_use_v3(&app, &runtime, &path) else {
+        return;
+    };
+    let session_roots = build_session_roots(&path, None);
+    let key = StandbyKey {
+        cwd: path.clone(),
+        roots: session_roots.clone(),
+        use_v3,
+        generation: current_generation(),
+        config: agent_config_fingerprint(&runtime.agent_dir),
+    };
+    {
+        let pool = standby_pool().lock().unwrap_or_else(|e| e.into_inner());
+        match &*pool {
+            StandbySlot::Ready(worker) if worker.key == key && worker.is_alive() => return,
+            StandbySlot::Preparing(pending) if pending.key == key => return,
+            _ => {}
+        }
+    }
+    let _ = start_standby_prepare(app, cwd_raw, path, session_roots, key, true);
 }
 
 /// Silently pre-warm a single standby Pi worker (and its V3 shadow worktree)
@@ -2373,6 +2458,49 @@ mod tests {
         let models = handle.join().unwrap().expect("models recorded");
         assert_eq!(models.len(), 1);
         assert_eq!(models[0]["id"], "deepseek-chat");
+        let cached = probe.cached_models().expect("cached models available");
+        assert_eq!(cached.len(), 1);
+        assert_eq!(cached[0]["id"], "deepseek-chat");
+    }
+
+    #[test]
+    fn resolve_boot_prewarm_cwd_prefers_saved_project_and_falls_back_to_home() {
+        let dir = scratch_dir("boot-prewarm-cwd");
+        let data = dir.join("app-data");
+        let home = dir.join("home");
+        let repo = dir.join("repo");
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+
+        // Missing state file falls back to home.
+        assert_eq!(resolve_boot_prewarm_cwd(&data, Some(&home)), Some(home.clone()));
+
+        // Project mode uses saved cwd when it exists.
+        fs::write(
+            data.join("orbit-state.json"),
+            serde_json::json!({ "pi-gui.cwd": repo, "pi-gui.workspaceMode": "project" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(resolve_boot_prewarm_cwd(&data, Some(&home)), Some(repo.clone()));
+
+        // Home mode ignores saved project cwd and uses home.
+        fs::write(
+            data.join("orbit-state.json"),
+            serde_json::json!({ "pi-gui.cwd": repo, "pi-gui.workspaceMode": "home" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(resolve_boot_prewarm_cwd(&data, Some(&home)), Some(home.clone()));
+
+        // Deleted project directory falls back to home.
+        fs::write(
+            data.join("orbit-state.json"),
+            serde_json::json!({ "pi-gui.cwd": dir.join("missing"), "pi-gui.workspaceMode": "project" }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(resolve_boot_prewarm_cwd(&data, Some(&home)), Some(home.clone()));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

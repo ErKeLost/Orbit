@@ -140,7 +140,9 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
   // Sends go to this pane's pi connection, not the shell's projected one.
   const target = useSessionTarget();
   const running = useWorkspace((state) => state.transcript.running);
+  const submitted = useWorkspace((state) => state.transcript.submitted);
   const compacting = useWorkspace((state) => state.transcript.compacting);
+  const emptyTranscriptView = useWorkspace((state) => state.transcript.messages.length === 0);
   const queue = useWorkspace((state) => state.transcript.queue);
   const online = useWorkspace((state) => state.connection === "online");
   const connection = useWorkspace((state) => state.connection);
@@ -148,18 +150,14 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
   const scopeMode = useWorkspace((state) => state.workspaceMode);
   // 引导模式（设置 › 对话 › 队列）：运行中回车是插进当前回合，还是排到回合结束。
   const steerMode = useSteerMode();
-  // 三个模式开关在 Pi 启动中就能点：开关值先落在本地，连上后 `ensureSessionModes` 推给 Pi（发送前还会再核对一次）。
   const live = useWorkspace((state) => state.connection === "online" || state.connection === "connecting");
   const runtimeTarget = useWorkspace((state) => state.runtimeTarget);
-  /**
-   * 空会话面（新建会话、主目录、项目里还没开过会话）背后没有 pi 进程，也没有绑定
-   * 连接，输入框看到的永远是 `offline`。这里不能因此禁用：电脑端拿得到 pi 时，按下
-   * 发送就是要现在起一条（`submit` 里做），页面本身不预先挂 runtime。
-   *
-   * 手机端不适用：那条进程由电脑端起，本地只能等它给连接。
-   */
   const canStartConnection = runtimeTarget === "desktop" && Boolean(scopeCwd);
-  const sendable = online || (canStartConnection && connection !== "connecting");
+  // 三个模式开关在桌面端随时可点（开关值先落在本地，连上后 `ensureSessionModes` 推给 Pi，发送前还会再核对一次）。
+  const canToggleModes = live || canStartConnection;
+  // 桌面端空新会话即使在连接收尾的几百毫秒内也允许立即发送（0ms 乐观气泡并复用在途连接），
+  // 不让用户感知后台进程启动；历史会话仍在连接时等在线再发，避免历史装载覆盖预览。
+  const sendable = online || (canStartConnection && !submitted && (connection !== "connecting" || emptyTranscriptView));
   const runtimePlatform = useWorkspace((state) => state.runtimePlatform);
   const multiAgent = useWorkspace((state) => state.multiAgentEnabled);
   const computerUse = useWorkspace((state) => state.computerUseEnabled);
@@ -621,7 +619,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
                   <p className="px-2 pb-1 pt-2 text-2xs font-medium uppercase tracking-wide text-ink-3">模式</p>
                   <button
                     type="button"
-                    disabled={!live || running}
+                    disabled={!canToggleModes || running}
                     className="flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-left text-ink-1 hover:bg-fill-strong disabled:cursor-not-allowed disabled:opacity-40"
                     onClick={() => {
                       setPlusOpen(false);
@@ -638,7 +636,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
                   {desktopMac ? (
                     <button
                       type="button"
-                      disabled={!live || running}
+                      disabled={!canToggleModes || running}
                       className="flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-left text-ink-1 hover:bg-fill-strong disabled:cursor-not-allowed disabled:opacity-40"
                       onClick={() => {
                         setPlusOpen(false);
@@ -657,7 +655,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
                   ) : null}
                   <button
                     type="button"
-                    disabled={!live || running}
+                    disabled={!canToggleModes || running}
                     className="flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-left text-ink-1 hover:bg-fill-strong disabled:cursor-not-allowed disabled:opacity-40"
                     onClick={() => {
                       setPlusOpen(false);
@@ -696,7 +694,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
             <div className="flex shrink-0 items-center gap-1">
               <ComposerToolButton
                 active={multiAgent}
-                disabled={!live || running}
+                disabled={!canToggleModes || running}
                 label={running ? "任务运行中不可切换" : multiAgent ? "多 agent 协作（已开启）" : "开启多 agent 协作"}
                 onClick={() =>
                   void setMultiAgentMode(!multiAgent)
@@ -708,7 +706,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
               </ComposerToolButton>
               <ComposerToolButton
                 active={browserUse}
-                disabled={!live || running}
+                disabled={!canToggleModes || running}
                 label={running ? "任务运行中不可切换" : browserUse ? "浏览器操作（已开启）" : "开启浏览器操作"}
                 onClick={() =>
                   void setBrowserUseMode(!browserUse)
@@ -721,7 +719,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
               {desktopMac ? (
                 <ComposerToolButton
                   active={computerUse}
-                  disabled={!live || running}
+                  disabled={!canToggleModes || running}
                   label={running ? "任务运行中不可切换" : computerUse ? "电脑操作（已开启）" : "开启电脑操作"}
                   onClick={() =>
                     void setComputerUseMode(!computerUse)

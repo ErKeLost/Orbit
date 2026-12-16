@@ -2,8 +2,9 @@ import { memo, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { isSessionBusy, useWorkspace, useWorkspaceStore } from "../../lib/store";
 import { modelLabel } from "../../lib/model-meta";
-import { clearDeferredThinkingLevel, connect, deferModel, deferThinkingLevel, expectModel, openWorkspaceConnection, pendingModel, pendingThinkingLevel, persistDefaultModel, refresh, report, request, settleModel } from "../../lib/rpc";
+import { clearDeferredThinkingLevel, connect, deferModel, deferThinkingLevel, expectModel, openWorkspaceConnection, pendingModel, pendingThinkingLevel, persistDefaultModel, primeConnectionSnapshot, refresh, report, request, settleModel } from "../../lib/rpc";
 import { normalizeProjectPath } from "../../lib/projects";
+import { useShell } from "../shell/shellStore";
 import { rememberThinkingLevel, useRecalledModel } from "../../lib/last-model";
 import { rememberCatalog, useRecalledCatalog } from "../../lib/model-catalog";
 import { clampThinkingLevel, recallThinkingLevels, rememberThinkingLevels, supportedThinkingLevels, type ThinkingLevel } from "../../lib/thinking-levels";
@@ -51,9 +52,9 @@ function ModelPickerImpl() {
   const target = useSessionTarget();
   const workspace = useWorkspaceStore();
   const connection = useWorkspace((state) => state.connection);
+  const connectionError = useWorkspace((state) => state.error);
   const runtimeTarget = useWorkspace((state) => state.runtimeTarget);
   const online = connection === "online";
-  const waiting = connection === "connecting" ? "Pi 还在启动" : "Pi 未连接";
   const sessionBusy = useWorkspace(isSessionBusy);
   const canDeferEffort = runtimeTarget !== "mobile";
   const state = useWorkspace((workspace) => workspace.state);
@@ -107,10 +108,10 @@ function ModelPickerImpl() {
       await request({ type: "set_thinking_level", level }, 30000, target);
       const next = await refresh(target);
       if (next.thinkingLevel !== level) {
-        throw new Error(`Pi 未接受 ${effortLabel(level)}，当前档位为 ${effortLabel(next.thinkingLevel)}`);
+        throw new Error(`当前模型不支持 ${effortLabel(level)}，已保持 ${effortLabel(next.thinkingLevel)}`);
       }
     },
-    onError: (error) => report(new Error(`设置 Effort 失败：${error.message}`)),
+    onError: (error) => report(new Error(`切换思考强度失败：${error.message}`)),
   });
   const allModels = models.data?.models ?? emptyModels;
   // 刚选的或离线记住的模型：从缓存目录补齐 `reasoning` / `thinkingLevelMap`，
@@ -164,7 +165,7 @@ function ModelPickerImpl() {
       const next = await request<RpcSessionState>({ type: "get_state" }, 30000, target);
       settleModel(target, next);
       if (next.model?.provider !== model.provider || next.model.id !== model.id) {
-        report(new Error("Pi 没有确认模型切换"));
+        report(new Error("切换模型失败，请重试"));
         return;
       }
     } catch (error) {
@@ -181,7 +182,7 @@ function ModelPickerImpl() {
     }
   }
 
-  const label = shown ? composerModelLabel(shown.id, shownName) : models.isLoading ? "Loading…" : "选择模型";
+  const label = shown ? composerModelLabel(shown.id, shownName) : models.isLoading ? "加载中…" : "选择模型";
   // 档位优先用 Pi 本次权威返回；未返回前（离线新标签 / 启动中 / 刚切模型）直接用
   // 持久化缓存或按 `model.reasoning` + `thinkingLevelMap` 与 Pi 同口径本地推导，0ms 即时显示。
   const liveLevels = !switchingTo && online && current ? levels.data?.levels : undefined;
@@ -198,7 +199,7 @@ function ModelPickerImpl() {
   const activeThinkingLevel = clampThinkingLevel(namedLevels, rawThinkingLevel);
   const effortDisabled = sessionBusy || changingLevel.isPending || (!online && !canDeferEffort);
   // 已有即时推导/缓存档位时不再展示“正在读取”占位文案。
-  const effortStatus = !showEffort && online && levels.isLoading ? "正在从 Pi 读取 Effort 档位…" : null;
+  const effortStatus = !showEffort && online && levels.isLoading ? "加载中…" : null;
   const sliderKey = `${effectiveModel?.provider ?? ""}/${effectiveModel?.id ?? ""}/${namedLevels.join(",")}/${changingLevel.isError}`;
 
   function chooseThinkingLevel(level: ThinkingLevel) {
@@ -213,16 +214,26 @@ function ModelPickerImpl() {
     changingLevel.mutate(level);
   }
 
-  function wakePiForCatalog() {
+  function reconnectForCatalog() {
     if (runtimeTarget !== "desktop" || !project) return;
     const live = workspace.getState();
     if (live.connection !== "offline") return;
     const hashAt = target.indexOf("#");
     const placeholder = hashAt > 0 && normalizeProjectPath(target.slice(0, hashAt)) === normalizeProjectPath(project);
-    const task = placeholder
-      ? openWorkspaceConnection(project, target, { keepTranscript: true })
-      : connect(project, live.workspaceMode, { restoreLast: false });
-    void task.catch(report);
+    if (placeholder) {
+      void openWorkspaceConnection(project, target, { keepTranscript: true }).catch(report);
+      return;
+    }
+    const shell = useShell.getState();
+    const active = shell.workspaces.find((item) => item.id === shell.activeWorkspaceId);
+    if (active && !active.connectionId && normalizeProjectPath(active.cwd) === normalizeProjectPath(project)) {
+      const bound = `${project}#${crypto.randomUUID()}`;
+      shell.bindWorkspaceConnection(active.id, bound);
+      primeConnectionSnapshot(bound);
+      void openWorkspaceConnection(project, bound, { keepTranscript: true }).catch(report);
+      return;
+    }
+    void connect(project, live.workspaceMode, { restoreLast: false }).catch(report);
   }
 
   return (
@@ -246,9 +257,8 @@ function ModelPickerImpl() {
           // one place the user can ask. `refetch` 不看 enabled，离线时别往 Pi 发请求。
           if (online && (models.isError || allModels.length === 0)) void models.refetch();
           if (online && levels.isError) void levels.refetch();
-          // 懒启动空面且本地完全没有目录缓存时，点开模型菜单按需拉起 Pi（认领预热进程），
-          // 避免死停在「Pi 尚未启动，暂时拿不到模型目录」。
-          if (!online && allModels.length === 0) wakePiForCatalog();
+          // 异常断开或首次挂载尚未建连且无目录缓存时，静默触发重连，不向用户暴露「启动 Pi」。
+          if (!online && allModels.length === 0) reconnectForCatalog();
           setOpen(true);
         }}
         className="flex h-6.5 shrink-0 items-center gap-1 rounded-md px-1.5 text-ink-1 disabled:opacity-40"
@@ -278,8 +288,6 @@ function ModelPickerImpl() {
               <Search strokeWidth={1.75} />
               <input autoFocus value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索模型" />
             </label>
-            {connection === "connecting" && groups.length > 0 ? <p role="status" className="px-3 pb-2 text-2xs text-ink-3">{waiting}，现在选的模型连上后立即生效</p> : null}
-            {connection === "offline" && groups.length > 0 ? <p role="status" className="px-3 pb-2 text-2xs text-ink-3">发送第一条消息时启动 Pi，现在选的模型立即生效</p> : null}
           </div>
           <div className="composer-model-groups">
             {groups.map((group) => (
@@ -300,20 +308,20 @@ function ModelPickerImpl() {
               </section>
             ))}
             {groups.length === 0 ? (
-              <p className={`composer-model-empty ${models.isError ? "composer-model-error" : ""}`}>
+              <p className={`composer-model-empty ${models.isError || (connection === "offline" && connectionError) ? "composer-model-error" : ""}`}>
                 {search.trim()
-                  ? `没有匹配“${search.trim()}”的模型`
+                  ? `未找到“${search.trim()}”`
                   : !online
-                    ? connection === "connecting"
-                      ? "正在启动 Pi 并读取模型目录…"
-                      : "Pi 尚未启动，暂时拿不到模型目录"
+                    ? connection === "offline" && connectionError
+                      ? "加载失败"
+                      : "加载中…"
                     : models.isError
-                      ? `模型目录没有取到：${models.error instanceof Error ? models.error.message : String(models.error)}`
+                      ? "加载失败"
                       : models.isFetching
-                        ? "正在从 Pi 读取模型目录…"
-                        : "Pi 还没有报告任何可用模型"}
-                {!search.trim() && !online && connection === "offline" && runtimeTarget === "desktop" && project ? (
-                  <button type="button" className="composer-model-retry" onClick={wakePiForCatalog}>启动 Pi</button>
+                        ? "加载中…"
+                        : "暂无可用模型"}
+                {!search.trim() && connection === "offline" && connectionError && runtimeTarget === "desktop" && project ? (
+                  <button type="button" className="composer-model-retry" onClick={reconnectForCatalog}>重试</button>
                 ) : null}
                 {!search.trim() && online && (models.isError || allModels.length === 0) ? (
                   <button type="button" className="composer-model-retry" onClick={() => void models.refetch()}>重试</button>

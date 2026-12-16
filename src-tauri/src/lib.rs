@@ -427,7 +427,11 @@ pub fn run() {
             lap!("log");
             #[cfg(desktop)]
             if let Ok(dir) = app.path().app_data_dir() {
-                shadow_git::start_recovery(dir.join("shadow-git"));
+                let boot_app = app.handle().clone();
+                shadow_git::start_recovery_with_after(
+                    dir.join("shadow-git"),
+                    Some(Box::new(move || pi_session::prewarm_boot_scope(boot_app))),
+                );
             }
             // The screen channel pushes status changes to the UI instead of
             // being polled, and the pipeline thread — not the webview — is what

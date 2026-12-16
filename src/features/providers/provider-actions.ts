@@ -48,7 +48,7 @@ export async function activateSavedProvider(plan: ActivationPlan, ctx: Activatio
     const [current] = await Promise.all([refresh(cwd), persistDefaultModel(provider, target.id)]);
     if (current.model?.provider !== provider || current.model.id !== target.id) {
       settleModel(cwd, current);
-      throw new Error("Pi 没有确认 Provider 切换");
+      throw new Error("切换模型服务失败，请重试");
     }
     settleModel(cwd);
     return { provider, modelId: target.id };
@@ -96,7 +96,7 @@ export async function activateRuntimeProvider(
     const [current] = await Promise.all([refresh(cwd), persistDefaultModel(provider, target.id)]);
     if (current.model?.provider !== provider || current.model.id !== target.id) {
       settleModel(cwd, current);
-      throw new Error("Pi 没有确认 Provider 切换");
+      throw new Error("切换模型服务失败，请重试");
     }
     settleModel(cwd);
     return { provider, modelId: target.id };

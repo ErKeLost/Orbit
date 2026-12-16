@@ -74,9 +74,8 @@ import { mobileRuntime, native, report } from "./runtime";
 export { startConnection, activateConnection, closeConnection };
 const prewarmInFlight = new Map<string, Promise<void>>();
 /**
- * 桌面端后台静默预热 1 个待命 Pi + V3 Worktree：用户正在看页面/打字时提前把
- * Node/V8、扩展和工作树准备好；没有模型目录缓存时顺便拉一份写进 localStorage，
- * 避免新标签点开模型选择器看到「Pi 尚未启动，暂时拿不到模型目录」。
+ * 桌面端后台静默预热 1 个待命 Pi + V3 Worktree：用于切到已有标签的项目或打开历史会话后
+ * 提前把下一次「新建会话」的 Node/V8、扩展和工作树准备好。
  */
 export function prewarmWorkspaceConnection(cwd: string) {
  if (!native || mobileRuntime() || !cwd) return
@@ -96,19 +95,6 @@ export function prewarmWorkspaceConnection(cwd: string) {
    if (prewarmInFlight.get(normalized) === task) prewarmInFlight.delete(normalized)
   })
  prewarmInFlight.set(normalized, task)
-}
-/**
- * 新会话面只绑一条本地占位连接，不拉起前端连接态（也不上骨架屏）；
- * 后台悄悄预热 1 个待命进程，用户发第一条消息或点模型目录时直接秒领。
- */
-export function activateEmptyConnection(id:string,cwd:string,workspaceMode:WorkspaceMode){
- const previous=useWorkspace.getState()
- if(previous.connectionId&&previous.connectionId!==id&&(connections.has(previous.connectionId)||snapshots.has(previous.connectionId)))snapshots.set(previous.connectionId,snapshot())
- projectActive.set(cwd,id)
- const saved=snapshots.get(id)??fresh()
- snapshots.set(id,saved)
- useWorkspace.getState().set({...saved,cwd,workspaceMode,connectionId:id})
- prewarmWorkspaceConnection(cwd)
 }
 function describeConnections(connections:readonly RemoteConnection[]){return connections.length?connections.map(item=>item.cwd).join('、'):'无'}
 function asConnection(value:RemoteJson|undefined):RemoteConnection|undefined{
@@ -203,7 +189,7 @@ async function applyDeferredModel(id:string,live:RpcSessionState){
   try{
    await request({type:'set_model',provider:wanted.provider,modelId:wanted.id},30000,id)
    const next=await request<RpcSessionState>({type:'get_state'},30000,id)
-   if(!sameModel(wanted,next.model))throw new Error('Pi 没有确认模型切换')
+   if(!sameModel(wanted,next.model))throw new Error('切换模型失败，请重试')
    confirmed=next
   }catch(error){
    if(ours()){pendingModels.delete(key);settleModel(id,live)}
@@ -319,7 +305,8 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
    }).catch(()=>undefined)
   }
   const projectRootsForLaunch = [cwd, ...configuredExtraRoots(cwd)]
-  const launch = await invoke<{ defaultModel?: { provider: string; id: string } | null; v3SessionId?:string }>('pi_connect',{cwd,roots:projectRootsForLaunch,onEvent,connectionId:id,...(initialSessionPath?{sessionPath:initialSessionPath}:{})})
+  const launch = await invoke<{ defaultModel?: { provider: string; id: string } | null; v3SessionId?:string; models?: Model[] | null }>('pi_connect',{cwd,roots:projectRootsForLaunch,onEvent,connectionId:id,...(initialSessionPath?{sessionPath:initialSessionPath}:{})})
+  if (launch?.models?.length) rememberCatalog(launch.models)
   const metadata=connections.get(id)
   if(metadata?.token===token&&launch?.v3SessionId)metadata.v3SessionId=launch.v3SessionId
   const defaultModel = launch?.defaultModel
@@ -343,7 +330,7 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
     const confirmed = await request<RpcSessionState>({ type: 'get_state' }, 30_000, id)
     if (connections.get(id)?.token === token) patch(id, { state: confirmed })
    } catch {
-    patch(id, { notices: [`Pi 无法加载默认模型 ${defaultModel.provider}/${defaultModel.id}`] })
+    patch(id, { notices: [`默认模型不可用（${defaultModel.id}），已切换为其他模型`] })
    }
   }
   // 后台连接（收件箱问数之类）不消费用户的意图：它是给前台那条选的。
@@ -494,12 +481,11 @@ function rememberScope(cwd: string, mode: WorkspaceMode) {
  persistState("pi-gui.cwd", cwd)
  persistState("pi-gui.workspaceMode", mode)
 }
-/** 桌面 bootstrap：只确定当前范围，不把连接拉进前台；同时后台静默预热 1 个待命 Pi。 */
+/** 桌面 bootstrap：只确定当前范围，连接由壳层（`show(HOME_WORKSPACE_ID)`）立刻认领预热进程或拉起。 */
 export function setDesktopScope(cwd:string,workspaceMode:WorkspaceMode){
  const path=normalizeProjectPath(cwd)
  rememberScope(path, workspaceMode)
  useWorkspace.getState().set({cwd:path,workspaceMode})
- prewarmWorkspaceConnection(path)
  return path
 }
 /**

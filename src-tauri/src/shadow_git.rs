@@ -691,12 +691,22 @@ fn cleanup_startup_index_locks(base: &Path) {
 }
 
 pub(crate) fn start_recovery(base: PathBuf) {
+    start_recovery_with_after(base, None);
+}
+
+pub(crate) fn start_recovery_with_after(
+    base: PathBuf,
+    after_cleanup: Option<Box<dyn FnOnce() + Send + 'static>>,
+) {
     let cleanup_base = base.clone();
     let _ = std::thread::Builder::new()
         .name("orbit-shadow-lock-cleanup".into())
         .spawn(move || {
             cleanup_startup_index_locks(&cleanup_base);
             crate::shadow_v3::prune_orphaned_standbys(&cleanup_base);
+            if let Some(after) = after_cleanup {
+                after();
+            }
         });
     wake_finalizer(&base);
 }

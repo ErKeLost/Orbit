@@ -235,7 +235,7 @@ test("a send waiting on a connection switch restores the attachment to its origi
   expect(chips(a.id)).toEqual(["移除 send-me.png"]);
 });
 
-test("mode toggles work while Pi is still starting; sending still waits", async () => {
+test("mode toggles and instant send work on a connecting empty desktop tab, while historical connecting tabs wait", async () => {
   patchConnectionSnapshot("starting", { connection: "connecting", draft: "", state: null });
   await render({ id: "starting-pane", connection: "starting" });
   const toggleOn = pane("starting-pane").querySelector<HTMLButtonElement>('button[aria-label="多 agent 协作（已开启）"]')!;
@@ -248,6 +248,21 @@ test("mode toggles work while Pi is still starting; sending still waits", async 
   await act(async () => toggleOff.click());
   expect(workspaceStore.getState().multiAgentEnabled).toBe(true);
   expect(pane("starting-pane").querySelector('button[aria-label="多 agent 协作（已开启）"]')).not.toBeNull();
+  // 桌面端全新空会话即使在连接收尾期间也能立刻发送，不让用户感知启动过程。
+  await type("starting-pane", "第一句");
+  expect(pane("starting-pane").querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.disabled).toBe(false);
+
+  // 历史会话仍在连接时仍等待在线，避免历史装载覆盖预览。
+  patchConnectionSnapshot("starting", {
+    connection: "connecting",
+    draft: "",
+    state: null,
+    transcript: {
+      ...workspaceStore.getInitialState().transcript,
+      messages: [{ id: "m1", message: { role: "user", content: "old", timestamp: 1 } }],
+    },
+  });
+  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
   expect(pane("starting-pane").querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.disabled).toBe(true);
   localStorage.removeItem("pi-gui.multiAgentEnabled");
   workspaceStore.setState({ multiAgentEnabled: true });
