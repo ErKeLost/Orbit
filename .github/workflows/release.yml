@@ -1,4 +1,5 @@
 name: Release Orbit
+run-name: Release ${{ inputs.tag || github.ref_name }} (attempt ${{ inputs.attempt || 1 }})
 
 # Speed & caching guide:
 # 1. Recommended trigger (hits & warms `main`'s GitHub Actions caches across releases):
@@ -29,6 +30,11 @@ on:
         type: boolean
         required: false
         default: true
+      attempt:
+        description: "Internal retry counter (set by the release retry workflow)"
+        type: string
+        required: false
+        default: "1"
 
 permissions:
   contents: write

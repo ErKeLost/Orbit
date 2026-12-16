@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.158
+
+- **修复 Release 工作流被 macOS runner 容量卡住**：v1.0.157 的 macOS Apple Silicon job 因 GitHub hosted runner 长时间无法分配（`The job was not acquired by Runner of type hosted even after multiple attempts`）被取消，后续 Publish 被跳过，Release 停在 Draft。新增 `release-retry.yml`：当失败 job 属于“从未分配到 runner”（`runner_id` 为空且没有步骤）时，自动等待后通过 `workflow_dispatch` 只重建缺失平台并复用同一 Draft 已有资产发布，最多尝试 4 次；真实构建失败不会自动重试。
+- 包含 v1.0.157 的 Android 打包修复、叙述时间线修复及 v1.0.155 的模型配置、空会话、发送输入框和本轮改动修复。
+
 ## v1.0.157
 
 - **修复 Android 打包失败（v1.0.155 起）**：`pi_disconnect` 在关闭无消息的 V3 会话时直接调用 `crate::shadow_v3::…`，而 `mod shadow_v3` 只在桌面端编译，Android 目标报 `E0433`，Release 的 Android ARM64 job 因此失败，v1.0.155 / v1.0.156 都停在 Draft 没有发出（用户端最新的仍是 v1.0.154）。现在这段查找与清理整体加 `#[cfg(desktop)]`，和 `sessions_cmd.rs` 的门控一致。顺手去掉 `model-settings.ts` 里没人引用的 `THINKING_LEVELS` 导出，CI 的 `check:dead-exports` 恢复通过。
