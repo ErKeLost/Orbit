@@ -6,6 +6,14 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.154
+
+- **codemode 调用默认展开，每一行显示「Run code 标题」**：
+  - 含 codemode 调用的阶段默认展开（与多阶段编排工作流同规则），不用再点一下才看到每段脚本；Run 命令、思考原文等其余步骤仍默认收起，读者自己的折叠/展开仍优先。
+  - 标题取脚本第一行注释（自动跳过 `// @options:` 行，兼容 `//` / `/* */` / `/** */`，去掉「标题：」前缀）。gui-extension 在 `before_agent_start` 给 codemode 工具挂一条规则：用用户的语言写一行不超过 20 字的短语标题，有 `// @options:` 时紧随其后；没写注释时回退为脚本调用的工具名（如 `web_search · github.get_me`），历史会话也有可读的一行。
+  - codemode 行改用代码图标；点开后显示高亮的脚本和去掉 pi「Script completed / Wall time」头的输出，不再是一坨 JSON。
+- **阶段摘要追加失败数**：「调用了 17 个工具 · 5 个失败」，一排里哪些没成一眼可见。
+
 ## v1.0.153
 
 - **修复“本轮改动”小卡片在延迟子代理通知后消失**：一个用户轮次中如果子代理结果稍后触发新的 Host Run，旧逻辑只比较最后一个无修改的 Run，导致已经产生的文件改动卡片消失。现在 `turn_changes_at` 以同一用户轮次中首个 Run/checkpoint 为基线、最后 checkpoint 为终点，跨延迟通知 Run 保留本轮全部文件改动；新的用户消息仍会开启新的卡片窗口。
