@@ -2070,16 +2070,45 @@ pub(crate) fn clear_standby_unclaimed(base: &Path, session_id: &str) {
     let _ = fs::remove_file(standby_marker_path(base, session_id));
 }
 
-/// Remove a pre-warmed session JSONL file only when it still contains at most the
-/// initial session header line (no messages were ever written to it).
-pub(crate) fn remove_empty_standby_session_file(file: &Path) {
+/// A pre-warmed standby session JSONL only contains startup metadata
+/// (header/model_change/thinking_level_change) until it is claimed and a real
+/// conversation message is written. Warm probes produce those extra lines
+/// even though no user message ever existed.
+fn is_empty_standby_file(file: &Path) -> bool {
     let Ok(raw) = fs::read_to_string(file) else {
-        return;
+        return false;
     };
-    let non_empty_lines = raw.lines().filter(|line| !line.trim().is_empty()).count();
-    if non_empty_lines <= 1 {
+    let mut saw_header = false;
+    for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            return false;
+        };
+        match value.get("type").and_then(serde_json::Value::as_str) {
+            Some("session") => saw_header = true,
+            Some("model_change" | "thinking_level_change") => {}
+            _ => return false,
+        }
+    }
+    saw_header
+}
+
+/// Remove a pre-warmed session JSONL file only when it never contained a real
+/// message (only session header / automatic model or thinking metadata).
+pub(crate) fn remove_empty_standby_session_file(file: &Path) {
+    if is_empty_standby_file(file) {
         let _ = fs::remove_file(file);
     }
+}
+
+/// Hidden from the project history list:
+/// - active unclaimed standby sessions (marked until claimed);
+/// - orphaned temporary JSONLs whose V3 session record was already removed and
+///   which never received a real message (left by older cleanup bugs).
+pub(crate) fn should_hide_prewarm_session(base: &Path, session_id: &str, session_file: &Path) -> bool {
+    if is_unclaimed(base, session_id) {
+        return true;
+    }
+    get_session(base, session_id).is_none() && is_empty_standby_file(session_file)
 }
 
 /// Remove any unclaimed pre-warmed standby worktrees left behind by a prior run.
@@ -2201,6 +2230,7 @@ pub fn shadow_v3_recover_transactions(app: tauri::AppHandle) -> Result<usize, St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn workspace(tmp: &Path, name: &str) -> PathBuf {
         let root = tmp.join(name);
@@ -2909,6 +2939,45 @@ mod tests {
         assert_eq!(git_repo_ok(&repo, &["show", &format!("{}:b.txt", main_tree.trim())]).unwrap(), "external-during-sync\n");
         assert!(transactions(&base).unwrap().is_empty());
         assert!(external_transactions(&base).unwrap().is_empty());
+    }
+
+
+    #[test]
+    fn prewarm_temp_session_jsonl_is_cleaned_and_hidden_from_history() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        let dir = tmp.path().join("sessions");
+        fs::create_dir(&dir).unwrap();
+
+        let temp_file = dir.join("orbit-standby-empty.jsonl");
+        let header = json!({"type":"session","version":3,"id":"standby-empty","cwd":root});
+        let model = json!({"type":"model_change","id":"m1","modelId":"fixture"});
+        let thinking = json!({"type":"thinking_level_change","id":"t1","thinkingLevel":"medium"});
+        fs::write(&temp_file, format!("{header}\n{model}\n{thinking}\n")).unwrap();
+        mark_standby_unclaimed(&base, "standby-empty", Some(&temp_file));
+        assert!(should_hide_prewarm_session(&base, "standby-empty", &temp_file));
+        remove_empty_standby_session_file(&temp_file);
+        assert!(!temp_file.exists(), "startup model/thinking metadata must not block cleanup");
+
+        let claimed_file = dir.join("orbit-standby-claimed.jsonl");
+        fs::write(&claimed_file, format!("{header}\n{model}\n{thinking}\n")).unwrap();
+        let _session = create_session(&base, "standby-claimed", std::slice::from_ref(&root)).unwrap();
+        mark_standby_unclaimed(&base, "standby-claimed", Some(&claimed_file));
+        assert!(should_hide_prewarm_session(&base, "standby-claimed", &claimed_file));
+        clear_standby_unclaimed(&base, "standby-claimed");
+        assert!(!should_hide_prewarm_session(&base, "standby-claimed", &claimed_file));
+        remove_empty_standby_session_file(&claimed_file);
+        assert!(!claimed_file.exists());
+
+        let orphan = dir.join("orbit-orphan.jsonl");
+        fs::write(&orphan, format!("{header}\n{model}\n")).unwrap();
+        assert!(should_hide_prewarm_session(&base, "standby-orphan", &orphan));
+        let message = json!({"type":"message","id":"entry","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"hello"}]}});
+        fs::write(&orphan, format!("{header}\n{message}\n")).unwrap();
+        assert!(!should_hide_prewarm_session(&base, "standby-orphan", &orphan));
+        remove_empty_standby_session_file(&orphan);
+        assert!(orphan.exists(), "a session containing a real message must never be treated as empty");
     }
 
 }

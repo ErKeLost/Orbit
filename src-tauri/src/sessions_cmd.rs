@@ -79,7 +79,7 @@ pub async fn list_sessions(app: AppHandle, cwd: String) -> Result<Value, String>
         #[cfg(desktop)]
         let sessions = sessions.into_iter().filter_map(|mut row| {
             if let Some(base) = &base {
-                if row.id.as_deref().is_some_and(|id| crate::shadow_v3::is_unclaimed(base, id)) { return None; }
+                if row.id.as_deref().is_some_and(|id| crate::shadow_v3::should_hide_prewarm_session(base, id, Path::new(&row.path))) { return None; }
                 if let Some(owner) = crate::shadow_v3::owning_root(base, Path::new(&row.cwd)) {
                     row.cwd = owner.to_string_lossy().into_owned();
                 }

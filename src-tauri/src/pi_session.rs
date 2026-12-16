@@ -1176,12 +1176,17 @@ impl StandbyWorker {
                 let _ = thread::Builder::new()
                     .name("orbit-standby-cleanup".into())
                     .spawn(move || {
-                        if let Some((base, session_id)) = v3_cleanup {
-                            let _ = crate::shadow_v3::remove_session(&base, &session_id, true);
-                            crate::shadow_v3::clear_standby_unclaimed(&base, &session_id);
+                        if let Some((base, session_id)) = &v3_cleanup {
+                            let _ = crate::shadow_v3::remove_session(base, session_id, true);
                         }
+                        // Remove the temporary JSONL before clearing its marker:
+                        // if the process dies in between, startup prune still
+                        // sees the marker and retries the cleanup.
                         if let Some(file) = session_file {
                             crate::shadow_v3::remove_empty_standby_session_file(&file);
+                        }
+                        if let Some((base, session_id)) = v3_cleanup {
+                            crate::shadow_v3::clear_standby_unclaimed(&base, &session_id);
                         }
                     });
             }
