@@ -1,6 +1,6 @@
 import type { ProviderModel, ProviderModelOverrides, ProviderModelSettings } from "../../lib/rpc";
 
-export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 const INPUT_MODALITIES = ["text", "image"] as const;
 
 export type ModelSettingsFields = {
