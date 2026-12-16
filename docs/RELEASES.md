@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.149
+
+- 修复桌面端将 Shadow Git V3 会话显示为数字项目的问题。启动时恢复所属项目，并合并已保存的重复项目条目。
+- 从私有工作树打开历史会话时，按原项目读取会话列表并恢复会话记录中的目录配置。
+
 ## v1.0.148
 
 - **V3 Worktree 两阶段环境准备（消除打开大仓库时的漫长依赖复制卡顿）**：
