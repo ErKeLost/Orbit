@@ -6,6 +6,14 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.148
+
+- **V3 Worktree 两阶段环境准备（消除打开大仓库时的漫长依赖复制卡顿）**：
+  - 打开或预热隔离工作区时仅同步执行毫秒级快阶段（`.env*`、`.worktreeinclude`、`exclude` 与 setup 授权校验），不再在建连路径中同步复制整个 `node_modules`。
+  - 重依赖复制改为按会话并发、可取消的后台预热（在首轮对话思考期间自动进行），纯文件读写/检索工具零等待，仅在首次执行终端/脚本类工具前按需同步确保依赖就绪，完整保留 V3 私有隔离与安全边界。
+- **通用热备进程池与动态 V3 会话绑定（切项目与打开历史会话提速约 4 倍）**：
+  - 在原有项目级热备池之外新增零磁盘开销的通用热备进程池，打开历史会话、切换项目或连续新建会话时直接复用已启动的运行时进程，通过 `switch_session` 与动态 V3 握手完成秒级绑定并自动在后台补池，同时完整保留 V3 路径映射、分支隔离与防切换锁定。
+
 ## v1.0.147
 
 - **启动即预热并恢复首页正常自动建连**：
