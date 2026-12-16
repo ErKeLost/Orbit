@@ -264,6 +264,7 @@ export function useWorkspaceBootstrap() {
     const workspace = useWorkspace.getState();
     const homeDir = discovery.data.home ? normalizeProjectPath(discovery.data.home) : "";
     rememberWorktreeProjects(discovery.data.worktreeProjects ?? []);
+    useProjects.getState().reconcileWorktrees();
     workspace.set({ homeDir, piVersion: discovery.data.piVersion });
     // Discovery can refetch when the window regains focus. Only the first
     // result may supply a scope, and an explicit selection takes precedence.

@@ -2555,7 +2555,11 @@ pub async fn pi_connect(
             // Serialize worker spawn/ownership, including opens through different connection IDs.
             let _launch = SESSION_LAUNCH_GATE.lock().map_err(|e| e.to_string())?;
             crate::bridge::stop_worker_by_id(&workers, &id);
-            let path = project(&cwd)?;
+            let requested_path = project(&cwd)?;
+            let path = crate::shadow_v3::app_base(&app)
+                .ok()
+                .and_then(|base| crate::shadow_v3::owning_root(&base, &requested_path))
+                .unwrap_or_else(|| requested_path.clone());
             let runtime = RuntimePaths::resolve(&app, &path)?;
             repair_custom_model_costs(&runtime.agent_dir)?;
             ensure_mcp_auto_codemode_default(&runtime.agent_dir)?;
@@ -2565,7 +2569,7 @@ pub async fn pi_connect(
             let use_v3 = should_use_v3(&app, &runtime, &path)?;
             let mut initial_session = usable_initial_session(requested_session, &path, &runtime.launch_args);
             let mut v3_id = None;
-            let session_roots = build_session_roots(&path, roots.as_deref());
+            let mut session_roots = build_session_roots(&path, roots.as_deref());
             let is_new_session = requested_session.is_none() && initial_session.is_none();
 
             if is_new_session && !launch_args_specify_session(&runtime.launch_args) {
@@ -2615,12 +2619,20 @@ pub async fn pi_connect(
                 {
                     return Err("此 V3 会话已在另一连接上打开".into());
                 }
+                let base = crate::shadow_v3::app_base(&app)?;
+                let existing = crate::shadow_v3::get_session(&base, &identity);
                 // Validate the legacy cwd before creating a persistent branch for it.
                 if requested_session.is_some()
-                    && crate::shadow_v3::get_session(&crate::shadow_v3::app_base(&app)?, &identity).is_none()
+                    && existing.is_none()
                     && initial_session.is_none()
                 {
                     return Err("Pi 会话不属于此项目目录".into());
+                }
+                if let Some(record) = &existing {
+                    if !record.roots.iter().any(|root| crate::bridge::same_native_path(Path::new(&root.root_path), &path)) {
+                        return Err("Pi 会话不属于此项目目录".into());
+                    }
+                    session_roots = record.roots.iter().map(|root| PathBuf::from(&root.root_path)).collect();
                 }
                 let session = crate::shadow_v3::session_for_app(&app, &identity, &session_roots)?;
                 let primary = session

@@ -3,7 +3,7 @@ import { QueryClient } from "@tanstack/react-query";
 import { invoke } from "./native";
 import type { RpcCommand, RpcResponse } from "@earendil-works/pi-coding-agent";
 import { useWorkspace, type LiveSession, type Workspace } from "./store";
-import { normalizeProjectPath, projectExtraRoots, sessionPathKey, useProjects } from "./projects";
+import { configuredProject, normalizeProjectPath, projectExtraRoots, sessionPathKey } from "./projects";
 import { parseAgentSnapshot } from "./agents";
 import { projectDisconnected } from "./runtime-error";
 import { emptyTelemetry, observe } from "./telemetry";
@@ -548,7 +548,7 @@ const syncSessionModes=async(target:string)=>{
 }
 /** 让当前会话拿到项目的附加 root（`gui-workspace-set`，扩展写会话记录并注入 prompt）。 */
 export const setSessionRoots=(roots:string[],target=activeTarget())=>request({type:'prompt',message:`/gui-workspace-set ${JSON.stringify({roots})}`},30000,target)
-export async function syncConfiguredProjectRoots(cwd:string,target=cwd){const wanted=normalizeProjectPath(cwd);const project=useProjects.getState().projects.find(item=>normalizeProjectPath(item.path)===wanted);if(project)await setSessionRoots(projectExtraRoots(project),target)}
+export async function syncConfiguredProjectRoots(cwd:string,target=cwd){const project=configuredProject(cwd);if(project)await setSessionRoots(projectExtraRoots(project),target)}
 /** 发送前调用：模式已同步过就直接返回，不再产生 RPC 往返。 */
 const modeSyncs=new Map<string,Promise<void>>()
 export async function ensureSessionModes(target=activeTarget()):Promise<void>{

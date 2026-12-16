@@ -1,4 +1,5 @@
 import { readLocalState, writeLocalState } from "./local-state"
+import { owningProject } from "./worktree-projects"
 import { create } from "zustand"
 
 export type Project = {
@@ -126,9 +127,16 @@ export function projectExtraRoots(project: Project): string[] {
 
 /** Resolve a binding from the same multi-root registry the project sidebar edits. */
 export function configuredExtraRoots(cwd: string): string[] {
-  const wanted = normalizeProjectPath(cwd)
-  const project = useProjects.getState().projects.find(item => normalizeProjectPath(item.path) === wanted)
+  const project = configuredProject(cwd)
   return project ? projectExtraRoots(project) : []
+}
+
+/** Look up the project registry entry for a scope, including a managed worktree scope. */
+export function configuredProject(cwd: string): Project | undefined {
+  const projects = useProjects.getState().projects
+  const wanted = normalizeProjectPath(cwd)
+  return projects.find(item => normalizeProjectPath(item.path) === wanted)
+    ?? projects.find(item => normalizeProjectPath(item.path) === normalizeProjectPath(owningProject(cwd)))
 }
 
 function normalizeProject(project: Project): Project {
@@ -187,6 +195,24 @@ export function mergeProjects(existing: Project[], paths: string[]): Project[] {
   return [...all.values()]
 }
 
+/** Repair project entries saved before managed checkout ownership was available. */
+export function reconcileWorktreeProjects(projects: Project[]): Project[] {
+  const originals = new Map(projects.map(project => [normalizeProjectPath(project.path), project]))
+  const resolved = new Map<string, Project>()
+  for (const project of projects) {
+    const owner = owningProject(project.path)
+    const key = normalizeProjectPath(owner)
+    if (resolved.has(key)) continue
+    resolved.set(key, originals.get(key) ?? {
+      ...project,
+      path: owner,
+      name: owner === project.path ? project.name : pathFolderName(owner),
+    })
+  }
+  const next = [...resolved.values()]
+  return next.length === projects.length && next.every((project, index) => project === projects[index]) ? projects : next
+}
+
 export function replaceProject(projects: Project[], nextProject: Project): Project[] {
   const next = normalizeProject(nextProject)
   const key = normalizeProjectPath(next.path)
@@ -241,10 +267,15 @@ export const useProjects = create<{
   update: (project: Project) => void
   remove: (path: string) => void
   reorder: (paths: string[]) => void
+  reconcileWorktrees: () => void
 }>(set => ({
   projects: load(),
   add: paths => set(state => ({ projects: persist(mergeProjects(state.projects, paths)) })),
   update: project => set(state => ({ projects: persist(replaceProject(state.projects, project)) })),
   remove: path => set(state => ({ projects: persist(removeProject(state.projects, path)) })),
   reorder: paths => set(state => ({ projects: persist(reorderProjects(state.projects, paths)) })),
+  reconcileWorktrees: () => set(state => {
+    const projects = reconcileWorktreeProjects(state.projects)
+    return projects === state.projects ? state : { projects: persist(projects) }
+  }),
 }))

@@ -66,9 +66,19 @@ fn collect_project_files(
 pub async fn list_sessions(app: AppHandle, cwd: String) -> Result<Value, String> {
     // 原生会话索引：不再 spawn Node + 全量跑两遍 SDK，直接单遍扫 JSONL +
     // (mtime, size) 增量缓存。新建/切换会话后的刷新从秒级降到毫秒级。
-    let _ = &app;
+    #[cfg(desktop)]
+    let base = crate::shadow_v3::app_base(&app).ok();
+    #[cfg(not(desktop))]
+    let base: Option<PathBuf> = {
+        let _ = &app;
+        None
+    };
     tauri::async_runtime::spawn_blocking(move || {
         let path = project(&cwd)?;
+        #[cfg(desktop)]
+        let path = base
+            .and_then(|base| crate::shadow_v3::owning_root(&base, &path))
+            .unwrap_or(path);
         let sessions = crate::sessions::list_project_sessions(&path)?;
         Ok(Value::Array(sessions.iter().map(crate::sessions::summary_to_value).collect()))
     })

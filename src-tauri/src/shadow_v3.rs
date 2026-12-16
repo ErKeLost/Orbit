@@ -565,6 +565,56 @@ pub(crate) fn get_session(base: &Path, session_id: &str) -> Option<SessionWorksp
     read_json(&session_file(base, session_id))
 }
 
+/// Every persistent worktree → project root pair from the V3 session records.
+/// Session headers and restored scopes point at the private worktree, so the UI
+/// needs this map to keep listing and routing sessions under the original project.
+pub(crate) fn project_owners(base: &Path) -> Vec<serde_json::Value> {
+    let dir = v3_dir(base).join("sessions");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut owners = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Some(session) = read_json::<SessionWorkspace>(&path) else {
+            continue;
+        };
+        for root in session.roots {
+            owners.push(serde_json::json!({
+                "cwd": root.worktree_path,
+                "project": root.root_path,
+            }));
+        }
+    }
+    owners
+}
+
+/// Resolve a V3 worktree path back to the root it was created for.
+pub(crate) fn owning_root(base: &Path, path: &Path) -> Option<PathBuf> {
+    let dir = v3_dir(base).join("sessions");
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let file = entry.path();
+        if file.extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Some(session) = read_json::<SessionWorkspace>(&file) else {
+            continue;
+        };
+        if let Some(root) = session
+            .roots
+            .into_iter()
+            .find(|root| crate::bridge::same_native_path(Path::new(&root.worktree_path), path))
+        {
+            return Some(PathBuf::from(root.root_path));
+        }
+    }
+    None
+}
+
 pub(crate) fn remove_session(base: &Path, session_id: &str, force: bool) -> Result<RemoveOutcome, String> {
     let _guard = V3_API_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = session_file(base, session_id);
@@ -1882,5 +1932,22 @@ mod tests {
         assert!(!PathBuf::from(&orphan.roots[0].worktree_path).exists());
         assert!(get_session(&base, "orbit-standby-orphan").is_none());
         assert!(!orphan_file.exists());
+    }
+
+    #[test]
+    fn project_owners_map_persistent_worktrees_back_to_their_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        let session = create_session(&base, "owner-map", std::slice::from_ref(&root)).unwrap();
+        let canonical_root = canonical_root(&root).unwrap();
+        let worktree = PathBuf::from(&session.roots[0].worktree_path);
+        assert_eq!(owning_root(&base, &worktree), Some(canonical_root.clone()));
+        assert_eq!(owning_root(&base, &canonical_root), None);
+        let owners = project_owners(&base);
+        assert!(owners.iter().any(|owner| {
+            owner["cwd"].as_str() == Some(worktree.to_string_lossy().as_ref())
+                && owner["project"].as_str() == Some(canonical_root.to_string_lossy().as_ref())
+        }));
     }
 }

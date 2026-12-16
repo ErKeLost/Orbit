@@ -707,10 +707,17 @@ pub async fn discover(app: AppHandle) -> Result<Value, String> {
         let mut discovery = runtime.diagnostics(&home);
         #[cfg(desktop)]
         {
-            match crate::session_worktrees::project_owners() {
-                Ok(owners) => discovery["worktreeProjects"] = json!(owners),
-                Err(error) => log::warn!("无法读取工作树项目归属：{error}"),
+            let mut owners = match crate::session_worktrees::project_owners() {
+                Ok(owners) => owners,
+                Err(error) => {
+                    log::warn!("无法读取工作树项目归属：{error}");
+                    Vec::new()
+                }
+            };
+            if let Ok(base) = crate::shadow_v3::app_base(&app) {
+                owners.extend(crate::shadow_v3::project_owners(&base));
             }
+            discovery["worktreeProjects"] = json!(owners);
         }
         Ok(discovery)
     })

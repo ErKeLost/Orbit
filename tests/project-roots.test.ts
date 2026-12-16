@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { sameRemoteProjects, useRemoteWorkspace } from "../src/lib/remote-workspace"
 import {
   mergeProjects,
+  reconcileWorktreeProjects,
   normalizeProjectPath,
   pathFolderName,
   removeProject,
@@ -12,6 +13,22 @@ import {
   sessionPathKey,
   type Project,
 } from "../src/lib/projects"
+import { rememberWorktreeProjects, useWorktreeProjects } from "../src/lib/worktree-projects"
+
+test("saved worktree projects recover the original project and its settings", () => {
+  const previous = useWorktreeProjects.getState()
+  try {
+    rememberWorktreeProjects([{ cwd: "/shadow/274bdf", project: "/work/Orbit" }])
+    const owner = { path: "/work/Orbit", name: "My Orbit", pinned: true, roots: ["/api"] }
+    const checkout = { path: "/shadow/274bdf", name: "274bdf" }
+    expect(reconcileWorktreeProjects([checkout, owner])).toEqual([owner])
+    expect(reconcileWorktreeProjects([checkout])).toEqual([{ path: "/work/Orbit", name: "Orbit" }])
+    const unchanged = [owner]
+    expect(reconcileWorktreeProjects(unchanged)).toBe(unchanged)
+  } finally {
+    useWorktreeProjects.setState(previous, true)
+  }
+})
 
 const project = (path: string, roots?: string[]): Project => ({
   path,
