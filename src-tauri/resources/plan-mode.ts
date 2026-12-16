@@ -203,10 +203,15 @@ export function registerPlanMode(pi: ExtensionAPI) {
   })
 
   pi.on("before_agent_start", (event) => {
-    if (!plan || (plan.status !== "exploring" && plan.status !== "awaiting_approval")) return undefined
-    return {
-      systemPrompt: `${event.systemPrompt}\n\n<plan_mode status="${plan.status}">\nYou are in structured Planning Mode (/plan). File edits and mutating commands are blocked until the user approves your plan.\nExplore the codebase read-only, clarify open design questions if needed, and call \`submit_plan\` to present your plan for review.\n</plan_mode>`,
+    if (!plan || (plan.status !== "exploring" && plan.status !== "awaiting_approval")) {
+      delete event.systemPromptOptions.sections.plan_mode
+      return
     }
+    event.systemPromptOptions.sections.plan_mode = [
+      `Current plan status: ${plan.status}`,
+      "You are in structured Planning Mode (/plan). File edits and mutating commands are blocked until the user approves your plan.",
+      "Explore the codebase read-only, clarify open design questions if needed, and call `submit_plan` to present your plan for review.",
+    ].join("\n")
   })
 
   return {

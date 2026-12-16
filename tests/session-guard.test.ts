@@ -282,11 +282,16 @@ describe("registered guard", () => {
   test("the system prompt only carries the rules while armed", async () => {
     const { root } = project()
     const h = harness()
-    expect(h.emit("before_agent_start", { systemPrompt: "base" }, root)).toBeUndefined()
+    const event = () => ({ systemPrompt: "base", systemPromptOptions: { sections: {} as Record<string, string>, promptGuidelines: [], toolGuidelines: {} } })
+    expect(h.emit("before_agent_start", event(), root)).toBeUndefined()
     await h.run({ level: "readonly", root }, root)
-    expect(h.emit("before_agent_start", { systemPrompt: "base" }, root)).toEqual({ systemPrompt: `base\n\n${GUARD_PROMPT}` })
+    const armed = event()
+    expect(h.emit("before_agent_start", armed, root)).toBeUndefined()
+    expect(armed.systemPromptOptions.sections.session_guard).toBe(GUARD_PROMPT)
     await h.run({ level: "off" }, root)
-    expect(h.emit("before_agent_start", { systemPrompt: "base" }, root)).toBeUndefined()
+    const off = event()
+    expect(h.emit("before_agent_start", off, root)).toBeUndefined()
+    expect(off.systemPromptOptions.sections).toEqual({})
   })
 
   test("a replaced session starts unguarded", async () => {

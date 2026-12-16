@@ -218,9 +218,10 @@ export function registerLifecycleHooks(pi: ExtensionAPI): void {
       }
     }
     if (injected.length > 0) {
-      return { systemPrompt: `${event.systemPrompt}\n\n<lifecycle_hooks>\n${injected.join("\n\n")}\n</lifecycle_hooks>` }
+      event.systemPromptOptions.sections.lifecycle_hooks = injected.join("\n\n")
+    } else {
+      delete event.systemPromptOptions.sections.lifecycle_hooks
     }
-    return undefined
   })
 
   pi.on("tool_call", (event, ctx) => {

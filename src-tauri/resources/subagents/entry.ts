@@ -122,14 +122,10 @@ export default function (pi: ExtensionAPI): void {
   })
 
   pi.on("before_agent_start", (event, ctx) => {
-    const lines = event.systemPromptOptions.promptGuidelines
-    if (!lines.includes(FAST_SEARCH_GUIDELINE)) lines.push(FAST_SEARCH_GUIDELINE)
-    event.systemPromptOptions.sections = {
-      ...event.systemPromptOptions.sections,
-      [CURRENT_DATE_SECTION]: currentDateSection(),
-    }
+    const sections = event.systemPromptOptions.sections
+    sections.fast_search = FAST_SEARCH_GUIDELINE
+    sections[CURRENT_DATE_SECTION] = currentDateSection()
 
-    const extraSections: string[] = []
     if (config.extraRoots?.length) {
       const extras = extraRoots(ctx.cwd, config.extraRoots)
       const ws = workspacePrompt(
@@ -140,27 +136,25 @@ export default function (pi: ExtensionAPI): void {
           return text ? [{ root, text }] : []
         }),
       )
-      if (ws) extraSections.push(ws)
+      if (ws) sections.attached_roots = ws
+      else delete sections.attached_roots
+    } else {
+      delete sections.attached_roots
     }
 
     if (config.worktreeBranch && config.worktreePath) {
-      extraSections.push(
-        [
-          "<isolated_worktree>",
-          `You are working inside an isolated Git worktree at ${config.worktreePath} on branch ${config.worktreeBranch}.`,
-          "Your edits do not collide with the parent agent or sibling workers. Leave clean, verified changes (or commits on this branch) and summarize changed files in your final answer.",
-          "</isolated_worktree>",
-        ].join("\n"),
-      )
+      sections.isolated_worktree = [
+        `You are working inside an isolated Git worktree at ${config.worktreePath} on branch ${config.worktreeBranch}.`,
+        "Your edits do not collide with the parent agent or sibling workers. Leave clean, verified changes (or commits on this branch) and summarize changed files in your final answer.",
+      ].join("\n")
+    } else {
+      delete sections.isolated_worktree
     }
 
     if (config.systemPrompt?.trim()) {
-      extraSections.push(`<subagent_role name="${config.role ?? "custom"}">\n${config.systemPrompt.trim()}\n</subagent_role>`)
+      sections.subagent_role = `Role: ${config.role ?? "custom"}\n${config.systemPrompt.trim()}`
+    } else {
+      delete sections.subagent_role
     }
-
-    if (extraSections.length > 0) {
-      return { systemPrompt: `${event.systemPrompt}\n\n${extraSections.join("\n\n")}` }
-    }
-    return undefined
   })
 }

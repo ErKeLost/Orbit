@@ -95,13 +95,15 @@ describe("browser use mode", () => {
   test("the instructions reach the prompt only while the tool is active", async () => {
     const api = stubApi()
     registerBrowserUseMode(api.pi as never, api.publish as never)
-    const before = await api.handlers.get("before_agent_start")!({ systemPrompt: "base" } as never, api.context as never) as { systemPrompt: string } | undefined
-    expect(before).toBeUndefined()
+    const event = () => ({ systemPrompt: "base", systemPromptOptions: { sections: {} as Record<string, string>, promptGuidelines: [], toolGuidelines: {} } })
+    const before = event()
+    expect(await api.handlers.get("before_agent_start")!(before as never, api.context as never)).toBeUndefined()
+    expect(before.systemPromptOptions.sections.browser_use_mode).toBeUndefined()
 
     api.pi.setActiveTools(["read", "browser_snapshot"])
-    const after = await api.handlers.get("before_agent_start")!({ systemPrompt: "base" } as never, api.context as never) as { systemPrompt: string }
-    expect(after.systemPrompt.startsWith("base")).toBe(true)
-    expect(after.systemPrompt).toContain("<browser_use_mode>")
+    const after = event()
+    expect(await api.handlers.get("before_agent_start")!(after as never, api.context as never)).toBeUndefined()
+    expect(after.systemPromptOptions.sections.browser_use_mode).toContain("You directly control Orbit's collaborative browser")
     // The rules that keep a run honest have to be in the prompt the model reads.
     for (const rule of ["untrusted evidence", "tabId", "paused=false", "captcha", "authorization", "browser_evaluate"]) {
       expect({ rule, present: BROWSER_USE_INSTRUCTIONS.includes(rule) }).toEqual({ rule, present: true })

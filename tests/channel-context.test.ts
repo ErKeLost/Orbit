@@ -31,23 +31,28 @@ describe("channel context arguments", () => {
 })
 
 describe("registered channel context", () => {
-  test("the text is appended to the system prompt at the start of every run and published in the status", async () => {
+  test("the text becomes an independent section at the start of every run and is published in the status", async () => {
     const h = harness()
     await h.run({ text: "回复规范" })
     expect(h.status()).toEqual({ armed: true, chars: 4 })
-    expect(h.emit("before_agent_start", { systemPrompt: "Pi 的系统提示" })).toEqual({ systemPrompt: "Pi 的系统提示\n\n回复规范" })
+    const event = { systemPrompt: "Pi 的系统提示", systemPromptOptions: { sections: {} as Record<string, string>, promptGuidelines: [], toolGuidelines: {} } }
+    expect(h.emit("before_agent_start", event)).toBeUndefined()
+    expect(event.systemPromptOptions.sections.channel_context).toBe("回复规范")
   })
 
-  test("before arming, after turning off, and after the session is replaced, the system prompt is left alone", async () => {
+  test("before arming, after turning off, and after the session is replaced, the channel section is absent", async () => {
     const h = harness()
-    expect(h.emit("before_agent_start", { systemPrompt: "Pi" })).toBeUndefined()
+    const event = () => ({ systemPrompt: "Pi", systemPromptOptions: { sections: {} as Record<string, string>, promptGuidelines: [], toolGuidelines: {} } })
+    expect(h.emit("before_agent_start", event())).toBeUndefined()
     await h.run({ text: "规范" })
     await h.run({ off: true })
     expect(h.status()).toEqual({ armed: false })
-    expect(h.emit("before_agent_start", { systemPrompt: "Pi" })).toBeUndefined()
+    const off = event(); h.emit("before_agent_start", off)
+    expect(off.systemPromptOptions.sections.channel_context).toBeUndefined()
     await h.run({ text: "规范" })
     h.emit("session_start", {})
     expect(h.status()).toEqual({ armed: false })
-    expect(h.emit("before_agent_start", { systemPrompt: "Pi" })).toBeUndefined()
+    const reset = event(); h.emit("before_agent_start", reset)
+    expect(reset.systemPromptOptions.sections.channel_context).toBeUndefined()
   })
 })

@@ -2108,17 +2108,31 @@ pub(crate) fn clear_standby_unclaimed(base: &Path, session_id: &str) {
 /// conversation message is written. Warm probes produce those extra lines
 /// even though no user message ever existed.
 pub(crate) fn is_empty_session_file(file: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(file) else {
+    use std::io::{BufRead, BufReader};
+    let Ok(handle) = fs::File::open(file) else {
         return false;
     };
+    let mut reader = BufReader::new(handle);
+    let mut line = String::new();
     let mut saw_header = false;
-    for line in raw.lines().map(str::trim).filter(|line| !line.is_empty()) {
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
         let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
             return false;
         };
         match value.get("type").and_then(serde_json::Value::as_str) {
             Some("session") => saw_header = true,
             Some("model_change" | "thinking_level_change") => {}
+            // Stop at the first real message instead of reading the rest of a huge session.
             _ => return false,
         }
     }
@@ -2201,7 +2215,12 @@ pub(crate) fn prune_orphaned_standbys(base: &Path) {
         }
         let _ = fs::remove_file(&marker);
     }
-    prune_abandoned_empty_sessions(base);
+    // Removing empty worktrees can touch many files; never delay the boot
+    // prewarm or the first session open behind this hygiene sweep.
+    let sweep_base = base.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("orbit-empty-session-prune".into())
+        .spawn(move || prune_abandoned_empty_sessions(&sweep_base));
 }
 
 #[allow(dead_code)]

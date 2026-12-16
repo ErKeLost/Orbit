@@ -251,6 +251,21 @@ describe("assistant turns", () => {
     expect(html).toContain('aria-label="分支到新聊天"');
   });
 
+  test("a closed fold does not mount codemode scripts behind its narration", () => {
+    const items: DisplayMessage[] = [
+      { id: "code-narr", message: { role: "assistant", stopReason: "toolUse", content: [
+        { type: "text", text: "我先运行一段脚本" },
+        { type: "toolCall", id: "code-1", name: "codemode", arguments: { code: "// 脚本标题\nreturn SECRET_SCRIPT_BODY" } },
+      ] } },
+      { id: "code-done", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "完成了" }] } },
+    ];
+    const tools = { "code-1": { name: "codemode", running: false, result: "ok" } } as Record<string, Tool>;
+    const html = render(items, tools, false, 3_000);
+    expect(text(html)).toContain("我先运行一段脚本");
+    expect(text(html)).toContain("完成了");
+    expect(html).not.toContain("SECRET_SCRIPT_BODY");
+  });
+
   test("a settled turn with no narration folds the whole rail away", () => {
     const items: DisplayMessage[] = [
       { id: "tools-only", message: { role: "assistant", stopReason: "stop", content: [

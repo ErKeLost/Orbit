@@ -58,8 +58,11 @@ export function registerChannelContext(pi: ExtensionAPI): ChannelContextHandle {
   })
 
   pi.on("before_agent_start", (event) => {
-    if (!text) return
-    return { systemPrompt: `${event.systemPrompt}\n\n${text}` }
+    if (!text) {
+      delete event.systemPromptOptions.sections.channel_context
+      return
+    }
+    event.systemPromptOptions.sections.channel_context = text
   })
 
   pi.on("session_start", (_event, ctx) => set(undefined, ctx))

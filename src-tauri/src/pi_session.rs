@@ -2916,7 +2916,10 @@ pub fn pi_disconnect(app: AppHandle, project: String, state: State<'_, Bridge>) 
     #[cfg(desktop)]
     if let Some((Some(session_id), root)) = closing {
         if let Ok(base) = crate::shadow_v3::app_base(&app) {
-            crate::shadow_v3::cleanup_empty_v3_session(&base, &session_id, &root);
+            // Never make closing/switching a chat wait for worktree deletion.
+            let _ = thread::Builder::new()
+                .name("orbit-empty-session-cleanup".into())
+                .spawn(move || crate::shadow_v3::cleanup_empty_v3_session(&base, &session_id, &root));
         }
     }
     crate::remote::publish_connection_closed(&app, &project);

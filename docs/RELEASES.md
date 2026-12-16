@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.160
+
+- **Prompt Infrastructure 重构（彻底移除 forceSystemPrompt 覆盖）**：全仓库所有 `before_agent_start` 不再 `return { systemPrompt }`，统一写入 `event.systemPromptOptions.sections.<key>`；Subagent、Browser、Computer、Plan/Goal、Session Guard、Lifecycle Hooks、Workspace、Channel Context、Shadow Git 等模块使用独立 section key，关闭/未激活时清理对应 section，避免跨 Run 残留或覆盖。新增真实 Mock Provider 请求测试 `tests/prompt-sections-mock-provider.test.ts`，确认真实模型请求同时包含全部生效 section。
+- **Agent Communication Upgrade**：`PREAMBLE_GUIDELINE` 升级为 `USER_COMMUNICATION_GUIDELINE`，覆盖任务开始、执行中重要进展、阶段成果、长时间等待/委派、方案变化、最终结果与验证；汇报后必须继续 Agent Loop，不逐个播报 Tool Call，简单问题直接回答。修正 Subagent 中鼓励长时间静默等待及“委派后即可结束回合”的指令，明确主 Agent 负责用户沟通、委派不等于任务结束。
+- **Shadow Git V3 提示词与打开对话性能优化**：重写 `<orbit_worktree>` 系统提示，明确原项目与会话工作树的映射、自动 checkpoint/合并/同步及对外路径；空会话检查改为流式早停，启动与断开清理移到后台线程；收起的工作折叠区不再挂载隐藏的 codemode 脚本/步骤。
+
 ## v1.0.159
 
 - **运行中发出的引导（steer）不再立即画成用户气泡**：v1.0.111 起一发就画气泡，和已送达的消息长得一模一样，排队条又把这行过滤掉，于是「当前步骤结束后插入」那一行连同撤回按钮一起消失，看着像直接发进了会话。现在回到原来的规则：steer 只停在输入框顶部的排队行，等 Pi 在当前工具调用结束后真正消费（`message_start`）才在会话里出现；空闲发送（含懒启动占位连接）和 follow-up 照旧一发送就有气泡。投递逻辑没变。

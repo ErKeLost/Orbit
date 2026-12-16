@@ -654,7 +654,11 @@ function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false, workspa
   // 子 Agent 列表，让用户一眼看到每个可点击的独立子会话。codemode 同理：每一次
   // 调用都是一段有标题的脚本（「Run code 核查 Gemini API 条款」），默认摊开。
   const hasCodemode = phase.steps.some((step) => isCodemodeCall(step.part, tools));
-  const open = override ?? (defaultOpen || hasWorkflow || hasCodemode);
+  // Auto-open workflow/codemode phases only while the work fold itself is open;
+  // settled turns keep their fold shut and must not mount every codemode script
+  // (or step row) just because narration keeps the rail mounted. A manual
+  // toggle on a narration row can still open that phase from the closed fold.
+  const open = override ?? (foldOpen && (defaultOpen || hasWorkflow || hasCodemode));
   const title = phaseTitle(phase, tools, live);
   const headline = phase.headline;
   const narration = headline && isNarration(headline) ? (headline.text ?? "").trim() : "";

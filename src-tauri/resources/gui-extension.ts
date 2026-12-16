@@ -23,7 +23,7 @@ import {applyRequestBudget,resolveRequestBudgetSettings} from './request-budget.
 import type {BudgetMessage,RequestBudgetSettings} from './request-budget.ts'
 import {enableFastSearchTools,FAST_SEARCH_GUIDELINE} from './search-tools.ts'
 import {CURRENT_DATE_SECTION,currentDateSection} from './current-date.ts'
-import {PREAMBLE_GUIDELINE,STEERING_GUIDELINE} from './steering.ts'
+import {USER_COMMUNICATION_GUIDELINE,STEERING_GUIDELINE} from './steering.ts'
 import {addCodemodeTitleGuideline} from './codemode-title.ts'
 import {enableWebSearchTool,registerWebSearch,resolveWebSearchSettings} from './web-search.ts'
 import {QUESTION_DESCRIPTION,QUESTION_DISMISSED,QUESTION_TITLE,answersFromValue,formatQuestionAnswers,parseQuestions,questionPayload} from './question.ts'
@@ -1207,19 +1207,23 @@ export default async function (pi: ExtensionAPI) {
   })
   // 搜索类工具的提示词引导：`grep` 激活后 pi 自己的「用 bash 搜索」规则会消失，
   // 这里再明确一次，手动关掉内置 grep 时也不至于退回 `grep -r`。
-  pi.on('before_agent_start',event=>{const lines=event.systemPromptOptions.promptGuidelines;if(!lines.includes(FAST_SEARCH_GUIDELINE))lines.push(FAST_SEARCH_GUIDELINE)})
-  // steering 送达之后的行为：先回应那条插话，再继续干——否则用户会觉得「说了没用」。
-  pi.on('before_agent_start',event=>{const lines=event.systemPromptOptions.promptGuidelines;if(!lines.includes(STEERING_GUIDELINE))lines.push(STEERING_GUIDELINE)})
-  // 每轮开工前那一句：模型可以只发 tool call，pi 就一个字都不显示给用户。
-  pi.on('before_agent_start',event=>{const lines=event.systemPromptOptions.promptGuidelines;if(!lines.includes(PREAMBLE_GUIDELINE))lines.push(PREAMBLE_GUIDELINE)})
+  // 所有提示词都写进 systemPromptOptions.sections：绝不返回 { systemPrompt }，
+  // 否则 Pi 会设置 forceSystemPrompt，后续扩展的 section/guideline 全部被丢弃。
+  // 搜索类工具的提示词引导：`grep` 激活后 pi 自己的「用 bash 搜索」规则会消失，
+  // 这里再明确一次，手动关掉内置 grep 时也不至于退回 `grep -r`。
+  pi.on('before_agent_start',event=>{
+    event.systemPromptOptions.sections.fast_search=FAST_SEARCH_GUIDELINE
+  })
+  // 面向用户说话：覆盖开始、进展、阶段完成、长时间等待/委派、方案变化和最终结果，
+  // steering 送达后先回应插话再继续。两条同属用户沟通，合并在一个独立 section。
+  pi.on('before_agent_start',event=>{
+    event.systemPromptOptions.sections.user_communication=[USER_COMMUNICATION_GUIDELINE,STEERING_GUIDELINE].join('\n')
+  })
   // codemode 的每一行是「Run code + 标题」，标题是脚本的第一行注释：让模型写上它。
   pi.on('before_agent_start',event=>{addCodemodeTitleGuideline(event.systemPromptOptions)})
-  // 今天的日期：模型不知道自己在什么时候，问「最新」会拿训练数据里的年份去猜。
-  // 每个 run 重新读一次（跑过午夜的会话不会一直停留在昨天），写在 `sections` 里是
-  // 幂等的：同名 tag 覆盖，不会一轮一轮堆出好几段日期。
+  // 今天的日期：每个 run 重新读一次（跑过午夜不会停留在昨天），同名 section 幂等覆盖。
   pi.on('before_agent_start',event=>{
-    const options=event.systemPromptOptions
-    options.sections={...options.sections,[CURRENT_DATE_SECTION]:currentDateSection()}
+    event.systemPromptOptions.sections[CURRENT_DATE_SECTION]=currentDateSection()
   })
   const { SettingsManager, detectCacheMiss } = await import(pathToFileURL(join(dirname(realpathSync(process.argv[1])),'index.js')).href) as typeof import('../../scripts/pi-runtime/index.ts')
   pi.on('message_end', (event, ctx) => {

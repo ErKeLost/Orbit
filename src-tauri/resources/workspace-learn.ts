@@ -330,13 +330,14 @@ export function registerWorkspaceLearn(pi: ExtensionAPI): void {
 
   pi.on("before_agent_start", (event, ctx) => {
     const { valid } = recallValidLessons(ctx.cwd)
-    if (valid.length === 0) return undefined
+    if (valid.length === 0) {
+      delete event.systemPromptOptions.sections.learned_workspace_lessons
+      return
+    }
     const lines = valid.slice(-12).map((l) => {
       const refs = l.anchors.map((a) => `${a.path}:${a.line}`).join(", ")
       return `- **${l.title}**${refs ? ` (${refs})` : ""}: ${l.rule}`
     })
-    return {
-      systemPrompt: `${event.systemPrompt}\n\n<learned_workspace_lessons>\nVerified project lessons from prior sessions (auto-validated against current source fingerprints):\n${lines.join("\n")}\n</learned_workspace_lessons>`,
-    }
+    event.systemPromptOptions.sections.learned_workspace_lessons = `Verified project lessons from prior sessions (auto-validated against current source fingerprints):\n${lines.join("\n")}`
   })
 }

@@ -77,7 +77,9 @@ describe("workspace extension", () => {
       ui: { setStatus: (key: string, text: string) => { statuses[key] = text } },
     }
     expect(handlers.get("resources_discover")!({ systemPrompt: "" }, ctx)).toEqual({ skillPaths: [join(root, ".pi/skills"), join(root, ".agents/skills")] })
-    const started = await handlers.get("before_agent_start")!({ systemPrompt: "base" }, ctx)
-    expect(started).toMatchObject({ systemPrompt: expect.stringContaining("api context") })
+    const event = { systemPrompt: "base", systemPromptOptions: { sections: {} as Record<string, string>, promptGuidelines: [], toolGuidelines: {} } }
+    const started = await handlers.get("before_agent_start")!(event, ctx)
+    expect(started).toBeUndefined()
+    expect(event.systemPromptOptions.sections.attached_roots).toContain("api context")
   })
 })

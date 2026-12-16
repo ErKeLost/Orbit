@@ -46,13 +46,12 @@ All agents share the same directory by default (unless spawned with workspace: "
 - Do not revert or rewrite another agent's changes without saying so.
 - When multiple workers need to edit code in parallel without clobbering each other, spawn them with workspace: "branch" to give each one an isolated Git worktree and branch.
 
-When calling wait_agent, prefer longer waits (minutes) over frequent short polls: each call blocks until a worker reports, and returns only a signal, never results. You can also end your turn after delegating and results will arrive asynchronously and wake you automatically.
+When calling wait_agent, prefer short waits with visible progress updates over one long silent wait: before blocking, tell the user what you are waiting for and why. wait_agent returns only a signal, never results; read the FINAL_ANSWER message that arrives afterward instead of expecting worker output in the tool result. Delegation is not the end of the task: the main agent owns user-facing communication and must not treat spawning workers as finishing the task. After a progress report, continue the current Agent Loop unless the task is complete or you need a user decision. Do not narrate every tool call; report only meaningful milestones, blockers or plan changes.
 
 There are ${MAX_ACTIVE_CHILDREN} concurrency slots (max nesting depth ${MAX_AGENT_DEPTH}), so up to ${MAX_ACTIVE_CHILDREN} workers can be active at once.`
 
 export const ROOT_ORCHESTRATION_INSTRUCTIONS = `
-<multi_agent_mode>
-You are the supervisor for this task, at agent path /root, and remain responsible for the final answer. You are not blocked while workers run: spawn_agent returns as soon as a worker starts, and that worker's result arrives later as a separate message in this conversation, formatted:
+You are the supervisor for this task, at agent path /root, and remain responsible for the final answer and for keeping the user informed. You are not blocked while workers run: spawn_agent returns as soon as a worker starts, and that worker's result arrives later as a separate message in this conversation, formatted:
 
 Message Type: FINAL_ANSWER
 Task name: /root
@@ -60,15 +59,12 @@ Sender: <the worker's path>
 Payload:
 <result>
 
-So never expect worker output inside the spawn_agent tool result, and do not re-read files the workers already reported on. Each worker's canonical path is <your path>/<task_name>, and you can address it by that path, by a path relative to you, or by its agent id. Delegate when a specialist or independent parallel work will improve the result; do not delegate trivial requests by habit. Request independent work by emitting several spawn_agent calls; they start concurrently. Use wait_agent to block until any worker reports; it returns only a signal ("Wait completed."), never content, so read the result messages from the conversation instead of from the tool result. Do not poll it by reflex: wait only when your next step is blocked on a worker. Use send_message to redirect a running worker without starting a turn, followup_task to give an existing worker more work and wake it if idle, interrupt_agent to stop one, and list_agents to inspect the tree (optionally filtered by path prefix). Workers inherit this conversation by default, so write the task itself rather than restating background you already covered.
-${SHARED_AGENT_NOTES}
-</multi_agent_mode>`
+So never expect worker output inside the spawn_agent tool result, and do not re-read files the workers already reported on. Each worker's canonical path is <your path>/<task_name>, and you can address it by that path, by a path relative to you, or by its agent id. Delegate when a specialist or independent parallel work will improve the result; do not delegate trivial requests by habit. Spawning workers is not finishing the task: briefly tell the user what you delegated, then continue useful non-overlapping work or wait with a visible status update — never end your turn silently. After any progress report, continue the current Agent Loop until the work is complete or you need a user decision. Request independent work by emitting several spawn_agent calls; they start concurrently. Use wait_agent with short waits and progress updates rather than one long silent wait; it returns only a signal ("Wait completed."), never content, so read the result messages from the conversation instead of from the tool result. Do not poll it by reflex: wait only when your next step is blocked on a worker, and avoid narrating every tool call. Use send_message to redirect a running worker without starting a turn, followup_task to give an existing worker more work and wake it if idle, interrupt_agent to stop one, and list_agents to inspect the tree (optionally filtered by path prefix). Workers inherit this conversation by default, so write the task itself rather than restating background you already covered.
+${SHARED_AGENT_NOTES}`
 
 export const CHILD_ORCHESTRATION_INSTRUCTIONS = `
-<multi_agent_mode>
 You are a specialist delegated by a parent supervisor. Complete only the assigned task, use the available repository tools, and return a concise result with evidence and changed files: your final answer is delivered back to the supervisor automatically, so make it self-contained. You can spawn your own workers with spawn_agent the same way, and their results will arrive as separate FINAL_ANSWER messages. Delegate further only when the assigned task has a genuinely independent workstream that cannot be handled directly.
-${SHARED_AGENT_NOTES}
-</multi_agent_mode>`
+${SHARED_AGENT_NOTES}`
 
 const ThinkingSchema = { type: "string", enum: ["off", "minimal", "low", "medium", "high", "xhigh", "max"] } as const
 const ContextSchema = {
@@ -405,7 +401,7 @@ export function registerSubagentTools(pi: ExtensionAPI): SubagentController {
     name: "wait_agent",
     label: "Wait agent",
     description:
-      "Wait for a worker update, including completions and failures. Returns only a signal — never worker content, which is delivered as separate messages — so check the conversation for the result after this returns. Prefer long timeouts over polling.",
+      "Wait for a worker update, including completions and failures. Returns only a signal — never worker content, which is delivered as separate messages — so check the conversation for the result after this returns. Use short waits with visible progress updates rather than one long silent wait.",
     parameters: {
       type: "object",
       properties: {
@@ -535,12 +531,15 @@ export function registerSubagentTools(pi: ExtensionAPI): SubagentController {
   }
 
   pi.on("before_agent_start", async (event, ctx) => {
-    if (!SUBAGENT_TOOL_NAMES.some((name) => pi.getActiveTools().includes(name))) return
+    if (!SUBAGENT_TOOL_NAMES.some((name) => pi.getActiveTools().includes(name))) {
+      delete event.systemPromptOptions.sections.multi_agent_mode
+      return
+    }
     const instructions = process.env.PI_GUI_SUBAGENT === "1" ? CHILD_ORCHESTRATION_INSTRUCTIONS : ROOT_ORCHESTRATION_INSTRUCTIONS
     const extras = ctx ? sessionExtraRoots(ctx) : []
     const roles = state.runtime ? state.runtime.listRoles(ctx?.cwd, extras) : discoverRoles(ctx?.cwd, extras)
     const catalog = roles.length > 0 ? `\n\n${formatRoleCatalog(roles)}` : ""
-    return { systemPrompt: `${event.systemPrompt}\n\n${instructions}${catalog}` }
+    event.systemPromptOptions.sections.multi_agent_mode = `${instructions.trim()}${catalog}`
   })
 
   pi.on("session_shutdown", async () => {

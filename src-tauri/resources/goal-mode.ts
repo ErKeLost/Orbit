@@ -157,8 +157,11 @@ export function registerGoalMode(pi: ExtensionAPI, options: GoalModeOptions = {}
   })
 
   pi.on("before_agent_start", (event) => {
-    if (!goal || goal.status !== "active") return undefined
-    return { systemPrompt: `${event.systemPrompt}\n\n${goalInstructions(goal)}` }
+    if (!goal || goal.status !== "active") {
+      delete event.systemPromptOptions.sections.goal_mode
+      return
+    }
+    event.systemPromptOptions.sections.goal_mode = goalInstructions(goal)
   })
 
   pi.on("agent_before_settle", (event, ctx) => {

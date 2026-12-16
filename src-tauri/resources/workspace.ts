@@ -64,13 +64,13 @@ export function workspacePrompt(cwd: string, extras: string[], contexts: { root:
   if (!extras.length) return
   const listing = [cwd, ...extras].map((root) => `- ${root}`).join("\n")
   const files = contexts.map(({ root, text }) => `<root path="${root}">\n${text}\n</root>`).join("\n\n")
-  return `<attached_roots>
-Session home (process cwd): ${cwd}
-Attached roots:
-${listing}
-Use absolute paths. Relative paths resolve to the session home.
-${files ? `\n${files}` : ""}
-</attached_roots>`
+  return [
+    "Session home (process cwd): " + cwd,
+    "Attached roots:",
+    listing,
+    "Use absolute paths. Relative paths resolve to the session home.",
+    ...(files ? ["", files] : []),
+  ].join("\n")
 }
 
 function publish(ctx: Pick<ExtensionContext, "cwd" | "sessionManager" | "ui">) {
@@ -106,7 +106,10 @@ export function registerWorkspace(pi: ExtensionAPI): void {
         return text ? [{ root, text }] : []
       }),
     )
-    if (!prompt) return
-    return { systemPrompt: `${event.systemPrompt}\n\n${prompt}` }
+    if (!prompt) {
+      delete event.systemPromptOptions.sections.attached_roots
+      return
+    }
+    event.systemPromptOptions.sections.attached_roots = prompt
   })
 }

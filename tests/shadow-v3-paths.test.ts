@@ -34,7 +34,10 @@ describe("V3 tool-layer environment boundaries", () => {
     expect(evaluateV3Tool("bash", {command:`cat ${join(session, "f")} ${original}-other/f`}, session, roots)).toEqual({})
     expect(evaluateV3Tool("spawn_agent", {workspace:"branch"}, session, roots).block).toBeTruthy()
     expect(evaluateV3Tool("write", {path:"f"}, join(base, "other", "branch"), roots).block).toBeTruthy()
-    expect(v3WorktreePrompt(session, roots)).toContain("not an OS sandbox")
+    const prompt = v3WorktreePrompt(session, roots)
+    expect(prompt).toContain(`Session worktree to use instead: "${session}"`)
+    expect(prompt).toContain("Treat the session worktree as the project root")
+    expect(prompt).toContain("Orbit automatically checkpoints your worktree changes")
   })
   test("rejects writes through symlinks and hardlinks", () => {
     const dir = mkdtempSync(join(tmpdir(), "orbit-v3-paths-"))

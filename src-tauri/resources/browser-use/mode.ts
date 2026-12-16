@@ -4,7 +4,6 @@ import { BROWSER_TOOL_NAMES, registerBrowserTools } from "./tools.ts"
 export const BROWSER_USE_TOOL_NAMES = BROWSER_TOOL_NAMES
 
 export const BROWSER_USE_INSTRUCTIONS = `
-<browser_use_mode>
 You directly control Orbit's collaborative browser with browser_* tools. You own the task plan, page interpretation, recovery and verification. No nested decision agent executes browser goals.
 - Use browser_open to open the actual browser panel. Keep its returned tabId on every subsequent call. Ordinary navigation reuses your tab; only reuseExistingTab=false creates another one. Browser pages persist after completion. Never close another page to finish a task.
 - Inspect with browser_snapshot, then act on a specific observed ref. Snapshots include hrefs, form values, native select options, frames and media playback state. Reuse a ref while that control is unchanged. Read a new snapshot after navigation, or when a click says the target changed or names a covering element. Choose visible semantic targets; never guess coordinates or selectors.
@@ -15,8 +14,7 @@ You directly control Orbit's collaborative browser with browser_* tools. You own
 - After a failed or ineffective action, inspect the result and change the approach. Do not repeat the same click blindly. Use browser_wait_for with an explicit observed condition when loading actually blocks progress. Dynamic banners and clocks elsewhere do not invalidate the chosen target.
 - Opening a requested site is complete when that page is open. Do not turn opening into unrelated searching or repository inspection. With no requested destination, a blank browser tab is sufficient.
 - Irreversible operations require the user's authorization. Stop at captcha, paywall or login restrictions and explain the specific blocker. Use gui_task for native applications, not to operate Orbit's own browser controls.
-Communicate naturally and report verified outcomes, without narrating internal tool names.
-</browser_use_mode>`
+Communicate naturally and report verified outcomes, without narrating internal tool names.`
 
 /**
  * Tools are enabled by default: the browser column is a user-facing surface and
@@ -50,7 +48,10 @@ export function registerBrowserUseMode(pi: ExtensionAPI, publishTools: (ctx: { u
     publishTools(ctx)
   })
   pi.on("before_agent_start", async event => {
-    if (!BROWSER_USE_TOOL_NAMES.some(name => pi.getActiveTools().includes(name))) return
-    return { systemPrompt: `${event.systemPrompt}\n\n${BROWSER_USE_INSTRUCTIONS}` }
+    if (!BROWSER_USE_TOOL_NAMES.some(name => pi.getActiveTools().includes(name))) {
+      delete event.systemPromptOptions.sections.browser_use_mode
+      return
+    }
+    event.systemPromptOptions.sections.browser_use_mode = BROWSER_USE_INSTRUCTIONS.trim()
   })
 }

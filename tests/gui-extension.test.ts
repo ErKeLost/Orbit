@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { applyGuiToolSelection, parseSessionMetadata, parseSuggestionText, readClassifierImages, suggestionConversation, suggestionFailure, suggestionUserText } from '../src-tauri/resources/gui-extension'
 import { enableFastSearchTools, FAST_SEARCH_TOOLS } from '../src-tauri/resources/search-tools'
 import { currentDateSection } from '../src-tauri/resources/current-date'
-import { PREAMBLE_GUIDELINE, STEERING_GUIDELINE } from '../src-tauri/resources/steering'
+import { USER_COMMUNICATION_GUIDELINE, STEERING_GUIDELINE } from '../src-tauri/resources/steering'
 import { addCodemodeTitleGuideline, CODEMODE_TITLE_GUIDELINE } from '../src-tauri/resources/codemode-title'
 import { enableWebSearchTool, formatWebSearchResult, resolveWebSearchSettings, webSearchRequest, WEB_SEARCH_TOOL } from '../src-tauri/resources/web-search'
 
@@ -309,11 +309,15 @@ describe('steering 的提示词', () => {
     expect(STEERING_GUIDELINE).toContain('不要等这一轮全部做完')
   })
 
-  test('每轮动手前先说一句，别只发工具调用', () => {
-    expect(PREAMBLE_GUIDELINE).toContain('先用一句话说明')
-    expect(PREAMBLE_GUIDELINE).toContain('不要一声不吭地只发工具调用')
-    // 简单确认类回答不该被迫展开成一大段。
-    expect(PREAMBLE_GUIDELINE).toContain('不必重复展开')
+  test('完整执行过程都有清晰的用户沟通规则', () => {
+    for (const phrase of ['开始任务', '执行过程中', '阶段完成', '长时间操作', '方案变化', '任务结束', '继续当前 Agent Loop', '不要逐个播报 Tool Call', '简单问题']) {
+      expect(USER_COMMUNICATION_GUIDELINE).toContain(phrase)
+    }
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('主动、简洁地与用户交流')
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('用一到两句话自然说明准备做什么')
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('先说明原因，再给出新的方向')
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('实际验证情况')
+    expect(USER_COMMUNICATION_GUIDELINE).not.toContain('每一轮开始动手前，先用一句话说明')
   })
 })
 

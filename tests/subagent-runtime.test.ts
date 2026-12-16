@@ -159,12 +159,15 @@ describe("collaboration surface", () => {
     expect(tools).not.toContain("spawn_agents")
     expect(spawnExecutionMode).toBe("sequential")
 
-    const beforeStart = handlers.get("before_agent_start") as (event: { systemPrompt: string }) => Promise<unknown>
-    expect(await beforeStart({ systemPrompt: "base" })).toBeUndefined()
+    const beforeStart = handlers.get("before_agent_start") as (event: { systemPrompt: string; systemPromptOptions: { sections: Record<string, string> } }) => Promise<unknown>
+    const event = () => ({ systemPrompt: "base", systemPromptOptions: { sections: {} as Record<string, string> } })
+    const inactive = event()
+    expect(await beforeStart(inactive)).toBeUndefined()
+    expect(inactive.systemPromptOptions.sections.multi_agent_mode).toBeUndefined()
     active = [...SUBAGENT_TOOL_NAMES]
-    expect(await beforeStart({ systemPrompt: "base" })).toMatchObject({
-      systemPrompt: expect.stringContaining("You are the supervisor"),
-    })
+    const enabled = event()
+    expect(await beforeStart(enabled)).toBeUndefined()
+    expect(enabled.systemPromptOptions.sections.multi_agent_mode).toContain("You are the supervisor")
   })
 
   test("tells the supervisor that results arrive as messages, not tool results", async () => {
@@ -187,19 +190,29 @@ describe("collaboration surface", () => {
       sendMessage: () => {},
     }
     registerSubagentTools(pi as never)
-    const beforeStart = handlers.get("before_agent_start") as (event: { systemPrompt: string }) => Promise<{ systemPrompt: string }>
+    const beforeStart = handlers.get("before_agent_start") as (event: { systemPrompt: string; systemPromptOptions: { sections: Record<string, string> } }) => Promise<unknown>
     active = [...SUBAGENT_TOOL_NAMES]
 
-    const root = (await beforeStart({ systemPrompt: "base" })).systemPrompt
+    const rootEvent = { systemPrompt: "base", systemPromptOptions: { sections: {} as Record<string, string> } }
+    await beforeStart(rootEvent)
+    const root = rootEvent.systemPromptOptions.sections.multi_agent_mode
     expect(root).toContain("All agents share the same directory")
     expect(root).toContain("edits made by one agent are immediately visible to all other agents")
     expect(root).toContain(`up to ${MAX_ACTIVE_CHILDREN} workers can be active at once`)
-    expect(root).toContain("prefer longer waits")
+    expect(root).toContain("prefer short waits with visible progress updates")
+    expect(root).toContain("Delegation is not the end of the task")
+    expect(root).toContain("main agent owns user-facing communication")
+    expect(root).toContain("After a progress report, continue the current Agent Loop")
+    expect(root).toContain("Do not narrate every tool call")
+    expect(root).not.toContain("You can also end your turn after delegating")
+    expect(root).not.toContain("prefer longer waits")
 
     // Workers can spawn too, so they need the same warning.
     process.env.PI_GUI_SUBAGENT = "1"
-    const child = (await beforeStart({ systemPrompt: "base" })).systemPrompt
+    const childEvent = { systemPrompt: "base", systemPromptOptions: { sections: {} as Record<string, string> } }
+    await beforeStart(childEvent)
     delete process.env.PI_GUI_SUBAGENT
+    const child = childEvent.systemPromptOptions.sections.multi_agent_mode
     expect(child).toContain("You are a specialist")
     expect(child).toContain("All agents share the same directory")
     expect(child).toContain(`up to ${MAX_ACTIVE_CHILDREN} workers can be active at once`)

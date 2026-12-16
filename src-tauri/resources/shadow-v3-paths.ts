@@ -134,5 +134,16 @@ export function evaluateV3Tool(toolName: string, input: unknown, cwd: string, ro
 
 export function v3WorktreePrompt(cwd: string, rootMap: V3RootMap): string {
   if (!rootMap.length) return ""
-  return `<orbit_v3_worktree>\nYour persistent session working directory is ${JSON.stringify(cwd)}.\nOperate and run tests in these session worktrees, not the Original Workspaces:\n${rootMap.map(([source, destination]) => `- Original ${JSON.stringify(source)} → Session ${JSON.stringify(destination)}`).join("\n")}\nOnly known structured tool path fields are remapped. File contents, edit text, regexes, globs and shell scripts are never rewritten. Use session paths explicitly in shell commands.\nThis is not an OS sandbox: dynamic shell paths, scripts, background processes and custom tools may bypass tool-layer checks. Do not modify Original Workspaces, another session's worktree, or Git metadata. Read-only tools do not provide snapshot isolation.\n</orbit_v3_worktree>`
+  const roots = rootMap.map(([source, destination]) => `- Original project workspace: ${JSON.stringify(source)}\n  Session worktree to use instead: ${JSON.stringify(destination)}`).join("\n")
+  return `This session is running in an Orbit Shadow Git V3 session worktree. This is normal, transparent, and part of how Orbit protects and tracks your edits — do not treat it as a wrong directory or ask the user to switch folders.
+Your current working directory (the session worktree): ${JSON.stringify(cwd)}
+Original project workspace(s) and their session worktree mapping:
+${roots}
+
+How to work:
+- Treat the session worktree as the project root. Read files, edit files, run commands, and run tests there, using relative paths or the session worktree path.
+- Structured file paths passed to tools are remapped automatically from the original workspace to the session worktree. Shell commands, scripts, globs, and string contents are not rewritten: inside bash commands, rely on the current working directory (relative paths) or the session worktree path above.
+- Never edit the original workspace directly, another session's worktree, or Shadow Git metadata. Orbit automatically checkpoints your worktree changes, merges them into Main, and syncs them back to the original workspace when the turn finishes. You do not need to copy files back or commit manually.
+- In messages to the user, refer to files by project-relative paths or the original workspace path. Do not mention internal "Application Support/ai.pi.gui/shadow-git/v3/worktrees/..." paths unless the user explicitly asks about Shadow Git.
+- If a shell command reports pwd as the session worktree path, that is expected: it is this project's persistent session copy, not a missing or incorrect project.`
 }

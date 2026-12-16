@@ -12,7 +12,6 @@ export const COMPUTER_USE_TOOL_NAMES = ["gui_task"] as const
  * steps that could never come back.
  */
 export const COMPUTER_USE_INSTRUCTIONS = `
-<computer_use_mode>
 Computer Use is for visible desktop applications. Use normal code, file, API, and CLI tools for non-GUI work.
 - All interface changes to a visible app (clicks, typing, scrolling, drag, window management) must go through gui_task. Never drive the accessibility tree with shell scripting (osascript, System Events, AppleScript, cliclick, synthetic key events); shell access to UI state is read-only diagnostics at most. Falling back to raw scripting after a failed gui_task hides delivery and risk from the user and is not allowed.
 - Call gui_task with one complete natural-language goal, one target app name, local textSlots when exact text may need to be entered, and an explicit budget.
@@ -25,8 +24,7 @@ Computer Use is for visible desktop applications. Use normal code, file, API, an
 - Return blocked, needs_review, needs_text, timeout, aborted, and error results honestly. Never silently switch apps or replay uncertain work.
 - If gui_task returns WINDOW_NOT_FOUND, APP_UNRESPONSIVE, or another launch/AX error, stop the desktop attempt and report the structured error. Do not use bash, osascript, AppleScript, open -a, pgrep, or other shell commands to launch, quit, activate, or inspect the UI as a fallback.
 - Treat gui_task status and structured driver error codes as authoritative. Say a permission is missing only when the returned code is PERM_DENIED or DRIVER_NOT_GRANTED; never infer a permission failure from another launch, attachment, or action error. An unverified launch means the task did not verify the app, not that the app is closed; do not claim an already-open app was not opened.
-Communicate naturally without exposing internal tool names.
-</computer_use_mode>`
+Communicate naturally without exposing internal tool names.`
 
 /**
  * The guidelines for the legacy ax_control worker (`ORBIT_CU_ENGINE=legacy`).
@@ -34,7 +32,6 @@ Communicate naturally without exposing internal tool names.
  * verified runs that only that engine has.
  */
 export const LEGACY_COMPUTER_USE_INSTRUCTIONS = `
-<computer_use_mode>
 Computer Use is for visible desktop applications. Use normal code, file, API, and CLI tools for non-GUI work.
 - All interface changes to a visible app (clicks, typing, scrolling, drag, window management) must go through gui_task. Never drive the accessibility tree with shell scripting (osascript, System Events, AppleScript, cliclick, synthetic key events); shell access to UI state is read-only diagnostics at most. Falling back to raw scripting after a failed gui_task hides delivery and risk from the user and is not allowed.
 - Call gui_task with one complete natural-language goal, one target app name, local textSlots when exact text may need to be entered, and an explicit budget.
@@ -48,8 +45,7 @@ Computer Use is for visible desktop applications. Use normal code, file, API, an
 - Return blocked, needs_review, needs_text, timeout, aborted, and error results honestly. Never silently switch apps or replay uncertain work.
 - If gui_task returns WINDOW_NOT_FOUND, APP_UNRESPONSIVE, or another launch/AX error, stop the desktop attempt and report the structured error. Do not use bash, osascript, AppleScript, open -a, pgrep, or other shell commands to launch, quit, activate, or inspect the UI as a fallback.
 - Treat gui_task status and structured driver error codes as authoritative. Say a permission is missing only when the returned code is PERM_DENIED; never infer a permission failure from another launch, attachment, or action error. An unverified launch means the task did not verify the app, not that the app is closed; do not claim an already-open app was not opened.
-Communicate naturally without exposing internal tool names.
-</computer_use_mode>`
+Communicate naturally without exposing internal tool names.`
 
 /** The instructions that match the engine the process is actually running. */
 export function computerUseInstructions(engine: "cua" | "legacy" = engineName()): string {
@@ -83,7 +79,10 @@ export function registerComputerUseMode(pi: ExtensionAPI, publishTools: (ctx: { 
     publishTools(ctx)
   })
   pi.on("before_agent_start", async event => {
-    if (!COMPUTER_USE_TOOL_NAMES.some(name => pi.getActiveTools().includes(name))) return
-    return { systemPrompt: `${event.systemPrompt}\n\n${computerUseInstructions()}` }
+    if (!COMPUTER_USE_TOOL_NAMES.some(name => pi.getActiveTools().includes(name))) {
+      delete event.systemPromptOptions.sections.computer_use_mode
+      return
+    }
+    event.systemPromptOptions.sections.computer_use_mode = computerUseInstructions().trim()
   })
 }
