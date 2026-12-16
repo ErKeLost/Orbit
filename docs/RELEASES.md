@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.153
+
+- **修复“本轮改动”小卡片在延迟子代理通知后消失**：一个用户轮次中如果子代理结果稍后触发新的 Host Run，旧逻辑只比较最后一个无修改的 Run，导致已经产生的文件改动卡片消失。现在 `turn_changes_at` 以同一用户轮次中首个 Run/checkpoint 为基线、最后 checkpoint 为终点，跨延迟通知 Run 保留本轮全部文件改动；新的用户消息仍会开启新的卡片窗口。
+- 包含 v1.0.152 的 prewarm 占位会话清理/隐藏与 Clippy 修复。
+
 ## v1.0.152
 
 - **修复新对话出现一个或多个 `(no messages)` 条目**：预热池（prewarm）生成的临时 `orbit-<uuid>.jsonl` 只有会话头、模型/思考档位记录而没有真实消息；旧清理逻辑只删 1 行文件，导致被替换的占位文件持续堆积。现在会识别并清理这种仅含启动元数据的临时 JSONL，同时清理顺序改为先删文件再清 marker；会话列表隐藏未认领 standby 与遗留的孤儿占位文件，只展示真实对话。
