@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.152
+
+- **修复新对话出现一个或多个 `(no messages)` 条目**：预热池（prewarm）生成的临时 `orbit-<uuid>.jsonl` 只有会话头、模型/思考档位记录而没有真实消息；旧清理逻辑只删 1 行文件，导致被替换的占位文件持续堆积。现在会识别并清理这种仅含启动元数据的临时 JSONL，同时清理顺序改为先删文件再清 marker；会话列表隐藏未认领 standby 与遗留的孤儿占位文件，只展示真实对话。
+- **修复 Rust Clippy `large_enum_variant`**：将 `StandbySlot`、`UniversalSlot`、`ClaimOutcome` 和对应 `Action` 中的大 worker 变体装箱，CI `clippy -D warnings` 恢复通过。
+
 ## v1.0.151
 
 - **Shadow Git V3 外部工作区自动协调**：新增基于 `notify` 的 Root 原生文件监听，跟踪 `change_generation` 与受影响路径；在 Session 打开、Run 开始/合并/同步以及应用重启时惰性检查 Original Workspace，无变化时走 fast path 跳过额外的 Tree Capture。
