@@ -3,6 +3,7 @@ import { applyGuiToolSelection, parseSessionMetadata, parseSuggestionText, readC
 import { enableFastSearchTools, FAST_SEARCH_TOOLS } from '../src-tauri/resources/search-tools'
 import { currentDateSection } from '../src-tauri/resources/current-date'
 import { PREAMBLE_GUIDELINE, STEERING_GUIDELINE } from '../src-tauri/resources/steering'
+import { addCodemodeTitleGuideline, CODEMODE_TITLE_GUIDELINE } from '../src-tauri/resources/codemode-title'
 import { enableWebSearchTool, formatWebSearchResult, resolveWebSearchSettings, webSearchRequest, WEB_SEARCH_TOOL } from '../src-tauri/resources/web-search'
 
 describe('agent-generated session metadata', () => {
@@ -313,5 +314,24 @@ describe('steering 的提示词', () => {
     expect(PREAMBLE_GUIDELINE).toContain('不要一声不吭地只发工具调用')
     // 简单确认类回答不该被迫展开成一大段。
     expect(PREAMBLE_GUIDELINE).toContain('不必重复展开')
+  })
+})
+
+describe('codemode 标题规则', () => {
+  test('挂在 codemode 自己的工具规则上，一轮只加一次', () => {
+    const options = { toolGuidelines: { codemode: ['Use codemode to batch independent tool calls'] } as Record<string, string[]> }
+    addCodemodeTitleGuideline(options)
+    addCodemodeTitleGuideline(options)
+    expect(options.toolGuidelines.codemode).toEqual(['Use codemode to batch independent tool calls', CODEMODE_TITLE_GUIDELINE])
+    // codemode 还没有任何规则时也能建出这一组。
+    const fresh = { toolGuidelines: {} as Record<string, string[]> }
+    addCodemodeTitleGuideline(fresh)
+    expect(fresh.toolGuidelines.codemode).toEqual([CODEMODE_TITLE_GUIDELINE])
+  })
+
+  test('要的是一行注释标题，紧跟 @options 之后', () => {
+    expect(CODEMODE_TITLE_GUIDELINE).toContain('一行注释')
+    expect(CODEMODE_TITLE_GUIDELINE).toContain('@options')
+    expect(CODEMODE_TITLE_GUIDELINE).toContain('用用户的语言')
   })
 })

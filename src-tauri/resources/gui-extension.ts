@@ -24,6 +24,7 @@ import type {BudgetMessage,RequestBudgetSettings} from './request-budget.ts'
 import {enableFastSearchTools,FAST_SEARCH_GUIDELINE} from './search-tools.ts'
 import {CURRENT_DATE_SECTION,currentDateSection} from './current-date.ts'
 import {PREAMBLE_GUIDELINE,STEERING_GUIDELINE} from './steering.ts'
+import {addCodemodeTitleGuideline} from './codemode-title.ts'
 import {enableWebSearchTool,registerWebSearch,resolveWebSearchSettings} from './web-search.ts'
 import {QUESTION_DESCRIPTION,QUESTION_DISMISSED,QUESTION_TITLE,answersFromValue,formatQuestionAnswers,parseQuestions,questionPayload} from './question.ts'
 // Pi official docs/extensions.md: registerCommand, getAllTools, setActiveTools,
@@ -1211,6 +1212,8 @@ export default async function (pi: ExtensionAPI) {
   pi.on('before_agent_start',event=>{const lines=event.systemPromptOptions.promptGuidelines;if(!lines.includes(STEERING_GUIDELINE))lines.push(STEERING_GUIDELINE)})
   // 每轮开工前那一句：模型可以只发 tool call，pi 就一个字都不显示给用户。
   pi.on('before_agent_start',event=>{const lines=event.systemPromptOptions.promptGuidelines;if(!lines.includes(PREAMBLE_GUIDELINE))lines.push(PREAMBLE_GUIDELINE)})
+  // codemode 的每一行是「Run code + 标题」，标题是脚本的第一行注释：让模型写上它。
+  pi.on('before_agent_start',event=>{addCodemodeTitleGuideline(event.systemPromptOptions)})
   // 今天的日期：模型不知道自己在什么时候，问「最新」会拿训练数据里的年份去猜。
   // 每个 run 重新读一次（跑过午夜的会话不会一直停留在昨天），写在 `sections` 里是
   // 幂等的：同名 tag 覆盖，不会一轮一轮堆出好几段日期。

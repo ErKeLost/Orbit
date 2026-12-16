@@ -1,5 +1,6 @@
 import type { DisplayMessage, Part, PiMessage, Tool } from "../../lib/protocol";
 import { IMAGE_TOOL_NAME } from "../../lib/protocol";
+import { CODEMODE_TOOL } from "../../lib/capabilities";
 import { toolKind } from "../../lib/tool-activity";
 import { withoutRuntimeImageNotes } from "../../lib/image-note";
 
@@ -83,6 +84,43 @@ function isImageTool(part: Part, tools: Record<string, Tool>) {
   const name = part.name ?? tools[part.id ?? ""]?.name;
   if (name) return name === IMAGE_TOOL_NAME;
   return (tools[part.id ?? ""]?.images?.length ?? 0) > 0;
+}
+
+/** A `codemode` call, however the runtime registers the tool. */
+export function isCodemodeCall(part: Part | undefined, tools: Record<string, Tool>) {
+  return Boolean(part && part.type === "toolCall" && toolName(part, tools) === CODEMODE_TOOL);
+}
+
+/** The codemode source grammar: `// @options:` may only be the first line. */
+const CODEMODE_OPTIONS_LINE = /^[ \t]*\/\/ @options:/;
+const CODEMODE_COMMENT = /^(?:\/\/+|\/\*+|\*)\s*(.*?)\s*(?:\*\/.*)?$/;
+const CODEMODE_TITLE_MAX = 60;
+
+/**
+ * The title a codemode row carries after "Run code": the first comment the
+ * model wrote. The `// @options:` line is a header and not a title, and neither
+ * is the bare `/**` of a block comment. A script that opens on code is named
+ * by the tools it calls instead, so the row still says more than "Run code".
+ */
+export function codemodeTitle(args: unknown) {
+  const code = args && typeof args === "object" && typeof (args as { code?: unknown }).code === "string" ? (args as { code: string }).code : "";
+  const lines = code.replace(/\r/g, "").split("\n");
+  for (const line of lines) {
+    const text = line.trim();
+    if (!text || CODEMODE_OPTIONS_LINE.test(text)) continue;
+    const comment = CODEMODE_COMMENT.exec(text);
+    if (!comment) break;
+    const title = comment[1].replace(/^(?:标题|title)\s*[:：]\s*/i, "").replace(/\s+/g, " ").trim();
+    if (title) return title.length > CODEMODE_TITLE_MAX ? `${title.slice(0, CODEMODE_TITLE_MAX - 1)}…` : title;
+  }
+  const called: string[] = [];
+  for (const match of code.matchAll(/\btools\.([A-Za-z_$][\w$]*)/g)) {
+    // `mcp__github__get_me` reads better as `github.get_me` in a row.
+    const name = match[1].replace(/^mcp__(.+?)__/, "$1.");
+    if (!called.includes(name)) called.push(name);
+    if (called.length === 3) break;
+  }
+  return called.join(" · ");
 }
 
 export function workCategory(name: string): WorkCategory {
@@ -245,7 +283,7 @@ export function buildPhases(steps: TurnStep[], tools: Record<string, Tool>): Pha
   return phases;
 }
 
-type Tally = { edits: Set<string>; reads: Set<string>; searches: number; runs: number; agents: number; computer: number; others: number; order: WorkCategory[] };
+type Tally = { edits: Set<string>; reads: Set<string>; searches: number; runs: number; agents: number; computer: number; others: number; failed: number; order: WorkCategory[] };
 
 function stepTarget(part: Part) {
   const args = part.arguments ?? {};
@@ -257,10 +295,11 @@ function stepTarget(part: Part) {
 }
 
 function tally(steps: TurnStep[], tools: Record<string, Tool>): Tally {
-  const result: Tally = { edits: new Set(), reads: new Set(), searches: 0, runs: 0, agents: 0, computer: 0, others: 0, order: [] };
+  const result: Tally = { edits: new Set(), reads: new Set(), searches: 0, runs: 0, agents: 0, computer: 0, others: 0, failed: 0, order: [] };
   for (const step of steps) {
     if (step.kind !== "tool" && step.kind !== "image") continue;
     if (!step.part || step.part.type !== "toolCall") continue;
+    if (tools[step.part.id ?? ""]?.isError) result.failed += 1;
     const name = toolName(step.part, tools);
     const category = workCategory(name);
     if (!result.order.includes(category)) result.order.push(category);
@@ -302,7 +341,9 @@ export function workSummaryLine(steps: TurnStep[], tools: Record<string, Tool>, 
   const t = tally(steps, tools);
   if (t.order.length === 0) return live ? "正在思考" : "已思考";
   const running = live ? t.order.at(-1) : undefined;
-  return t.order.map((kind) => categorySummary(kind, t, kind === running)).join(" · ");
+  const summary = t.order.map((kind) => categorySummary(kind, t, kind === running)).join(" · ");
+  // 失败数跟在后面：一排 17 行里哪些没成，是读摘要的人最先要知道的。
+  return t.failed ? `${summary} · ${t.failed} 个失败` : summary;
 }
 
 /** First readable paragraph of prose, stripped of markdown (Orbit `proseSummary`). */
@@ -388,6 +429,8 @@ export function toolLabel(part: Part, tools: Record<string, Tool>): ToolLabel {
   if (kind === "search") return { action: /list|ls/i.test(name) ? "List" : "Search", target: first(["pattern", "query", "glob", "path"]), file: false };
   if (kind === "command") return { action: "Run", target: first(["command", "cmd", "script"]), file: false };
   if (kind === "computer") return { action: "Computer", target: first(["goal", "app", "url", "target"]), file: false };
+  // A script is titled by its first comment (see `codemodeTitle`), not by its code.
+  if (name === CODEMODE_TOOL) return { action: "Run code", target: codemodeTitle(args), file: false };
   if (name === "run_workflow") {
     return { action: "编排", target: first(["title"]), file: false };
   }

@@ -1,7 +1,7 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { DisplayMessage, Part, PiMessage, Tool } from "../../lib/protocol";
 import { formatTranscriptError, toolResultText, type Part as MessagePart, type ToolImage } from "../../lib/protocol";
-import { getToolCodePresentation } from "../../lib/changes";
+import { getToolCodePresentation, MAX_CODE_PREVIEW_CHARS } from "../../lib/changes";
 import { branchFromMessage, report } from "../../lib/rpc";
 import { forkSession } from "../../lib/fork";
 import { workspaceTabs } from "../shell/use-workspace-tabs";
@@ -27,6 +27,7 @@ import {
   Check,
   ChevronRight,
   CircleAlert,
+  CodeSimple,
   Copy,
   CursorMagicSelection,
   GitBranch,
@@ -56,6 +57,7 @@ import {
   projectTurn,
   proseSummary,
   isSearchWidget,
+  isCodemodeCall,
   toolLabel,
   toolName,
   userImages,
@@ -360,6 +362,8 @@ function ArtifactToolRow({ part, tool }: { part: Part; tool: Tool }) {
 function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Record<string, Tool>; workspaceBusy?: boolean }) {
   const tool = tools[part.id ?? ""];
   const name = toolName(part, tools);
+  const codemode = isCodemodeCall(part, tools);
+  const script = codemode && typeof part.arguments?.code === "string" ? part.arguments.code : undefined;
   const [open, setOpen] = useState(false);
   const { action, target, file, web, href } = toolLabel(part, tools);
   // A fetch names one site: its logo leads the row. A search only knows its
@@ -418,6 +422,8 @@ function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Re
         <span className="grid size-3.5 shrink-0 place-items-center">
           {running ? (
             <Loader className="size-3.5 shrink-0 animate-spin text-ink-3" strokeWidth={1.75} />
+          ) : codemode ? (
+            <CodeSimple className={`size-3.5 shrink-0 ${stoppedByContention ? "text-warning/80" : failed ? "text-negative/70" : ""}`} strokeWidth={1.75} />
           ) : (
             <PhaseIcon kind={workCategory(name)} className={stoppedByContention ? "text-warning/80" : failed ? "text-negative/70" : ""} />
           )}
@@ -477,7 +483,8 @@ function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Re
           ))}
         </div>
       ) : null}
-      {open ? (
+      {open && codemode ? <CodemodeDetail script={script} output={resultText} running={running} tone={stoppedByContention ? "text-warning/90" : failed ? "text-negative/80" : "text-ink-2"} /> : null}
+      {open && !codemode ? (
         <div className="min-w-0 pb-1.5">
           {code.request ? <CodeChange change={code.request} compact /> : null}
           {!code.request && !code.result ? (
@@ -494,6 +501,31 @@ function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Re
             </pre>
           ) : null}
         </div>
+      ) : null}
+    </div>
+  );
+}
+
+const CODEMODE_RESULT_HEADER = /^Script (?:completed|failed)\nWall time [\d.]+ seconds\nOutput:\n/;
+
+/**
+ * An opened codemode row: the script as highlighted JavaScript, then its output
+ * without pi's "Script completed / Wall time" header, which the row's own
+ * status and timer already say.
+ */
+function CodemodeDetail({ script, output, running, tone }: { script?: string; output: string; running: boolean; tone: string }) {
+  const body = output.replace(CODEMODE_RESULT_HEADER, "").replace(/^\n+/, "");
+  return (
+    <div className="min-w-0 pb-1.5">
+      {script !== undefined ? (
+        script.length <= MAX_CODE_PREVIEW_CHARS ? (
+          <CodeChange change={{ kind: "file", contents: script, name: "script.js", label: false }} compact />
+        ) : (
+          <pre className="mt-1 max-h-64 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-fill-weak px-2.5 py-2 font-mono text-xs leading-5 text-ink-2">{script}</pre>
+        )
+      ) : null}
+      {!running ? (
+        <pre className={`mt-1 max-h-72 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-fill-weak px-2.5 py-2 font-mono text-xs leading-5 ${tone}`}>{body || "未返回输出"}</pre>
       ) : null}
     </div>
   );
@@ -613,8 +645,10 @@ function PhaseGroup({ phase, tools, live, defaultOpen = false, workspaceBusy = f
   const hasWorkflow = phase.steps.some((step) => step.part && toolName(step.part, tools) === "run_workflow");
   // 默认只开第二层：阶段行（"正在运行 7 条命令"）一眼可见，具体每一步
   // （Run 命令、思考原文）收在它下面，要点一下才展开；多阶段编排工作流直接展开
-  // 子 Agent 列表，让用户一眼看到每个可点击的独立子会话。
-  const open = override ?? (defaultOpen || hasWorkflow);
+  // 子 Agent 列表，让用户一眼看到每个可点击的独立子会话。codemode 同理：每一次
+  // 调用都是一段有标题的脚本（「Run code 核查 Gemini API 条款」），默认摊开。
+  const hasCodemode = phase.steps.some((step) => isCodemodeCall(step.part, tools));
+  const open = override ?? (defaultOpen || hasWorkflow || hasCodemode);
   const title = phaseTitle(phase, tools, live);
 
   if (!phase.headline && phase.steps.length === 1) {
@@ -701,7 +735,7 @@ export const ActivityPhases = memo(function ActivityPhases({
   steps: TurnStep[];
   tools: Record<string, Tool>;
   done: boolean;
-  /** 直接展开每条阶段里的步骤（内容规则的测试用；界面永远从第二层开始）。 */
+  /** 直接展开每条阶段里的步骤（内容规则的测试用；界面默认只开到第二层，含 codemode 或编排工作流的阶段除外）。 */
   openSteps?: boolean;
   workspaceBusy?: boolean;
 }) {
