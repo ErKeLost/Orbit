@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.151
+
+- **Shadow Git V3 外部工作区自动协调**：新增基于 `notify` 的 Root 原生文件监听，跟踪 `change_generation` 与受影响路径；在 Session 打开、Run 开始/合并/同步以及应用重启时惰性检查 Original Workspace，无变化时走 fast path 跳过额外的 Tree Capture。
+- **统一 External ChangeSet 合并**：外部修改以 `last_synced_tree` 为基线，与 Shadow Main 进行三方合并并生成带 `Origin: external` 元数据的独立 Commit；多根目录先检查全部冲突再写事务 Journal，支持崩溃恢复、幂等重放和自身 Sync 事件去重。
+- **Session 与冲突保护**：干净的 Session Worktree 会自动对齐最新 Shadow Main；存在未合并修改时保留并尝试三方合并，不直接 Reset；外部冲突保留双方数据和提示，涉及当前会话的 Agent/外部冲突仍由原 Session、原 Run ID 修复；历史 Counterfactual Fork 保持隔离，不触发任何强制 Remote Fetch。
+
 ## v1.0.150
 
 - 修复选择项目后恢复旧标签页，输入框仍显示 Shadow Git 工作树目录名的问题。历史列表、首页和新建会话现在使用原项目目录。
