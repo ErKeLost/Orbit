@@ -2900,6 +2900,11 @@ pub fn pi_send(project: String, command: Value, state: State<'_, Bridge>) -> Res
 
 #[tauri::command(async)]
 pub fn pi_disconnect(app: AppHandle, project: String, state: State<'_, Bridge>) {
+    // Closing a chat that never got a message also drops its JSONL and Shadow
+    // V3 branch. Shadow V3 is desktop-only (`mod shadow_v3` is `#[cfg(desktop)]`),
+    // so the whole lookup is too: an ungated `crate::shadow_v3::` here failed the
+    // Android type check and with it the release's APK job.
+    #[cfg(desktop)]
     let closing = state
         .0
         .lock()
@@ -2908,6 +2913,7 @@ pub fn pi_disconnect(app: AppHandle, project: String, state: State<'_, Bridge>) 
             workers.get(&project).map(|worker| (worker.v3_session_id.clone(), worker.cwd.clone()))
         });
     state.stop_project(&project);
+    #[cfg(desktop)]
     if let Some((Some(session_id), root)) = closing {
         if let Ok(base) = crate::shadow_v3::app_base(&app) {
             crate::shadow_v3::cleanup_empty_v3_session(&base, &session_id, &root);
