@@ -1228,7 +1228,7 @@ struct PendingStandby {
 enum StandbySlot {
     Empty,
     Preparing(PendingStandby),
-    Ready(StandbyWorker),
+    Ready(Box<StandbyWorker>),
 }
 
 #[cfg(desktop)]
@@ -1306,7 +1306,7 @@ struct PendingUniversal {
 enum UniversalSlot {
     Empty,
     Preparing(PendingUniversal),
-    Ready(UniversalWorker),
+    Ready(Box<UniversalWorker>),
 }
 
 #[cfg(desktop)]
@@ -1655,7 +1655,7 @@ fn start_standby_prepare(
         )
     };
     match displaced {
-        StandbySlot::Ready(worker) => worker.discard(true),
+        StandbySlot::Ready(worker) => (*worker).discard(true),
         StandbySlot::Preparing(pending) => pending.cancelled.store(true, Ordering::SeqCst),
         StandbySlot::Empty => {}
     }
@@ -1702,7 +1702,7 @@ fn start_standby_prepare(
             if still_in_pool {
                 match built {
                     Ok(worker) => {
-                        *pool = StandbySlot::Ready(worker);
+                        *pool = StandbySlot::Ready(Box::new(worker));
                         drop(pool);
                         let (lock, cvar) = &*bg_result;
                         if let Ok(mut slot) = lock.lock() {
@@ -1773,7 +1773,7 @@ fn schedule_standby_replenish(app: AppHandle, cwd: String, roots: Option<Vec<Str
 
 #[cfg(desktop)]
 enum ClaimOutcome {
-    Claimed(StandbyWorker),
+    Claimed(Box<StandbyWorker>),
     Failed(String),
     Miss,
 }
@@ -1781,7 +1781,7 @@ enum ClaimOutcome {
 #[cfg(desktop)]
 fn take_or_join_standby(key: &StandbyKey) -> ClaimOutcome {
     enum Action {
-        Ready(StandbyWorker),
+        Ready(Box<StandbyWorker>),
         Wait(StandbyResultCell),
         Miss,
     }
@@ -1807,7 +1807,7 @@ fn take_or_join_standby(key: &StandbyKey) -> ClaimOutcome {
             if worker.is_alive() {
                 ClaimOutcome::Claimed(worker)
             } else {
-                worker.discard(true);
+                (*worker).discard(true);
                 ClaimOutcome::Miss
             }
         }
@@ -1823,7 +1823,7 @@ fn take_or_join_standby(key: &StandbyKey) -> ClaimOutcome {
                 guard = next;
             }
             match guard.take() {
-                Some(Ok(worker)) if worker.is_alive() => ClaimOutcome::Claimed(worker),
+                Some(Ok(worker)) if worker.is_alive() => ClaimOutcome::Claimed(Box::new(worker)),
                 Some(Ok(worker)) => {
                     worker.discard(true);
                     ClaimOutcome::Miss
@@ -2048,7 +2048,7 @@ fn start_universal_prepare(app: AppHandle, key: UniversalKey) {
         )
     };
     match displaced {
-        UniversalSlot::Ready(worker) => worker.discard(),
+        UniversalSlot::Ready(worker) => (*worker).discard(),
         UniversalSlot::Preparing(pending) => pending.cancelled.store(true, Ordering::SeqCst),
         UniversalSlot::Empty => {}
     }
@@ -2085,7 +2085,7 @@ fn start_universal_prepare(app: AppHandle, key: UniversalKey) {
             if still_in_pool {
                 match built {
                     Ok(worker) => {
-                        *pool = UniversalSlot::Ready(worker);
+                        *pool = UniversalSlot::Ready(Box::new(worker));
                         drop(pool);
                         let (lock, cvar) = &*bg_result;
                         if let Ok(mut slot) = lock.lock() {
@@ -2150,7 +2150,7 @@ fn schedule_universal_replenish(app: AppHandle) {
 #[cfg(desktop)]
 fn take_or_join_universal(key: &UniversalKey) -> Option<UniversalWorker> {
     enum Action {
-        Ready(UniversalWorker),
+        Ready(Box<UniversalWorker>),
         Wait(UniversalResultCell),
         Miss,
     }
@@ -2174,9 +2174,9 @@ fn take_or_join_universal(key: &UniversalKey) -> Option<UniversalWorker> {
     match action {
         Action::Ready(worker) => {
             if worker.is_alive() {
-                Some(worker)
+                Some(*worker)
             } else {
-                worker.discard();
+                (*worker).discard();
                 None
             }
         }
@@ -2591,7 +2591,7 @@ pub async fn pi_connect(
                 };
                 match take_or_join_standby(&key) {
                     ClaimOutcome::Claimed(standby) => {
-                        match attach_standby_worker(standby, &app, &id, &path, on_event.clone(), &workers) {
+                        match attach_standby_worker(*standby, &app, &id, &path, on_event.clone(), &workers) {
                             Ok(payload) => {
                                 schedule_standby_replenish(app.clone(), cwd.clone(), roots.clone());
                                 schedule_universal_replenish(app.clone());
