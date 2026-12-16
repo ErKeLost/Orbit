@@ -5,15 +5,53 @@
 use crate::shadow_v3::SessionWorkspace;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-static PREPARATION_LOCK: Mutex<()> = Mutex::new(());
+struct EnvState {
+    lock: Mutex<()>,
+    cancelled: Arc<AtomicBool>,
+    background_started: AtomicBool,
+}
+
+static ENV_STATES: OnceLock<Mutex<HashMap<String, Arc<EnvState>>>> = OnceLock::new();
+
+fn env_state(session_id: &str) -> Arc<EnvState> {
+    let map = ENV_STATES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(session_id.to_string())
+        .or_insert_with(|| {
+            Arc::new(EnvState {
+                lock: Mutex::new(()),
+                cancelled: Arc::new(AtomicBool::new(false)),
+                background_started: AtomicBool::new(false),
+            })
+        })
+        .clone()
+}
+
+/// Abort any in-flight background dependency copy for `session_id` and wait
+/// for it to unwind before the worktree directory is deleted.
+pub(crate) fn cancel_preparation(session_id: &str) {
+    let Some(map) = ENV_STATES.get() else {
+        return;
+    };
+    let state = {
+        let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(session_id)
+    };
+    if let Some(state) = state {
+        state.cancelled.store(true, Ordering::SeqCst);
+        let _guard = state.lock.lock().unwrap_or_else(|e| e.into_inner());
+    }
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -36,33 +74,100 @@ struct Preparation {
     error: Option<String>,
 }
 
-/// Called under the Host's session/worktree creation coordinator lock.
-/// A marker is deliberately outside the checkout: restores and agent edits must
-/// not erase initialization history or silently rerun an untrusted setup script.
-pub(crate) fn prepare(base: &Path, session: &SessionWorkspace) -> Result<(), String> {
-    prepare_with_authorization(base, session, std::env::var("ORBIT_WORKTREE_SETUP_ALLOW").as_deref() == Ok("1"))
+fn root_env_paths(base: &Path, session_id: &str, root: &crate::shadow_v3::SessionRoot) -> (PathBuf, PathBuf) {
+    let mut digest = Sha256::new();
+    for value in [session_id, &root.root_path, &root.worktree_path, &root.base_commit] {
+        digest.update((value.len() as u64).to_le_bytes());
+        digest.update(value.as_bytes());
+    }
+    let directory = base.join("v3").join("environments").join(format!("{:x}", digest.finalize()));
+    let marker = directory.join("preparation.json");
+    (directory, marker)
 }
 
-fn prepare_with_authorization(base: &Path, session: &SessionWorkspace, authorized: bool) -> Result<(), String> {
-    let _guard = PREPARATION_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    for root in &session.roots {
-        let mut digest = Sha256::new();
-        for value in [&session.session_id, &root.root_path, &root.worktree_path, &root.base_commit] {
-            digest.update((value.len() as u64).to_le_bytes());
-            digest.update(value.as_bytes());
-        }
-        let directory = base.join("v3").join("environments").join(format!("{:x}", digest.finalize()));
-        fs::create_dir_all(&directory).map_err(|e| format!("创建 Worktree 环境记录失败：{e}"))?;
-        let marker = directory.join("preparation.json");
-        match fs::read(&marker) {
-            Ok(bytes) => {
-                let previous: Preparation = serde_json::from_slice(&bytes)
-                    .map_err(|e| format!("Worktree 环境记录损坏 {}：{e}", marker.display()))?;
-                if previous.status == "ready" { continue; }
-                return Err(format!("Worktree 初始化此前失败或被中断；检查 {}，确认后删除 {} 才可重试。{}", directory.display(), marker.display(), previous.error.unwrap_or_default()));
+fn read_marker_status(directory: &Path, marker: &Path) -> Result<Option<String>, String> {
+    match fs::read(marker) {
+        Ok(bytes) => {
+            let previous: Preparation = serde_json::from_slice(&bytes)
+                .map_err(|e| format!("Worktree 环境记录损坏 {}：{e}", marker.display()))?;
+            if matches!(previous.status.as_str(), "ready" | "fast_ready") {
+                return Ok(Some(previous.status));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("读取 Worktree 环境记录失败：{e}")),
+            Err(format!(
+                "Worktree 初始化此前失败或被中断；检查 {}，确认后删除 {} 才可重试。{}",
+                directory.display(),
+                marker.display(),
+                previous.error.unwrap_or_default()
+            ))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("读取 Worktree 环境记录失败：{e}")),
+    }
+}
+
+fn setup_allowed() -> bool {
+    std::env::var("ORBIT_WORKTREE_SETUP_ALLOW").as_deref() == Ok("1")
+}
+
+/// Synchronous full preparation (fast + heavy), kept for tests and explicit callers.
+#[allow(dead_code)]
+pub(crate) fn prepare(base: &Path, session: &SessionWorkspace) -> Result<(), String> {
+    prepare_with_authorization(base, session, setup_allowed())
+}
+
+/// Fast synchronous phase run during `pi_connect` / standby creation (~5ms):
+/// installs shadow excludes, verifies setup authorization, and copies tiny
+/// `.worktreeinclude` and `.env*` files without blocking on huge `node_modules`.
+pub(crate) fn prepare_fast(base: &Path, session: &SessionWorkspace) -> Result<(), String> {
+    prepare_fast_with_authorization(base, session, setup_allowed())
+}
+
+/// Heavy phase (`node_modules` copy + optional `.orbit/worktree-setup.json`),
+/// invoked in the background when a run begins and awaited right before the
+/// first shell/execution tool runs in the worktree.
+pub(crate) fn prepare_heavy(base: &Path, session: &SessionWorkspace) -> Result<(), String> {
+    prepare_heavy_with_authorization(base, session, setup_allowed())
+}
+
+/// Start the heavy phase on a background thread once a real run begins so
+/// dependency copying overlaps with LLM thinking instead of blocking `pi_connect`.
+pub(crate) fn ensure_ready_background(base: PathBuf, session: SessionWorkspace) {
+    let all_ready = session.roots.iter().all(|root| {
+        let (directory, marker) = root_env_paths(&base, &session.session_id, root);
+        matches!(read_marker_status(&directory, &marker), Ok(Some(status)) if status == "ready")
+    });
+    if all_ready {
+        return;
+    }
+    let state = env_state(&session.session_id);
+    if state.cancelled.load(Ordering::SeqCst)
+        || state.background_started.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("orbit-v3-env-prepare".into())
+        .spawn(move || {
+            let _ = prepare_heavy(&base, &session);
+        });
+}
+
+#[allow(dead_code)]
+fn prepare_with_authorization(base: &Path, session: &SessionWorkspace, authorized: bool) -> Result<(), String> {
+    prepare_fast_with_authorization(base, session, authorized)?;
+    prepare_heavy_with_authorization(base, session, authorized)
+}
+
+fn prepare_fast_with_authorization(base: &Path, session: &SessionWorkspace, authorized: bool) -> Result<(), String> {
+    let state = env_state(&session.session_id);
+    let _guard = state.lock.lock().unwrap_or_else(|e| e.into_inner());
+    for root in &session.roots {
+        let (directory, marker) = root_env_paths(base, &session.session_id, root);
+        fs::create_dir_all(&directory).map_err(|e| format!("创建 Worktree 环境记录失败：{e}"))?;
+        if let Some(status) = read_marker_status(&directory, &marker)? {
+            if status == "ready" || status == "fast_ready" {
+                continue;
+            }
         }
         let source = Path::new(&root.root_path);
         let target = Path::new(&root.worktree_path);
@@ -77,8 +182,45 @@ fn prepare_with_authorization(base: &Path, session: &SessionWorkspace, authorize
         configure_excludes(source, Path::new(&root.repo_dir))?;
         crate::session_worktrees::include::copy_included_files(source, target)?;
         copy_env_files(source, target)?;
+        let needs_modules = setup.as_ref().and_then(|s| s.dependencies.as_deref()) != Some("setup")
+            && fs::symlink_metadata(source.join("node_modules")).is_ok();
+        let next_status = if needs_modules || setup.is_some() { "fast_ready" } else { "ready" };
+        save_marker(&marker, next_status, None)?;
+    }
+    Ok(())
+}
+
+fn prepare_heavy_with_authorization(base: &Path, session: &SessionWorkspace, authorized: bool) -> Result<(), String> {
+    let state = env_state(&session.session_id);
+    let _guard = state.lock.lock().unwrap_or_else(|e| e.into_inner());
+    for root in &session.roots {
+        if state.cancelled.load(Ordering::SeqCst) {
+            return Err("Worktree 环境准备已取消".into());
+        }
+        let (directory, marker) = root_env_paths(base, &session.session_id, root);
+        fs::create_dir_all(&directory).map_err(|e| format!("创建 Worktree 环境记录失败：{e}"))?;
+        let status = read_marker_status(&directory, &marker)?;
+        if status.as_deref() == Some("ready") {
+            continue;
+        }
+        let source = Path::new(&root.root_path);
+        let target = Path::new(&root.worktree_path);
+        require_directory(source)?;
+        require_directory(target)?;
+        let setup = read_setup(source)?;
+        if setup.is_some() && !authorized {
+            return Err("项目包含 .orbit/worktree-setup.json；只有显式设置 Host 环境变量 ORBIT_WORKTREE_SETUP_ALLOW=1 才能执行初始化命令。尚未执行任何项目脚本。".into());
+        }
+        if status.is_none() {
+            configure_excludes(source, Path::new(&root.repo_dir))?;
+            crate::session_worktrees::include::copy_included_files(source, target)?;
+            copy_env_files(source, target)?;
+        }
         if setup.as_ref().and_then(|s| s.dependencies.as_deref()) != Some("setup") {
-            copy_modules(source, target)?;
+            copy_modules(source, target, &state.cancelled)?;
+        }
+        if state.cancelled.load(Ordering::SeqCst) {
+            return Err("Worktree 环境准备已取消".into());
         }
         if let Some(setup) = setup {
             // Persist *before* launch: even a Host crash must not rerun setup silently.
@@ -178,7 +320,7 @@ fn copy_regular(source: &Path, target: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_modules(source: &Path, target: &Path) -> Result<(), String> {
+fn copy_modules(source: &Path, target: &Path, cancelled: &AtomicBool) -> Result<(), String> {
     let source = source.join("node_modules");
     match fs::symlink_metadata(&source) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -189,8 +331,8 @@ fn copy_modules(source: &Path, target: &Path) -> Result<(), String> {
     let source = dunce::canonicalize(source).map_err(|e| e.to_string())?;
     let target = target.join("node_modules");
     let mut files = Vec::new();
-    collect_dependency_tree(&source, &target, &source, &target, &mut files)?;
-    copy_dependency_files(&files)
+    let fresh_root = collect_dependency_tree(&source, &target, &source, &target, false, cancelled, &mut files)?;
+    copy_dependency_files(&files, fresh_root, cancelled)
 }
 
 fn collect_dependency_tree(
@@ -198,16 +340,32 @@ fn collect_dependency_tree(
     target: &Path,
     source_boundary: &Path,
     target_boundary: &Path,
+    parent_fresh: bool,
+    cancelled: &AtomicBool,
     files: &mut Vec<(PathBuf, PathBuf)>,
-) -> Result<(), String> {
-    require_directory(source)?;
-    match fs::symlink_metadata(target) {
-        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
-        Ok(_) => return Err(format!("拒绝通过现有链接或文件复制依赖目录：{}", target.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::create_dir(target).map_err(|e| e.to_string())?,
-        Err(e) => return Err(e.to_string()),
+) -> Result<bool, String> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Worktree 环境准备已取消".into());
     }
+    require_directory(source)?;
+    let fresh = if parent_fresh {
+        fs::create_dir(target).map_err(|e| e.to_string())?;
+        true
+    } else {
+        match fs::symlink_metadata(target) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => false,
+            Ok(_) => return Err(format!("拒绝通过现有链接或文件复制依赖目录：{}", target.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(target).map_err(|e| e.to_string())?;
+                true
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
     for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Worktree 环境准备已取消".into());
+        }
         let entry = entry.map_err(|e| e.to_string())?;
         let src = entry.path();
         let dst = target.join(entry.file_name());
@@ -217,34 +375,43 @@ fn collect_dependency_tree(
             let relative = resolved.strip_prefix(source_boundary).map_err(|_| format!("拒绝复制逃逸 node_modules 的符号链接：{}；请在 Worktree 内独立安装依赖（不支持共享 workspace/link 依赖）", src.display()))?;
             let link = fs::read_link(&src).map_err(|e| e.to_string())?;
             let link = if link.is_absolute() { target_boundary.join(relative) } else { link };
-            if fs::symlink_metadata(&dst).is_ok() { continue; }
+            if !fresh && fs::symlink_metadata(&dst).is_ok() { continue; }
             create_symlink(&link, &dst, resolved.is_dir())?;
         } else if kind.is_dir() {
-            collect_dependency_tree(&src, &dst, source_boundary, target_boundary, files)?;
+            collect_dependency_tree(&src, &dst, source_boundary, target_boundary, fresh, cancelled, files)?;
         } else if kind.is_file() {
-            if fs::symlink_metadata(&dst).is_ok() { continue; }
+            if !fresh && fs::symlink_metadata(&dst).is_ok() { continue; }
             files.push((src, dst));
         } else {
             return Err(format!("依赖目录包含不支持的特殊文件：{}", src.display()));
         }
     }
-    Ok(())
+    Ok(fresh)
 }
 
 /// Copy collected dependency files in parallel using OS-native `fs::copy`
 /// (`CopyFileExW` on Windows, APFS CoW `fclonefileat` on macOS) instead of a
 /// single-threaded userspace read/write loop.
-fn copy_dependency_files(files: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+fn copy_dependency_files(
+    files: &[(PathBuf, PathBuf)],
+    fresh_dest: bool,
+    cancelled: &AtomicBool,
+) -> Result<(), String> {
     if files.is_empty() {
         return Ok(());
     }
     let copy_one = |(src, dst): &(PathBuf, PathBuf)| -> Result<(), String> {
-        let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
-        if !meta.is_file() || meta.file_type().is_symlink() {
-            return Err(format!("拒绝复制非普通文件：{}", src.display()));
+        if cancelled.load(Ordering::Relaxed) {
+            return Err("Worktree 环境准备已取消".into());
         }
-        if fs::symlink_metadata(dst).is_ok() {
-            return Ok(());
+        if !fresh_dest {
+            let meta = fs::symlink_metadata(src).map_err(|e| e.to_string())?;
+            if !meta.is_file() || meta.file_type().is_symlink() {
+                return Err(format!("拒绝复制非普通文件：{}", src.display()));
+            }
+            if fs::symlink_metadata(dst).is_ok() {
+                return Ok(());
+            }
         }
         if let Err(error) = fs::copy(src, dst) {
             let _ = fs::remove_file(dst);
@@ -259,8 +426,8 @@ fn copy_dependency_files(files: &[(PathBuf, PathBuf)]) -> Result<(), String> {
         return Ok(());
     }
     let workers = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4)
+        .map(|n| n.get().clamp(4, 16))
+        .unwrap_or(8)
         .min(files.len());
     let next = AtomicUsize::new(0);
     let aborted = AtomicBool::new(false);
@@ -268,7 +435,7 @@ fn copy_dependency_files(files: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
-                if aborted.load(Ordering::Relaxed) {
+                if aborted.load(Ordering::Relaxed) || cancelled.load(Ordering::Relaxed) {
                     break;
                 }
                 let index = next.fetch_add(1, Ordering::Relaxed);
@@ -288,6 +455,9 @@ fn copy_dependency_files(files: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     });
     if let Some(error) = first_error.into_inner().unwrap_or_else(|e| e.into_inner()) {
         return Err(error);
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err("Worktree 环境准备已取消".into());
     }
     Ok(())
 }
@@ -578,5 +748,32 @@ mod tests {
         }
         fs::write(tree.join("node_modules/pkg-0/f-0.js"), "mutated").unwrap();
         assert_eq!(fs::read_to_string(source.join("node_modules/pkg-0/f-0.js")).unwrap(), "content-0-0");
+    }
+
+    #[test]
+    fn fast_phase_skips_node_modules_until_heavy_phase_runs() {
+        let (_tmp, base, session) = fixture();
+        let source = Path::new(&session.roots[0].root_path);
+        let tree = Path::new(&session.roots[0].worktree_path);
+        fs::write(source.join(".env"), "API=1").unwrap();
+        fs::create_dir_all(source.join("node_modules/pkg")).unwrap();
+        fs::write(source.join("node_modules/pkg/index.js"), "dep").unwrap();
+
+        // Fast phase copies .env and installs excludes immediately without copying node_modules.
+        prepare_fast_with_authorization(&base, &session, false).unwrap();
+        assert_eq!(fs::read_to_string(tree.join(".env")).unwrap(), "API=1");
+        assert!(!tree.join("node_modules").exists());
+        let exclude = fs::read_to_string(Path::new(&session.roots[0].repo_dir).join("info/exclude")).unwrap();
+        assert!(exclude.contains("**/node_modules/"));
+
+        // Heavy phase copies node_modules privately and marks environment ready.
+        prepare_heavy_with_authorization(&base, &session, false).unwrap();
+        assert_eq!(fs::read_to_string(tree.join("node_modules/pkg/index.js")).unwrap(), "dep");
+        fs::write(tree.join("node_modules/pkg/index.js"), "private-edit").unwrap();
+        assert_eq!(fs::read_to_string(source.join("node_modules/pkg/index.js")).unwrap(), "dep");
+
+        // Subsequent heavy call is a fast no-op.
+        prepare_heavy_with_authorization(&base, &session, false).unwrap();
+        assert_eq!(fs::read_to_string(tree.join("node_modules/pkg/index.js")).unwrap(), "private-edit");
     }
 }

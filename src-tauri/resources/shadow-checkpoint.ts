@@ -34,21 +34,20 @@ function connectionId(): string {
   return process.env.ORBIT_SHADOW_CONNECTION_ID ?? ""
 }
 
-const V3_SESSION_ID = process.env.ORBIT_SHADOW_V3_SESSION_ID ?? ""
 const V3_MAX_CONFLICT_ATTEMPTS = 3
 const V3_IPC_TIMEOUT_MS = 120_000
-const V3_CHILD = Boolean(V3_SESSION_ID && process.env.PI_GUI_SUBAGENT === "1")
-const V3_ROOT_REWRITES: Array<[string, string]> = (() => {
-  try {
-    const raw = JSON.parse(process.env.ORBIT_SHADOW_V3_ROOT_MAP ?? "{}") as Record<string, unknown>
-    return Object.entries(raw)
-      .filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[0].length > 1)
-      .map(([from, to]) => [from.replace(/\\/g, "/"), to.replace(/\\/g, "/")] as [string, string])
-      .sort((a, b) => b[0].length - a[0].length)
-  } catch {
-    return []
-  }
-})()
+
+function parseV3RootMap(raw: unknown): Array<[string, string]> {
+  const obj = typeof raw === "string"
+    ? (() => { try { return JSON.parse(raw) as Record<string, unknown> } catch { return {} } })()
+    : raw && typeof raw === "object" && !Array.isArray(raw)
+      ? raw as Record<string, unknown>
+      : {}
+  return Object.entries(obj)
+    .filter((entry): entry is [string, string] => typeof entry[1] === "string" && entry[0].length > 1)
+    .map(([from, to]) => [from.replace(/\\/g, "/"), to.replace(/\\/g, "/")] as [string, string])
+    .sort((a, b) => b[0].length - a[0].length)
+}
 
 /** Tools that cannot write the workspace. Unknown/custom tools are conservative. */
 const READ_ONLY_TOOLS = new Set([
@@ -213,6 +212,19 @@ function workspaceRoots(ctx: ExtensionContext): string[] {
   })
 }
 
+const NO_V3_ENV_TOOLS = new Set([
+  ...READ_ONLY_TOOLS,
+  "write",
+  "edit",
+  "request_secret",
+  "write_artifact",
+  ...DELEGATION_TOOLS,
+])
+
+export function toolNeedsV3Environment(toolName: string): boolean {
+  return !NO_V3_ENV_TOOLS.has(toolName)
+}
+
 export function toolNeedsWorkspaceWriteLock(event: { toolName: string; input?: unknown }): boolean {
   if (READ_ONLY_TOOLS.has(event.toolName)) return false
   if (DELEGATION_TOOLS.has(event.toolName)) return false
@@ -222,6 +234,12 @@ export function toolNeedsWorkspaceWriteLock(event: { toolName: string; input?: u
 const isMutatingTool = toolNeedsWorkspaceWriteLock
 
 export function registerShadowCheckpoint(pi: ExtensionAPI): void {
+  const dynamicV3 = process.env.ORBIT_SHADOW_DYNAMIC_V3 === "1"
+  let v3SessionId = process.env.ORBIT_SHADOW_V3_SESSION_ID ?? ""
+  let v3Child = Boolean(v3SessionId && process.env.PI_GUI_SUBAGENT === "1")
+  let v3RootRewrites = parseV3RootMap(process.env.ORBIT_SHADOW_V3_ROOT_MAP ?? "{}")
+  let v3EnvReady = false
+  let v3EnvPromise: Promise<{ ok: boolean; error?: string }> | null = null
   let sessionId = ""
   let runCounter = 0
   let runId = ""
@@ -237,6 +255,25 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
   let v3Outcome: "completed" | "aborted" | "error" | undefined
   let v3Iteration = 0
   let v3IdentityMismatch = false
+
+  const ensureV3Environment = async (): Promise<{ ok: boolean; error?: string }> => {
+    if (!v3SessionId || v3EnvReady || !ipcEnabled()) return { ok: true }
+    if (v3EnvPromise) return v3EnvPromise
+    const targetSessionId = v3SessionId
+    const task = callHost({ op: "v3.env.ensure", sessionId: targetSessionId }, V3_IPC_TIMEOUT_MS)
+      .then((reply) => {
+        if (reply.ok) {
+          v3EnvReady = true
+          return { ok: true }
+        }
+        return { ok: false, error: reply.message ?? reply.code ?? "Worktree 环境准备失败" }
+      })
+      .finally(() => {
+        if (v3EnvPromise === task) v3EnvPromise = null
+      })
+    v3EnvPromise = task
+    return task
+  }
 
   const resetIteration = () => {
     currentTurnIndex = 0
@@ -264,16 +301,53 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     }
   }
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", async (_event, ctx) => {
     sessionId = ctx.sessionManager.getSessionId()
-    v3IdentityMismatch = Boolean(V3_SESSION_ID && !V3_CHILD && sessionId !== V3_SESSION_ID)
+    const isPersisted = typeof ctx.sessionManager.getSessionFile !== "function" || Boolean(ctx.sessionManager.getSessionFile())
+    if (dynamicV3 && !v3SessionId && !v3Child && sessionId && isPersisted) {
+      let targetCwd = ctx.cwd
+      if (ipcEnabled()) {
+        const reply = await callHost({ op: "v3.session.lookup", sessionId }, V3_IPC_TIMEOUT_MS)
+        if (reply.ok && reply.result && typeof reply.result === "object") {
+          const info = reply.result as {
+            v3SessionId?: string | null
+            rootMap?: Record<string, string>
+            worktreeCwd?: string | null
+            connectionId?: string | null
+          }
+          if (typeof info.connectionId === "string" && info.connectionId) {
+            process.env.ORBIT_SHADOW_CONNECTION_ID = info.connectionId
+          }
+          if (typeof info.v3SessionId === "string" && info.v3SessionId) {
+            v3SessionId = info.v3SessionId
+            v3Child = process.env.PI_GUI_SUBAGENT === "1"
+            v3RootRewrites = parseV3RootMap(info.rootMap ?? {})
+            v3EnvReady = false
+            v3EnvPromise = null
+            process.env.ORBIT_SHADOW_V3_SESSION_ID = v3SessionId
+            process.env.ORBIT_SHADOW_V3_ROOT_MAP = JSON.stringify(info.rootMap ?? {})
+          }
+          if (typeof info.worktreeCwd === "string" && info.worktreeCwd) {
+            targetCwd = info.worktreeCwd
+          }
+        }
+      }
+      if (targetCwd && existsSync(targetCwd)) {
+        try {
+          process.chdir(targetCwd)
+        } catch {
+          /* ignore non-fatal chdir errors */
+        }
+      }
+    }
+    v3IdentityMismatch = Boolean(v3SessionId && !v3Child && sessionId !== v3SessionId)
     resetIteration()
     runId = ""
     gitUnavailable = false
   })
 
   pi.on("before_agent_start", (event, ctx) => {
-    if (V3_SESSION_ID) event.systemPromptOptions.sections.orbit_worktree = v3WorktreePrompt(ctx.cwd, V3_ROOT_REWRITES)
+    if (v3SessionId) event.systemPromptOptions.sections.orbit_worktree = v3WorktreePrompt(ctx.cwd, v3RootRewrites)
     if (event.messageType === "custom" && (event.message as { customType?: string }).customType === "orbit-merge-conflict") {
       v3ConflictContinuation = true
     }
@@ -282,16 +356,16 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
   pi.on("agent_start", async (_event, ctx) => {
     sessionId = ctx.sessionManager.getSessionId()
     await releaseLock("agent_start")
-    if (V3_SESSION_ID) {
-      if (V3_CHILD) return // Parent checkpoints inherited worker changes; never merge independently.
+    if (v3SessionId) {
+      if (v3Child) return // Parent checkpoints inherited worker changes; never merge independently.
       if (v3IdentityMismatch) { ctx.abort(); return }
       if (v3RunId) return // Pi retries/follow-ups are low-level runs in the same Host transaction.
-      v3RunId = v3ConflictContinuation && v3ConflictRunId ? v3ConflictRunId : `${V3_SESSION_ID}:${crypto.randomUUID()}`
+      v3RunId = v3ConflictContinuation && v3ConflictRunId ? v3ConflictRunId : `${v3SessionId}:${crypto.randomUUID()}`
       v3ConflictContinuation = false
       v3ConflictRunId = ""
       v3Failed = false
       v3Outcome = undefined
-      const reply = await callHost({ op: "v3.run.begin", sessionId: V3_SESSION_ID, runId: v3RunId }, V3_IPC_TIMEOUT_MS)
+      const reply = await callHost({ op: "v3.run.begin", sessionId: v3SessionId, runId: v3RunId }, V3_IPC_TIMEOUT_MS)
       if (!reply.ok) {
         v3Failed = true
         reportDiagnostic(ctx, { status: "begin_failed", error: reply.message ?? reply.code })
@@ -317,17 +391,24 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     iterationId = `${runId || sessionId}:${event.turnIndex}`
   })
 
-  pi.on("user_bash", (event, ctx) => {
-    if (!V3_SESSION_ID) return
-    const verdict = evaluateV3Tool("bash", { command: event.command }, ctx.cwd, V3_ROOT_REWRITES)
+  pi.on("user_bash", async (event, ctx) => {
+    if (!v3SessionId) return
+    const verdict = evaluateV3Tool("bash", { command: event.command }, ctx.cwd, v3RootRewrites)
     if (verdict.block) return { result: { output: verdict.block, exitCode: 1, cancelled: false, truncated: false } }
+    const env = await ensureV3Environment()
+    if (!env.ok) return { result: { output: env.error ?? "Worktree 环境准备失败", exitCode: 1, cancelled: false, truncated: false } }
   })
 
   pi.on("tool_call", async (event, ctx) => {
-    if (V3_SESSION_ID) {
-      if (v3IdentityMismatch || (!V3_CHILD && (!v3RunId || v3Failed))) return { block: true, reason: "V3 run is not active; no tool executed." }
-      const verdict = evaluateV3Tool(event.toolName, event.input, ctx.cwd, V3_ROOT_REWRITES)
-      return verdict.block ? { block: true, reason: verdict.block } : undefined
+    if (v3SessionId) {
+      if (v3IdentityMismatch || (!v3Child && (!v3RunId || v3Failed))) return { block: true, reason: "V3 run is not active; no tool executed." }
+      const verdict = evaluateV3Tool(event.toolName, event.input, ctx.cwd, v3RootRewrites)
+      if (verdict.block) return { block: true, reason: verdict.block }
+      if (toolNeedsV3Environment(event.toolName)) {
+        const env = await ensureV3Environment()
+        if (!env.ok) return { block: true, reason: env.error ?? "Worktree 环境准备失败" }
+      }
+      return undefined
     }
     if (!ipcEnabled() || gitUnavailable) return undefined
     if (!sessionId) sessionId = ctx.sessionManager.getSessionId()
@@ -399,11 +480,11 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
   })
 
   pi.on("turn_end", async (event, ctx) => {
-    if (V3_SESSION_ID) {
-      if (V3_CHILD || !v3RunId || v3Failed || event.outcome !== "completed") return
+    if (v3SessionId) {
+      if (v3Child || !v3RunId || v3Failed || event.outcome !== "completed") return
       const reply = await callHost({
         op: "v3.checkpoint",
-        sessionId: V3_SESSION_ID,
+        sessionId: v3SessionId,
         runId: v3RunId,
         iterationId: `${v3RunId}:${++v3Iteration}`,
         messageId: event.messageEntryId,
@@ -461,17 +542,17 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
   pi.on("agent_before_settle", (event) => { v3Outcome = event.outcome })
   pi.on("agent_settled", async (event, ctx) => {
     await cleanup("agent_settled")
-    if (!V3_SESSION_ID || !v3RunId) return
+    if (!v3SessionId || !v3RunId) return
     const settledRunId = v3RunId
     v3RunId = ""
     if (event.aborted || v3Failed || v3Outcome !== "completed") {
-      const reply = await callHost({ op: "v3.run.cancel", sessionId: V3_SESSION_ID, runId: settledRunId }, V3_IPC_TIMEOUT_MS)
+      const reply = await callHost({ op: "v3.run.cancel", sessionId: v3SessionId, runId: settledRunId }, V3_IPC_TIMEOUT_MS)
       if (!reply.ok) console.error(`[orbit-shadow-v3] cancel run failed: ${reply.message ?? reply.code ?? ""}`)
       return
     }
     const reply = await callHost({
       op: "v3.run.finish",
-      sessionId: V3_SESSION_ID,
+      sessionId: v3SessionId,
       runId: settledRunId,
       maxAttempts: V3_MAX_CONFLICT_ATTEMPTS,
     }, V3_IPC_TIMEOUT_MS)
@@ -496,10 +577,10 @@ export function registerShadowCheckpoint(pi: ExtensionAPI): void {
     }
     reportDiagnostic(ctx, { status: outcome.status, merged: outcome.merged, synced: outcome.synced })
   })
-  pi.on("session_before_switch", () => V3_SESSION_ID && !V3_CHILD ? { cancel: true } : undefined)
-  pi.on("session_before_fork", () => V3_SESSION_ID && !V3_CHILD ? { cancel: true } : undefined)
+  pi.on("session_before_switch", () => v3SessionId && !v3Child ? { cancel: true } : undefined)
+  pi.on("session_before_fork", () => v3SessionId && !v3Child ? { cancel: true } : undefined)
   pi.on("session_shutdown", async () => {
     await cleanup("session_shutdown")
-    if (V3_SESSION_ID && v3RunId) await callHost({ op: "v3.run.cancel", sessionId: V3_SESSION_ID, runId: v3RunId }, V3_IPC_TIMEOUT_MS)
+    if (v3SessionId && v3RunId) await callHost({ op: "v3.run.cancel", sessionId: v3SessionId, runId: v3RunId }, V3_IPC_TIMEOUT_MS)
   })
 }

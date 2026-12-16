@@ -458,9 +458,13 @@ const WARM_STATE_PROBE_ID: &str = "__orbit_warm_state__";
 #[cfg(desktop)]
 const WARM_MODELS_PROBE_ID: &str = "__orbit_warm_models__";
 #[cfg(desktop)]
+const WARM_BIND_PROBE_ID: &str = "__orbit_bind_session__";
+#[cfg(desktop)]
 const STANDBY_BUFFER_LIMIT: usize = 64;
 #[cfg(desktop)]
 const STANDBY_REPLENISH_DELAY: Duration = Duration::from_millis(600);
+#[cfg(desktop)]
+const UNIVERSAL_REPLENISH_DELAY: Duration = Duration::from_millis(1200);
 
 #[cfg(desktop)]
 #[derive(Clone)]
@@ -481,9 +485,13 @@ enum ReaderSink {
 #[cfg(desktop)]
 #[derive(Default)]
 struct WarmProbeState {
+    ready: bool,
     models_requested: bool,
     models_done: bool,
     models: Option<Vec<Value>>,
+    bind_done: bool,
+    bind_ok: bool,
+    bind_error: Option<String>,
     closed: bool,
 }
 
@@ -505,6 +513,31 @@ impl WarmProbe {
         })
     }
 
+    fn record_ready(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.ready = true;
+            self.changed.notify_all();
+        }
+    }
+
+    fn wait_ready(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        while !guard.ready && !guard.closed {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let Ok((next, _)) = self.changed.wait_timeout(guard, remaining) else {
+                return false;
+            };
+            guard = next;
+        }
+        guard.ready && !guard.closed
+    }
+
     fn record_models(&self, models: Option<Vec<Value>>) {
         if let Ok(mut guard) = self.state.lock() {
             if models.is_some() {
@@ -512,6 +545,39 @@ impl WarmProbe {
             }
             guard.models_done = true;
             self.changed.notify_all();
+        }
+    }
+
+    fn record_bind(&self, ok: bool, error: Option<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.bind_ok = ok;
+            guard.bind_error = error;
+            guard.bind_done = true;
+            self.changed.notify_all();
+        }
+    }
+
+    fn wait_bind(&self, timeout: Duration) -> Result<(), String> {
+        let deadline = Instant::now() + timeout;
+        let mut guard = self.state.lock().map_err(|e| e.to_string())?;
+        while !guard.bind_done && !guard.closed {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("bind_session timed out".into());
+            }
+            let (next, _) = self
+                .changed
+                .wait_timeout(guard, remaining)
+                .map_err(|e| e.to_string())?;
+            guard = next;
+        }
+        if guard.bind_done && guard.bind_ok {
+            Ok(())
+        } else {
+            Err(guard
+                .bind_error
+                .clone()
+                .unwrap_or_else(|| "warm worker exited before bind completed".into()))
         }
     }
 
@@ -616,6 +682,7 @@ fn emit_pi_record(
 fn handle_warm_probe_record(record: &[u8], warm: &WarmProbe) -> bool {
     if !record.windows(WARM_STATE_PROBE_ID.len()).any(|w| w == WARM_STATE_PROBE_ID.as_bytes())
         && !record.windows(WARM_MODELS_PROBE_ID.len()).any(|w| w == WARM_MODELS_PROBE_ID.as_bytes())
+        && !record.windows(WARM_BIND_PROBE_ID.len()).any(|w| w == WARM_BIND_PROBE_ID.as_bytes())
     {
         return false;
     }
@@ -623,7 +690,10 @@ fn handle_warm_probe_record(record: &[u8], warm: &WarmProbe) -> bool {
         return false;
     };
     match value.get("id").and_then(Value::as_str) {
-        Some(WARM_STATE_PROBE_ID) => true,
+        Some(WARM_STATE_PROBE_ID) => {
+            warm.record_ready();
+            true
+        }
         Some(WARM_MODELS_PROBE_ID) => {
             let models = value
                 .get("data")
@@ -632,6 +702,26 @@ fn handle_warm_probe_record(record: &[u8], warm: &WarmProbe) -> bool {
                 .filter(|items| !items.is_empty())
                 .cloned();
             warm.record_models(models);
+            true
+        }
+        Some(WARM_BIND_PROBE_ID) => {
+            let success = value.get("success").and_then(Value::as_bool).unwrap_or(false);
+            let cancelled = value
+                .get("data")
+                .and_then(|data| data.get("cancelled"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let ok = success && !cancelled;
+            let error = if ok {
+                None
+            } else {
+                value
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| Some("switch_session rejected".into()))
+            };
+            warm.record_bind(ok, error);
             true
         }
         _ => false,
@@ -1142,14 +1232,100 @@ enum StandbySlot {
 }
 
 #[cfg(desktop)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct UniversalKey {
+    generation: u64,
+    config: ConfigFingerprint,
+    pi: PathBuf,
+    launch_args: Vec<String>,
+}
+
+#[cfg(desktop)]
+struct UniversalWorker {
+    key: UniversalKey,
+    pid: u32,
+    runtime: RuntimePaths,
+    child: Arc<Mutex<Child>>,
+    stdin: Arc<Mutex<ChildStdin>>,
+    sink: Arc<Mutex<ReaderSink>>,
+    exit_binding: Arc<Mutex<ExitBinding>>,
+    warm: Arc<WarmProbe>,
+}
+
+#[cfg(desktop)]
+impl UniversalWorker {
+    fn child_running(&self) -> bool {
+        self.child
+            .lock()
+            .ok()
+            .and_then(|mut child| child.try_wait().ok())
+            .is_some_and(|status| status.is_none())
+    }
+
+    fn is_alive(&self) -> bool {
+        let exited = self
+            .exit_binding
+            .lock()
+            .map(|guard| matches!(*guard, ExitBinding::Standby { exited: true } | ExitBinding::Dropped))
+            .unwrap_or(true);
+        if exited {
+            return false;
+        }
+        self.child_running()
+    }
+
+    fn discard(self) {
+        if let Ok(mut guard) = self.sink.lock() {
+            *guard = ReaderSink::Dropped;
+        }
+        if let Ok(mut guard) = self.exit_binding.lock() {
+            *guard = ExitBinding::Dropped;
+        }
+        self.warm.mark_closed();
+        drop(self.stdin);
+        if let Ok(mut child) = self.child.lock() {
+            #[cfg(windows)]
+            crate::windows::kill_tree(child.id());
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[cfg(desktop)]
+type UniversalResultCell = Arc<(Mutex<Option<Result<UniversalWorker, String>>>, Condvar)>;
+
+#[cfg(desktop)]
+struct PendingUniversal {
+    key: UniversalKey,
+    cancelled: Arc<AtomicBool>,
+    result: UniversalResultCell,
+}
+
+#[cfg(desktop)]
+enum UniversalSlot {
+    Empty,
+    Preparing(PendingUniversal),
+    Ready(UniversalWorker),
+}
+
+#[cfg(desktop)]
 static STANDBY_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 #[cfg(desktop)]
 static STANDBY_POOL: OnceLock<Mutex<StandbySlot>> = OnceLock::new();
 
 #[cfg(desktop)]
+static UNIVERSAL_POOL: OnceLock<Mutex<UniversalSlot>> = OnceLock::new();
+
+#[cfg(desktop)]
 fn standby_pool() -> &'static Mutex<StandbySlot> {
     STANDBY_POOL.get_or_init(|| Mutex::new(StandbySlot::Empty))
+}
+
+#[cfg(desktop)]
+fn universal_pool() -> &'static Mutex<UniversalSlot> {
+    UNIVERSAL_POOL.get_or_init(|| Mutex::new(UniversalSlot::Empty))
 }
 
 #[cfg(desktop)]
@@ -1172,6 +1348,15 @@ pub(crate) fn invalidate_standby() {
             Some(StandbySlot::Preparing(pending)) => pending.cancelled.store(true, Ordering::SeqCst),
             _ => {}
         }
+        let old_universal = universal_pool()
+            .lock()
+            .ok()
+            .map(|mut guard| std::mem::replace(&mut *guard, UniversalSlot::Empty));
+        match old_universal {
+            Some(UniversalSlot::Ready(worker)) => worker.discard(),
+            Some(UniversalSlot::Preparing(pending)) => pending.cancelled.store(true, Ordering::SeqCst),
+            _ => {}
+        }
     }
 }
 
@@ -1188,6 +1373,15 @@ pub(crate) fn shutdown_standby() {
         match old {
             Some(StandbySlot::Ready(worker)) => worker.discard(false),
             Some(StandbySlot::Preparing(pending)) => pending.cancelled.store(true, Ordering::SeqCst),
+            _ => {}
+        }
+        let old_universal = universal_pool()
+            .lock()
+            .ok()
+            .map(|mut guard| std::mem::replace(&mut *guard, UniversalSlot::Empty));
+        match old_universal {
+            Some(UniversalSlot::Ready(worker)) => worker.discard(),
+            Some(UniversalSlot::Preparing(pending)) => pending.cancelled.store(true, Ordering::SeqCst),
             _ => {}
         }
     }
@@ -1733,6 +1927,433 @@ fn attach_standby_worker(
 }
 
 #[cfg(desktop)]
+fn build_universal_worker(
+    app: &AppHandle,
+    key: UniversalKey,
+    cancelled: &AtomicBool,
+) -> Result<UniversalWorker, String> {
+    if cancelled.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    let home = crate::bridge::home_dir()?;
+    let runtime = RuntimePaths::resolve(app, &home)?;
+    repair_custom_model_costs(&runtime.agent_dir)?;
+    ensure_mcp_auto_codemode_default(&runtime.agent_dir)?;
+    if cancelled.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    let shadow_ipc = crate::shadow_ipc::ensure_server(app)
+        .ok_or_else(|| "Shadow IPC 不可用，跳过通用热备池".to_string())?;
+    let mut command = pi_rpc_command(&runtime, &home, None);
+    command
+        .arg("--no-session")
+        .env("ORBIT_SHADOW_IPC_PORT", shadow_ipc.port.to_string())
+        .env("ORBIT_SHADOW_IPC_TOKEN", &shadow_ipc.token)
+        .env("ORBIT_SHADOW_DYNAMIC_V3", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    let spawn_result = crate::windows::spawn_managed(&mut command);
+    #[cfg(not(windows))]
+    let spawn_result = command.spawn();
+    let mut child = spawn_result.map_err(|e| e.to_string())?;
+    let pid = child.id();
+    let mut stdin = child.stdin.take().ok_or("Pi stdin unavailable")?;
+    let stdout = child.stdout.take().ok_or("Pi stdout unavailable")?;
+    let stderr = child.stderr.take().ok_or("Pi stderr unavailable")?;
+
+    let probe_payload = format!(
+        "{{\"id\":\"{WARM_MODELS_PROBE_ID}\",\"type\":\"get_available_models\"}}\n{{\"id\":\"{WARM_STATE_PROBE_ID}\",\"type\":\"get_state\"}}\n"
+    );
+    let _ = stdin
+        .write_all(probe_payload.as_bytes())
+        .and_then(|_| stdin.flush());
+
+    let child = Arc::new(Mutex::new(child));
+    let stdin = Arc::new(Mutex::new(stdin));
+    let sink = Arc::new(Mutex::new(ReaderSink::Standby {
+        buffered: Vec::new(),
+    }));
+    let exit_binding = Arc::new(Mutex::new(ExitBinding::Standby { exited: false }));
+    let warm = WarmProbe::new(true);
+
+    let reader_sink = sink.clone();
+    let reader_warm = warm.clone();
+    thread::spawn(move || pi_reader_loop_managed(stdout, reader_sink, Some(reader_warm)));
+
+    let diagnostic_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let stderr_lines = diagnostic_lines.clone();
+    let stderr_thread = thread::spawn(move || {
+        for record in BufReader::new(stderr).split(b'\n') {
+            let Ok(record) = record else { break };
+            let line = String::from_utf8_lossy(&record).trim().to_string();
+            if line.is_empty() {
+                continue;
+            }
+            if let Ok(mut lines) = stderr_lines.lock() {
+                lines.push(line);
+                let overflow = lines.len().saturating_sub(32);
+                if overflow > 0 {
+                    lines.drain(..overflow);
+                }
+            }
+        }
+    });
+    spawn_managed_exit_watcher(
+        stderr_thread,
+        child.clone(),
+        exit_binding.clone(),
+        diagnostic_lines,
+        runtime.home.clone(),
+        Some(warm.clone()),
+    );
+
+    Ok(UniversalWorker {
+        key,
+        pid,
+        runtime,
+        child,
+        stdin,
+        sink,
+        exit_binding,
+        warm,
+    })
+}
+
+#[cfg(desktop)]
+fn start_universal_prepare(app: AppHandle, key: UniversalKey) {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let result_cell: UniversalResultCell = Arc::new((Mutex::new(None), Condvar::new()));
+
+    let displaced = {
+        let mut pool = universal_pool().lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(
+            &mut *pool,
+            UniversalSlot::Preparing(PendingUniversal {
+                key: key.clone(),
+                cancelled: cancelled.clone(),
+                result: result_cell.clone(),
+            }),
+        )
+    };
+    match displaced {
+        UniversalSlot::Ready(worker) => worker.discard(),
+        UniversalSlot::Preparing(pending) => pending.cancelled.store(true, Ordering::SeqCst),
+        UniversalSlot::Empty => {}
+    }
+
+    let bg_result = result_cell.clone();
+    let bg_cancelled = cancelled.clone();
+    let bg_key = key.clone();
+    let _ = thread::Builder::new()
+        .name("orbit-pi-universal-warm".into())
+        .spawn(move || {
+            let built = build_universal_worker(&app, bg_key.clone(), &bg_cancelled);
+            let stale = bg_cancelled.load(Ordering::SeqCst)
+                || current_generation() != bg_key.generation;
+            let mut pool = universal_pool().lock().unwrap_or_else(|e| e.into_inner());
+            let still_in_pool = matches!(
+                &*pool,
+                UniversalSlot::Preparing(pending) if Arc::ptr_eq(&pending.result, &bg_result)
+            );
+            if stale {
+                if still_in_pool {
+                    *pool = UniversalSlot::Empty;
+                }
+                drop(pool);
+                if let Ok(worker) = built {
+                    worker.discard();
+                }
+                let (lock, cvar) = &*bg_result;
+                if let Ok(mut slot) = lock.lock() {
+                    *slot = Some(Err("cancelled".into()));
+                    cvar.notify_all();
+                }
+                return;
+            }
+            if still_in_pool {
+                match built {
+                    Ok(worker) => {
+                        *pool = UniversalSlot::Ready(worker);
+                        drop(pool);
+                        let (lock, cvar) = &*bg_result;
+                        if let Ok(mut slot) = lock.lock() {
+                            *slot = Some(Err("stored_in_pool".into()));
+                            cvar.notify_all();
+                        }
+                    }
+                    Err(error) => {
+                        *pool = UniversalSlot::Empty;
+                        drop(pool);
+                        let (lock, cvar) = &*bg_result;
+                        if let Ok(mut slot) = lock.lock() {
+                            *slot = Some(Err(error));
+                            cvar.notify_all();
+                        }
+                    }
+                }
+            } else {
+                drop(pool);
+                let (lock, cvar) = &*bg_result;
+                if let Ok(mut slot) = lock.lock() {
+                    *slot = Some(built);
+                    cvar.notify_all();
+                }
+            }
+        });
+}
+
+#[cfg(desktop)]
+fn schedule_universal_replenish(app: AppHandle) {
+    let generation = current_generation();
+    let _ = thread::Builder::new()
+        .name("orbit-pi-universal-replenish".into())
+        .spawn(move || {
+            thread::sleep(UNIVERSAL_REPLENISH_DELAY);
+            if current_generation() != generation {
+                return;
+            }
+            let Ok(home) = crate::bridge::home_dir() else { return };
+            let Ok(runtime) = RuntimePaths::resolve(&app, &home) else { return };
+            if launch_args_specify_session(&runtime.launch_args) {
+                return;
+            }
+            let key = UniversalKey {
+                generation,
+                config: agent_config_fingerprint(&runtime.agent_dir),
+                pi: runtime.pi.clone(),
+                launch_args: runtime.launch_args.clone(),
+            };
+            {
+                let pool = universal_pool().lock().unwrap_or_else(|e| e.into_inner());
+                match &*pool {
+                    UniversalSlot::Ready(worker) if worker.key == key && worker.is_alive() => return,
+                    UniversalSlot::Preparing(pending) if pending.key == key => return,
+                    _ => {}
+                }
+            }
+            start_universal_prepare(app, key);
+        });
+}
+
+#[cfg(desktop)]
+fn take_or_join_universal(key: &UniversalKey) -> Option<UniversalWorker> {
+    enum Action {
+        Ready(UniversalWorker),
+        Wait(UniversalResultCell),
+        Miss,
+    }
+    let action = {
+        let mut pool = universal_pool().lock().unwrap_or_else(|e| e.into_inner());
+        match &*pool {
+            UniversalSlot::Ready(worker) if worker.key == *key => {
+                match std::mem::replace(&mut *pool, UniversalSlot::Empty) {
+                    UniversalSlot::Ready(worker) => Action::Ready(worker),
+                    _ => Action::Miss,
+                }
+            }
+            UniversalSlot::Preparing(pending) if pending.key == *key => {
+                let result = pending.result.clone();
+                *pool = UniversalSlot::Empty;
+                Action::Wait(result)
+            }
+            _ => Action::Miss,
+        }
+    };
+    match action {
+        Action::Ready(worker) => {
+            if worker.is_alive() {
+                Some(worker)
+            } else {
+                worker.discard();
+                None
+            }
+        }
+        Action::Wait(cell) => {
+            let (lock, cvar) = &*cell;
+            let Ok(mut guard) = lock.lock() else { return None };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while guard.is_none() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return None;
+                }
+                let Ok((next, _)) = cvar.wait_timeout(guard, remaining) else {
+                    return None;
+                };
+                guard = next;
+            }
+            match guard.take() {
+                Some(Ok(worker)) if worker.is_alive() => Some(worker),
+                Some(Ok(worker)) => {
+                    worker.discard();
+                    None
+                }
+                _ => None,
+            }
+        }
+        Action::Miss => None,
+    }
+}
+
+#[cfg(desktop)]
+#[allow(clippy::too_many_arguments)]
+fn bind_and_attach_universal_worker(
+    worker: UniversalWorker,
+    app: &AppHandle,
+    id: &str,
+    path: &Path,
+    worker_cwd: &Path,
+    session_file: &Path,
+    v3_session_id: Option<String>,
+    on_event: Channel<Value>,
+    workers: &Arc<Mutex<HashMap<String, Worker>>>,
+) -> Result<Value, String> {
+    // Wait for initial `--no-session` boot + warm model probe to settle before
+    // clearing pre-switch statuses, so zero idle home-dir statuses leak into
+    // the freshly bound session's frontend stream. (0ms when already warmed.)
+    if !worker.warm.wait_ready(Duration::from_secs(10)) {
+        worker.discard();
+        return Err("UNIVERSAL_NOT_READY".into());
+    }
+    let bind_session_id = v3_session_id
+        .clone()
+        .or_else(|| session_header_id(session_file).ok());
+    if let Some(sid) = bind_session_id.as_deref() {
+        crate::shadow_ipc::register_dynamic_binding(sid, id, Some(worker_cwd));
+    }
+    // Drop any pre-switch idle status lines so the buffer collects only the
+    // freshly bound session's startup statuses emitted during `switch_session`.
+    if let Ok(mut sink_guard) = worker.sink.lock() {
+        if let ReaderSink::Standby { buffered } = &mut *sink_guard {
+            buffered.clear();
+        }
+    }
+    let switch_cmd = json!({
+        "id": WARM_BIND_PROBE_ID,
+        "type": "switch_session",
+        "sessionPath": session_file,
+    });
+    let write_res = worker
+        .stdin
+        .lock()
+        .map_err(|e| e.to_string())
+        .and_then(|mut stdin| {
+            let line = format!("{switch_cmd}\n");
+            stdin
+                .write_all(line.as_bytes())
+                .and_then(|_| stdin.flush())
+                .map_err(|e| e.to_string())
+        });
+    if let Err(error) = write_res {
+        if let Some(sid) = bind_session_id.as_deref() {
+            crate::shadow_ipc::clear_dynamic_binding(sid);
+        }
+        worker.discard();
+        return Err(error);
+    }
+    let bind_res = worker.warm.wait_bind(Duration::from_secs(15));
+    // `session_start` has already consumed the one-shot dynamic binding inside
+    // `switch_session`, so clear it immediately on both success and failure.
+    if let Some(sid) = bind_session_id.as_deref() {
+        crate::shadow_ipc::clear_dynamic_binding(sid);
+    }
+    if let Err(error) = bind_res {
+        worker.discard();
+        return Err(error);
+    }
+    let review_worktrees = REVIEW_WORKTREES.lock().map_err(|error| error.to_string())?;
+    if review_worktrees
+        .iter()
+        .any(|p| crate::bridge::same_native_path(p, path))
+    {
+        drop(review_worktrees);
+        if let Some(sid) = bind_session_id.as_deref() {
+            crate::shadow_ipc::clear_dynamic_binding(sid);
+        }
+        worker.discard();
+        return Err("原会话正在复核 GitLab MR，请稍后打开".into());
+    }
+    let attached_ok = {
+        let mut exit_guard = worker.exit_binding.lock().map_err(|e| e.to_string())?;
+        if matches!(*exit_guard, ExitBinding::Standby { exited: false }) && worker.child_running() {
+            *exit_guard = ExitBinding::Attached {
+                workers: workers.clone(),
+                watched_id: id.to_string(),
+                shadow_connection_id: None,
+                on_event: on_event.clone(),
+                exit_app: app.clone(),
+            };
+            true
+        } else {
+            false
+        }
+    };
+    if !attached_ok {
+        drop(review_worktrees);
+        if let Some(sid) = bind_session_id.as_deref() {
+            crate::shadow_ipc::clear_dynamic_binding(sid);
+        }
+        worker.discard();
+        return Err("UNIVERSAL_EXITED".into());
+    }
+    workers.lock().map_err(|e| e.to_string())?.insert(
+        id.to_string(),
+        Worker {
+            child: worker.child.clone(),
+            stdin: worker.stdin.clone(),
+            cwd: path.to_path_buf(),
+            v3_session_id: v3_session_id.clone(),
+            shadow_connection_id: None,
+        },
+    );
+    drop(review_worktrees);
+
+    let target = AttachedTarget {
+        channel: on_event,
+        app: app.clone(),
+        project: id.to_string(),
+        media_dir: crate::media::session_media_dir(app),
+    };
+    let buffered = {
+        let mut sink_guard = worker.sink.lock().map_err(|e| e.to_string())?;
+        match std::mem::replace(&mut *sink_guard, ReaderSink::Attached { target: target.clone() }) {
+            ReaderSink::Standby { buffered } => buffered,
+            _ => Vec::new(),
+        }
+    };
+    if !buffered.is_empty() {
+        let mut batch = PiEventBatch::new(PI_EVENT_BATCH_MAX, PI_EVENT_BATCH_WINDOW);
+        for record in &buffered {
+            if !emit_pi_record(record, &target, &mut batch, false) {
+                break;
+            }
+        }
+        if let Some(events) = batch.take() {
+            let _ = target
+                .channel
+                .send(json!({"kind":"rpc-batch","payloads":events}));
+        }
+    }
+
+    let warm_models = worker.warm.cached_models();
+    Ok(json!({
+        "pid": worker.pid,
+        "cwd": path,
+        "pi": worker.runtime.pi,
+        "node": worker.runtime.node,
+        "piSource": worker.runtime.pi_source,
+        "piVersion": worker.runtime.pi_version,
+        "connectionId": id,
+        "v3SessionId": v3_session_id,
+        "defaultModel": startup_default_model(&worker.runtime, path),
+        "warmStandby": true,
+        "models": warm_models,
+    }))
+}
+
+#[cfg(desktop)]
 fn resolve_boot_prewarm_cwd(app_data_dir: &Path, home: Option<&Path>) -> Option<PathBuf> {
     let fallback = home.filter(|dir| dir.is_dir()).map(Path::to_path_buf);
     let Ok(raw) = std::fs::read_to_string(app_data_dir.join("orbit-state.json")) else {
@@ -1960,6 +2581,7 @@ pub async fn pi_connect(
                         match attach_standby_worker(standby, &app, &id, &path, on_event.clone(), &workers) {
                             Ok(payload) => {
                                 schedule_standby_replenish(app.clone(), cwd.clone(), roots.clone());
+                                schedule_universal_replenish(app.clone());
                                 return Ok(payload);
                             }
                             Err(err) if err == "STANDBY_EXITED" => {}
@@ -2027,11 +2649,97 @@ pub async fn pi_connect(
                     .map(|root| PathBuf::from(&root.worktree_path))
             });
             let worker_cwd = primary_worktree.clone().unwrap_or_else(|| path.clone());
-            let mut command = pi_rpc_command(&runtime, &worker_cwd, initial_session.as_deref());
             let shadow_ipc = crate::shadow_ipc::ensure_server(&app);
             if v3_session.is_some() && shadow_ipc.is_none() {
                 return Err("V3 Shadow IPC 不可用，已阻止启动以保护原目录".into());
             }
+
+            // Tier-2 universal warm Pi pool: reuses an already-booted Node/V8/extension
+            // process via `switch_session` (~150ms vs ~700ms cold spawn) for historical
+            // sessions, project switches, and rapid new-session opens.
+            if !launch_args_specify_session(&runtime.launch_args)
+                && shadow_ipc.is_some()
+                && (initial_session.is_some() || is_new_session)
+            {
+                let universal_key = UniversalKey {
+                    generation: current_generation(),
+                    config: agent_config_fingerprint(&runtime.agent_dir),
+                    pi: runtime.pi.clone(),
+                    launch_args: runtime.launch_args.clone(),
+                };
+                if let Some(uworker) = take_or_join_universal(&universal_key) {
+                    let precheck = {
+                        let _checkout = crate::session_worktree_remove::CHECKOUT_GATE
+                            .read()
+                            .map_err(|e| e.to_string())?;
+                        crate::session_worktrees::verify_worker_cwd(Path::new(&cwd), &worker_cwd)?;
+                        let review_worktrees = REVIEW_WORKTREES.lock().map_err(|error| error.to_string())?;
+                        if review_worktrees
+                            .iter()
+                            .any(|p| crate::bridge::same_native_path(p, &path))
+                        {
+                            Err("原会话正在复核 GitLab MR，请稍后打开".to_string())
+                        } else {
+                            Ok(())
+                        }
+                    };
+                    if let Err(err) = precheck {
+                        uworker.discard();
+                        return Err(err);
+                    }
+                    let mut created_temp_header: Option<PathBuf> = None;
+                    let bind_file = if let Some(existing) = initial_session.clone() {
+                        Ok(existing)
+                    } else {
+                        let identity = uuid::Uuid::new_v4().to_string();
+                        let file = crate::sessions::encoded_sessions_dir(&path)
+                            .join(format!("orbit-{identity}.jsonl"));
+                        create_session_header(&file, &identity, &worker_cwd).map(|()| {
+                            created_temp_header = Some(file.clone());
+                            file
+                        })
+                    };
+                    match bind_file {
+                        Ok(file) => {
+                            match bind_and_attach_universal_worker(
+                                uworker,
+                                &app,
+                                &id,
+                                &path,
+                                &worker_cwd,
+                                &file,
+                                v3_id.clone(),
+                                on_event.clone(),
+                                &workers,
+                            ) {
+                                Ok(payload) => {
+                                    schedule_universal_replenish(app.clone());
+                                    if is_new_session {
+                                        schedule_standby_replenish(app.clone(), cwd.clone(), roots.clone());
+                                    }
+                                    return Ok(payload);
+                                }
+                                Err(err) if err == "原会话正在复核 GitLab MR，请稍后打开" => {
+                                    if let Some(temp) = created_temp_header {
+                                        crate::shadow_v3::remove_empty_standby_session_file(&temp);
+                                    }
+                                    return Err(err);
+                                }
+                                Err(_) => {
+                                    if let Some(temp) = created_temp_header {
+                                        crate::shadow_v3::remove_empty_standby_session_file(&temp);
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            uworker.discard();
+                        }
+                    }
+                }
+            }
+
+            let mut command = pi_rpc_command(&runtime, &worker_cwd, initial_session.as_deref());
             if let Some(ipc) = shadow_ipc {
                 command
                     .env("ORBIT_SHADOW_IPC_PORT", ipc.port.to_string())
@@ -2136,8 +2844,11 @@ pub async fn pi_connect(
                 runtime.home.clone(),
                 None,
             );
-            if is_new_session && !launch_args_specify_session(&runtime.launch_args) {
-                schedule_standby_replenish(app.clone(), cwd, roots);
+            if !launch_args_specify_session(&runtime.launch_args) {
+                if is_new_session {
+                    schedule_standby_replenish(app.clone(), cwd, roots);
+                }
+                schedule_universal_replenish(app.clone());
             }
             Ok(json!({
                 "pid": pid,
@@ -2441,10 +3152,13 @@ mod tests {
     #[test]
     fn warm_probe_intercepts_internal_responses_and_wakes_waiter() {
         let probe = WarmProbe::new(true);
+        let ready_waiter = probe.clone();
+        let ready_handle = std::thread::spawn(move || ready_waiter.wait_ready(Duration::from_secs(2)));
         assert!(handle_warm_probe_record(
             br#"{"id":"__orbit_warm_state__","type":"response","success":true,"data":{}}"#,
             &probe
         ));
+        assert!(ready_handle.join().unwrap());
         assert!(!handle_warm_probe_record(
             br#"{"id":"user-req-1","type":"response","success":true,"data":{}}"#,
             &probe
@@ -2461,6 +3175,21 @@ mod tests {
         let cached = probe.cached_models().expect("cached models available");
         assert_eq!(cached.len(), 1);
         assert_eq!(cached[0]["id"], "deepseek-chat");
+
+        let bind_waiter = probe.clone();
+        let bind_handle = std::thread::spawn(move || bind_waiter.wait_bind(Duration::from_secs(2)));
+        assert!(handle_warm_probe_record(
+            br#"{"id":"__orbit_bind_session__","type":"response","success":true,"data":{"cancelled":false}}"#,
+            &probe
+        ));
+        assert!(bind_handle.join().unwrap().is_ok());
+
+        let fail_probe = WarmProbe::new(false);
+        assert!(handle_warm_probe_record(
+            br#"{"id":"__orbit_bind_session__","type":"response","success":false,"error":"session missing"}"#,
+            &fail_probe
+        ));
+        assert!(fail_probe.wait_bind(Duration::from_secs(1)).unwrap_err().contains("session missing"));
     }
 
     #[test]

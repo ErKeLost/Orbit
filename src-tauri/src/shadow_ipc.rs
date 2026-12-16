@@ -11,10 +11,11 @@
 //! environment variables in `pi_connect`.
 
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::Manager;
 
@@ -29,7 +30,43 @@ pub(crate) struct IpcInfo {
     pub token: String,
 }
 
+#[derive(Debug, Clone)]
+struct DynamicBinding {
+    connection_id: String,
+    worktree_cwd: Option<String>,
+}
+
 static IPC_INFO: OnceLock<Option<IpcInfo>> = OnceLock::new();
+static DYNAMIC_BINDINGS: OnceLock<Mutex<HashMap<String, DynamicBinding>>> = OnceLock::new();
+
+pub(crate) fn register_dynamic_binding(
+    session_id: &str,
+    connection_id: &str,
+    worktree_cwd: Option<&Path>,
+) {
+    if session_id.trim().is_empty() {
+        return;
+    }
+    let map = DYNAMIC_BINDINGS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        guard.insert(
+            session_id.to_string(),
+            DynamicBinding {
+                connection_id: connection_id.to_string(),
+                worktree_cwd: worktree_cwd.map(|p| p.to_string_lossy().into_owned()),
+            },
+        );
+    }
+}
+
+pub(crate) fn clear_dynamic_binding(session_id: &str) {
+    let Some(map) = DYNAMIC_BINDINGS.get() else {
+        return;
+    };
+    if let Ok(mut guard) = map.lock() {
+        guard.remove(session_id);
+    }
+}
 
 /// Start the loopback IPC server once and return its connection info.
 pub(crate) fn ensure_server(app: &tauri::AppHandle) -> Option<IpcInfo> {
@@ -246,6 +283,57 @@ fn dispatch(base: &Path, coordinator: &WorkspaceCoordinator, request: &Value) ->
                 .filter_map(|(id, outcome)| outcome.err().map(|error| json!({"id": id, "error": error})))
                 .collect();
             json!({"ok": failures.is_empty(), "result": {"failures": failures}})
+        }
+        "v3.session.lookup" => {
+            let session_id = request.get("sessionId").and_then(Value::as_str).unwrap_or("").trim();
+            if session_id.is_empty() {
+                return json!({"ok": true, "result": null});
+            }
+            let binding = DYNAMIC_BINDINGS
+                .get()
+                .and_then(|map| map.lock().ok())
+                .and_then(|guard| guard.get(session_id).cloned());
+            if let Some(session) = crate::shadow_v3::get_session(base, session_id) {
+                let root_map: serde_json::Map<String, Value> = session
+                    .roots
+                    .iter()
+                    .map(|root| (root.root_path.clone(), Value::String(root.worktree_path.clone())))
+                    .collect();
+                let worktree_cwd = binding
+                    .as_ref()
+                    .and_then(|item| item.worktree_cwd.clone())
+                    .or_else(|| session.roots.first().map(|root| root.worktree_path.clone()));
+                let connection_id = binding.map(|item| item.connection_id);
+                json!({
+                    "ok": true,
+                    "result": {
+                        "v3SessionId": session.session_id,
+                        "rootMap": Value::Object(root_map),
+                        "worktreeCwd": worktree_cwd,
+                        "connectionId": connection_id,
+                    }
+                })
+            } else if let Some(binding) = binding {
+                json!({
+                    "ok": true,
+                    "result": {
+                        "v3SessionId": null,
+                        "connectionId": binding.connection_id,
+                    }
+                })
+            } else {
+                json!({"ok": true, "result": null})
+            }
+        }
+        "v3.env.ensure" => {
+            let session_id = request.get("sessionId").and_then(Value::as_str).unwrap_or("").trim();
+            let Some(session) = crate::shadow_v3::get_session(base, session_id) else {
+                return json!({"ok": false, "code": "V3_ENV_FAILED", "message": "session 尚未创建 shadow worktree"});
+            };
+            match crate::shadow_v3_environment::prepare_heavy(base, &session) {
+                Ok(()) => json!({"ok": true, "result": {"ready": true}}),
+                Err(error) => json!({"ok": false, "code": "V3_ENV_FAILED", "message": error}),
+            }
         }
         "v3.session.ensure" => {
             let session_id = request.get("sessionId").and_then(Value::as_str).unwrap_or("");
@@ -521,5 +609,34 @@ mod tests {
         dispatch(&base, &coordinator(), &json!({"op": "lock.release", "owner": owner}));
         let released = dispatch(&base, &coordinator(), &json!({"op": "lock.status", "workspaceId": owner["workspaceId"]}));
         assert_eq!(released["result"]["locked"], false);
+    }
+
+    #[test]
+    fn v3_session_lookup_and_env_ensure_prepare_deferred_dependencies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = project(tmp.path(), "v3-lookup-project");
+        fs::write(root.join(".env"), "SECRET=1").unwrap();
+        fs::create_dir_all(root.join("node_modules/demo")).unwrap();
+        fs::write(root.join("node_modules/demo/index.js"), "ok").unwrap();
+
+        let session = crate::shadow_v3::create_session(&base, "dyn-v3-session", std::slice::from_ref(&root)).unwrap();
+        crate::shadow_v3_environment::prepare_fast(&base, &session).unwrap();
+        let wt = PathBuf::from(&session.roots[0].worktree_path);
+        assert!(wt.join(".env").is_file());
+        assert!(!wt.join("node_modules").exists());
+
+        register_dynamic_binding("dyn-v3-session", "conn-dyn-1", Some(&wt));
+        let lookup = dispatch(&base, &coordinator(), &json!({"op": "v3.session.lookup", "sessionId": "dyn-v3-session"}));
+        assert_eq!(lookup["ok"], true, "{lookup}");
+        assert_eq!(lookup["result"]["v3SessionId"], "dyn-v3-session");
+        assert_eq!(lookup["result"]["connectionId"], "conn-dyn-1");
+        assert_eq!(lookup["result"]["worktreeCwd"], wt.to_string_lossy().as_ref());
+
+        let ensured = dispatch(&base, &coordinator(), &json!({"op": "v3.env.ensure", "sessionId": "dyn-v3-session"}));
+        assert_eq!(ensured["ok"], true, "{ensured}");
+        assert_eq!(ensured["result"]["ready"], true);
+        assert_eq!(fs::read_to_string(wt.join("node_modules/demo/index.js")).unwrap(), "ok");
+        clear_dynamic_binding("dyn-v3-session");
     }
 }

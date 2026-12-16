@@ -593,6 +593,8 @@ pub(crate) fn remove_session(base: &Path, session_id: &str, force: bool) -> Resu
     if !unmerged.is_empty() && !force {
         return Ok(RemoveOutcome { removed: false, unmerged });
     }
+    crate::shadow_v3_environment::cancel_preparation(session_id);
+    crate::shadow_ipc::clear_dynamic_binding(session_id);
     for entry in &session.roots {
         let repo = PathBuf::from(&entry.repo_dir);
         let worktree = PathBuf::from(&entry.worktree_path);
@@ -645,6 +647,7 @@ pub(crate) fn begin_run(base: &Path, session_id: &str, run_id: &str) -> Result<R
     }
     let run = RunState { run_id: run_id.to_string(), session_id: session_id.to_string(), status: "running".into(), roots, conflict_attempts: 0, error: None };
     write_json(&run_file(base, run_id), &run)?;
+    crate::shadow_v3_environment::ensure_ready_background(base.to_path_buf(), session);
     Ok(run)
 }
 
@@ -1412,7 +1415,7 @@ pub(crate) fn prune_orphaned_standbys(base: &Path) {
 pub(crate) fn session_for_app(app: &tauri::AppHandle, session_id: &str, roots: &[PathBuf]) -> Result<SessionWorkspace, String> {
     let base = app_base(app)?;
     let session = create_session(&base, session_id, roots)?;
-    crate::shadow_v3_environment::prepare(&base, &session)?;
+    crate::shadow_v3_environment::prepare_fast(&base, &session)?;
     Ok(session)
 }
 
