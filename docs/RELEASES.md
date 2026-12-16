@@ -6,6 +6,14 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.156
+
+- **助手叙述回到工具时间线里，不再整块堆在折叠区下面**：
+  - 根因：v1.0.137 为了不让「调用工具前写的正文」被截成一行阶段标题并随「Working…」收起，把 **所有** assistant 正文都从 `work` 提到了 `answer`。副作用是 `buildPhases` 再也收不到叙述，阶段标题退化成「运行了 6 条命令」，而每一段中间叙述被合并成一大块，堆在它引出的那几条 `Run …` 下面，读起来和过程脱节。
+  - 修复：`projectTurn` 改回「只有回合末尾、后面没有工具调用的正文才是回答」；后面还跟着工具调用的叙述留在 `work`，作为它引出的那个阶段的标题行站在 rail 上，紧挨它引出的工具行。流式时尾部正文仍先在回答区逐字出现，一旦后面来了工具调用就落回时间线。
+  - 叙述行整段 markdown 渲染，不截断、不塞进 `<button>`（要能选、能复制、能引用）；展开工具行的开关是旁边那个图标。回合结束、折叠区收起后叙述行仍留在 rail 上，收掉的只是工具行、思考原文和 worker feed；点「Worked for…」才展开摘要行和具体步骤。没有叙述的回合仍整体折进「Worked for…」。
+  - 顺带：工具调用之后的 thinking 归到它后面那段叙述引出的阶段，不再挂在上一条工具行下面。
+
 ## v1.0.155
 
 - **模型配置全部可调**：在「编辑模型配置」中除了显示名称、上下文长度、最大输出外，现在还可以调整 Thinking/reasoning、输入/输出类型、Effort 档位、每百万 tokens 价格以及端点类型/支持参数；保存仍写入 Pi 原生 `modelOverrides`，留空即跟随接口目录，Pi 实际使用的字段会立即生效。
