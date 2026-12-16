@@ -6,9 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
-## v1.0.156
+## v1.0.157
 
-- **助手叙述回到工具时间线里，不再整块堆在折叠区下面**：
+- **修复 Android 打包失败（v1.0.155 起）**：`pi_disconnect` 在关闭无消息的 V3 会话时直接调用 `crate::shadow_v3::…`，而 `mod shadow_v3` 只在桌面端编译，Android 目标报 `E0433`，Release 的 Android ARM64 job 因此失败，v1.0.155 / v1.0.156 都停在 Draft 没有发出（用户端最新的仍是 v1.0.154）。现在这段查找与清理整体加 `#[cfg(desktop)]`，和 `sessions_cmd.rs` 的门控一致。顺手去掉 `model-settings.ts` 里没人引用的 `THINKING_LEVELS` 导出，CI 的 `check:dead-exports` 恢复通过。
+- **助手叙述回到工具时间线里，不再整块堆在折叠区下面**（原准备作为 v1.0.156 发出，随本版一起）：
   - 根因：v1.0.137 为了不让「调用工具前写的正文」被截成一行阶段标题并随「Working…」收起，把 **所有** assistant 正文都从 `work` 提到了 `answer`。副作用是 `buildPhases` 再也收不到叙述，阶段标题退化成「运行了 6 条命令」，而每一段中间叙述被合并成一大块，堆在它引出的那几条 `Run …` 下面，读起来和过程脱节。
   - 修复：`projectTurn` 改回「只有回合末尾、后面没有工具调用的正文才是回答」；后面还跟着工具调用的叙述留在 `work`，作为它引出的那个阶段的标题行站在 rail 上，紧挨它引出的工具行。流式时尾部正文仍先在回答区逐字出现，一旦后面来了工具调用就落回时间线。
   - 叙述行整段 markdown 渲染，不截断、不塞进 `<button>`（要能选、能复制、能引用）；展开工具行的开关是旁边那个图标。回合结束、折叠区收起后叙述行仍留在 rail 上，收掉的只是工具行、思考原文和 worker feed；点「Worked for…」才展开摘要行和具体步骤。没有叙述的回合仍整体折进「Worked for…」。
