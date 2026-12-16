@@ -96,17 +96,22 @@ describe("send conditions", () => {
     expect(sendBehavior(true, true)).toBe("followUp");
   });
 
-  test("a sent message gets a bubble right away, steering included", () => {
-    expect(showsOptimisticPreview(0)).toBe(false);
-    expect(showsOptimisticPreview(1)).toBe(true);
-    expect(showsOptimisticPreview(2)).toBe(true);
+  test("an idle prompt or a follow-up gets a bubble right away; a steer waits in the strip", () => {
+    expect(showsOptimisticPreview(undefined, 1)).toBe(true);
+    expect(showsOptimisticPreview("followUp", 1)).toBe(true);
+    expect(showsOptimisticPreview("followUp", 2)).toBe(true);
+    expect(showsOptimisticPreview("steer", 1)).toBe(false);
+    expect(showsOptimisticPreview("followUp", 0)).toBe(false);
   });
-
 
   test("a message that already has a bubble is not repeated above the composer", () => {
     expect(pendingQueueRows(["改方向"], ["稍后再补一个测试"], ["改方向"])).toEqual([
       { text: "稍后再补一个测试", kind: "followUp" },
     ]);
+  });
+
+  test("a steer still queued owns its strip row until pi delivers it", () => {
+    expect(pendingQueueRows(["改方向"], [], [])).toEqual([{ text: "改方向", kind: "steer" }]);
   });
 
   test("nothing to show means the strip is gone, not an empty hairline", () => {

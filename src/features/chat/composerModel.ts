@@ -258,17 +258,21 @@ export function sendBehavior(altKey: boolean, steerMode = false): "steer" | "fol
 }
 
 /**
- * A message the user just sent always becomes a bubble in the conversation right
- * away — including one that pi will only pick up at the next turn boundary.
+ * Which sent messages become a bubble in the conversation right away.
  *
- * The old rule hid steering messages until pi confirmed them, which left the
- * words sitting in the strip above the composer and made a steer look like a
- * queue entry. The bubble is optimistic: `message_start` replaces it in place
- * when pi delivers, `queue_update` drops it if pi stopped listing the text, and
- * a failed send reverts it.
+ * An idle prompt and a follow-up do: they are the user's words and nothing else
+ * on screen shows them yet. The bubble is optimistic — `message_start` replaces
+ * it in place when pi delivers, `agent_settled` drops it if pi's queue no longer
+ * lists the text, and a failed send reverts it.
+ *
+ * A steer does not. Pi only hands it to the model after the current tool call,
+ * and until then the strip above the composer is where it lives (「当前步骤
+ * 结束后插入」, with the recall). Drawing it as a bubble as well made a queued
+ * steer indistinguishable from a delivered one; `message_start` puts the real
+ * bubble in when pi delivers it, and a failed send returns the text to the draft.
  */
-export function showsOptimisticPreview(partCount: number): boolean {
-  return partCount > 0;
+export function showsOptimisticPreview(streamingBehavior: "steer" | "followUp" | undefined, partCount: number): boolean {
+  return partCount > 0 && streamingBehavior !== "steer";
 }
 
 /**

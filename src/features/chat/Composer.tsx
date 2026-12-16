@@ -415,9 +415,11 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
           return { type: "image" as const, mimeType: item.mimeType, url };
         }),
       ];
-      // 话已经发出去了，就先在会话里出现（pi 确认时原地替换；撤回或发送失败再消失）。
-      // 懒启动占位连接也立刻上乐观气泡（0ms 响应、无骨架屏），随后在后台起连接/认领预热进程。
-      const showPreview = showsOptimisticPreview(previewContent.length);
+      // 空闲发送（含懒启动占位连接，0ms 上屏、无骨架屏）和 follow-up 话一发出就先在会话里出现
+      // （pi 确认时原地替换；撤回或发送失败再消失）。steer 不画气泡：它要等当前工具调用结束才到
+      // 模型手里，在那之前它就是 composer 顶部排队条里那一行（「当前步骤结束后插入」+ 撤回），
+      // 画成气泡就和已经送达的没法区分。
+      const showPreview = showsOptimisticPreview(running ? streamingBehavior : undefined, previewContent.length);
       if (showPreview) {
         applyLocalEvent(sendTarget, {
           type: "queued_preview",

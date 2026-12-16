@@ -6,11 +6,13 @@ import { pendingQueueRows } from "./composerModel";
  * and surface as the field, never a card riding above it and never a footer
  * under the toolbar.
  *
- * This strip is only for messages that are **not** in the conversation yet:
- * a message the user just sent is drawn as a bubble in the transcript, so it is
- * filtered out here (see `shown`). What is left is what nothing else shows —
- * messages queued from another device, or by an extension that never went
- * through this composer.
+ * This strip is only for messages that are **not** in the conversation yet.
+ * A follow-up (and an idle prompt) is drawn as a bubble the moment it is sent,
+ * so it is filtered out here (see `shown`). A steer is not: until pi hands it to
+ * the model after the current tool call, this row — the words, 「当前步骤结束
+ * 后插入」 and the recall — is the only thing on screen showing it. Beyond that,
+ * what is left is what nothing else shows: messages queued from another device,
+ * or by an extension that never went through this composer.
  *
  * "Steer" promotes a follow-up; the trash removes the whole queue back into the
  * draft (Pi has no per-item delete), so it is one control per row rather than a
