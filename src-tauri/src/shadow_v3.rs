@@ -1333,7 +1333,15 @@ pub(crate) fn turn_changes_at(base: &Path, session_id: &str, since_ms: i64) -> R
         load_run(base, session_id, &first.run_id)?
     };
     let previous = if since_ms > 0 {
-        checkpoint_list.iter().rev().find(|cp| cp.run_id == first_run.run_id && cp.created_at < since_ms)
+        // Baseline before the run that started this user turn. Do not use a
+        // checkpoint inside that run that predates a mid-run user message:
+        // edits committed before the message belong to this turn and must stay
+        // visible in the changes card once the run settles.
+        checkpoint_list
+            .iter()
+            .position(|cp| cp.run_id == first_run.run_id)
+            .and_then(|index| index.checked_sub(1))
+            .and_then(|index| checkpoint_list.get(index))
     } else {
         checkpoint_list.iter().find(|cp| Some(cp.checkpoint_id.as_str()) == last.parent_checkpoint_id.as_deref() && cp.run_id == last.run_id)
     };
@@ -2099,7 +2107,7 @@ pub(crate) fn clear_standby_unclaimed(base: &Path, session_id: &str) {
 /// (header/model_change/thinking_level_change) until it is claimed and a real
 /// conversation message is written. Warm probes produce those extra lines
 /// even though no user message ever existed.
-fn is_empty_standby_file(file: &Path) -> bool {
+pub(crate) fn is_empty_session_file(file: &Path) -> bool {
     let Ok(raw) = fs::read_to_string(file) else {
         return false;
     };
@@ -2120,7 +2128,7 @@ fn is_empty_standby_file(file: &Path) -> bool {
 /// Remove a pre-warmed session JSONL file only when it never contained a real
 /// message (only session header / automatic model or thinking metadata).
 pub(crate) fn remove_empty_standby_session_file(file: &Path) {
-    if is_empty_standby_file(file) {
+    if is_empty_session_file(file) {
         let _ = fs::remove_file(file);
     }
 }
@@ -2133,7 +2141,45 @@ pub(crate) fn should_hide_prewarm_session(base: &Path, session_id: &str, session
     if is_unclaimed(base, session_id) {
         return true;
     }
-    get_session(base, session_id).is_none() && is_empty_standby_file(session_file)
+    get_session(base, session_id).is_none() && is_empty_session_file(session_file)
+}
+
+/// Remove an empty session's V3 record/worktree and its JSONL file. Only
+/// metadata-only `orbit-<id>.jsonl` files created by Orbit are touched.
+pub(crate) fn cleanup_empty_v3_session(base: &Path, session_id: &str, root: &Path) {
+    let file = crate::sessions::encoded_sessions_dir(root).join(format!("orbit-{session_id}.jsonl"));
+    cleanup_empty_session_file(base, session_id, &file);
+}
+
+fn cleanup_empty_session_file(base: &Path, session_id: &str, file: &Path) {
+    if !file.is_file() || !is_empty_session_file(file) {
+        return;
+    }
+    if get_session(base, session_id).is_some() {
+        let _ = remove_session(base, session_id, true);
+    }
+    let _ = fs::remove_file(file);
+}
+
+/// Startup sweep for empty sessions left by earlier new-chat opens or crashes.
+fn prune_abandoned_empty_sessions(base: &Path) {
+    let dir = v3_dir(base).join("sessions");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Some(session) = read_json::<SessionWorkspace>(&entry.path()) else {
+            continue;
+        };
+        for root in &session.roots {
+            let file = crate::sessions::encoded_sessions_dir(Path::new(&root.root_path))
+                .join(format!("orbit-{}.jsonl", session.session_id));
+            if file.is_file() && is_empty_session_file(&file) {
+                cleanup_empty_session_file(base, &session.session_id, &file);
+                break;
+            }
+        }
+    }
 }
 
 /// Remove any unclaimed pre-warmed standby worktrees left behind by a prior run.
@@ -2155,6 +2201,7 @@ pub(crate) fn prune_orphaned_standbys(base: &Path) {
         }
         let _ = fs::remove_file(&marker);
     }
+    prune_abandoned_empty_sessions(base);
 }
 
 #[allow(dead_code)]
@@ -3037,6 +3084,59 @@ mod tests {
         checkpoint_iteration(&base, "session-turn", "run-noop", "turn-1", Some("assistant-3")).unwrap();
         assert_eq!(finish_run(&base, "session-turn", "run-noop", 3).unwrap().status, "completed");
         assert!(turn_changes_at(&base, "session-turn", next_user_message).unwrap().is_empty());
+    }
+
+    #[test]
+    fn turn_changes_keep_edits_made_before_a_mid_run_user_message() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        let session = create_session(&base, "session-midturn", std::slice::from_ref(&root)).unwrap();
+        let worktree = PathBuf::from(&session.roots[0].worktree_path);
+        let since_user_message = now_ms();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        begin_run(&base, "session-midturn", "run-edit").unwrap();
+        fs::write(worktree.join("a.txt"), "edited-before-followup\n").unwrap();
+        checkpoint_iteration(&base, "session-midturn", "run-edit", "turn-1", Some("assistant-1")).unwrap();
+        // The user sends another message while the run is still working.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let mid_run_user_message = now_ms();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        fs::write(worktree.join("b.txt"), "edited-after-followup\n").unwrap();
+        checkpoint_iteration(&base, "session-midturn", "run-edit", "turn-1", Some("assistant-2")).unwrap();
+        assert_eq!(finish_run(&base, "session-midturn", "run-edit", 3).unwrap().status, "completed");
+        for since in [since_user_message, mid_run_user_message] {
+            let files = turn_changes_at(&base, "session-midturn", since).unwrap();
+            assert!(files.iter().any(|file| file.path.ends_with("a.txt")), "missing earlier edit: {files:?}");
+            assert!(files.iter().any(|file| file.path.ends_with("b.txt")), "missing later edit: {files:?}");
+        }
+    }
+
+    #[test]
+    fn empty_v3_sessions_are_reclaimed_but_nonempty_sessions_stay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("shadow-base");
+        let root = workspace(tmp.path(), "project");
+        let empty = create_session(&base, "empty-session", std::slice::from_ref(&root)).unwrap();
+        let nonempty = create_session(&base, "nonempty-session", std::slice::from_ref(&root)).unwrap();
+        let dir = tmp.path().join("sessions");
+        fs::create_dir_all(&dir).unwrap();
+        let header = json!({"type":"session","version":3,"id":"empty-session","cwd":root});
+        let model = json!({"type":"model_change","id":"m1","modelId":"fixture"});
+        let empty_file = dir.join("orbit-empty-session.jsonl");
+        fs::write(&empty_file, format!("{header}\n{model}\n")).unwrap();
+        cleanup_empty_session_file(&base, "empty-session", &empty_file);
+        assert!(!empty_file.exists());
+        assert!(get_session(&base, "empty-session").is_none());
+        assert!(!PathBuf::from(&empty.roots[0].worktree_path).exists());
+
+        let message = json!({"type":"message","id":"m","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"hi"}]}});
+        let nonempty_file = dir.join("orbit-nonempty-session.jsonl");
+        fs::write(&nonempty_file, format!("{header}\n{message}\n")).unwrap();
+        cleanup_empty_session_file(&base, "nonempty-session", &nonempty_file);
+        assert!(nonempty_file.exists());
+        assert!(get_session(&base, "nonempty-session").is_some());
+        assert!(PathBuf::from(&nonempty.roots[0].worktree_path).is_dir());
     }
 
 }

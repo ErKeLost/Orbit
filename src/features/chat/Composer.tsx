@@ -447,6 +447,18 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
         // as reference data and the read-only rules, while the bubble the user sees
         // stays exactly what they typed (monocode's `inboxAskPrompt`).
         await sendPrompt({ type: "prompt", message: withInboxAsk(sendTarget, message), images: payload, ...(running ? { streamingBehavior } : {}) }, sendTarget, running, assertTarget);
+        // If the session key changed while the prompt was being delivered (a
+        // new chat taking its session file, or a queued message being consumed)
+        // make sure the old text cannot reappear in whichever draft key is now
+        // displayed — but never touch text the user typed after sending.
+        const clearSentDraft = (key: string) => updateComposerDraft(key, (draft) => draft.text === draftText ? {
+          text: "",
+          attachments: draft.attachments.filter((item) => !attachmentsAtSend.includes(item)),
+        } : draft);
+        clearSentDraft(owner.key);
+        const liveState = workspace.getState().state;
+        const liveKey = sessionComposerKey(liveState?.sessionFile, liveState?.sessionId);
+        if (liveKey && liveKey !== owner.key) clearSentDraft(liveKey);
         if (!showPreview && stillOwnsTarget()) onSubmitted();
         window.setTimeout(() => previewUrls.forEach((url) => URL.revokeObjectURL(url)), 15000);
       } catch (error) {

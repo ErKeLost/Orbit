@@ -28,6 +28,8 @@ describe('Pi 0.87.1 JSONL event projection',()=>{
   expect(state.messages).toHaveLength(2)
   expect(state.messages[1].message).toEqual({role:'user',content:'转向',timestamp:9})
   expect(state.messages[1].id.startsWith('queued-')).toBe(false)
+  // 即使 queue_update 迟到，已投递的消息也不能继续留在排队条里。
+  expect(state.queue.steering).toEqual([])
  })
  test('steer delivered after a later assistant message does not overwrite that reply',()=>{
   let state=reduceEvent(emptyTranscript(),{type:'agent_start'})

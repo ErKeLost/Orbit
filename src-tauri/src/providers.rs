@@ -837,11 +837,24 @@ async fn list_provider_models_with_overrides(app: AppHandle, provider: String, a
     Ok(catalog)
 }
 
+const EDITABLE_MODEL_FIELDS: [&str; 10] = [
+    "contextWindow",
+    "maxTokens",
+    "name",
+    "reasoning",
+    "input",
+    "outputModalities",
+    "thinkingLevelMap",
+    "cost",
+    "supported_endpoint_types",
+    "supported_parameters",
+];
+
 /// Only editable metadata is exposed; transport headers and compatibility flags
 /// in modelOverrides must never leak into UI model metadata.
 fn explicit_model_settings(overrides: &Value) -> Value {
     let mut settings = serde_json::Map::new();
-    for field in ["contextWindow", "maxTokens", "name"] {
+    for field in EDITABLE_MODEL_FIELDS {
         if let Some(value) = overrides.get(field).filter(|value| !value.is_null()) {
             settings.insert(field.into(), value.clone());
         }
@@ -849,38 +862,97 @@ fn explicit_model_settings(overrides: &Value) -> Value {
     Value::Object(settings)
 }
 
+/// Merge an override object into a base object (Pi merges cost rates and
+/// thinking-level maps key by key instead of replacing the base wholesale).
+fn merge_override_object(base: Option<&Value>, patch: &Value) -> Value {
+    let mut merged = base.and_then(Value::as_object).cloned().unwrap_or_default();
+    if let Some(patch) = patch.as_object() {
+        for (key, value) in patch {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    Value::Object(merged)
+}
+
+/// Apply already-filtered explicit overrides to a display/normalized model
+/// entry. `supported_endpoint_types` / `supported_parameters` are Orbit display
+/// metadata that Pi tolerates in modelOverrides but does not consume.
+fn apply_model_overrides(model: &mut Value, explicit: &Value) {
+    let Some(fields) = explicit.as_object().filter(|fields| !fields.is_empty()) else {
+        return;
+    };
+    let was_reasoning = model.get("reasoning").and_then(Value::as_bool);
+    for (source, target) in [
+        ("name", "name"),
+        ("contextWindow", "context_window"),
+        ("maxTokens", "max_output_tokens"),
+        ("input", "input_modalities"),
+        ("outputModalities", "output_modalities"),
+        ("reasoning", "reasoning"),
+    ] {
+        if let Some(value) = fields.get(source) {
+            model[target] = value.clone();
+        }
+    }
+    for (source, target) in [("thinkingLevelMap", "thinking_levels"), ("cost", "pricing")] {
+        if let Some(value) = fields.get(source) {
+            model[target] = merge_override_object(model.get(target), value);
+        }
+    }
+    for field in ["supported_endpoint_types", "supported_parameters"] {
+        if let Some(value) = fields.get(field) {
+            model[field] = value.clone();
+        }
+    }
+    if model["reasoning"] == false {
+        model["effort_levels"] = json!([]);
+    } else if fields.contains_key("thinkingLevelMap")
+        || (fields.get("reasoning").and_then(Value::as_bool) == Some(true) && was_reasoning == Some(false))
+    {
+        match reported_efforts(&model["thinking_levels"]) {
+            Some(levels) => model["effort_levels"] = levels,
+            None => {
+                if let Some(object) = model.as_object_mut() {
+                    object.remove("effort_levels");
+                }
+            }
+        }
+    }
+}
+
 fn overlay_model_catalog(catalog: &mut Value, overrides: &Value) {
     if let Some(models) = catalog.get_mut("data").and_then(Value::as_array_mut) {
         for model in models {
             let settings = model["id"].as_str().and_then(|id| overrides.get(id)).unwrap_or(&Value::Null);
             let explicit = explicit_model_settings(settings);
-            for (source, target) in [("contextWindow", "context_window"), ("maxTokens", "max_output_tokens"), ("name", "name")] {
-                if let Some(value) = explicit.get(source) {
-                    model[target] = value.clone();
-                }
-            }
+            apply_model_overrides(model, &explicit);
             model["overrides"] = explicit;
         }
     }
 }
 
 fn model_catalog_display(model: &Value, overrides: &Value) -> Value {
-    let mut display = json!({"id": model["id"], "overrides": explicit_model_settings(overrides)});
+    let explicit = explicit_model_settings(overrides);
+    let mut display = json!({"id": model["id"]});
     for (source, target) in [
         ("name", "name"), ("type", "type"), ("contextWindow", "context_window"),
         ("maxTokens", "max_output_tokens"), ("input", "input_modalities"),
         ("outputModalities", "output_modalities"), ("reasoning", "reasoning"),
         ("thinkingLevelMap", "thinking_levels"), ("cost", "pricing"),
+        ("supported_endpoint_types", "supported_endpoint_types"),
+        ("supported_parameters", "supported_parameters"),
     ] {
-        if let Some(value) = overrides.get(source).or_else(|| model.get(source)) {
+        if let Some(value) = model.get(source) {
             display[target] = value.clone();
         }
     }
+    apply_model_overrides(&mut display, &explicit);
     if display["reasoning"] == false {
         display["effort_levels"] = json!([]);
     } else if let Some(levels) = reported_efforts(&display["thinking_levels"]) {
         display["effort_levels"] = levels;
     }
+    display["overrides"] = explicit;
     display
 }
 
@@ -1147,6 +1219,29 @@ fn save_provider_model_settings_in(dir: &std::path::Path, provider: &str, model_
         return Err("Provider 和模型 ID 不能为空或无效".into());
     }
     let settings = settings.as_object().ok_or("模型配置必须是对象")?;
+    let string_list = |field: &str, value: &Value, allowed: Option<&[&str]>| -> Result<Value, String> {
+        if value.is_null() {
+            return Ok(Value::Null);
+        }
+        let items = value.as_array().ok_or_else(|| format!("{field} 必须是字符串数组"))?;
+        let mut cleaned: Vec<String> = Vec::new();
+        for item in items {
+            let text = item.as_str().map(str::trim).filter(|text| !text.is_empty())
+                .ok_or_else(|| format!("{field} 不能包含空字符串"))?;
+            if let Some(allowed) = allowed {
+                if !allowed.contains(&text) {
+                    return Err(format!("{field} 仅支持：{}", allowed.join("、")));
+                }
+            }
+            if !cleaned.iter().any(|existing| existing == text) {
+                cleaned.push(text.to_owned());
+            }
+        }
+        if cleaned.is_empty() {
+            return Err(format!("{field} 至少需要一项"));
+        }
+        Ok(json!(cleaned))
+    };
     let mut validated = serde_json::Map::new();
     for (field, value) in settings {
         let value = match field.as_str() {
@@ -1160,6 +1255,54 @@ fn save_provider_model_settings_in(dir: &std::path::Path, provider: &str, model_
                 if value.is_null() { Value::Null } else {
                     let name = value.as_str().map(str::trim).filter(|name| !name.is_empty()).ok_or("模型名称不能为空")?;
                     json!(name)
+                }
+            }
+            "reasoning" => {
+                if value.is_null() { Value::Null } else if let Some(flag) = value.as_bool() { Value::Bool(flag) } else {
+                    return Err("Thinking / reasoning 必须是布尔值".into());
+                }
+            }
+            "input" => string_list(field, value, Some(&["text", "image"]))?,
+            "outputModalities" | "supported_endpoint_types" | "supported_parameters" => string_list(field, value, None)?,
+            "thinkingLevelMap" => {
+                if value.is_null() { Value::Null } else {
+                    let levels = value.as_object().ok_or("Effort 档位必须是对象")?;
+                    let mut cleaned = serde_json::Map::new();
+                    for (level, wire) in levels {
+                        if !THINKING_LEVELS.contains(&level.as_str()) {
+                            return Err(format!("不支持的 Effort 档位：{level}"));
+                        }
+                        if wire.is_null() {
+                            cleaned.insert(level.clone(), Value::Null);
+                        } else if let Some(text) = wire.as_str().map(str::trim).filter(|text| !text.is_empty()) {
+                            cleaned.insert(level.clone(), json!(text));
+                        } else {
+                            return Err(format!("Effort 档位 {level} 的值必须是非空字符串或 null"));
+                        }
+                    }
+                    if cleaned.is_empty() {
+                        return Err("Effort 档位映射不能为空".into());
+                    }
+                    Value::Object(cleaned)
+                }
+            }
+            "cost" => {
+                if value.is_null() { Value::Null } else {
+                    let rates = value.as_object().ok_or("价格配置必须是对象")?;
+                    let mut cleaned = serde_json::Map::new();
+                    for (rate, amount) in rates {
+                        if !["input", "output", "cacheRead", "cacheWrite", "imageOutput"].contains(&rate.as_str()) {
+                            return Err(format!("不支持的计费字段：{rate}"));
+                        }
+                        if !amount.as_f64().is_some_and(|number| number.is_finite() && number >= 0.0) {
+                            return Err(format!("价格 {rate} 必须是非负数"));
+                        }
+                        cleaned.insert(rate.clone(), amount.clone());
+                    }
+                    if cleaned.is_empty() {
+                        return Err("价格配置至少填写一项".into());
+                    }
+                    Value::Object(cleaned)
                 }
             }
             _ => return Err(format!("不支持的模型配置字段：{field}")),
@@ -1446,6 +1589,84 @@ mod default_model_tests {
     }
 
     #[test]
+    fn model_settings_save_all_editable_metadata_and_clear() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        let original = json!({"providers":{"custom":{"baseUrl":"https://example.test/v1","models":[{"id":"model","contextWindow":128000,"maxTokens":8000,"reasoning":true,"input":["text"],"cost":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0},"thinkingLevelMap":{"high":"high","low":null}}],"modelOverrides":{"model":{"headers":{"secret":"keep"}}}}}});
+        write_private_json(&path, &original).unwrap();
+        let settings = json!({
+            "name":" Local ",
+            "contextWindow":200000,
+            "maxTokens":16000,
+            "reasoning":true,
+            "input":["text","image"],
+            "outputModalities":["text","image"],
+            "thinkingLevelMap":{"off":"none","low":"low","high":"high","max":null},
+            "cost":{"input":0.5,"output":1.5,"cacheRead":0.1,"cacheWrite":0.2},
+            "supported_endpoint_types":["openai","anthropic"],
+            "supported_parameters":["tools","temperature"]
+        });
+        let result = save_provider_model_settings_in(dir.path(), "custom", "model", &settings).unwrap();
+        assert_eq!(result["overrides"]["name"], "Local");
+        assert_eq!(result["overrides"]["input"], json!(["text","image"]));
+        assert_eq!(result["overrides"]["thinkingLevelMap"]["off"], "none");
+        assert_eq!(result["overrides"]["cost"]["input"], 0.5);
+        assert_eq!(result["overrides"]["supported_parameters"], json!(["tools","temperature"]));
+        let saved = read_json_file(path.clone(), "models").unwrap();
+        let entry = &saved["providers"]["custom"]["modelOverrides"]["model"];
+        assert_eq!(entry["headers"], json!({"secret":"keep"}), "transport fields stay untouched");
+        assert_eq!(result["overrides"].get("headers"), None, "transport fields never leak into UI metadata");
+        let display = model_catalog_display(&saved["providers"]["custom"]["models"][0], entry);
+        assert_eq!(display["name"], "Local");
+        assert_eq!(display["context_window"], 200000);
+        assert_eq!(display["max_output_tokens"], 16000);
+        assert_eq!(display["input_modalities"], json!(["text","image"]));
+        assert_eq!(display["output_modalities"], json!(["text","image"]));
+        assert_eq!(display["reasoning"], true);
+        assert_eq!(display["thinking_levels"]["high"], "high");
+        assert_eq!(display["thinking_levels"]["medium"], Value::Null);
+        assert_eq!(display["effort_levels"], json!(["off","low","high"]));
+        assert_eq!(display["pricing"]["input"], 0.5);
+        assert_eq!(display["pricing"]["cacheWrite"], 0.2);
+        assert_eq!(display["supported_endpoint_types"], json!(["openai","anthropic"]));
+        assert_eq!(display["supported_parameters"], json!(["tools","temperature"]));
+        let clear = json!({
+            "name":null,"contextWindow":null,"maxTokens":null,"reasoning":null,"input":null,
+            "outputModalities":null,"thinkingLevelMap":null,"cost":null,
+            "supported_endpoint_types":null,"supported_parameters":null
+        });
+        let reset = save_provider_model_settings_in(dir.path(), "custom", "model", &clear).unwrap();
+        assert_eq!(reset["overrides"], json!({}));
+        let saved = read_json_file(path, "models").unwrap();
+        assert_eq!(saved["providers"]["custom"]["modelOverrides"]["model"], json!({"headers":{"secret":"keep"}}));
+    }
+
+    #[test]
+    fn model_settings_reject_invalid_extended_metadata_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("models.json");
+        write_private_json(&path, &json!({"providers":{"custom":{"baseUrl":"https://example.test","models":[{"id":"model"}]}}})).unwrap();
+        let original = fs::read(&path).unwrap();
+        for settings in [
+            json!({"reasoning":"yes"}),
+            json!({"input":["audio"]}),
+            json!({"input":[]}),
+            json!({"outputModalities":[""]}),
+            json!({"thinkingLevelMap":{"ultra":"x"}}),
+            json!({"thinkingLevelMap":{"high":1}}),
+            json!({"thinkingLevelMap":{}}),
+            json!({"cost":{"input":-1}}),
+            json!({"cost":{"mystery":1}}),
+            json!({"cost":{}}),
+            json!({"supported_parameters":["tools",""]}),
+            json!({"supported_endpoint_types":"openai"}),
+        ] {
+            assert!(save_provider_model_settings_in(dir.path(), "custom", "model", &settings).is_err(), "{settings}");
+            assert_eq!(fs::read(&path).unwrap(), original);
+        }
+    }
+
+    #[test]
     fn model_catalog_overrides_apply_without_leaking_transport_or_mutating_raw() {
         let overrides = json!({"contextWindow":1000000,"maxTokens":32000,"name":"Custom name","headers":{"secret":"hidden"},"compat":{"supportsStore":false}});
         let display = model_catalog_display(&json!({"id":"model","contextWindow":128000,"maxTokens":8000,"name":"Original"}), &overrides);
@@ -1461,6 +1682,17 @@ mod default_model_tests {
         let reset = model_catalog_display(&json!({"id":"model","contextWindow":128000}), &Value::Null);
         assert_eq!(reset["context_window"], 128000);
         assert_eq!(reset["overrides"], json!({}));
+        let extended = json!({"reasoning":false,"outputModalities":["text"],"cost":{"output":2.5},"supported_endpoint_types":["openai"]});
+        let base = json!({"id":"model","reasoning":true,"thinking_levels":{"high":"high"},"effort_levels":["high"],"pricing":{"input":1,"output":1},"raw":{"supported_endpoint_types":["raw"]}});
+        let mut catalog = json!({"data":[base]});
+        overlay_model_catalog(&mut catalog, &json!({"model": extended}));
+        let model = &catalog["data"][0];
+        assert_eq!(model["reasoning"], false);
+        assert_eq!(model["effort_levels"], json!([]));
+        assert_eq!(model["output_modalities"], json!(["text"]));
+        assert_eq!(model["pricing"], json!({"input":1,"output":2.5}));
+        assert_eq!(model["supported_endpoint_types"], json!(["openai"]));
+        assert_eq!(model["raw"], json!({"supported_endpoint_types":["raw"]}));
     }
 
     #[test]

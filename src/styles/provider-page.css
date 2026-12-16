@@ -866,6 +866,41 @@
   color: color-mix(in srgb, var(--color-content) 45%, transparent);
 }
 
+.provider-model-settings {
+  max-height: min(62vh, 560px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding-right: 2px;
+}
+
+.provider-dialog-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--color-content) 8%, transparent);
+}
+
+.provider-dialog-section > h3 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: color-mix(in srgb, var(--color-content) 68%, transparent);
+}
+
+.provider-dialog-hint {
+  font-size: 11px;
+  line-height: 1.5;
+  color: color-mix(in srgb, var(--color-content) 45%, transparent);
+}
+
+.provider-dialog-note {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.5;
+  color: color-mix(in srgb, var(--color-content) 45%, transparent);
+}
+
 .provider-field-error {
   font-size: 11px;
   color: var(--color-diff-del-fg);

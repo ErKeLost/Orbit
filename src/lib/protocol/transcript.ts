@@ -378,7 +378,21 @@ export function reduceEvent(state: Transcript, event: Event): Transcript {
       const preview = message.role === 'user' ? state.messages.findIndex(isQueuedPreview) : -1
       const base = preview >= 0 ? keepMessages(state, (_, index) => index !== preview) : state
       const messages = [...base.messages, entry]
-      return { ...base, messages, active: message.role === 'assistant' ? messages.length - 1 : base.active }
+      // A delivered user message must also leave Pi's pending queue row even if
+      // `queue_update` is delayed or lost; otherwise the composer keeps showing
+      // the already-sent text as still queued.
+      let queue = base.queue
+      if (message.role === 'user' && (queue.steering.length || queue.followUp.length)) {
+        const sent = messagePlainText(message).trim()
+        const removeSent = (items: readonly string[]) => {
+          const index = items.findIndex(text => text.trim() === sent)
+          return index < 0 ? items : [...items.slice(0, index), ...items.slice(index + 1)]
+        }
+        const steering = removeSent(queue.steering)
+        const followUp = removeSent(queue.followUp)
+        if (steering !== queue.steering || followUp !== queue.followUp) queue = { steering: [...steering], followUp: [...followUp] }
+      }
+      return { ...base, messages, queue, active: message.role === 'assistant' ? messages.length - 1 : base.active }
     }
     case 'message_update': {
       const delta = event.assistantMessageEvent

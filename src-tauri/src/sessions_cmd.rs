@@ -78,6 +78,8 @@ pub async fn list_sessions(app: AppHandle, cwd: String) -> Result<Value, String>
         let sessions = crate::sessions::list_project_sessions(&project(&cwd)?)?;
         #[cfg(desktop)]
         let sessions = sessions.into_iter().filter_map(|mut row| {
+            // A brand-new chat that never received a message is a draft, not history.
+            if row.message_count == 0 { return None; }
             if let Some(base) = &base {
                 if row.id.as_deref().is_some_and(|id| crate::shadow_v3::should_hide_prewarm_session(base, id, Path::new(&row.path))) { return None; }
                 if let Some(owner) = crate::shadow_v3::owning_root(base, Path::new(&row.cwd)) {

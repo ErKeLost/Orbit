@@ -2900,7 +2900,19 @@ pub fn pi_send(project: String, command: Value, state: State<'_, Bridge>) -> Res
 
 #[tauri::command(async)]
 pub fn pi_disconnect(app: AppHandle, project: String, state: State<'_, Bridge>) {
+    let closing = state
+        .0
+        .lock()
+        .ok()
+        .and_then(|workers| {
+            workers.get(&project).map(|worker| (worker.v3_session_id.clone(), worker.cwd.clone()))
+        });
     state.stop_project(&project);
+    if let Some((Some(session_id), root)) = closing {
+        if let Ok(base) = crate::shadow_v3::app_base(&app) {
+            crate::shadow_v3::cleanup_empty_v3_session(&base, &session_id, &root);
+        }
+    }
     crate::remote::publish_connection_closed(&app, &project);
 }
 

@@ -6,8 +6,9 @@ import { desktopRuntime, mobileRuntime, native, workspaceBackend } from "./runti
 
 /** Rust commands that are not connection state: providers, models, MCP,
  *  settings, image and speech configuration, computer-use. */
-export type ProviderModelSettings={contextWindow?:number|null;maxTokens?:number|null;name?:string|null}
-export type ProviderModelOverrides={contextWindow?:number;maxTokens?:number;name?:string}
+export type ProviderModelCost={input?:number;output?:number;cacheRead?:number;cacheWrite?:number;imageOutput?:number}
+export type ProviderModelOverrides={contextWindow?:number;maxTokens?:number;name?:string;reasoning?:boolean;input?:string[];outputModalities?:string[];thinkingLevelMap?:Record<string,string|null>;cost?:ProviderModelCost;supported_endpoint_types?:string[];supported_parameters?:string[]}
+export type ProviderModelSettings={contextWindow?:number|null;maxTokens?:number|null;name?:string|null;reasoning?:boolean|null;input?:string[]|null;outputModalities?:string[]|null;thinkingLevelMap?:Record<string,string|null>|null;cost?:ProviderModelCost|null;supported_endpoint_types?:string[]|null;supported_parameters?:string[]|null}
 export type ProviderModel={
   id:string
   name?:string
@@ -19,6 +20,8 @@ export type ProviderModel={
   reasoning?:boolean
   effort_levels?:string[]
   pricing?:Record<string,number>
+  supported_endpoint_types?:string[]
+  supported_parameters?:string[]
   raw?:Record<string,unknown>
   overrides?:ProviderModelOverrides
 }

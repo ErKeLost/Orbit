@@ -36,7 +36,7 @@ import { ProviderModelList } from "../features/providers/ProviderModelList";
 import { DefaultChatModel } from "../features/providers/DefaultChatModel";
 import { cachedCatalog, forgetCatalog, loadCatalog, rememberCatalog } from "../features/providers/provider-catalog";
 import { activateRuntimeProvider, activateSavedProvider, saveAndActivate, syncAndActivate } from "../features/providers/provider-actions";
-import { mergeConfiguredModels } from "../features/providers/model-settings";
+import { applyModelOverrides, mergeConfiguredModels } from "../features/providers/model-settings";
 import { ModelSettingsDialog } from "../features/providers/ModelSettingsDialog";
 import { mergeRuntimeProviders } from "../features/providers/runtime-providers";
 import "../styles/provider-page.css";
@@ -347,18 +347,13 @@ function ProviderSettingsEditor({
     forgetCatalog(selected.id);
     setModelSettingsSaved(true);
     // Save is entirely local and must not require a successful discovery request.
-    update({ models: displayedModels.map(model => model.id === editingModel.id ? {
-      ...model, overrides: result.overrides,
-      ...(result.overrides.name !== undefined ? { name: result.overrides.name } : { name: undefined }),
-      ...(result.overrides.contextWindow !== undefined ? { context_window: result.overrides.contextWindow } : { context_window: undefined }),
-      ...(result.overrides.maxTokens !== undefined ? { max_output_tokens: result.overrides.maxTokens } : { max_output_tokens: undefined }),
-    } : model) });
+    update({ models: displayedModels.map(model => model.id === editingModel.id ? applyModelOverrides(model, result.overrides) : model) });
     const [refreshed] = await Promise.all([
       profiles.refetch(),
       queryClient.invalidateQueries({ queryKey: ["pi", "models"] }),
     ]);
     const effective = refreshed.data?.find(profile => profile.id === selected.id)?.models;
-    if (effective) update({ models: effective });
+    if (effective) update({ models: mergeConfiguredModels(displayedModels, effective) });
     gooeyToast.success("模型配置已保存", { description: "当前运行配置未改变；下次重新连接或应用配置后生效。", showTimestamp: false });
   }
 

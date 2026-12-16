@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.155
+
+- **模型配置全部可调**：在「编辑模型配置」中除了显示名称、上下文长度、最大输出外，现在还可以调整 Thinking/reasoning、输入/输出类型、Effort 档位、每百万 tokens 价格以及端点类型/支持参数；保存仍写入 Pi 原生 `modelOverrides`，留空即跟随接口目录，Pi 实际使用的字段会立即生效。
+- **修复空会话保留**：点击「新对话」后没有发送消息就离开的草稿会话不再出现在会话历史中；启动和关闭无消息 V3 会话时会自动清理其 JSONL 与 Shadow 分支/工作树，旧版本遗留的空会话也会被回收。
+- **修复发送后输入框残留旧消息**：排队/引导消息一旦真正投递（`message_start`）就从队列中移除，即使 `queue_update` 迟到也不会在输入框中继续显示；发送成功后会再次核对并清除未改动的旧草稿，同时不会覆盖用户刚输入的新内容。
+- **修复“本轮改动”卡片在运行中追加消息后消失**：以本轮首个 Run 开始前的 checkpoint 作为基线，用户中途发送引导/排队消息不再把基线推进到编辑之后，本轮文件改动继续显示。
+
 ## v1.0.154
 
 - **codemode 调用默认展开，每一行显示「Run code 标题」**：

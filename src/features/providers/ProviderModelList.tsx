@@ -48,10 +48,10 @@ function ModelDetails({ model, onUse, onEdit, disabled, imageDefault }: { model:
         <div><dt>最大输出</dt><dd>{display(model.max_output_tokens)}</dd></div>
         <div><dt>输入类型</dt><dd>{display(inputs)}</dd></div>
         <div><dt>输出类型</dt><dd>{display(outputs)}</dd></div>
-        <div><dt>端点类型</dt><dd>{display(model.raw?.supported_endpoint_types)}</dd></div>
+        <div><dt>端点类型</dt><dd>{display(model.supported_endpoint_types ?? model.raw?.supported_endpoint_types)}</dd></div>
         <div><dt>Thinking / reasoning</dt><dd>{display(model.reasoning)}</dd></div>
         <div><dt>Effort 档位</dt><dd>{efforts ? efforts.join("、") || "不支持" : "目录未提供"}</dd></div>
-        <div><dt>支持参数</dt><dd>{display(model.raw?.supported_parameters)}</dd></div>
+        <div><dt>支持参数</dt><dd>{display(model.supported_parameters ?? model.raw?.supported_parameters)}</dd></div>
         <div><dt>价格（美元 / 百万 tokens）</dt><dd>{formatPricing(model.pricing)}</dd></div>
       </dl>
       <Button variant="outline" className="provider-use-model" disabled={disabled} onClick={onUse}><Icon name="check" />使用此模型</Button>
