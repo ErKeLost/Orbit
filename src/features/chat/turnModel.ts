@@ -313,7 +313,7 @@ export function buildTurnTimeline(
  * The agent's own prose on the work timeline: narration that titles its phase
  * and stays on the rail in full. Sub-agent envelopes (role `custom`) are not.
  */
-export function isNarration(step: Pick<TurnStep, "kind" | "role">) {
+function isNarration(step: Pick<TurnStep, "kind" | "role">) {
   return step.kind === "note" && step.role === "assistant";
 }
 

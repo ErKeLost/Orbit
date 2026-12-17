@@ -721,7 +721,7 @@ function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false, workspa
  * opens or closes every work group at once; each group can also be toggled
  * individually. Prose is never hidden by either.
  */
-export const ActivityPhases = memo(function ActivityPhases({
+const ActivityPhases = memo(function ActivityPhases({
   timeline,
   tools,
   done,
