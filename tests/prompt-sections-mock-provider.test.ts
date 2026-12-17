@@ -170,9 +170,12 @@ test("real provider request keeps every prompt section and lets handlers after g
       expect({ tag, count: occurrences(systemText, tag) }).toEqual({ tag, count: 1 })
     }
     // The prompt the model actually receives carries both mapped paths and the
-    // handling rule for the shadow worktree.
-    expect(systemText).toContain(`Original project workspace: ${JSON.stringify(project)}`)
-    expect(systemText).toContain(`Session worktree to use instead: ${JSON.stringify(worktree)}`)
+    // handling rule for the shadow worktree. The root map is written with
+    // forward slashes (Windows included), so both sides are compared that way.
+    const slashes = (value: string) => value.replace(/\\/g, "/")
+    const promptText = slashes(systemText)
+    expect(promptText).toContain(`Original project workspace: ${JSON.stringify(slashes(project))}`)
+    expect(promptText).toContain(`Session worktree to use instead: ${JSON.stringify(slashes(worktree))}`)
     expect(systemText).toContain("Treat the session worktree as the project root")
     expect(systemText).toContain("Orbit automatically checkpoints your worktree changes")
     expect(systemText).toContain("early section survives")
