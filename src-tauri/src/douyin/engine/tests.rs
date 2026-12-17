@@ -219,7 +219,10 @@ fn stale_comments_are_dropped() {
 fn the_poll_loop_starts_with_the_feature_and_reports_why_it_stopped_working() {
     let f = Fixture::new("loop");
     f.core.save_config(Config { enabled: true, ..f.config() }).unwrap();
-    assert_eq!(f.state(), "idle");
+    // The poller may already have picked the enabled flag up by the time we
+    // look: both the not-yet-started and the first-poll states are right here,
+    // and the wait below is what actually proves the loop started.
+    assert!(matches!(f.state().as_str(), "idle" | "polling"), "state right after enabling: {}", f.state());
     f.seed_videos();
     f.write("comments-7300000000000000001.json", &comments_body(&[("11", "在循环里收到的", "甲", false, "")]));
     wait_until("the first poll ran", 15, || f.core.lock().poller.last_poll_at.is_some());

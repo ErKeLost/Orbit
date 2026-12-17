@@ -157,7 +157,13 @@ test("real provider request keeps every prompt section and lets handlers after g
     await session.prompt("first prompt")
     expect(requests).toHaveLength(1)
     const body = requests[0]
-    const systemText = body.messages.filter((m: any) => m.role === "system").map((m: any) => typeof m.content === "string" ? m.content : JSON.stringify(m.content)).join("\n")
+    // Text parts are joined as text; stringifying the array would double the
+    // JSON escaping of a Windows path and no longer match the prompt.
+    const systemText = body.messages.filter((m: any) => m.role === "system").map((m: any) => typeof m.content === "string"
+      ? m.content
+      : Array.isArray(m.content)
+        ? m.content.map((part: any) => (typeof part?.text === "string" ? part.text : "")).join("\n")
+        : String(m.content)).join("\n")
     // Computer Use registers its tool on macOS only; elsewhere the section is
     // deliberately dropped, so it is expected only where the tool exists.
     for (const tag of TAGS.filter(tag => tag !== "computer_use_mode" || process.platform === "darwin")) {

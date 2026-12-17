@@ -2519,9 +2519,11 @@ mod tests {
             assert!(!conflict.success);
             assert_eq!(conflict.code, 1);
             let text = String::from_utf8_lossy(&conflict.stdout).into_owned();
+            // Read the way the call sites do: with `-z`, conflicted files run until
+            // the first empty field and informational messages follow it.
             let (tree, rest) = if name_only_z {
                 let mut parts = text.split('\0');
-                (parts.next().unwrap_or("").to_string(), parts.filter(|part| !part.is_empty()).map(str::to_string).collect::<Vec<_>>())
+                (parts.next().unwrap_or("").to_string(), parts.take_while(|part| !part.is_empty()).map(str::to_string).collect::<Vec<_>>())
             } else {
                 let mut lines = text.lines();
                 (lines.next().unwrap_or("").trim().to_string(), lines.filter_map(|line| line.strip_prefix("CONFLICT (")).filter_map(|rest| rest.split_once("): ")).map(|(_, file)| file.rsplit(" in ").next().unwrap_or(file).trim().to_string()).collect())
