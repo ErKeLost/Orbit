@@ -4,10 +4,18 @@ import { existsSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, resolve } from "node:path"
 import { parseModelReference } from "../src-tauri/resources/subagents/model-ref"
-import { MAX_ACTIVE_CHILDREN, modelVisibleOutput, SubagentRuntime } from "../src-tauri/resources/subagents/runtime"
 import { filterForkSession } from "../src-tauri/resources/subagents/fork"
 import type { AgentNode, AgentSnapshot } from "../src-tauri/resources/subagents/types"
-import { registerSubagentTools, SUBAGENT_TOOL_NAMES } from "../src-tauri/resources/subagents/tools"
+
+// The runtime resolves the worker's control-surface extension from the
+// environment when it loads. Inside an Orbit session the harness exports its
+// own entry for its Pi, and the fake Pi below would be handed that file
+// instead of the one this repository builds. Cleared before the import, put
+// back in `afterAll`.
+const originalEntry = process.env.ORBIT_SUBAGENT_ENTRY
+delete process.env.ORBIT_SUBAGENT_ENTRY
+const { MAX_ACTIVE_CHILDREN, modelVisibleOutput, SubagentRuntime } = await import("../src-tauri/resources/subagents/runtime")
+const { registerSubagentTools, SUBAGENT_TOOL_NAMES } = await import("../src-tauri/resources/subagents/tools")
 
 const fakePi = resolve(import.meta.dir, "fixtures/fake-pi-rpc.mjs")
 
@@ -106,6 +114,7 @@ function makeRuntime(
 function useFakePi() {
   process.env.ORBIT_PI_NODE_PATH = testNode
   process.env.ORBIT_PI_CLI_PATH = fakePi
+  delete process.env.ORBIT_SUBAGENT_ENTRY
 }
 
 /** Poll until `check` passes or the deadline elapses. */
@@ -130,6 +139,8 @@ afterEach(async () => {
 })
 
 afterAll(() => {
+  if (originalEntry === undefined) delete process.env.ORBIT_SUBAGENT_ENTRY
+  else process.env.ORBIT_SUBAGENT_ENTRY = originalEntry
   for (const [name, value] of ambientAgentEnv) {
     if (value === undefined) delete process.env[name]
     else process.env[name] = value

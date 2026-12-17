@@ -29,6 +29,8 @@ mod cookie_import;
 mod attachments;
 mod bridge;
 mod computer_use;
+mod companion;
+mod killswitch;
 mod gui_settings;
 mod mcp;
 mod pi_session;
@@ -488,6 +490,7 @@ pub fn run() {
         .manage(power::KeepAwake::new())
         .manage(pty_term::PtyHost::new())
         .manage(screen::ScreenHost::default())
+        .manage(companion::CompanionHost::default())
         .manage(browser_view::BrowserViewHost::default())
         .invoke_handler(tauri::generate_handler![
             #[cfg(target_os = "macos")]
@@ -746,6 +749,13 @@ pub fn run() {
             quick_composer::quick_hide,
             quick_composer::quick_send,
             quick_composer::quick_scope,
+            companion::companion_show,
+            companion::companion_hide,
+            companion::companion_geometry,
+            companion::companion_set_pill,
+            companion::companion_visible,
+            killswitch::companion_escape_watch,
+            killswitch::companion_escape_status,
             artifacts::artifacts_list,
             artifacts::artifacts_get,
             artifacts::artifacts_upsert,

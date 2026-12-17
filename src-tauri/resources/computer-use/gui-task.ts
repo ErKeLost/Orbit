@@ -8,6 +8,7 @@ import { connectDriver } from "./cua/driver.ts"
 import { assertDriverPermissions } from "./cua/binary.ts"
 import { DriverUnavailableError } from "./cua/errors.ts"
 import { runCuaTask, visionMode } from "./loop/engine.ts"
+import { applyCompanionMode, companionEngineFlags } from "./companion-mode.ts"
 
 const taskSchema = {
   type: "object",
@@ -64,7 +65,7 @@ export function registerGuiTask(pi: ExtensionAPI): void {
     promptGuidelines: cua ? CUA_GUIDELINES : LEGACY_GUIDELINES,
     parameters: taskSchema,
     async execute(_toolCallId, params, signal, onUpdate, ctx) {
-      const input = params as GuiTaskInput
+      const input = applyCompanionMode(params as GuiTaskInput)
       const emit = (event: GuiTaskEvent) => publishProgress(onUpdate, event)
       // The Cua Driver engine is the default; the legacy ax_control engine stays
       // selectable until parity is verified on real tasks.
@@ -87,6 +88,8 @@ export function registerGuiTask(pi: ExtensionAPI): void {
             vision,
             // Perception-extension regions (AGPL; never bundled) are separate.
             visualFallback,
+            // Companion mode is a harness decision; the model cannot loosen it.
+            ...companionEngineFlags(),
             confirm: ctx?.hasUI ? (summary: string) => ctx.ui.confirm("确认桌面操作", summary, { signal }) : undefined,
           })
           return { content: [{ type: "text", text: formatResult(input, result) }], details: result }
@@ -165,6 +168,7 @@ function progressText(event: GuiTaskEvent): string {
   if (event.type === "launching") return `正在连接 ${String(event.payload.app ?? "桌面应用")}`
   if (event.type === "observed") return `已读取界面 · ${event.payload.candidateCount ?? 0} 个 AX 候选`
   if (event.type === "decided") return `Jev 选择 ${operationLabel(event.payload.operation)} · ${event.payload.latencyMs ?? 0}ms`
+  if (event.type === "confirming") return `等待确认：${String(event.payload.summary ?? "")}`
   if (event.type === "acted") return `已执行 ${operationLabel(event.payload.operation)} · ${String(event.payload.outcome ?? "已交付")}`
   return String(event.status)
 }

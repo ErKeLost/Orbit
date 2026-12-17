@@ -5,13 +5,14 @@ import { DriverToolError, DriverUnavailableError, escalationOf, type EscalationR
 import { noteDroppedCandidates, observe } from "../cua/observation.ts"
 import type { CuaCandidate, CuaObservation, VisualRegion } from "../cua/types.ts"
 import { applyPolicy, boundCandidates } from "../candidates/policy.ts"
+import { deniedSlots } from "../candidates/typed-text.ts"
 import { buildCandidates, indexByIdentity } from "../candidates/sources.ts"
 import { wantsGeometry } from "../candidates/geometry.ts"
 import { chooseAction, isRetryableChoiceError, type JevChoice, type JevChoiceInput } from "../choice/jev.ts"
 import { captureVisionImage, type VisionImage } from "../vision/image.ts"
 import { RepeatBrake, StallTracker } from "./stall.ts"
 import { beginPaste } from "./paste.ts"
-import { validateTaskInput, type GuiTaskEvent, type GuiTaskFailure, type GuiTaskInput, type GuiTaskMetrics, type GuiTaskResult, type GuiTaskStatus, type GuiTaskTrace } from "../gui-task-contract.ts"
+import { validateTaskInput, type GuiTaskEvent, type GuiTaskFailure, type GuiTaskInput, type GuiTaskMetrics, type GuiTaskResult, type GuiTaskStatus, type GuiTaskTarget, type GuiTaskTrace } from "../gui-task-contract.ts"
 
 /** Predicted probability for finishing without an explicit done round trip. */
 const COMPLETION_THRESHOLD = 0.75
@@ -119,13 +120,23 @@ export type CuaEngineDeps = {
   visualFallback?: boolean
   /** Attach a screenshot to the chooser. See `VisionMode`. */
   vision?: VisionMode
+  /**
+   * Companion guide mode: the loop resolves and points at targets, then moves
+   * on without delivering anything. No gate applies because nothing runs.
+   */
+  guide?: boolean
+  /**
+   * Companion drive mode: the first escalated delivery at a target is
+   * approved up front. A risky label still asks every time.
+   */
+  drive?: boolean
 }
 
 export async function runCuaTask(
   input: GuiTaskInput,
   deps: CuaEngineDeps,
 ): Promise<GuiTaskResult> {
-  const { driver, signal, decide = chooseAction, emit = () => undefined, confirm, visualFallback = false, vision = "off" } = deps
+  const { driver, signal, decide = chooseAction, emit = () => undefined, confirm, visualFallback = false, vision = "off", guide = false, drive = false } = deps
   validateTaskInput(input)
   const startedAt = Date.now()
   const deadline = startedAt + input.budget.maxDurationMs
@@ -199,6 +210,7 @@ export async function runCuaTask(
     }
     if (has("ax_window_unresolved")) return { stage: "observe", branch: "ax-unresolved", detail: text, hint: "该应用在跑，但它持有的窗口没有任何辅助功能对象——WindowServer 里能看到 window_id，AX 里却是 0 个 AXWindow——所以驱动读不到元素，按设计也拒绝在看不见的窗口上后台操作。常见原因是被最小化、被隐藏、在别的 Space，或进程还在但窗口已经被应用释放。引擎已经先试过激活、必要时重启该应用；走到这里说明它是你正在使用的前台应用（引擎不会重启你正在用的应用），或重启后窗口仍不可达。请在 Dock 上点一下该应用确认窗口真的显示出来，或退出它再重试。这不代表该应用不支持辅助功能，不要据此改用其它方式。" }
     if (has("invalid choice answer")) return { stage: "decide", branch: "answer-shape", detail: text, hint: "the model returned a malformed answer; retrying usually succeeds" }
+    if (has("typed-text policy")) return { stage: "risk-gate", branch: "typed-text", detail: text, hint: "the prepared text names a command the policy never types; prepare a different value" }
     if (has("max_tokens_exceeded")) return { stage: "decide", branch: "request-size", detail: text, hint: "the observation plus the offer set exceeded the model input budget" }
     if (status === "needs_review") {
       if (has("declined") || has("refused by the user")) return { stage: "risk-gate", branch: "declined", detail: text, hint: "the user declined this step; ask for it explicitly or do it by hand" }
@@ -217,10 +229,24 @@ export async function runCuaTask(
     metrics.elapsedMs = Math.max(0, Date.now() - startedAt)
     if (note) trace.push({ step: decisions, stateId: observation?.fingerprint ?? "unobserved", note })
     const failure = classifyFailure(status, note, error)
+    // The companion overlay ends its current intent on this one event, whatever
+    // the status, so a refused, stalled or aborted run never leaves a ring on
+    // screen. It is emitted before the return so every exit path has it.
+    emit({ type: "status", step: decisions, status, payload: { final: true, status, note, actions, decisions, goalVerified } })
     return { status, appLaunched, goalVerified, lastAction, actions, decisions, evidence: observation?.context.slice(0, 2_000) ?? "", metrics, trace, ...(failure ? { failure } : {}) }
   }
 
   if (signal?.aborted) return finish("aborted")
+
+  // A prepared value the typed-text policy denies is refused before anything is
+  // observed: the chooser never sees slot values, so this is the one place the
+  // person's keyboard is protected from the plan (Freefall's gate, ported).
+  const denied = deniedSlots(input.textSlots, process.platform === "win32" ? "windows" : process.platform === "linux" ? "linux" : "macos")
+  if (denied.size) {
+    const described = [...denied].map(([id, reason]) => `${id} (${reason})`).join(", ")
+    return finish("needs_review", undefined, `prepared text is denied by the typed-text policy: ${described}`)
+  }
+  const deniedSlotIds = new Set(denied.keys())
 
   // ---- resolve the app and its window -------------------------------------
   const launchStarted = performance.now()
@@ -321,6 +347,7 @@ export async function runCuaTask(
         repeatedTargets: repeat.blocked,
         reobserveAllowed: !reobserveWithheld,
         doneAllowed: !doneWithheld,
+        deniedSlotIds,
       })
       return boundCandidates(policyCandidates)
     }
@@ -361,6 +388,9 @@ export async function runCuaTask(
     }
 
     const decisionStarted = performance.now()
+    // Per-step wall time for the companion's caption (Freefall's six clocks,
+    // lightly): the chooser's own latency is in `latencyMs`, this includes retries.
+    let decisionWallMs = 0
     let choice: JevChoice
     const wantsImage = vision === "always" || (vision === "auto" && isAmbiguous(offered, lastConfidence))
     const image: VisionImage | undefined = wantsImage
@@ -391,7 +421,8 @@ export async function runCuaTask(
         return finish("error", observation, safeError(retryError), retryError)
       }
     } finally {
-      metrics.decisionMs += performance.now() - decisionStarted
+      decisionWallMs = performance.now() - decisionStarted
+      metrics.decisionMs += decisionWallMs
     }
     decisions++
     lastConfidence = choice.confidence
@@ -402,11 +433,12 @@ export async function runCuaTask(
     if (!selected) return finish("error", observation, "the chooser selected a candidate outside the current offer set")
     const entry: GuiTaskTrace = { step: decisions, stateId: observation.fingerprint, operation: selected.legacyOperation, candidateId: selected.id, candidate: selected.description, confidence: choice.confidence, source: "jev", ...(visionNote ? { note: visionNote } : {}) }
     trace.push(entry)
-    emit({ type: "decided", step: decisions, status: "running", payload: { operation: selected.legacyOperation, candidate: selected.description, confidence: choice.confidence, model: choice.model, latencyMs: choice.latencyMs } })
+    emit({ type: "decided", step: decisions, status: "running", payload: { operation: selected.legacyOperation, candidate: selected.description, confidence: choice.confidence, model: choice.model, latencyMs: choice.latencyMs, decisionMs: Math.round(decisionWallMs), target: targetOf(selected, observation), risky: requiresConfirmation(selected, approvedEscalations, { autoApproveEscalation: drive }) } })
 
     if (selected.operation === "abstain") return finish("blocked", observation, "the chooser found no supplied action that can advance the goal")
     if (selected.operation === "done") {
-      const undelivered = (input.textSlots ?? []).filter(slot => !usedSlotIds.has(slot.id))
+      // Guide never delivers, so an undelivered slot is not evidence against `done`.
+      const undelivered = guide ? [] : (input.textSlots ?? []).filter(slot => !usedSlotIds.has(slot.id))
       if (undelivered.length) {
         history.push(`done was rejected: prepared text ${undelivered.map(slot => slot.id).join(", ")} was never entered`)
         triedHere.add("done")
@@ -469,13 +501,26 @@ export async function runCuaTask(
 
     // ---- risk gate ---------------------------------------------------------
     const before = observation
+    // Guide resolves and points, then moves on: nothing is delivered, so no
+    // gate applies. The pointed-at candidate is spent for this screen so the
+    // chooser advances to the next step instead of naming the same target.
+    if (guide) {
+      entry.outcome = "guide_pointed"
+      history.push(`guide: ${selected.legacyOperation} ${selected.label ?? selected.description.split(";")[0]} was pointed at, not delivered`)
+      // Spend the target only while others remain: emptying the offer set
+      // would end the run as blocked before the chooser can say done.
+      if (offered.filter(candidate => candidate.tool).length > 1) triedHere.add(selected.id)
+      continue
+    }
     // A label that names a hard-to-undo action (the goal allowed it, but that is
     // not a confirmation), and a change-class delivery that exists only on the
     // escalated rung, both need a human before they run. Without a confirmation
     // surface the step does not execute at all, exactly as the browser engine's
     // risk gate behaves.
-    if (requiresConfirmation(selected, approvedEscalations)) {
+    if (requiresConfirmation(selected, approvedEscalations, { autoApproveEscalation: drive })) {
       const summary = confirmationSummary(selected)
+      // The companion shows the pill on this event; the prompt itself is `confirm`.
+      emit({ type: "confirming", step: decisions, status: "running", payload: { summary, operation: selected.legacyOperation, candidate: selected.description, target: targetOf(selected, before) } })
       if (!confirm) return finish("needs_review", before, `${summary}，但当前没有可确认的界面 (no confirmation UI available)`)
       const accepted = await confirm(summary).catch(() => false)
       if (!accepted) return finish("needs_review", before, `用户拒绝 (the user declined): ${summary}`)
@@ -488,6 +533,7 @@ export async function runCuaTask(
 
     // ---- deliver -----------------------------------------------------------
     const actionStarted = performance.now()
+    let actionWallMs = 0
     let effect: string | undefined
     let escalation: string | undefined
     try {
@@ -543,9 +589,10 @@ export async function runCuaTask(
       if (budgetExhausted()) return finish("timeout", before, safeError(error), error)
       return finish("error", before, safeError(error), error)
     } finally {
-      metrics.actionMs += performance.now() - actionStarted
+      actionWallMs = performance.now() - actionStarted
+      metrics.actionMs += actionWallMs
     }
-    emit({ type: "acted", step: decisions, status: "running", payload: { operation: selected.legacyOperation, candidate: selected.description, outcome: effect } })
+    emit({ type: "acted", step: decisions, status: "running", payload: { operation: selected.legacyOperation, candidate: selected.description, outcome: effect, actionMs: Math.round(actionWallMs), target: targetOf(selected, before) } })
 
     // ---- verify against the successor observation --------------------------
     const settleStarted = performance.now()
@@ -747,9 +794,11 @@ const EMPTY_APPROVALS: ReadonlySet<string> = new Set()
  *   UI and tedious with one. The first escalation at a target is approved once;
  *   that target's later attempts are the same decision the user already made.
  */
-export function requiresConfirmation(candidate: CuaCandidate, approved: ReadonlySet<string> = EMPTY_APPROVALS): boolean {
+export function requiresConfirmation(candidate: CuaCandidate, approved: ReadonlySet<string> = EMPTY_APPROVALS, options: { autoApproveEscalation?: boolean } = {}): boolean {
   if (candidate.risky === true) return true
   if (candidate.escalated !== true || !CHANGE_OPERATIONS.has(candidate.operation)) return false
+  // Drive mode approves escalation up front; a risky label above still asks.
+  if (options.autoApproveEscalation) return false
   const target = escalatedTarget(candidate)
   return target === undefined || !approved.has(target)
 }
@@ -757,6 +806,24 @@ export function requiresConfirmation(candidate: CuaCandidate, approved: Readonly
 /** The target an escalated candidate is a second attempt at, without the rung suffix. */
 export function escalatedTarget(candidate: CuaCandidate): string | undefined {
   return candidate.identity?.replace(/:(fg|px)$/, "")
+}
+
+/**
+ * The chosen element's rectangle and the driven window's, both in screen
+ * points, for the companion overlay. A candidate carries no frame of its own:
+ * the element row it was built from does, found again by its snapshot-bound
+ * token. A pointer-route candidate has no element and so no frame; the
+ * companion then shows the orb at the window and draws no ring rather than
+ * guess a rectangle from screenshot pixels.
+ */
+export function targetOf(candidate: CuaCandidate, observation: CuaObservation | undefined): GuiTaskTarget {
+  const frame = candidate.elementToken ? observation?.elements.find(element => element.elementToken === candidate.elementToken)?.frame : undefined
+  return {
+    ...(frame ? { frame: { x: frame.x, y: frame.y, w: frame.w, h: frame.h } } : {}),
+    ...(observation?.windowBounds ? { window: { ...observation.windowBounds } } : {}),
+    app: observation?.app ?? "",
+    title: observation?.title ?? "",
+  }
 }
 
 function confirmationSummary(candidate: CuaCandidate): string {

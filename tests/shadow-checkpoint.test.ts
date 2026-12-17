@@ -1,8 +1,24 @@
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
-import { describe, expect, test } from "bun:test"
-import { isUnsupportedShadowRoot, registerShadowCheckpoint, toolNeedsV3Environment, toolNeedsWorkspaceWriteLock } from "../src-tauri/resources/shadow-checkpoint.ts"
+import { afterAll, describe, expect, test } from "bun:test"
+
+// The extension reads the harness's shadow-v3 variables when it loads. When
+// these tests run inside Orbit itself (a session's worktree), those variables
+// are set for the harness's own Pi and would switch the module into the v3
+// path, which is not what this file tests. They are cleared before the import
+// and put back at the end.
+const HARNESS_V3_VARS = ["ORBIT_SHADOW_V3_SESSION_ID", "ORBIT_SHADOW_DYNAMIC_V3", "ORBIT_SHADOW_V3_ROOT_MAP", "ORBIT_SHADOW_CONNECTION_ID"]
+const savedV3 = HARNESS_V3_VARS.map(name => [name, process.env[name]] as const)
+for (const name of HARNESS_V3_VARS) delete process.env[name]
+afterAll(() => {
+  for (const [name, value] of savedV3) {
+    if (value === undefined) delete process.env[name]
+    else process.env[name] = value
+  }
+})
+
+const { isUnsupportedShadowRoot, registerShadowCheckpoint, toolNeedsV3Environment, toolNeedsWorkspaceWriteLock } = await import("../src-tauri/resources/shadow-checkpoint.ts")
 
 describe("shadow checkpoint tool classification", () => {
   test("read-only built-ins and read-only custom tools never take the write lock", () => {

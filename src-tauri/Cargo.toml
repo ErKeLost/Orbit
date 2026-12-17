@@ -1,6 +1,6 @@
 [package]
 name = "orbit"
-version = "1.0.161"
+version = "1.0.162"
 default-run = "orbit"
 description = "A local desktop workspace for Orbit"
 authors = ["you"]
@@ -132,8 +132,8 @@ block2 = "=0.6.2"
 # encoding for the H.264 phase is added together with the WebRTC transport.
 objc2 = { version = "=0.6.4", features = ["exception"] }
 raw-window-handle = "=0.6.2"
-objc2-core-foundation = { version = "=0.3.2", features = ["CFArray", "CFDictionary", "CFNumber", "CFString", "CFCGTypes"] }
-objc2-core-graphics = { version = "=0.3.2", features = ["CGDirectDisplay", "CGWindow", "CGEvent"] }
+objc2-core-foundation = { version = "=0.3.2", features = ["CFArray", "CFDictionary", "CFNumber", "CFString", "CFCGTypes", "CFRunLoop"] }
+objc2-core-graphics = { version = "=0.3.2", features = ["CGDirectDisplay", "CGWindow", "CGEvent", "CGEventTypes"] }
 objc2-core-media = { version = "=0.3.2", features = ["CMTime", "CMSampleBuffer", "objc2-core-video"] }
 # The pixel path runs on `apple-cf` (see below) so the iOSurface/pixel-buffer
 # wrappers are shared with the encoder instead of hand-written twice.

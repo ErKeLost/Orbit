@@ -445,6 +445,158 @@ fn git_repo_ok(repo: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// What the merge call sites read off a `merge-tree` run, so the git version
+/// behind it stays their business.
+struct MergeOutput {
+    code: i32,
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// `git merge-tree --write-tree [--name-only -z] --merge-base <base> <ours> <theirs>`.
+///
+/// Git before 2.40 — Apple's Command Line Tools ship 2.39 — has no
+/// `--merge-base`, and on such a machine every merge here failed as a usage
+/// error. On that error the classic three-way `read-tree -m` into a scratch
+/// index stands in: `write-tree` for a clean result; for a conflict, each
+/// unmerged path is rewritten with conflict markers the way the merge engine
+/// does (`merge-file` over its three stages), the tree is written, and the
+/// unmerged paths follow it in `merge-tree`'s layout with exit 1.
+fn merge_tree(repo: &Path, base: &str, ours: &str, theirs: &str, name_only_z: bool) -> Result<MergeOutput, String> {
+    let mut args: Vec<&str> = vec!["merge-tree", "--write-tree"];
+    if name_only_z {
+        args.extend(["--name-only", "-z"]);
+    }
+    args.extend(["--merge-base", base, ours, theirs]);
+    let output = git_repo(repo, &args)?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let usage_error = output.status.code() == Some(129) || stderr.contains("unknown option") || stderr.contains("usage: git merge-tree");
+    if !usage_error {
+        return Ok(MergeOutput { code: output.status.code().unwrap_or(-1), success: output.status.success(), stdout: output.stdout, stderr: output.stderr });
+    }
+    merge_tree_classic(repo, base, ours, theirs, name_only_z)
+}
+
+fn merge_tree_classic(repo: &Path, base: &str, ours: &str, theirs: &str, name_only_z: bool) -> Result<MergeOutput, String> {
+    let scratch = tempfile::tempdir().map_err(|e| format!("无法创建临时目录：{e}"))?;
+    let index = scratch.path().join("index").to_string_lossy().into_owned();
+    let repo_str = repo.to_string_lossy().into_owned();
+    let envs = [("GIT_INDEX_FILE", index.clone())];
+    let git = |args: &[&str]| -> Result<Output, String> {
+        let mut full: Vec<&str> = vec!["--git-dir", &repo_str];
+        full.extend_from_slice(args);
+        git_command(None, &full, &envs)
+    };
+    let read = git(&["read-tree", "-m", base, ours, theirs])?;
+    if !read.status.success() {
+        return Err(format!("git read-tree 失败：{}", String::from_utf8_lossy(&read.stderr).trim()));
+    }
+    let write = git(&["write-tree"])?;
+    if write.status.success() {
+        let tree = String::from_utf8_lossy(&write.stdout).trim().to_string();
+        return Ok(MergeOutput { code: 0, success: true, stdout: format!("{tree}{}", if name_only_z { '\0' } else { '\n' }).into_bytes(), stderr: Vec::new() });
+    }
+    // Conflicts: one record per unmerged stage, `mode SP oid SP stage TAB path NUL`.
+    let unmerged = git(&["ls-files", "-u", "-z"])?;
+    let text = String::from_utf8_lossy(&unmerged.stdout).into_owned();
+    let mut stages: std::collections::BTreeMap<String, [Option<(String, String)>; 4]> = std::collections::BTreeMap::new();
+    for record in text.split('\0').filter(|record| !record.is_empty()) {
+        let Some((meta, path)) = record.split_once('\t') else { continue };
+        let fields: Vec<&str> = meta.split(' ').collect();
+        if fields.len() != 3 {
+            continue;
+        }
+        let stage: usize = fields[2].parse().unwrap_or(0);
+        if (1..=3).contains(&stage) {
+            stages.entry(path.to_string()).or_insert([None, None, None, None])[stage] = Some((fields[0].to_string(), fields[1].to_string()));
+        }
+    }
+    let mut paths: Vec<String> = Vec::new();
+    for (path, stage) in &stages {
+        paths.push(path.clone());
+        let ours_stage = stage[2].as_ref();
+        let theirs_stage = stage[3].as_ref();
+        let base_blob = stage[1].as_ref().map(|(_, oid)| oid.clone()).unwrap_or_default();
+        let ours_blob = ours_stage.map(|(_, oid)| oid.clone()).unwrap_or_default();
+        let theirs_blob = theirs_stage.map(|(_, oid)| oid.clone()).unwrap_or_default();
+        let mode = ours_stage.or(theirs_stage).map(|(mode, _)| mode.clone()).unwrap_or_else(|| "100644".to_string());
+        let blob = if mode == "120000" { ours_blob.clone() } else { merge_blobs_with_markers(repo, scratch.path(), &base_blob, &ours_blob, &theirs_blob)? };
+        let updated = git(&["update-index", "--add", "--cacheinfo", &format!("{mode},{blob},{path}")])?;
+        if !updated.status.success() {
+            return Err(format!("git update-index 失败：{}", String::from_utf8_lossy(&updated.stderr).trim()));
+        }
+    }
+    let write = git(&["write-tree"])?;
+    if !write.status.success() {
+        return Err(format!("git write-tree 失败：{}", String::from_utf8_lossy(&write.stderr).trim()));
+    }
+    let tree = String::from_utf8_lossy(&write.stdout).trim().to_string();
+    let mut stdout = tree;
+    if name_only_z {
+        for path in &paths {
+            stdout.push('\0');
+            stdout.push_str(path);
+        }
+        stdout.push('\0');
+    } else {
+        stdout.push('\n');
+        for path in &paths {
+            stdout.push_str(&format!("CONFLICT (content): Merge conflict in {path}\n"));
+        }
+    }
+    Ok(MergeOutput { code: 1, success: false, stdout: stdout.into_bytes(), stderr: Vec::new() })
+}
+
+/// `git merge-file` over the three blobs, as text with conflict markers. A
+/// missing side reads as an empty file, which is what `merge-tree` assumes too.
+fn merge_blobs_with_markers(repo: &Path, dir: &Path, base: &str, ours: &str, theirs: &str) -> Result<String, String> {
+    let write_side = |name: &str, oid: &str| -> Result<PathBuf, String> {
+        let path = dir.join(name);
+        if oid.is_empty() {
+            fs::write(&path, b"").map_err(|e| format!("无法写入临时文件：{e}"))?;
+            return Ok(path);
+        }
+        let blob = git_repo(repo, &["cat-file", "blob", oid])?;
+        if !blob.status.success() {
+            return Err(format!("git cat-file 失败：{}", String::from_utf8_lossy(&blob.stderr).trim()));
+        }
+        fs::write(&path, &blob.stdout).map_err(|e| format!("无法写入临时文件：{e}"))?;
+        Ok(path)
+    };
+    let base_path = write_side("base", base)?;
+    let ours_path = write_side("ours", ours)?;
+    let theirs_path = write_side("theirs", theirs)?;
+    let merged = std::process::Command::new("git")
+        .arg("merge-file")
+        .arg("-p")
+        .arg("-L")
+        .arg("ours")
+        .arg("-L")
+        .arg("base")
+        .arg("-L")
+        .arg("theirs")
+        .arg(&ours_path)
+        .arg(&base_path)
+        .arg(&theirs_path)
+        .output()
+        .map_err(|e| format!("无法运行 git：{e}"))?;
+    // merge-file exits with the number of conflicts (negative on error); only
+    // a negative code is an error, and then there is no content to keep.
+    if merged.status.code().unwrap_or(0) < 0 {
+        return Err(format!("git merge-file 失败：{}", String::from_utf8_lossy(&merged.stderr).trim()));
+    }
+    let merged_path = dir.join(format!("merged-{}", std::process::id()));
+    fs::write(&merged_path, &merged.stdout).map_err(|e| format!("无法写入临时文件：{e}"))?;
+    // Written into the merge's own repository, not whatever cwd resolves to.
+    let hashed = git_repo(repo, &["hash-object", "-w", &merged_path.to_string_lossy()])?;
+    fs::remove_file(&merged_path).ok();
+    if !hashed.status.success() {
+        return Err(format!("git hash-object 失败：{}", String::from_utf8_lossy(&hashed.stderr).trim()));
+    }
+    Ok(String::from_utf8_lossy(&hashed.stdout).trim().to_string())
+}
+
 fn ensure_repo(base: &Path, root: &Path) -> Result<PathBuf, String> {
     let repo = repo_for(base, root);
     if repo.join("HEAD").is_file() {
@@ -678,14 +830,14 @@ fn reconcile_roots_locked_with(base: &Path, roots: &[PathBuf], recover_pending: 
             });
             continue;
         }
-        let output = git_repo(&repo, &["merge-tree", "--write-tree", "--name-only", "-z", "--merge-base", &base_tree, &main_tree, &original_tree])?;
-        if !matches!(output.status.code(), Some(0 | 1)) {
+        let output = merge_tree(&repo, &base_tree, &main_tree, &original_tree, true)?;
+        if !matches!(output.code, 0 | 1) {
             return Err(format!("Shadow Git external merge-tree failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
         }
         let stdout = std::str::from_utf8(&output.stdout).map_err(|_| "Shadow Git external merge output is not UTF-8")?;
         let mut fields = stdout.split('\0');
         let merged_tree = fields.next().filter(|field| !field.is_empty()).ok_or("external merge-tree did not return a tree")?.to_owned();
-        let conflicted = !output.status.success();
+        let conflicted = !output.success;
         let conflict_files: Vec<String> = if conflicted {
             fields.take_while(|field| !field.is_empty()).map(|file| root.join(file).to_string_lossy().into_owned()).collect()
         } else {
@@ -1024,8 +1176,8 @@ fn align_session_root_locked(entry: &SessionRoot) -> Result<(SessionRoot, bool),
     if base_out.status.success() {
         let merge_base = String::from_utf8_lossy(&base_out.stdout).trim().to_string();
         if !merge_base.is_empty() {
-            let output = git_repo(&repo, &["merge-tree", "--write-tree", "--name-only", "-z", "--merge-base", &merge_base, &branch_head, &main])?;
-            if output.status.success() {
+            let output = merge_tree(&repo, &merge_base, &branch_head, &main, true)?;
+            if output.success {
                 let merged_tree = String::from_utf8_lossy(&output.stdout).split('\0').next().unwrap_or("").trim().to_string();
                 if !merged_tree.is_empty() && merged_tree != branch_tree {
                     let commit = commit_tree(&repo, &merged_tree, Some(&branch_head), &format!("sync shadow main {main} into session"))?;
@@ -1432,14 +1584,14 @@ fn merge_run_locked(base: &Path, session_id: &str, run_id: &str, repair_limit: O
                 continue;
             }
         }
-        let output = git_repo(&repo, &["merge-tree", "--write-tree", "--name-only", "-z", "--merge-base", &run_root.base_commit, &main, branch])?;
-        if !matches!(output.status.code(), Some(0 | 1)) {
+        let output = merge_tree(&repo, &run_root.base_commit, &main, branch, true)?;
+        if !matches!(output.code, 0 | 1) {
             return Err(format!("Shadow Git merge-tree failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
         }
         let stdout = std::str::from_utf8(&output.stdout).map_err(|_| "Shadow Git merge output is not UTF-8")?;
         let mut fields = stdout.split('\0');
         let tree = fields.next().filter(|field| !field.is_empty()).ok_or("merge-tree did not return a tree")?.to_owned();
-        let conflicted = !output.status.success();
+        let conflicted = !output.success;
         if conflicted {
             conflict_files.extend(fields.take_while(|field| !field.is_empty()).map(|file| worktree.join(file).to_string_lossy().into_owned()));
         }
@@ -1782,10 +1934,10 @@ pub(crate) fn revert_run(base: &Path, run_id: &str) -> Result<MergeOutcome, Stri
         let Some(merge_commit) = root.merged_main_commit.clone() else { continue };
         let before = git_repo_ok(&repo, &["rev-parse", &format!("{merge_commit}~1")])?.trim().to_string();
         let main = main_commit(&repo)?;
-        let output = git_repo(&repo, &["merge-tree", "--write-tree", "--merge-base", &merge_commit, &before, &main])?;
+        let output = merge_tree(&repo, &merge_commit, &before, &main, false)?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let tree = stdout.lines().next().unwrap_or("").trim().to_string();
-        if !output.status.success() || tree.is_empty() {
+        if !output.success || tree.is_empty() {
             for line in stdout.lines().skip(1) {
                 if let Some(rest) = line.strip_prefix("CONFLICT (") {
                     if let Some((_, file)) = rest.split_once("): ") {
@@ -2320,6 +2472,67 @@ pub fn shadow_v3_recover_transactions(app: tauri::AppHandle) -> Result<usize, St
 
 #[cfg(test)]
 mod tests {
+    /// `merge_tree` agrees with `merge-tree` on a clean merge and a conflict,
+    /// on git that has `--merge-base` and (as with Apple's 2.39) on git that
+    /// does not: the fallback must still return a tree with markers and the
+    /// conflicted paths in the same layout.
+    #[test]
+    fn merge_tree_agrees_on_clean_and_conflicting_merges_on_any_git() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| git_command(Some(&repo), args, &[]).unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        let commit = |message: &str, files: &[(&str, &str)]| {
+            for (name, body) in files {
+                fs::write(repo.join(name), body).unwrap();
+            }
+            run(&["add", "-A"]);
+            let mut command = std::process::Command::new("git");
+            command.current_dir(&repo).args(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", message]);
+            assert!(command.status().unwrap().success());
+            String::from_utf8_lossy(&git_command(Some(&repo), &["rev-parse", "HEAD"], &[]).unwrap().stdout).trim().to_string()
+        };
+        let base = commit("base", &[("keep", "k\n")]);
+        run(&["checkout", "-q", "-b", "theirs"]);
+        let theirs = commit("theirs", &[("theirs.txt", "t\n")]);
+        run(&["checkout", "-q", "main"]);
+        let ours = commit("ours", &[("ours.txt", "o\n")]);
+        let git_dir = repo.join(".git");
+        let clean = merge_tree(&git_dir, &base, &ours, &theirs, true).unwrap();
+        assert!(clean.success);
+        let fields = String::from_utf8_lossy(&clean.stdout).into_owned();
+        let mut parts = fields.split('\0');
+        let tree = parts.next().unwrap_or("").to_string();
+        assert!(!tree.is_empty());
+        let names = git_repo_ok(&git_dir, &["ls-tree", "--name-only", &tree]).unwrap();
+        for expected in ["keep", "ours.txt", "theirs.txt"] {
+            assert!(names.lines().any(|line| line.trim() == expected), "merged tree lacks {expected}: {names}");
+        }
+        // Conflicting changes to the same file.
+        run(&["checkout", "-q", "theirs"]);
+        let conflicting = commit("theirs-conflict", &[("keep", "theirs\n")]);
+        run(&["checkout", "-q", "main"]);
+        let conflicted = commit("ours-conflict", &[("keep", "ours\n")]);
+        for name_only_z in [true, false] {
+            let conflict = merge_tree(&git_dir, &base, &conflicted, &conflicting, name_only_z).unwrap();
+            assert!(!conflict.success);
+            assert_eq!(conflict.code, 1);
+            let text = String::from_utf8_lossy(&conflict.stdout).into_owned();
+            let (tree, rest) = if name_only_z {
+                let mut parts = text.split('\0');
+                (parts.next().unwrap_or("").to_string(), parts.filter(|part| !part.is_empty()).map(str::to_string).collect::<Vec<_>>())
+            } else {
+                let mut lines = text.lines();
+                (lines.next().unwrap_or("").trim().to_string(), lines.filter_map(|line| line.strip_prefix("CONFLICT (")).filter_map(|rest| rest.split_once("): ")).map(|(_, file)| file.rsplit(" in ").next().unwrap_or(file).trim().to_string()).collect())
+            };
+            assert!(!tree.is_empty(), "a conflicted merge still carries a tree with markers");
+            assert_eq!(rest, vec!["keep".to_string()]);
+            let content = git_repo_ok(&git_dir, &["show", &format!("{tree}:keep")]).unwrap();
+            assert!(content.contains("<<<<<<<") && content.contains(">>>>>>>"), "conflict markers expected:\n{content}");
+        }
+    }
+
     use super::*;
     use serde_json::json;
 

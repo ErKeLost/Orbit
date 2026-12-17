@@ -195,8 +195,25 @@ export type GuiTaskResult = {
   trace: GuiTaskTrace[]
   failure?: GuiTaskFailure
 }
+/**
+ * Where on screen a step is about to act, for the companion overlay.
+ *
+ * `frame` is the chosen element's rectangle and `window` the driven window's
+ * rectangle, both in screen points (the driver reports element frames in that
+ * space). Either may be absent: reserved candidates have no frame, and a
+ * window whose geometry the driver did not report has no rectangle. The
+ * companion must draw nothing for a missing frame rather than guess.
+ */
+export type GuiTaskTarget = {
+  frame?: { x: number; y: number; w: number; h: number }
+  window?: { x: number; y: number; w: number; h: number }
+  app: string
+  title: string
+}
+
 export type GuiTaskEvent = {
-  type: "launching" | "observed" | "decided" | "acted" | "status"
+  /** `confirming` is emitted right before a confirmation prompt is shown. */
+  type: "launching" | "observed" | "decided" | "confirming" | "acted" | "status"
   step: number
   status: GuiTaskStatus | "running"
   payload: Record<string, unknown>

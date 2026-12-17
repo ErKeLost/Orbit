@@ -1,0 +1,64 @@
+[
+  {
+    "id": "lesson-mxq25zvx",
+    "title": "动 companion/CU 代码前先同步 references/freefall 到上游最新",
+    "rule": "Freefall 是 Orbit companion（语音+屏幕 agent）的参考实现，上游每天都在提交修复。任何会话在动 src/features/companion、src/companion、src-tauri/src/companion.rs 或 computer-use 的 policy/engine 之前，先在 references/freefall 里 `git fetch --depth 1 origin main && git checkout FETCH_HEAD`，用 `git diff --stat <旧pin> FETCH_HEAD` 看变更，重点读 safety/gate.py（拒绝规则）、act/interrupt.py（打断）、brain/loop.py（流式去重）、app/Sources/FreefallClient/UI/Overlay.swift（浮层不抢焦点）和 FreefallCore/CommandBox.swift（几何钳制）的 diff，把新规则/修复合并进 Orbit 对应模块后再继续。",
+    "anchors": [
+      {
+        "path": ".gitmodules",
+        "line": 20,
+        "lineHash": "b17431da4653ea06",
+        "prevHash": "665dede4dffa9d8d",
+        "nextHash": "3eda9e3ba13c1ca5"
+      },
+      {
+        "path": "references/freefall/src/freefall/safety/gate.py",
+        "line": 1,
+        "lineHash": "b5e17f59f8b039c2",
+        "prevHash": "",
+        "nextHash": "7c321f9d23185d0f"
+      },
+      {
+        "path": "references/freefall/app/Sources/FreefallClient/UI/Overlay.swift",
+        "line": 1,
+        "lineHash": "27abcba5e975f16e",
+        "prevHash": "",
+        "nextHash": "6e6828d696424e58"
+      }
+    ],
+    "createdAt": 1797421186797,
+    "verifiedAt": 1797421186797
+  },
+  {
+    "id": "lesson-mxq4d4hf",
+    "title": "Orbit 会话内跑测试要隔离 harness 环境变量；git 2.39 无 merge-tree --merge-base",
+    "rule": "在 Orbit 自己的会话里跑 bun/cargo 测试时，harness 导出的环境变量会泄漏进测试：ORBIT_SHADOW_V3_SESSION_ID / ORBIT_SHADOW_DYNAMIC_V3 / ORBIT_SHADOW_V3_ROOT_MAP / ORBIT_SHADOW_CONNECTION_ID 会把 shadow-checkpoint 切到 v3 路径，ORBIT_SUBAGENT_ENTRY 会让 subagent runtime 把 app 的入口文件传给假 Pi；而且这些变量有的在模块加载时就被捕获（const），测试体里再清已晚。凡测试这类模块，必须在 import 之前 delete 这些变量（动态 import + afterAll 恢复）。另：Apple 命令行工具的 git 是 2.39，不支持 `git merge-tree --merge-base`（2.40+），shadow_v3 已加 `merge_tree_three_way` 回退（read-tree -m + write-tree / ls-files -u），不要删。",
+    "anchors": [
+      {
+        "path": "src-tauri/src/shadow_v3.rs",
+        "line": 580,
+        "lineHash": "d10b36aa74a59bcf",
+        "prevHash": "cd5a050f2ab1ff11",
+        "nextHash": "6920c558acff343b",
+        "symbolHint": "pub(crate) fn checkpoint_iteration("
+      },
+      {
+        "path": "src-tauri/resources/subagents/runtime.ts",
+        "line": 153,
+        "lineHash": "4b84f1de490f3b99",
+        "prevHash": "0b1772daae7b6755",
+        "nextHash": "382f568b49b37022"
+      },
+      {
+        "path": "src-tauri/resources/shadow-checkpoint.ts",
+        "line": 36,
+        "lineHash": "e1c66f6bcd0d01a8",
+        "prevHash": "d10b36aa74a59bcf",
+        "nextHash": "b6bb5cb268b61219",
+        "symbolHint": "function connectionId(): string {"
+      }
+    ],
+    "createdAt": 1797424878579,
+    "verifiedAt": 1797424878579
+  }
+]

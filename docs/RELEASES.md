@@ -6,6 +6,17 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.162
+
+- **新增「伙伴浮层」（Companion）：按住说话，Orbit 在屏幕上圈出它要碰的位置**（Freefall 的 Talk-it-clicks 在 Orbit 上的落地）：
+  - 任何应用里按住 `⌃⇧Space` 说话（可在设置 → 语音里改，被占用时自动回退默认），松开即断句；Rime 做耳朵和嘴，Pi 只写目标，Jev 只选元素，浮层只是哑显示，永远不抢前台（`focusable(false)` + 点击穿透，只在控件区域接收鼠标）。
+  - `gui_task` 的每一步以 `decided / confirming / acted / finished` 进度流回主窗口：环飞到目标元素（屏幕坐标 → 浮层局部坐标，按显示器工作区钳制）、字幕、确认药丸（和语音里的「可以」回答同一个对话框）、模式条。四种模式 `dry-run / background / drive / guide` 由 harness 设定（`/gui-companion-mode`），模型改不了，只能更保守。
+  - **Esc ×2 停止**：Freefall 的 kill switch——只读 CGEvent tap（独立线程 + 自己的 run loop），任何应用里 1 秒内连按两次 Esc 即停掉正在跑的操作、切断播报、收起浮层；需要「输入监控」权限，没有时其余停止方式（`⌃⇧Escape`、浮层按钮）照常，设置页会说明。
+  - **要输入文本的拒绝表**（移植自 Freefall `safety/gate.py`）：`curl … | sh` 及包装/命令替换/解释器变体、`sudo`、`rm -rf`、`dd if=`、`mkfs`、`diskutil erase`、`csrutil disable`、fork bomb 在观察之前就被拒（`needs_review`，失败分支 `risk-gate/typed-text`）；按 shell 读法反混淆（`''` 拆词、`${IFS}`、续行、`$'…'` 解码并在 NUL 截断），Windows 命令列表只拒命令位。
+- **修复在 Apple 命令行工具 git（2.39）上影子检查点合并永远读成 conflict**：`git merge-tree --merge-base` 是 2.40 才有的选项；现在遇到用法错误时回退到经典三方 `read-tree -m` + `write-tree` / `ls-files -u`，新旧 git 对干净合并与冲突路径的判定一致。
+- **修复在 Orbit 自己的会话里跑测试时 harness 环境变量泄漏**：`ORBIT_SHADOW_V3_SESSION_ID` / `ORBIT_SUBAGENT_ENTRY` 会把 shadow-checkpoint 切到 v3 路径、让子 Agent runtime 传入 app 的入口文件；两个测试文件改为加载模块前隔离这些变量。
+- 参考实现 Freefall 作为只读 submodule 收进 `references/freefall`（上游 `4367cb8`），设计文档见 `docs/COMPANION.md`。
+
 ## v1.0.161
 
 - **聊天气泡改成 Ordered Timeline 渲染**：保留 `Working for / Worked for` 作为整轮全局计时器和工作过程折叠开关；assistant 正文与连续工作块（工具/Thinking）按实际发生顺序平级排列，正文不再作为 phase headline、也不再被包进全局 `zen-fold-rail`。折叠只收起工作块，不影响正文位置和可读性；每个工作块仍可单独展开，最终回答保持原样式与复制/引用/分支操作。

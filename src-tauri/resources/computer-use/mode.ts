@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
 import { engineName, registerGuiTask } from "./gui-task.ts"
+import { companionMode, companionModeNote, registerCompanionMode } from "./companion-mode.ts"
 
 export const COMPUTER_USE_TOOL_NAMES = ["gui_task"] as const
 
@@ -63,6 +64,9 @@ export function applyComputerUseMode(active: string[], available: string[], enab
 export function registerComputerUseMode(pi: ExtensionAPI, publishTools: (ctx: { ui: { setStatus(key: string, text: string | undefined): void } }) => void): void {
   const supported = process.platform === "darwin"
   if (supported) registerGuiTask(pi)
+  // The companion overlay's mode is set per session by the main window; it is
+  // registered here so it lives and resets with the Computer Use tools.
+  registerCompanionMode(pi)
   pi.registerCommand("gui-computer-use-mode", {
     description: "GUI: enable or disable Computer Use tools",
     handler: async (args, ctx) => {
@@ -83,6 +87,9 @@ export function registerComputerUseMode(pi: ExtensionAPI, publishTools: (ctx: { 
       delete event.systemPromptOptions.sections.computer_use_mode
       return
     }
-    event.systemPromptOptions.sections.computer_use_mode = computerUseInstructions().trim()
+    // A non-default companion mode is named in the prompt so the planner does
+    // not claim a click that the harness will not deliver.
+    const note = companionMode() === "background" ? "" : `\n${companionModeNote()}`
+    event.systemPromptOptions.sections.computer_use_mode = `${computerUseInstructions()}${note}`.trim()
   })
 }

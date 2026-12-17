@@ -27,3 +27,6 @@
 [submodule "eta"]
 	path = references/eta
 	url = https://github.com/0xfe-project/eta.git
+[submodule "freefall"]
+	path = references/freefall
+	url = https://github.com/walidboulanouar/freefall.git

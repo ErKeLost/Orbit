@@ -41,6 +41,8 @@ export type PolicyContext = {
   reobserveAllowed?: boolean
   /** False once `done` has been refused on this screen without new evidence. */
   doneAllowed?: boolean
+  /** Slot ids whose prepared text the typed-text policy denies; never offered. */
+  deniedSlotIds?: ReadonlySet<string>
 }
 
 export function applyPolicy(candidates: readonly CuaCandidate[], context: PolicyContext): CuaCandidate[] {
@@ -54,6 +56,9 @@ export function applyPolicy(candidates: readonly CuaCandidate[], context: Policy
     if (candidate.identity && context.repeatedTargets.has(candidate.identity)) return false
     if (candidate.operation === "reobserve" && context.reobserveAllowed === false) return false
     if (candidate.operation === "done" && context.doneAllowed === false) return false
+    // Defense in depth: a denied slot is refused before observation; should a
+    // candidate carrying one still be built, it never reaches the chooser.
+    if (candidate.slotId && context.deniedSlotIds?.has(candidate.slotId)) return false
     if (!candidate.slotId && context.triedHere.has(candidate.id) && candidate.operation !== "reobserve") return false
     return true
   })

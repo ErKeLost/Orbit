@@ -187,6 +187,13 @@ const EXCLUDED: Record<string, string> = {
   quick_hide: "hides a desktop-only window",
   quick_send: "delivers into the desktop's main window",
   quick_scope: "tells the desktop-only window where the main window is",
+  companion_show: "shows the desktop-only overlay; the phone has no screen to draw a ring on",
+  companion_hide: "hides the desktop-only overlay",
+  companion_geometry: "places the desktop-only overlay over a window on the desktop's screen",
+  companion_set_pill: "the desktop-only overlay reports its own click-through rectangle",
+  companion_visible: "asks whether the desktop-only overlay is on screen",
+  companion_escape_watch: "starts the desktop-only Esc×2 event tap",
+  companion_escape_status: "asks whether the desktop-only Esc×2 tap is live and permitted",
   // 钉钉桥接的「这台机器的账号与环境」那一半。收件箱、发送和状态是镜像的：在手机上
   // 确认一条草稿和在桌面上点确认是同一个手势。登录要在桌面上弹浏览器授权，安装会在
   // 这台机器上跑 npm，设置里的 dws 路径是这台机器上要被当子进程启动的可执行文件。
