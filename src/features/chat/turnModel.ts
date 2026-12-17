@@ -42,6 +42,11 @@ export type Phase = {
   steps: TurnStep[];
 };
 
+/** One node of the ordered turn timeline: assistant prose or a work group. */
+export type TimelineSegment =
+  | { kind: "prose"; key: string; step: TurnStep; answer: boolean }
+  | { kind: "work"; key: string; phase: Phase };
+
 type ProjectedTurn = {
   /** The user message that opened the turn, if any. */
   user?: DisplayMessage;
@@ -53,6 +58,8 @@ type ProjectedTurn = {
   images: TurnStep[];
   /** The final answer's prose (and images), shown outside the fold. */
   answer: TurnStep[];
+  /** Ordered prose + work-group sequence for the turn. */
+  timeline: TimelineSegment[];
   /** Special rows (bash executions, compaction summaries) that stand alone. */
   specials: DisplayMessage[];
   /** The final assistant message, for copy/branch/time. */
@@ -198,7 +205,7 @@ export function projectTurn(
 ): ProjectedTurn {
   const first = items[0];
   if (first?.message.role === "user") {
-    return { user: first, items: [], work: [], images: [], answer: [], specials: [] };
+    return { user: first, items: [], work: [], images: [], answer: [], timeline: [], specials: [] };
   }
   const specials = items.filter((item) => SPECIAL_ROLES.has(item.message.role));
   const assistant = items.filter((item) => !SPECIAL_ROLES.has(item.message.role));
@@ -224,6 +231,9 @@ export function projectTurn(
     (step) => step.kind === "image" && step.part?.type === "toolCall" && !tools[step.part.id ?? ""]?.isError,
   );
   const imageKeys = new Set(imageSteps.map((step) => step.key));
+  // A leading assistant thinking-only message before the first tool call is
+  // part of the first work group, not its own prose paragraph. It stays in
+  // `work` so the renderer can fold it with the tool it introduces.
   const workRest = steps.filter((step) => !imageKeys.has(step.key));
   // The answer is the trailing prose of the turn: what the model wrote after
   // its last tool call. Prose that leads into a call is narration for the work
@@ -239,14 +249,64 @@ export function projectTurn(
   while (cut > 0 && isContent(workRest[cut - 1]!)) cut -= 1;
   const answer = workRest.filter((step, index) => index >= cut || (step.kind === "image" && step.part?.type === "image"));
   const answerKeys = new Set(answer.map((step) => step.key));
+  const work = workRest.filter((step) => !answerKeys.has(step.key));
   return {
     items,
-    work: workRest.filter((step) => !answerKeys.has(step.key)),
+    work,
     images: imageSteps,
     answer,
+    timeline: buildTurnTimeline(steps.filter((step) => !imageKeys.has(step.key)), tools, answerKeys, imageKeys),
     specials,
     last,
   };
+}
+
+/**
+ * Ordered timeline projection: assistant prose segments and grouped work
+ * segments in the order they actually occurred. Prose is a first-class
+ * sibling of each work group (never a phase headline); the final answer is
+ * the trailing prose segment and keeps its answer styling.
+ */
+export function buildTurnTimeline(
+  steps: TurnStep[],
+  tools: Record<string, Tool>,
+  answerKeys: ReadonlySet<string> = new Set(),
+  imageKeys: ReadonlySet<string> = new Set(),
+): TimelineSegment[] {
+  const segments: TimelineSegment[] = [];
+  let workBatch: TurnStep[] = [];
+  const flushWork = () => {
+    if (workBatch.length === 0) return;
+    for (const phase of buildPhases(workBatch, tools)) {
+      segments.push({ kind: "work", key: `work:${phase.key || phase.steps[0]?.key || segments.length}`, phase });
+    }
+    workBatch = [];
+  };
+  // A leading assistant thinking-only message before the first tool call is
+  // part of the first work group (not its own paragraph): the reader sees
+  // "Working…" then the tool summary, with the thinking folded inside it.
+  let leadingThink = true;
+  for (const step of steps) {
+    if (imageKeys.has(step.key)) continue;
+    if (step.kind === "note") {
+      flushWork();
+      segments.push({ kind: "prose", key: `prose:${step.key}`, step, answer: answerKeys.has(step.key) });
+      continue;
+    }
+    if (step.kind === "think" && leadingThink && workBatch.length === 0) {
+      workBatch.push(step);
+      continue;
+    }
+    leadingThink = false;
+    if (step.kind === "image" && step.part?.type === "image") {
+      flushWork();
+      segments.push({ kind: "prose", key: `prose:${step.key}`, step, answer: true });
+      continue;
+    }
+    workBatch.push(step);
+  }
+  flushWork();
+  return segments;
 }
 
 /**
@@ -258,8 +318,10 @@ export function isNarration(step: Pick<TurnStep, "kind" | "role">) {
 }
 
 /**
- * Groups work into phases the way Orbit does: a line the agent wrote starts
- * a new phase and titles it; thinking sits inside the current phase.
+ * Groups consecutive work steps into phases. Assistant prose is not a phase
+ * headline anymore: it is projected as its own timeline segment. A `custom`
+ * note (sub-agent envelope etc.) that sits inside a work run still starts a
+ * new phase and titles it.
  */
 export function buildPhases(steps: TurnStep[], tools: Record<string, Tool>): Phase[] {
   const phases: Phase[] = [];
@@ -270,23 +332,16 @@ export function buildPhases(steps: TurnStep[], tools: Record<string, Tool>): Pha
     return current;
   };
   for (const step of steps) {
+    if (step.kind === "note") {
+      if (!isNarration(step)) {
+        open("note", step);
+      }
+      continue;
+    }
     if (step.kind === "think") {
-      // Thinking that follows a tool call belongs to the next thing the agent
-      // writes (the narration and the call it introduces), not to the step that
-      // just ran: it opens a fresh phase, which that narration then titles.
       if (!current || current.steps.some((earlier) => earlier.kind === "tool" || earlier.kind === "image")) current = open("think");
       current.steps.push(step);
       if (!current.key) current.key = step.key;
-      continue;
-    }
-    if (step.kind === "note") {
-      const narrating = current?.kind === "think" || current?.kind === "note";
-      if (!current || !narrating || current.headline) {
-        open("note", step);
-      } else {
-        current.headline = step;
-        current.kind = "note";
-      }
       continue;
     }
     if (!current) current = open("other");
@@ -296,6 +351,11 @@ export function buildPhases(steps: TurnStep[], tools: Record<string, Tool>): Pha
       const category = workCategory(toolName(step.part, tools));
       if (current.kind === "think" || current.kind === "note" || current.kind === "other") current.kind = category;
     }
+  }
+  for (const phase of phases) {
+    // A custom-note headline is rendered as the phase title; keep its text out
+    // of the step list so it is not printed twice.
+    if (phase.headline) phase.steps = phase.steps.filter((step) => step.key !== phase.headline?.key);
   }
   return phases;
 }
@@ -378,10 +438,8 @@ export function proseSummary(text: string) {
 }
 
 export function phaseTitle(phase: Phase, tools: Record<string, Tool>, live: boolean) {
-  if (phase.headline?.text) {
-    const summary = proseSummary(phase.headline.text);
-    if (summary) return summary;
-  }
+  // Assistant prose is no longer a phase headline; a remaining headline is a
+  // custom (non-assistant) note that still introduces this work group.
   return workSummaryLine(phase.steps, tools, live);
 }
 

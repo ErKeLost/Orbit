@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ActivityPhases } from "../src/features/chat/Transcript";
+import { WorkSteps } from "../src/features/chat/Transcript";
 import { codemodeTitle, projectTurn, toolLabel, workSummaryLine } from "../src/features/chat/turnModel";
 import type { DisplayMessage, Part, Tool } from "../src/lib/protocol";
 
@@ -51,7 +51,7 @@ describe("codemode phases", () => {
   };
 
   test("open by default, every script titled", () => {
-    const html = renderToStaticMarkup(<ActivityPhases steps={projectTurn(items, tools, false).work} tools={tools} done />);
+    const html = renderToStaticMarkup(<WorkSteps steps={projectTurn(items, tools, false).work} tools={tools} done />);
     expect(html).toContain('aria-label="收起 调用了 2 个工具 · 1 个失败 的步骤"');
     expect(html).toContain("核查 Gemini API 条款");
     expect(html).toContain("查询 Antigravity 条款");

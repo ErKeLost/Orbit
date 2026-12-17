@@ -50,9 +50,8 @@ import { WebSearchTool } from "./web-search";
 import { useImageSrc } from "../../lib/media-src";
 import { resultSites, urlHost, urlOrigin } from "./web-search-site";
 import {
-  buildPhases,
+  buildTurnTimeline,
   formatWorkingDuration,
-  isNarration,
   workCategory,
   phaseTitle,
   projectTurn,
@@ -64,6 +63,7 @@ import {
   userImages,
   userText,
   type Phase,
+  type TimelineSegment,
   type TurnStep,
 } from "./turnModel";
 import { splitQuote } from "./quote";
@@ -634,40 +634,20 @@ function StepRow({ step, tools, workspaceBusy = false }: { step: TurnStep; tools
 }
 
 /**
- * Orbit `ActivityPhaseGroup`. A phase row is the second level: the headline is
- * the agent's own narration, or a tally of what this phase is doing. Its steps
- * (Run rows, thinking text) are the third level and stay folded until the
- * reader opens them — during a run too: the streaming prose lives in the answer
- * area, so nothing is hidden by keeping detail shut. The reader's own toggle
- * still wins.
- *
- * 叙述（模型自己写给用户的正文）是它引出的那几步的标题行：整段 markdown 站在
- * rail 上，不截成一行摘要；回合结束、折叠区收起后它也留着，收掉的只是工具行。
- * 正文不能包在 <button> 里——它要能选、能复制——所以展开步骤的开关是旁边那个
- * 图标，鼠标悬停在整行上会变成箭头。
+ * A work group in the ordered timeline. It is only the tool/thinking batch —
+ * it never owns assistant prose. The summary row stays visible while the group
+ * is in the timeline; its individual steps (tools, thinking) open/close on
+ * their own (global fold + per-group toggle), without affecting prose.
  */
-function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false, workspaceBusy = false }: { phase: Phase; tools: Record<string, Tool>; live: boolean; /** 折叠区是否展开（运行中总是展开）：摘要行和步骤都显示；收起时 rail 上只留叙述。 */ foldOpen: boolean; defaultOpen?: boolean; workspaceBusy?: boolean }) {
+function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false, workspaceBusy = false }: { phase: Phase; tools: Record<string, Tool>; live: boolean; foldOpen: boolean; defaultOpen?: boolean; workspaceBusy?: boolean }) {
   const [override, setOverride] = useState<boolean | null>(null);
   const hasWorkflow = phase.steps.some((step) => step.part && toolName(step.part, tools) === "run_workflow");
-  // 默认只开第二层：阶段行（"正在运行 7 条命令"）一眼可见，具体每一步
-  // （Run 命令、思考原文）收在它下面，要点一下才展开；多阶段编排工作流直接展开
-  // 子 Agent 列表，让用户一眼看到每个可点击的独立子会话。codemode 同理：每一次
-  // 调用都是一段有标题的脚本（「Run code 核查 Gemini API 条款」），默认摊开。
   const hasCodemode = phase.steps.some((step) => isCodemodeCall(step.part, tools));
-  // Auto-open workflow/codemode phases only while the work fold itself is open;
-  // settled turns keep their fold shut and must not mount every codemode script
-  // (or step row) just because narration keeps the rail mounted. A manual
-  // toggle on a narration row can still open that phase from the closed fold.
-  const open = override ?? (foldOpen && (defaultOpen || hasWorkflow || hasCodemode));
-  const title = phaseTitle(phase, tools, live);
-  const headline = phase.headline;
-  const narration = headline && isNarration(headline) ? (headline.text ?? "").trim() : "";
-
-  // 折叠区收起后，rail 上只留模型自己写的叙述；摘要行（「运行了 6 条命令」）
-  // 跟工具行一起收进「Worked for…」。
-  if (!foldOpen && !narration) return null;
-
-  if (!headline && phase.steps.length === 1) {
+  // A single non-thinking step has no second level to disclose: show the row
+  // itself (the global fold still controls whether the work area is visible).
+  // A lone thinking step still gets the summary row + expandable reasoning.
+  if (phase.steps.length === 1 && phase.kind !== "think" && !phase.headline && !foldOpen) return null;
+  if (phase.steps.length === 1 && phase.kind !== "think" && !phase.headline) {
     if (isPendingQuestion(phase.steps[0], tools)) return null;
     if (isQuestionStep(phase.steps[0], tools)) return <StepRow step={phase.steps[0]} tools={tools} workspaceBusy={workspaceBusy} />;
     return (
@@ -679,78 +659,27 @@ function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false, workspa
       </div>
     );
   }
-  if (headline && narration) {
-    const hasSteps = phase.steps.length > 0;
+  if (phase.steps.length === 0 && phase.headline?.text) {
     return (
-      <div className="flex min-w-0 flex-col">
-        <div className="group flex min-w-0 items-start gap-1.5 py-1">
-          {hasSteps ? (
-            <button
-              type="button"
-              aria-expanded={open}
-              aria-label={open ? "收起这段叙述之后的步骤" : "展开这段叙述之后的步骤"}
-              onClick={() => setOverride(!open)}
-              className="relative mt-[5px] flex size-[22px] shrink-0 items-center justify-center"
-            >
-              <PhaseIcon kind={phase.kind} className="group-hover:opacity-0" />
-              <ChevronRight
-                className={`absolute size-3.5 text-ink-3 opacity-0 transition-transform duration-200 group-hover:opacity-100 ${open ? "rotate-90" : ""}`}
-                strokeWidth={1.75}
-              />
-            </button>
-          ) : (
-            <PhaseIcon kind={phase.kind} className="mt-[9px]" />
-          )}
-          {/* 和回答区同一套 24px 行高，图标对齐第一行的中线（py-1 + 12px）。 */}
-          <div
-            data-selectable-agent-response={headline.key}
-            data-chat-message={headline.key}
-            data-chat-message-role="assistant"
-            className="min-w-0 flex-1"
-          >
-            <Markdown content={narration} links="panel" />
-          </div>
+      <div className="flex min-w-0 items-start gap-1.5">
+        <PhaseIcon kind={phase.kind} className="mt-[7px]" />
+        <div className="min-w-0 flex-1">
+          <Markdown content={phase.headline.text} animated={live} links="panel" />
         </div>
-        {hasSteps ? (
-          <div className="zen-phase-body" data-open={open}>
-            {open ? (
-              <div className={live ? "zen-phase-live" : undefined}>
-                <div className="flex min-w-0 flex-col">
-                  {phase.steps.map((step) => (
-                    <div key={step.key} className="zen-phase-step">
-                      <StepRow step={step} tools={tools} workspaceBusy={workspaceBusy} />
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ) : null}
-          </div>
-        ) : null}
       </div>
     );
   }
+  // Auto-open workflow/codemode groups only while the work fold itself is open.
+  // With the fold closed nothing is mounted; handing the user their own toggle
+  // also keeps a settled turn light on long conversations.
+  const open = override ?? (foldOpen && (defaultOpen || hasWorkflow || hasCodemode));
+  const title = phaseTitle(phase, tools, live);
   const label = live ? (
     <Shimmer className="min-w-0 truncate font-sans text-sm" duration={1.6}>{title}</Shimmer>
   ) : (
     <span className="min-w-0 flex-1 truncate font-sans text-sm text-ink-3 transition-colors duration-200 group-hover:text-ink-1">{title}</span>
   );
-  // The label already shows `proseSummary` of the headline. Repeating the same
-  // words underneath is only worth it when the headline is longer than its
-  // summary.
-  const headlineDetail = phase.headline?.text && phase.headline.text.trim() !== title ? phase.headline.text : undefined;
-  if (phase.steps.length === 0) {
-    // A phase that is nothing but prose has nothing to disclose: the label is the
-    // same text (`proseSummary` of it), so rendering a label *and* a body printed
-    // the same paragraph twice. Show it once, the way a lone step is shown.
-    return (
-      <div className="flex min-w-0 items-start gap-1.5">
-        <PhaseIcon kind={phase.kind} className="mt-[7px]" />
-        <div className="min-w-0 flex-1">
-          {phase.headline?.text ? <Markdown content={phase.headline.text} animated={live} links="panel" /> : null}
-        </div>
-      </div>
-    );
-  }
+  if (!foldOpen && override === null) return null;
   return (
     <div className="flex min-w-0 flex-col">
       <button
@@ -773,11 +702,6 @@ function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false, workspa
         {open ? (
           <div className={live ? "zen-phase-live" : undefined}>
             <div className="flex min-w-0 flex-col">
-              {open && headlineDetail ? (
-                <div className="zen-phase-step py-1">
-                  <Markdown content={headlineDetail} animated={live} links="panel" />
-                </div>
-              ) : null}
               {phase.steps.map((step) => (
                 <div key={step.key} className="zen-phase-step">
                   <StepRow step={step} tools={tools} workspaceBusy={workspaceBusy} />
@@ -791,32 +715,82 @@ function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false, workspa
   );
 }
 
+/**
+ * Ordered timeline: prose paragraphs and work groups are siblings in the
+ * order they happened. One global fold state (the top Working/Worked line)
+ * opens or closes every work group at once; each group can also be toggled
+ * individually. Prose is never hidden by either.
+ */
 export const ActivityPhases = memo(function ActivityPhases({
-  steps,
+  timeline,
   tools,
   done,
-  openSteps = false,
   foldOpen = true,
+  defaultOpen = false,
   workspaceBusy = false,
+  onContextMenuItems,
 }: {
-  steps: TurnStep[];
+  timeline: TimelineSegment[];
   tools: Record<string, Tool>;
   done: boolean;
-  /** 直接展开每条阶段里的步骤（内容规则的测试用；界面默认只开到第二层，含 codemode 或编排工作流的阶段除外）。 */
-  openSteps?: boolean;
-  /** 折叠区是否展开；收起时 rail 上只留叙述行。 */
   foldOpen: boolean;
+  defaultOpen?: boolean;
   workspaceBusy?: boolean;
+  /** Context menu for assistant prose segments (the final answer carries copy/branch/quote). */
+  onContextMenuItems?: () => ContextMenuEntry[];
 }) {
-  const phases = useMemo(() => buildPhases(steps, tools), [steps, tools]);
+  const lastWorkIndex = useMemo(() => {
+    for (let index = timeline.length - 1; index >= 0; index -= 1) {
+      if (timeline[index]?.kind === "work") return index;
+    }
+    return -1;
+  }, [timeline]);
   return (
     <div className="flex min-w-0 flex-col gap-1 px-4">
-      {phases.map((phase, index) => (
-        <PhaseGroup key={phase.key || index} phase={phase} tools={tools} live={!done && index === phases.length - 1} defaultOpen={openSteps} foldOpen={foldOpen} workspaceBusy={workspaceBusy} />
-      ))}
+      {timeline.map((segment, index) => segment.kind === "work" ? (
+        <PhaseGroup
+          key={segment.key}
+          phase={segment.phase}
+          tools={tools}
+          live={!done && index === lastWorkIndex}
+          foldOpen={foldOpen}
+          defaultOpen={defaultOpen}
+          workspaceBusy={workspaceBusy}
+        />
+      ) : segment.step.kind === "note" ? (
+        <div
+          key={segment.key}
+          data-selectable-agent-response={segment.step.key}
+          data-chat-message={segment.step.key}
+          data-chat-message-role="assistant"
+          className={`min-w-0 text-ink-1 ${segment.answer ? "pt-3" : "py-1"}`}
+        >
+          <Markdown content={segment.step.text ?? ""} animated={!done || (segment.step.live === true)} links="panel" contextMenuItems={segment.answer ? onContextMenuItems : undefined} />
+        </div>
+      ) : segment.step.part ? (
+        <div key={segment.key} className="px-0 py-1">
+          <StepRow step={segment.step} tools={tools} workspaceBusy={workspaceBusy} />
+        </div>
+      ) : null)}
     </div>
   );
 });
+
+/**
+ * Compatibility wrapper for callers/tests that still hand `ActivityPhases`
+ * raw work steps instead of a projected timeline.
+ */
+export function WorkSteps({ steps, tools, done, openSteps = false, foldOpen = true, workspaceBusy = false }: {
+  steps: TurnStep[];
+  tools: Record<string, Tool>;
+  done: boolean;
+  openSteps?: boolean;
+  foldOpen?: boolean;
+  workspaceBusy?: boolean;
+}) {
+  const timeline = useMemo(() => buildTurnTimeline(steps, tools), [steps, tools]);
+  return <ActivityPhases timeline={timeline} tools={tools} done={done} foldOpen={foldOpen} defaultOpen={openSteps} workspaceBusy={workspaceBusy} />;
+}
 
 /* ---------------------------------------------------------------- footers */
 
@@ -1222,32 +1196,24 @@ const AssistantTurn = memo(
     const workspaceBusy = useMemo(() => workspaceBusyForItems(items, tools), [items, tools]);
     const [workOverride, setWorkOverride] = useState<boolean | null>(null);
     const liveElapsed = useElapsed(startedAt, streaming);
-    const hasWork = turn.work.length > 0 || Boolean(activity);
     // A search is the pages it found, not a step in the fold. The fold closes
     // when the turn settles, and the results would go with it. The plan lives
     // on the composer, not in this turn.
     const searches = useMemo(() => turn.work.filter((step) => step.part && isSearchWidget(step.part, tools)), [turn.work, tools]);
-    const foldWork = useMemo(
-      () => turn.work.filter((step) => !searches.includes(step) && !isTodoStep(step, tools) && !isPendingQuestion(step, tools)),
-      [turn.work, searches, tools],
-    );
-    const hasFold = foldWork.length > 0 || Boolean(activity);
-    // 模型自己写的叙述站在 rail 上，不跟着工具行一起收：折叠区收起后它们仍
-    // 是这一轮的「经过」，点「Worked for…」才展开摘要行和具体步骤。
-    const narrates = foldWork.some(isNarration);
+    // Final answer segments take the `answer` styling; work steps and prose
+    // keys are disjoint, so pass the work keys only to mark trailing prose.
+    const timeline = useMemo(() => {
+      return buildTurnTimeline(turn.work.concat(turn.answer), tools, new Set(turn.answer.filter((s) => s.kind === "note").map((s) => s.key)));
+    }, [turn.work, turn.answer, tools]);
+    const hasWork = timeline.some((segment) => segment.kind === "work") || Boolean(activity);
+    const hasFold = hasWork;
     const answered = turn.answer.length > 0;
     // Work folds behind the "worked for" line. While a turn is running the fold
-    // opens on its own to the phase rows ("正在运行 7 条命令") — that is the
-    // heading the reader is watching — but each phase keeps its own steps shut
-    // until someone asks for them. Once the turn settles the whole fold closes
-    // again, leaving just the timer and the agent's own narration. The reader's
-    // own toggle always wins.
+    // opens on its own to the work groups — that is the summary the reader is
+    // watching — but each group keeps its own steps shut until someone asks for
+    // them. Once the turn settles the whole fold closes again, leaving just the
+    // timer and the assistant prose. The reader's own toggle always wins.
     const workOpen = workOverride ?? streaming;
-    // Only matter when the answer is actually sitting under it. The fold's own
-    // rows and the answer share the same left edge, so with the fold expanded
-    // and only a few pixels between them the answer reads as one more step.
-    // The gap is what makes it "jump out" of Working.
-    const workVisible = hasFold && (workOpen || narrates);
     const duration = elapsedMs ?? (streaming ? liveElapsed : null);
     const foldTitle = streaming ? (
       <Shimmer className="min-w-0 truncate font-sans text-sm" duration={1.6}>
@@ -1326,20 +1292,28 @@ const AssistantTurn = memo(
             <WorkFoldLine title={foldTitle} live={streaming} expandable={hasFold} open={workOpen && hasFold} onToggle={() => setWorkOverride(!workOpen)} />
           </TurnRow>
         ) : null}
-        {hasFold ? (
-          <TurnRow folded={!workOpen && !narrates}>
-            {() => (
-              <div className="zen-fold-rail zen-fold-tail flow-root pl-5">
-                <ActivityPhases steps={foldWork} tools={tools} done={!streaming || answered} foldOpen={workOpen} workspaceBusy={Boolean(workspaceBusy)} />
-                {/* The worker feed is part of this fold, not a sibling of it: it
-                    renders inside the same rail so collapsing "Working…" hides
-                    it too. No extra padding, or its rows would sit to the right
-                    of the activity steps they belong with. */}
-                {activity ? <TurnRow folded={!workOpen}>{activity}</TurnRow> : null}
+        {timeline.length ? (
+          <ActivityPhases timeline={timeline} tools={tools} done={!streaming || answered} foldOpen={workOpen} workspaceBusy={Boolean(workspaceBusy)} onContextMenuItems={assistantMenuItems} />
+        ) : turn.answer.length ? (
+          turn.answer.map((step) =>
+            step.kind === "note" ? (
+              <div
+                key={step.key}
+                data-selectable-agent-response={streaming ? undefined : step.key}
+                data-chat-message={step.key}
+                data-chat-message-role="assistant"
+                className="min-w-0 px-4 pb-1 pt-3 text-ink-1"
+              >
+                <Markdown content={step.text ?? ""} animated={streaming && step.live} links="panel" contextMenuItems={assistantMenuItems} />
               </div>
-            )}
-          </TurnRow>
+            ) : (
+              <div key={step.key} className="px-4 py-1">
+                <StepRow step={step} tools={tools} workspaceBusy={Boolean(workspaceBusy)} />
+              </div>
+            ),
+          )
         ) : null}
+        {activity ? <TurnRow folded={false}>{activity}</TurnRow> : null}
         {searches.length ? (
           <div className="flex min-w-0 flex-col gap-2 px-4 pt-1.5 pb-1">
             {searches.map((step) => (step.part ? <WebSearchTool key={step.key} part={step.part} tools={tools} /> : null))}
@@ -1353,23 +1327,6 @@ const AssistantTurn = memo(
             ))}
           </div>
         ) : null}
-        {turn.answer.map((step, index) =>
-          step.kind === "note" ? (
-            <div
-              key={step.key}
-              data-selectable-agent-response={streaming ? undefined : step.key}
-              data-chat-message={step.key}
-              data-chat-message-role="assistant"
-              className={`min-w-0 px-4 pb-1 text-ink-1 ${index === 0 ? (workVisible || searches.length ? "pt-5" : "pt-3") : "pt-3"}`}
-            >
-              <Markdown content={step.text ?? ""} animated={streaming && step.live} links="panel" contextMenuItems={assistantMenuItems} />
-            </div>
-          ) : (
-            <div key={step.key} className="px-4 py-1">
-              <StepRow step={step} tools={tools} workspaceBusy={Boolean(workspaceBusy)} />
-            </div>
-          ),
-        )}
         {turn.last?.message.errorMessage && !streaming && !workspaceBusy ? <ErrorRow error={turn.last.message.errorMessage} /> : null}
         {!streaming ? <SourcesRow sources={sources} /> : null}
         {!streaming && (answered || hasWork) ? (

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ActivityPhases, TranscriptGroupView } from "../src/features/chat/Transcript";
+import { WorkSteps, TranscriptGroupView } from "../src/features/chat/Transcript";
 import { projectTurn } from "../src/features/chat/turnModel";
 import type { DisplayMessage, Tool } from "../src/lib/protocol";
 
@@ -13,7 +13,7 @@ const visibleCount = (html: string, needle: string) =>
 
 /** The phase rows themselves — the part that now lives behind the fold. */
 const renderWork = (items: DisplayMessage[], tools: Record<string, Tool>, streaming: boolean) =>
-  renderToStaticMarkup(<ActivityPhases steps={projectTurn(items, tools, streaming).work} tools={tools} done={!streaming} openSteps />);
+  renderToStaticMarkup(<WorkSteps steps={projectTurn(items, tools, streaming).work} tools={tools} done={!streaming} openSteps />);
 
 /**
  * Orbit opens the run itself to its phase rows while it is live, and closes
@@ -40,7 +40,7 @@ describe("work fold rendering", () => {
     // 第二层可见：计时行展开，阶段行就在里面。
     expect(html).toContain('aria-label="收起过程"');
     expect(html).toContain('aria-expanded="true"');
-    expect(html).toContain("zen-fold-rail");
+    expect(html).not.toContain("zen-fold-rail");
     expect(html).toContain("shimmer-text");
     expect(html).toContain("正在运行命令");
     // 第三层（思考原文、具体命令）默认不开。

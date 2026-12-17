@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.161
+
+- **聊天气泡改成 Ordered Timeline 渲染**：保留 `Working for / Worked for` 作为整轮全局计时器和工作过程折叠开关；assistant 正文与连续工作块（工具/Thinking）按实际发生顺序平级排列，正文不再作为 phase headline、也不再被包进全局 `zen-fold-rail`。折叠只收起工作块，不影响正文位置和可读性；每个工作块仍可单独展开，最终回答保持原样式与复制/引用/分支操作。
+
 ## v1.0.160
 
 - **Prompt Infrastructure 重构（彻底移除 forceSystemPrompt 覆盖）**：全仓库所有 `before_agent_start` 不再 `return { systemPrompt }`，统一写入 `event.systemPromptOptions.sections.<key>`；Subagent、Browser、Computer、Plan/Goal、Session Guard、Lifecycle Hooks、Workspace、Channel Context、Shadow Git 等模块使用独立 section key，关闭/未激活时清理对应 section，避免跨 Run 残留或覆盖。新增真实 Mock Provider 请求测试 `tests/prompt-sections-mock-provider.test.ts`，确认真实模型请求同时包含全部生效 section。
