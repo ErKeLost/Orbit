@@ -158,7 +158,9 @@ test("real provider request keeps every prompt section and lets handlers after g
     expect(requests).toHaveLength(1)
     const body = requests[0]
     const systemText = body.messages.filter((m: any) => m.role === "system").map((m: any) => typeof m.content === "string" ? m.content : JSON.stringify(m.content)).join("\n")
-    for (const tag of TAGS) {
+    // Computer Use registers its tool on macOS only; elsewhere the section is
+    // deliberately dropped, so it is expected only where the tool exists.
+    for (const tag of TAGS.filter(tag => tag !== "computer_use_mode" || process.platform === "darwin")) {
       expect({ tag, count: occurrences(systemText, tag) }).toEqual({ tag, count: 1 })
     }
     // The prompt the model actually receives carries both mapped paths and the

@@ -35,7 +35,9 @@ describe("V3 tool-layer environment boundaries", () => {
     expect(evaluateV3Tool("spawn_agent", {workspace:"branch"}, session, roots).block).toBeTruthy()
     expect(evaluateV3Tool("write", {path:"f"}, join(base, "other", "branch"), roots).block).toBeTruthy()
     const prompt = v3WorktreePrompt(session, roots)
-    expect(prompt).toContain(`Session worktree to use instead: "${session}"`)
+    // The prompt quotes paths the way the model reads them (JSON escaping, so a
+    // Windows backslash is doubled), and the expectation is built the same way.
+    expect(prompt).toContain(`Session worktree to use instead: ${JSON.stringify(session)}`)
     expect(prompt).toContain("Treat the session worktree as the project root")
     expect(prompt).toContain("Orbit automatically checkpoints your worktree changes")
   })
