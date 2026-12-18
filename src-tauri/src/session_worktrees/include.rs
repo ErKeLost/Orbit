@@ -5,7 +5,7 @@ use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Component, Path};
 use std::process::Output;
 
-pub(crate) fn copy_included_files(source: &Path, tree: &Path) -> Result<(), String> {
+pub(super) fn copy_included_files(source: &Path, tree: &Path) -> Result<(), String> {
     copy_files(source, tree).map_err(|error| format!("复制 .worktreeinclude 文件失败：{error}"))
 }
 

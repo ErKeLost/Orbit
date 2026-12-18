@@ -1,19 +1,6 @@
 import { existsSync, readFileSync } from "node:fs"
 import { join } from "node:path"
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
-import { mapV3Path, type V3RootMap } from "./shadow-v3-paths.ts"
-
-function executionRoots(entries: WorkspaceEntry[], cwd: string): string[] {
-  let mapping: V3RootMap = []
-  if (process.env.ORBIT_SHADOW_V3_SESSION_ID) {
-    const raw = JSON.parse(process.env.ORBIT_SHADOW_V3_ROOT_MAP ?? "{}") as Record<string, string>
-    mapping = Object.entries(raw)
-  }
-  return extraRoots(cwd, [
-    ...storedRoots(entries, cwd).map(root => mapV3Path(root, cwd, mapping)),
-    ...mapping.map(([, destination]) => destination),
-  ])
-}
 
 export const WORKSPACE_TYPE = "pi-gui-workspace"
 export const WORKSPACE_STATUS = "gui-workspace"
@@ -74,7 +61,7 @@ export function workspacePrompt(cwd: string, extras: string[], contexts: { root:
 }
 
 function publish(ctx: Pick<ExtensionContext, "cwd" | "sessionManager" | "ui">) {
-  const roots = executionRoots(ctx.sessionManager.getEntries(), ctx.cwd)
+  const roots = storedRoots(ctx.sessionManager.getEntries(), ctx.cwd)
   ctx.ui.setStatus(WORKSPACE_STATUS, JSON.stringify({ roots }))
 }
 
@@ -92,12 +79,12 @@ export function registerWorkspace(pi: ExtensionAPI): void {
   })
   pi.on("session_start", (_event, ctx) => publish(ctx))
   pi.on("resources_discover", (_event, ctx) => {
-    const extras = executionRoots(ctx.sessionManager.getEntries(), ctx.cwd)
+    const extras = storedRoots(ctx.sessionManager.getEntries(), ctx.cwd)
     if (!extras.length) return
     return { skillPaths: extras.flatMap((root) => [join(root, ".pi/skills"), join(root, ".agents/skills")]) }
   })
   pi.on("before_agent_start", (event, ctx) => {
-    const extras = executionRoots(ctx.sessionManager.getEntries(), ctx.cwd)
+    const extras = storedRoots(ctx.sessionManager.getEntries(), ctx.cwd)
     const prompt = workspacePrompt(
       ctx.cwd,
       extras,

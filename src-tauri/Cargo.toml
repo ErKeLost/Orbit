@@ -1,6 +1,6 @@
 [package]
 name = "orbit"
-version = "1.0.162"
+version = "1.0.163"
 default-run = "orbit"
 description = "A local desktop workspace for Orbit"
 authors = ["you"]
@@ -30,7 +30,6 @@ tauri-build = { version = "=2.6.3", features = [] }
 
 [dependencies]
 tempfile = "3"
-notify = "8"
 portable-pty = { version = "0.9", path = "../vendor/portable-pty" }
 computer-use-core = { path = "../crates/computer-use-core" }
 base64 = "=0.22.1"
@@ -123,9 +122,9 @@ tokio-openssl = "=0.6.5"
 # the engine in this release.
 [target.'cfg(target_os = "macos")'.dependencies]
 xa11y = "=0.15.0"
-objc2-app-kit = { version = "=0.3.2", features = ["NSColor", "NSResponder", "NSRunningApplication", "NSScreen", "NSUserInterfaceItemIdentification", "NSView", "NSWindow", "NSWorkspace"] }
-objc2-foundation = { version = "=0.3.2", features = ["NSArray", "NSString", "NSValue", "NSURL"] }
-objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["CALayer"] }
+objc2-app-kit = { version = "=0.3.2", features = ["NSApplication", "NSAttributedString", "NSBezierPath", "NSColor", "NSEvent", "NSFont", "NSGraphics", "NSGraphicsContext", "NSImage", "NSPanel", "NSParagraphStyle", "NSResponder", "NSRunningApplication", "NSScreen", "NSStringDrawing", "NSUserInterfaceItemIdentification", "NSView", "NSWindow", "NSWorkspace"] }
+objc2-foundation = { version = "=0.3.2", features = ["NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSGeometry", "NSRunLoop", "NSString", "NSTimer", "NSURL", "NSValue"] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["CALayer", "CAShapeLayer", "CATransaction"] }
 block2 = "=0.6.2"
 # Screen channel (docs/SCREEN.md): ScreenCaptureKit capture, CoreMedia/CoreVideo
 # pixel buffers, and macOS screen-recording permission probes. VideoToolbox

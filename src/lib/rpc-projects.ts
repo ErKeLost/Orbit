@@ -102,13 +102,13 @@ export async function unregisterSessionMcpServer(name:string,target=activeTarget
 export async function setProjectTrustMode(mode:ProjectTrustMode):Promise<ProjectTrustMode> { if(!workspaceBackend()) throw new Error('项目权限请在电脑端设置'); return invoke<ProjectTrustMode>('set_project_trust_mode',{mode}) }
 export async function computerUseKeyStatus():Promise<{hasKey:boolean}> { if(!workspaceBackend()) throw new Error('Jev Key 请在电脑端设置'); return invoke<{hasKey:boolean}>('computer_use_key_status') }
 export async function saveComputerUseKey(apiKey?:string):Promise<{hasKey:boolean}> { if(!workspaceBackend()) throw new Error('Jev Key 请在电脑端设置'); return invoke<{hasKey:boolean}>('save_computer_use_key',{apiKey:apiKey?.trim()||null}) }
-export type ComputerUseModel='jev'|'clef-flash'
+export type ComputerUseModel='jev'|'clef-flash'|'structured-llm'
 /** TypeSafe's versioned Jev IDs, pinned independently of alias updates. */
 export type ComputerUseJevModel='jev-1.14.0'|'jev-1.13.0'
-export type ComputerUseConfig={decisionModel:ComputerUseModel;jevModel:ComputerUseJevModel;cloudflareAccountId:string;systemoneBaseUrl:string;keys:{jev:boolean;cloudflare:boolean}}
+export type ComputerUseConfig={decisionModel:ComputerUseModel;jevModel:ComputerUseJevModel;cloudflareAccountId:string;systemoneBaseUrl:string;structuredProvider:string;structuredModel:string;structuredBaseUrl:string;keys:{jev:boolean;cloudflare:boolean;structured:boolean}}
 export type ComputerUseTestResult={ok:boolean;provider:string;model:string;latencyMs:number;answer:Record<string,unknown>|null;usage:{input_tokens?:number;output_tokens?:number}|null}
 export async function computerUseConfig():Promise<ComputerUseConfig> { if(!workspaceBackend()) throw new Error('电脑操作请在电脑端设置'); return invoke<ComputerUseConfig>('computer_use_config') }
-export async function saveComputerUseConfig(patch:Partial<Pick<ComputerUseConfig,'decisionModel'|'jevModel'|'cloudflareAccountId'|'systemoneBaseUrl'>>):Promise<ComputerUseConfig> { if(!workspaceBackend()) throw new Error('电脑操作请在电脑端设置'); return invoke<ComputerUseConfig>('save_computer_use_config',{config:patch}) }
+export async function saveComputerUseConfig(patch:Partial<Pick<ComputerUseConfig,'decisionModel'|'jevModel'|'cloudflareAccountId'|'systemoneBaseUrl'|'structuredProvider'|'structuredModel'>>):Promise<ComputerUseConfig> { if(!workspaceBackend()) throw new Error('电脑操作请在电脑端设置'); return invoke<ComputerUseConfig>('save_computer_use_config',{config:patch}) }
 export async function saveComputerUseCloudflareToken(token?:string):Promise<{hasToken:boolean}> { if(!workspaceBackend()) throw new Error('Cloudflare Token 请在电脑端设置'); return invoke<{hasToken:boolean}>('save_computer_use_cloudflare_token',{token:token?.trim()||null}) }
 export async function testComputerUseDecision():Promise<ComputerUseTestResult> { if(!workspaceBackend()) throw new Error('电脑操作请在电脑端设置'); return invoke<ComputerUseTestResult>('test_computer_use_decision') }
 /**
@@ -185,22 +185,58 @@ export async function webSearchConfig():Promise<WebSearchConfig> { if(!workspace
 export async function saveWebSearchConfig(config:Partial<Pick<WebSearchConfig,'enabled'|'baseUrl'|'providerId'|'searchUrl'>>):Promise<WebSearchConfig> { if(!workspaceBackend()) throw new Error('Web Search 配置请在电脑端设置'); return invoke<WebSearchConfig>('save_web_search_config',{config}) }
 export async function saveWebSearchApiKey(provider:string,apiKey:string|null):Promise<{provider:string;hasApiKey:boolean}> { if(!workspaceBackend()) throw new Error('Web Search 密钥请在电脑端设置'); return invoke('save_web_search_api_key',{provider,apiKey}) }
 
+export type SpeechTransport='volcengine-speech'|'ark-audio'|'openai-compat'
+export type SpeechAuthMode='api-key'|'app-token'
+export type SpeechTtsMode='off'|'system'|'volcengine'
 export type SpeechConfig={
-  transport?:'volcengine-speech'|'openai-compat'
+  transport?:SpeechTransport
+  authMode?:SpeechAuthMode
   appid?:string
   provider?:string
   baseUrl?:string
   model?:string
   resourceId?:string
+  streamResourceId?:string
+  streaming?:boolean
+  language?:string
   modelName?:string
   uid?:string
+  ttsMode?:SpeechTtsMode
+  ttsResourceId?:string
+  ttsSpeaker?:string
+  arkProvider?:string
+  arkModel?:string
   configured:boolean
   credentialProvider:string
   hasCredential:boolean
+  hasVolcSpeechKey?:boolean
+  hasArkKey?:boolean
+}
+export type SpeechConfigPatch={
+  transport?:SpeechTransport|null
+  authMode?:SpeechAuthMode|null
+  appid?:string|null
+  provider?:string|null
+  baseUrl?:string|null
+  model?:string|null
+  resourceId?:string|null
+  streamResourceId?:string|null
+  streaming?:boolean|null
+  language?:string|null
+  modelName?:string|null
+  uid?:string|null
+  ttsMode?:SpeechTtsMode|null
+  ttsResourceId?:string|null
+  ttsSpeaker?:string|null
+  arkProvider?:string|null
+  arkModel?:string|null
 }
 export async function speechConfig():Promise<SpeechConfig> { if(!workspaceBackend()) throw new Error('语音识别请在电脑端设置'); return invoke<SpeechConfig>('speech_config') }
-export async function saveSpeechConfig(patch:Partial<SpeechConfig>):Promise<SpeechConfig> { if(!workspaceBackend()) throw new Error('语音识别请在电脑端设置'); return invoke<SpeechConfig>('save_speech_config',{config:patch}) }
+export async function saveSpeechConfig(patch:SpeechConfigPatch):Promise<SpeechConfig> { if(!workspaceBackend()) throw new Error('语音识别请在电脑端设置'); return invoke<SpeechConfig>('save_speech_config',{config:patch}) }
 /** Access Token / API Key 落在 auth.json 的 provider 条目下，与其它凭据同一处。 */
 export async function saveSpeechApiKey(provider:string|undefined,apiKey:string|null):Promise<{provider:string;hasCredential:boolean}> { if(!workspaceBackend()) throw new Error('语音识别密钥请在电脑端设置'); return invoke('save_speech_api_key',{provider:provider??null,apiKey}) }
-/** 录音 base64 → 文字。传输方式由 speech.json 决定（火山语音 / OpenAI 兼容端点）。 */
+/** 录音 base64 → 文字。传输方式由 speech.json 决定（火山语音 / 火山方舟 / OpenAI 兼容端点）。 */
 export async function transcribeAudio(audioBase64:string,mimeType:string):Promise<{text:string;transport:string;noSpeech?:boolean}> { if(!workspaceBackend()) throw new Error('语音输入请在电脑端使用'); return invoke<{text:string;transport:string;noSpeech?:boolean}>('transcribe_audio',{audioBase64,mimeType}) }
+export async function testSpeechConfig():Promise<{ok:boolean;latencyMs:number;transport:string;noSpeech?:boolean}> { if(!workspaceBackend()) throw new Error('语音识别测试请在电脑端使用'); return invoke('speech_test') }
+export async function speakSpeech(text:string,modeOverride?:SpeechTtsMode):Promise<{mode:string;audioBase64?:string;mime?:string}> { if(!workspaceBackend()) return {mode:'off'}; return invoke('speech_speak',{text,modeOverride:modeOverride??null}) }
+export async function stopSpeechSpeak():Promise<void> { if(!workspaceBackend()) return; await invoke('speech_stop_speak') }

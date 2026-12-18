@@ -66,28 +66,9 @@ fn collect_project_files(
 pub async fn list_sessions(app: AppHandle, cwd: String) -> Result<Value, String> {
     // 原生会话索引：不再 spawn Node + 全量跑两遍 SDK，直接单遍扫 JSONL +
     // (mtime, size) 增量缓存。新建/切换会话后的刷新从秒级降到毫秒级。
-    #[cfg(desktop)]
-    let base = crate::shadow_v3::app_base(&app).ok();
-    #[cfg(not(desktop))]
-    let _ = app;
+    let _ = &app;
     tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(desktop)]
-        let owner = base.as_ref().and_then(|base| crate::shadow_v3::owning_root(base, Path::new(&cwd)));
-        #[cfg(desktop)]
-        let cwd = owner.map_or(cwd, |path| path.to_string_lossy().into_owned());
         let sessions = crate::sessions::list_project_sessions(&project(&cwd)?)?;
-        #[cfg(desktop)]
-        let sessions = sessions.into_iter().filter_map(|mut row| {
-            // A brand-new chat that never received a message is a draft, not history.
-            if row.message_count == 0 { return None; }
-            if let Some(base) = &base {
-                if row.id.as_deref().is_some_and(|id| crate::shadow_v3::should_hide_prewarm_session(base, id, Path::new(&row.path))) { return None; }
-                if let Some(owner) = crate::shadow_v3::owning_root(base, Path::new(&row.cwd)) {
-                    row.cwd = owner.to_string_lossy().into_owned();
-                }
-            }
-            Some(row)
-        }).collect::<Vec<_>>();
         Ok(Value::Array(sessions.iter().map(crate::sessions::summary_to_value).collect()))
     })
     .await
@@ -108,12 +89,8 @@ pub async fn list_project_files(cwd: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn delete_session(app: AppHandle, session_path: String) -> Result<(), String> {
+pub async fn delete_session(session_path: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        #[cfg(desktop)]
-        let _launch = crate::pi_session::SESSION_LAUNCH_GATE.lock().map_err(|e| e.to_string())?;
-        #[cfg(not(desktop))]
-        let _ = app;
         let root = sessions_dir()?
             .canonicalize()
             .map_err(|_| "Pi 会话目录不可用".to_string())?;
@@ -124,20 +101,6 @@ pub async fn delete_session(app: AppHandle, session_path: String) -> Result<(), 
             || !target.starts_with(&root)
         {
             return Err("只能删除 Pi 会话目录中的 JSONL 文件".into());
-        }
-        #[cfg(desktop)]
-        {
-            use tauri::Manager;
-            if let Ok(id) = crate::pi_session::session_header_id(&target) {
-                if app.state::<Bridge>().has_v3_worker(&id)? {
-                    return Err("请先关闭会话再删除".into());
-                }
-                let base = crate::shadow_v3::app_base(&app)?;
-                let removed = crate::shadow_v3::remove_session(&base, &id, false)?;
-                if !removed.removed {
-                    return Err(format!("此会话还有未合并的改动，未删除：{}", removed.unmerged.join(", ")));
-                }
-            }
         }
         fs::remove_file(target).map_err(|e| format!("删除会话失败：{e}"))
     })

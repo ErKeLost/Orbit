@@ -10,6 +10,7 @@ vi.mock("../lazySurfaces", () => ({
   FileView: () => <label>File contents<input aria-label="Editor draft" /></label>, SettingsView: () => <span>Settings content</span>,
   InboxView: () => <span>Inbox content</span>, VoicePage: () => <canvas aria-label="Voice canvas" />,
   SearchView: () => <span>Search content</span>, AutomationsView: () => <span>Automations content</span>,
+  DesktopCompanionPage: () => <span>DesktopCompanion content</span>,
   DingtalkView: () => <span>Dingtalk content</span>, DouyinView: () => <span>Douyin content</span>,
 }));
 vi.mock("../../../hooks/use-project-sessions", () => ({ useProjectSession: () => undefined }));

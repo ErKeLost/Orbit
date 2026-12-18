@@ -707,17 +707,10 @@ pub async fn discover(app: AppHandle) -> Result<Value, String> {
         let mut discovery = runtime.diagnostics(&home);
         #[cfg(desktop)]
         {
-            let mut owners = match crate::session_worktrees::project_owners() {
-                Ok(owners) => owners,
-                Err(error) => {
-                    log::warn!("无法读取工作树项目归属：{error}");
-                    Vec::new()
-                }
-            };
-            if let Ok(base) = crate::shadow_v3::app_base(&app) {
-                owners.extend(crate::shadow_v3::project_owners(&base));
+            match crate::session_worktrees::project_owners() {
+                Ok(owners) => discovery["worktreeProjects"] = json!(owners),
+                Err(error) => log::warn!("无法读取工作树项目归属：{error}"),
             }
-            discovery["worktreeProjects"] = json!(owners);
         }
         Ok(discovery)
     })
@@ -1199,7 +1192,6 @@ pub async fn save_provider(
     }
     providers.insert(provider.clone(), entry);
     write_provider_store(&dir, &store)?;
-    crate::pi_session::invalidate_standby();
     Ok(
         json!({"id":provider,"hasApiKey": read_json_file(dir.join("auth.json"), "Pi auth.json").ok().and_then(|auth| stored_api_key(&auth, &provider)).is_some()}),
     )
@@ -1209,9 +1201,7 @@ pub async fn save_provider(
 /// provider composer consumes these values when constructing its model registry.
 #[tauri::command]
 pub fn save_provider_model_settings(provider: String, model_id: String, settings: Value) -> Result<Value, String> {
-    let result = save_provider_model_settings_in(&agent_dir()?, &provider, &model_id, &settings)?;
-    crate::pi_session::invalidate_standby();
-    Ok(result)
+    save_provider_model_settings_in(&agent_dir()?, &provider, &model_id, &settings)
 }
 
 fn save_provider_model_settings_in(dir: &std::path::Path, provider: &str, model_id: &str, settings: &Value) -> Result<Value, String> {
@@ -1338,7 +1328,6 @@ fn save_provider_model_settings_in(dir: &std::path::Path, provider: &str, model_
     });
     if result.is_err() { let _ = fs::remove_file(&temporary); }
     result?;
-    crate::pi_session::invalidate_standby();
     Ok(json!({"provider":provider,"modelId":model_id,"overrides":explicit}))
 }
 
@@ -1381,7 +1370,6 @@ pub fn delete_provider(provider: String) -> Result<Value, String> {
         fs::write(&settings_path, serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())? + "\n")
             .map_err(|e| format!("写入 Pi settings.json 失败：{e}"))?;
     }
-    crate::pi_session::invalidate_standby();
     Ok(json!({"id": provider, "deleted": true}))
 }
 
@@ -1431,7 +1419,6 @@ pub async fn sync_provider_models(app: AppHandle, provider: String) -> Result<Va
         let _ = fs::remove_file(&temporary);
     }
     result?;
-    crate::pi_session::invalidate_standby();
     Ok(json!({
         "provider": provider, "count": count, "previous": previous,
         "firstModelId": first_model_id, "data": remote, "piMatched": catalog["piMatched"],
@@ -1541,13 +1528,9 @@ pub async fn set_default_model(app: AppHandle, provider: String, model_id: Strin
     if is_oauth || models["providers"].get(&provider).is_none() {
         let catalog = crate::provider_auth::query(app, "catalog-stored", Some(provider.clone())).await?;
         validate_unlisted_default_model(is_oauth, catalog["data"].as_array().map(Vec::as_slice), &model_id)?;
-        let result = persist_model_selection(&dir, provider, model_id)?;
-        crate::pi_session::invalidate_standby();
-        return Ok(result);
+        return persist_model_selection(&dir, provider, model_id);
     }
-    let result = set_default_model_in(&dir, provider, model_id)?;
-    crate::pi_session::invalidate_standby();
-    Ok(result)
+    set_default_model_in(&dir, provider, model_id)
 }
 
 #[cfg(test)]

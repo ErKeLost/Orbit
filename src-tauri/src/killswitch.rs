@@ -55,6 +55,15 @@ impl EscapeTracker {
         }
     }
 
+    /// Feeds any raw keycode down event; non-Escape keys are ignored so normal
+    /// typing can never arm, trip, or permanently lock the tracker.
+    pub fn on_key_down(&mut self, keycode: i64, now_ms: u128) -> bool {
+        if keycode != ESCAPE_KEYCODE {
+            return false;
+        }
+        self.on_escape(now_ms)
+    }
+
     #[cfg(test)]
     pub fn tripped(&self) -> bool {
         self.tripped
@@ -148,10 +157,12 @@ mod platform {
             }
             CGEventType::KeyDown => {
                 // SAFETY: the event reference is valid for the duration of the callback.
-                let is_escape = CGEvent::integer_value_field(Some(event.as_ref()), CGEventField::KeyboardEventKeycode) == ESCAPE_KEYCODE;
-                let tripped = TRACKER.lock().map(|mut tracker| tracker.on_escape(now_ms())).unwrap_or(false);
-                if is_escape && tripped {
-                    KILL_NOTIFY.notify_one();
+                let keycode = CGEvent::integer_value_field(Some(event.as_ref()), CGEventField::KeyboardEventKeycode);
+                if keycode == ESCAPE_KEYCODE {
+                    let tripped = TRACKER.lock().map(|mut tracker| tracker.on_key_down(keycode, now_ms())).unwrap_or(false);
+                    if tripped {
+                        KILL_NOTIFY.notify_one();
+                    }
                 }
             }
             _ => {}
@@ -210,6 +221,8 @@ mod platform {
                 if let Ok(mut tracker) = TRACKER.lock() {
                     tracker.reset();
                 }
+                #[cfg(desktop)]
+                crate::desktop_agent::stop_active_run("Esc ×2 急停");
                 let _ = app.emit(super::COMPANION_KILL_EVENT, ());
             }
         });
@@ -340,6 +353,25 @@ mod tests {
         assert!(!tracker.tripped());
         assert!(!tracker.on_escape(u128::MAX));
         assert!(tracker.on_escape(u128::MAX), "the same instant twice is a zero gap, no overflow");
+        assert!(tracker.tripped());
+    }
+
+    #[test]
+    fn non_escape_keys_never_arm_trip_or_lock_the_tracker() {
+        let mut tracker = EscapeTracker::default();
+        // Fast typing of normal keys must never trip or lock the kill switch.
+        for (idx, code) in [0i64, 1, 2, 3, 49, 36].into_iter().enumerate() {
+            assert!(!tracker.on_key_down(code, idx as u128 * 80));
+            assert!(!tracker.tripped());
+        }
+        // A single Escape right after normal typing only arms; it does not trip.
+        assert!(!tracker.on_key_down(ESCAPE_KEYCODE, 500));
+        assert!(!tracker.tripped());
+        // Another normal key between two Escapes does not break or falsely trip it.
+        assert!(!tracker.on_key_down(49, 700));
+        assert!(!tracker.tripped());
+        // The second Escape inside 1000 ms still trips cleanly.
+        assert!(tracker.on_key_down(ESCAPE_KEYCODE, 900));
         assert!(tracker.tripped());
     }
 }

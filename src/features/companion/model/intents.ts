@@ -60,6 +60,11 @@ export type CompanionTarget = {
   title: string
 }
 
+export type GuideInk = {
+  label: string
+  target: CompanionTarget
+}
+
 export type CompanionState = {
   phase: CompanionPhase
   target: CompanionTarget | null
@@ -67,6 +72,8 @@ export type CompanionState = {
   caption: string
   /** Present while a confirmation is being asked. */
   confirm: { summary: string } | null
+  /** Active Guide-mode ink annotation when pointing without clicking. */
+  guideInk?: GuideInk | null
   /** The run's terminal status, when it has one. */
   status: CompanionStatus | null
   note: string | null
@@ -304,8 +311,19 @@ export function reduceCompanionEvent(state: CompanionState, event: Event): Compa
     case "acted": {
       const target = targetFromPayload(payload) ?? state.target
       const outcome = text(payload.outcome)
+      const isGuide = outcome === "guide_pointed" || payload.guide === true
+      const guideLabel = text(payload.label) || text(payload.candidate).split(";")[0] || "这里"
       const caption = `已${operationLabel(payload.operation)} · ${OUTCOME_LABEL[outcome] ?? (outcome || "已交付")}`
-      return next(state, { ...base, phase: "acted", target, caption, confirm: null, actions: state.actions + (outcome === "guide_pointed" ? 0 : 1), timing: { ...state.timing, actionMs: finiteOr(payload.actionMs, null) } })
+      return next(state, {
+        ...base,
+        phase: "acted",
+        target,
+        caption,
+        confirm: null,
+        ...(isGuide && target ? { guideInk: { label: guideLabel, target } } : { guideInk: undefined }),
+        actions: state.actions + (isGuide ? 0 : 1),
+        timing: { ...state.timing, actionMs: finiteOr(payload.actionMs, null) },
+      })
     }
     case "status": {
       if (payload.final === true) return finalFromPayload(payload, state)

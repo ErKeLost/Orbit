@@ -45,9 +45,37 @@ export type PolicyContext = {
   deniedSlotIds?: ReadonlySet<string>
 }
 
+/**
+ * System-level lock, logout, and Force Quit chords that must never be offered
+ * or sent (ported from Freefall `2c67a77` `safety/gate.py`).
+ */
+const BLOCKED_HOTKEY_COMBOS = new Set(
+  [
+    ["cmd", "ctrl", "q"],
+    ["cmd", "shift", "q"],
+    ["alt", "cmd", "escape"],
+    ["alt", "cmd", "esc"],
+    ["cmd", "ctrl", "power"],
+    ["alt", "ctrl", "delete"],
+  ].map(combo => [...combo].sort().join("+")),
+)
+
+export function isBlockedHotkey(candidate: Pick<CuaCandidate, "operation" | "args">): boolean {
+  if (candidate.operation !== "hotkey") return false
+  const keysRaw = (candidate.args as { keys?: unknown } | undefined)?.keys
+  if (!Array.isArray(keysRaw) || !keysRaw.length) return false
+  const normalized = keysRaw
+    .map(item => String(item).trim().toLowerCase())
+    .map(key => (key === "command" || key === "meta" || key === "super" ? "cmd" : key === "control" ? "ctrl" : key === "option" ? "alt" : key))
+    .sort()
+    .join("+")
+  return BLOCKED_HOTKEY_COMBOS.has(normalized)
+}
+
 export function applyPolicy(candidates: readonly CuaCandidate[], context: PolicyContext): CuaCandidate[] {
   const riskAllowed = goalAllowsRisk(context.goal)
   return candidates.filter(candidate => {
+    if (isBlockedHotkey(candidate)) return false
     // A read-only task can never click, type, submit or open a menu, whatever
     // the observation offered: the caller asked to look, not to change.
     if (context.readOnly && !READ_ONLY_OPERATIONS.has(candidate.operation)) return false

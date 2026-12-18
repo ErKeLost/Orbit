@@ -20,6 +20,7 @@ import { SettingsGroup, SettingRow } from "./GeneralSettingsPage";
 const MODEL_LABELS: Record<ComputerUseModel, string> = {
   jev: "Jev · TypeSafe",
   "clef-flash": "Clef-flash · Cloudflare（9B）",
+  "structured-llm": "已有大模型结构化决策（火山方舟等 · 免 Jev Key）",
 };
 
 // Both versions use the same SystemOne endpoint. Explicit IDs keep the selected
@@ -59,6 +60,8 @@ export function ComputerUsePage() {
   const [accountId, setAccountId] = useState("");
   const [cloudflareToken, setCloudflareToken] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
+  const [structuredProvider, setStructuredProvider] = useState("volcengine");
+  const [structuredModel, setStructuredModel] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [test, setTest] = useState<{ ok: boolean; text: string } | null>(null);
@@ -69,11 +72,16 @@ export function ComputerUsePage() {
       setConfig(next);
       setAccountId(next.cloudflareAccountId);
       setBaseUrl(next.systemoneBaseUrl);
+      setStructuredProvider(next.structuredProvider || "volcengine");
+      setStructuredModel(next.structuredModel || "");
     } catch (error) { report(error); }
   }
   useEffect(() => { if (desktop) void reload(); }, [desktop]);
 
-  async function patch(patchValue: Partial<Pick<ComputerUseConfig, "decisionModel" | "jevModel" | "cloudflareAccountId" | "systemoneBaseUrl">>, label: string) {
+  async function patch(
+    patchValue: Partial<Pick<ComputerUseConfig, "decisionModel" | "jevModel" | "cloudflareAccountId" | "systemoneBaseUrl" | "structuredProvider" | "structuredModel">>,
+    label: string,
+  ) {
     setBusy(label);
     try {
       const next = await saveComputerUseConfig(patchValue);
@@ -122,24 +130,58 @@ export function ComputerUsePage() {
 
   const model = config?.decisionModel ?? "jev";
   const jevSelected = model === "jev";
-  const keyReady = config ? (jevSelected ? config.keys.jev : config.keys.cloudflare) : false;
+  const structuredSelected = model === "structured-llm";
+  const keyReady = config ? (jevSelected ? config.keys.jev : structuredSelected ? config.keys.structured : config.keys.cloudflare) : false;
 
   return <>
-    <div className="panel-heading"><div><h1><Icon name="dashboard-square" />操作电脑</h1><p>Computer Use 使用的决策模型与凭据。Jev 与 Cloudflare Clef-flash 两套都保留，随时切换。</p></div></div>
+    <div className="panel-heading"><div><h1><Icon name="dashboard-square" />操作电脑</h1><p>Computer Use 使用的决策模型与凭据。支持 Jev、Cloudflare Clef-flash，以及直接复用火山方舟等已有 Provider 大模型。</p></div></div>
     <SettingsGroup title="开关" icon="dashboard-square" description="让当前 Pi 模型通过界面观察和点击桌面应用。有可靠 API 或 CLI 时不要用。">
       <SettingRow title="电脑操作" description={!desktop ? "电脑操作只能在运行 Pi 的电脑上使用。" : !macos ? "Computer Use 目前只支持 macOS；此平台功能已关闭。" : "由你手动打开。macOS 请在 系统设置 → 隐私与安全性 → 辅助功能 中允许「Orbit Agent」（列表里显示为「Orbit」，位于 ~/Library/Application Support/ai.pi.gui/runtime）。只需授权一次，之后更新 Orbit 不会失效；「Orbit Agent Dev」只属于 tauri dev。授权后完全退出 Orbit 再打开。"}>
         {desktop && macos ? <Toggle label="电脑操作" on={enabled} disabled={!online || running} onChange={checked => void setComputerUseMode(checked).catch(report)} /> : <span className="remote-settings-note">{desktop ? "macOS 专用" : "电脑端设置"}</span>}
       </SettingRow>
     </SettingsGroup>
 
-    <SettingsGroup title="决策模型" icon="bot" description="每轮从当前界面的候选集中选择操作与目标。两套模型共用同一个 SystemOne 协议，其余逻辑完全一致。">
-      <SettingRow title="使用模型" description={jevSelected ? "TypeSafe Jev，默认后端，与现有钥匙和评测一致。" : "Cloudflare 开源决策模型 Clef-flash，经 Workers AI 托管；协议与 Jev 兼容。"}>
+    <SettingsGroup title="决策模型" icon="bot" description="每轮从当前界面的候选集中选择操作与目标。没有 Jev Key 时可直接选用「已有大模型结构化决策」复用火山方舟。">
+      <SettingRow
+        title="使用模型"
+        description={
+          jevSelected
+            ? "TypeSafe Jev，默认专用决策后端。"
+            : structuredSelected
+              ? `直接复用 Orbit 里「${structuredProvider}」的 API Key 做 JSON 候选决策（推荐豆包 Flash 等高速模型）。`
+              : "Cloudflare 开源决策模型 Clef-flash，经 Workers AI 托管；协议与 Jev 兼容。"
+        }
+      >
         <Select label="决策模型" value={model} disabled={busy !== null} options={DECISION_MODEL_OPTIONS} onChange={value => void patch({ decisionModel: value as ComputerUseModel }, "决策模型")} />
       </SettingRow>
       {jevSelected ? (
         <SettingRow title="Jev 版本" description="按版本号固定模型。两个版本均按输入 token 计费。">
           <Select label="Jev 版本" value={config?.jevModel ?? "jev-1.14.0"} disabled={busy !== null} options={(Object.keys(JEV_MODEL_LABELS) as ComputerUseJevModel[]).map(id => ({ value: id, label: JEV_MODEL_LABELS[id] }))} onChange={value => void patch({ jevModel: value as ComputerUseJevModel }, "Jev 版本")} />
         </SettingRow>
+      ) : null}
+      {structuredSelected ? (
+        <>
+          <SettingRow title="复用 Provider ID" description={`从 设置 → Provider 中读取同名 Base URL 与 API Key（当前 Base URL：${config?.structuredBaseUrl || "未配置"}）。`}>
+            <div className="settings-directory-control">
+              <Input value={structuredProvider} onChange={e => setStructuredProvider(e.target.value)} placeholder="volcengine" autoComplete="off" spellCheck={false} aria-label="决策 Provider ID" />
+              <div className="settings-directory-actions">
+                <Button variant="default" disabled={busy !== null || structuredProvider.trim() === (config?.structuredProvider ?? "")} onClick={() => void patch({ structuredProvider }, "决策 Provider")}>
+                  保存
+                </Button>
+              </div>
+            </div>
+          </SettingRow>
+          <SettingRow title="决策模型 ID" description="填写该 Provider 下的高速模型（例如火山方舟 doubao-seed-1-6-flash-250615 或你的推理接入点 ep-...）。">
+            <div className="settings-directory-control">
+              <Input value={structuredModel} onChange={e => setStructuredModel(e.target.value)} placeholder="doubao-seed-1-6-flash-250615" autoComplete="off" spellCheck={false} aria-label="决策模型 ID" />
+              <div className="settings-directory-actions">
+                <Button variant="default" disabled={busy !== null || structuredModel.trim() === (config?.structuredModel ?? "")} onClick={() => void patch({ structuredModel }, "决策模型 ID")}>
+                  保存
+                </Button>
+              </div>
+            </div>
+          </SettingRow>
+        </>
       ) : null}
       <SettingRow title="连接测试" description={test ? test.text : "发一条真实的三选一决策请求，验证当前模型与凭据是否可用，并返回延迟与 token 用量。"}>
         <div className="settings-directory-actions">

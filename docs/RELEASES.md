@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.163
+
+- **新增独立「桌面操控」页与 macOS 原生透明浮层（Desktop Companion）**：新增 `DesktopCompanionPage`、本地 VAD 语音采集与路由、原生 AppKit `NSPanel` 透明浮层（支持 7 态 Orbit 徽标动画、贝塞尔飞线、风险操作确认胶囊、实时字幕与隐私/接管偏好）及独立桌面视觉操控 Agent（`desktop_agent`），支持实时流式语音识别与播报；更新 `references/freefall` 参考子模块至 `4ddb9ab`。
+- **移除 Shadow Git V2/V3 影子工作树与 Pi Warm 预热池**：彻底移除 `shadow_git`、`shadow_v3`、`shadow_ipc`、`workspace_coordinator`、`WORKSPACE_BUSY` 以及 `pi_prewarm` / Standby / Universal 热备进程池，会话直接在目标目录启动 Pi 进程，本轮改动条退回纯前端工具改动汇总；完整保留 Ordered Timeline 聊天气泡、Prompt `systemPromptOptions.sections` 架构、模型配置覆盖与 Release 缺失平台自动重试。
+
 ## v1.0.162
 
 - **新增「伙伴浮层」（Companion）：按住说话，Orbit 在屏幕上圈出它要碰的位置**（Freefall 的 Talk-it-clicks 在 Orbit 上的落地）：

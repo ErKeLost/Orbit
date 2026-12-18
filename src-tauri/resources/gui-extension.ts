@@ -12,7 +12,6 @@ import {registerOrchestratorRouter} from './orchestrator-router.ts'
 import {registerWorkspaceLearn} from './workspace-learn.ts'
 import {registerPlanMode} from './plan-mode.ts'
 import {registerWorkspace} from './workspace.ts'
-import {registerShadowCheckpoint} from './shadow-checkpoint.ts'
 import {registerSessionGuard} from './session-guard.ts'
 import {registerGitArchaeology} from './git-archaeology.ts'
 import {registerChannelContext} from './channel-context.ts'
@@ -1157,8 +1156,6 @@ function dropReason(settings:RequestBudgetSettings,result:{droppedByCount:number
 
 export default async function (pi: ExtensionAPI) {
   let latestProviderToolChars: number | undefined
-  // Route structured V3 addresses before user lifecycle hooks inspect them.
-  registerShadowCheckpoint(pi)
   const subagents = registerSubagentTools(pi)
   registerLifecycleHooks(pi)
   registerGoalMode(pi, { hasRunningSubagents: subagents.hasRunning })

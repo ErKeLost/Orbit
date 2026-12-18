@@ -2,7 +2,7 @@ import { lazy, Suspense, type ReactElement } from "react";
 import { type Panel as PanelName } from "../lib/store";
 import { useLockOverscroll } from "../shared/hooks/useLockOverscroll";
 
-import { AutomationsView, DingtalkView, DouyinView, InboxView, SearchView, SettingsView } from "../features/shell/lazySurfaces";
+import { AutomationsView, DesktopCompanionPage, DingtalkView, DouyinView, InboxView, SearchView, SettingsView } from "../features/shell/lazySurfaces";
 import { ErrorBoundary } from "../shared/ui/ErrorBoundary";
 
 const CommandsPanel = lazy(() => import("./panels/CommandsPanel").then((module) => ({ default: module.CommandsPanel })));
@@ -20,6 +20,7 @@ export const fullPagePanels: Partial<Record<PanelName, { title: string; view: Re
   inbox: { title: "收件箱", view: <ErrorBoundary key="inbox" label="收件箱"><InboxView /></ErrorBoundary> },
   search: { title: "搜索", view: <SearchView /> },
   automations: { title: "自动化", view: <AutomationsView /> },
+  "desktop-companion": { title: "桌面操控", view: <ErrorBoundary key="desktop-companion" label="桌面操控"><DesktopCompanionPage /></ErrorBoundary> },
   dingtalk: { title: "钉钉", view: <ErrorBoundary key="dingtalk" label="钉钉"><DingtalkView /></ErrorBoundary> },
   douyin: { title: "抖音", view: <ErrorBoundary key="douyin" label="抖音"><DouyinView /></ErrorBoundary> },
 };

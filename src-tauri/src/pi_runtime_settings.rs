@@ -513,7 +513,6 @@ pub fn save_pi_runtime_settings(config: PiRuntimeSettings) -> Result<Value, Stri
     let config = resolve_draft(config, &load()?)?;
     config.resolved_binary()?;
     save_in(&settings_dir()?, &config)?;
-    crate::pi_session::invalidate_standby();
     Ok(json!({"driver":"pi", "environment":"local", "config":config.public_view()}))
 }
 

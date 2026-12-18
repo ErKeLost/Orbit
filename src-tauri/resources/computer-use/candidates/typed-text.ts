@@ -68,22 +68,90 @@ const WINDOWS_COMMANDS = new RegExp(
   "i",
 )
 
-const ANSI_C = /\$'((?:[\w./-]|\\x[0-9a-fA-F]{1,2}|\\[0-7]{1,3})*)'/g
-const ANSI_C_ESCAPE = /\\x([0-9a-fA-F]{1,2})|\\([0-7]{1,3})/g
+const SIMPLE_ANSI_C: Record<string, string> = {
+  a: "_", b: "_", e: "_", E: "_", f: "_", n: "_", r: "_", t: "_", v: "_",
+  "\\": "\\", "'": "'", '"': '"', "?": "?",
+}
 const ANSI_C_KEEP = /^[\w./-]$/
 
-function ansiCChar(match: string, hex: string | undefined, oct: string | undefined): string {
-  const code = hex ? parseInt(hex, 16) : oct ? parseInt(oct, 8) : NaN
-  const ch = Number.isFinite(code) ? String.fromCharCode(code) : ""
-  if (ch === "\0") return "\0"
+function isHexDigit(ch: string): boolean {
+  return /^[0-9a-fA-F]$/.test(ch)
+}
+
+function isOctalDigit(ch: string): boolean {
+  return /^[0-7]$/.test(ch)
+}
+
+function ansiCCodeChar(code: number): string {
+  if (!Number.isFinite(code) || code <= 0) return code === 0 ? "\0" : ""
+  if (code > 0x10ffff) return "_"
+  const ch = String.fromCodePoint(code)
   // bash keeps the decoded character inside the word, so a decoded ";" or
   // line break never splits the line this check reads; it reads as "_".
   return ANSI_C_KEEP.test(ch) ? ch : "_"
 }
 
-/** A `$'…'` string as bash reads it: escapes decoded, cut at the first NUL. */
+/**
+ * Linear-scan `$'…'` decoder (ported from Freefall `4ddb9ab` `safety/gate.py`):
+ * handles `\xHH`, `\uHHHH`, `\UHHHHHHHH`, octal, simple escapes and NUL cut
+ * without regex backtracking.
+ */
 export function decodeAnsiC(text: string): string {
-  return text.replace(ANSI_C, (_match, body: string) => body.replace(ANSI_C_ESCAPE, ansiCChar).split("\0", 1)[0])
+  let out = ""
+  let i = 0
+  while (i < text.length) {
+    if (text[i] === "$" && text[i + 1] === "'") {
+      let j = i + 2
+      let decoded = ""
+      let closed = false
+      let cutAtNul = false
+      while (j < text.length) {
+        const ch = text[j]
+        if (ch === "'") {
+          closed = true
+          j += 1
+          break
+        }
+        if (ch === "\\" && j + 1 < text.length) {
+          const next = text[j + 1]
+          if (next === "x" || next === "u" || next === "U") {
+            const maxDigits = next === "x" ? 2 : next === "u" ? 4 : 8
+            let k = j + 2
+            while (k < text.length && k - (j + 2) < maxDigits && isHexDigit(text[k])) k += 1
+            if (k > j + 2) {
+              const c = ansiCCodeChar(parseInt(text.slice(j + 2, k), 16))
+              if (c === "\0") cutAtNul = true
+              else if (!cutAtNul) decoded += c
+              j = k
+              continue
+            }
+          } else if (isOctalDigit(next)) {
+            let k = j + 1
+            while (k < text.length && k - (j + 1) < 3 && isOctalDigit(text[k])) k += 1
+            const c = ansiCCodeChar(parseInt(text.slice(j + 1, k), 8))
+            if (c === "\0") cutAtNul = true
+            else if (!cutAtNul) decoded += c
+            j = k
+            continue
+          } else if (next in SIMPLE_ANSI_C) {
+            if (!cutAtNul) decoded += SIMPLE_ANSI_C[next]
+            j += 2
+            continue
+          }
+        }
+        if (!cutAtNul) decoded += ch
+        j += 1
+      }
+      if (closed) {
+        out += decoded
+        i = j
+        continue
+      }
+    }
+    out += text[i]
+    i += 1
+  }
+  return out
 }
 
 /**
@@ -114,7 +182,13 @@ export function atCommandPosition(text: string, index: number): boolean {
 }
 
 /** A Windows shell prefix with switches (`cmd /c`, `powershell -Command`, `%ComSpec% /s /c`): what follows it is a command position. */
-const WIN_SHELL_PREFIX = /^\s*["']?(?:(?:cmd|powershell|pwsh)(?:\.exe)?|%comspec%|\$\{?env:comspec\}?)["']?(?:\s*[-/][\w:]+)*\s+/i
+const WIN_SHELL_PREFIX = /^\s*["']?(?:(?:cmd|powershell|pwsh)(?:\.exe)?|%comspec%|\$\{?env:comspec\}?)["']?(?:\s*[-/–—―][\w:]+)*\s+/i
+/** PowerShell encoded command switches (`-e`, `-ec`, `-en`, `-EncodedCommand`), including dash look-alikes (`4ddb9ab` `2c67a77`). */
+const WIN_PS_ENCODED = /\b(?:powershell|pwsh)(?:\.exe)?\b[^\r\n]*?(?:[\s'",@(])[-/–—―]e(?:c|n(?:c(?:o(?:d(?:ed?\w*)?)?)?)?)?(?=[\s'",])/i
+/** `Start-Process` / `saps` launching a shell or destructive command (`2c67a77`). */
+const WIN_START_PROCESS = /\b(?:start-process|saps)\b[^\r\n]*?\b(?:cmd|powershell|pwsh|del|erase|rd|rmdir|remove-item|diskpart|bcdedit|vssadmin|format|reg|sc|taskkill)(?:\.exe)?\b/i
+/** Disabling Microsoft Defender or adding exclusion paths (`2c67a77`). */
+const WIN_DEFENDER_OFF = /\b(?:set|add)-mppreference\b[^\r\n]*?[-/–—―](?:disable\w*|drtm|exclusion\w*)\b/i
 
 function windowsCommandAtCommandPosition(text: string): string | null {
   const match = WINDOWS_COMMANDS.exec(text)
@@ -123,6 +197,9 @@ function windowsCommandAtCommandPosition(text: string): string | null {
 }
 
 function windowsDeny(text: string): string | null {
+  if (WIN_PS_ENCODED.test(text)) return "encoded PowerShell command"
+  if (WIN_START_PROCESS.test(text)) return "Start-Process launching a restricted Windows command"
+  if (WIN_DEFENDER_OFF.test(text)) return "Microsoft Defender modification command"
   const direct = windowsCommandAtCommandPosition(text)
   if (direct) return `Windows command "${direct}" at a command position`
   // Behind a shell with switches, the command is at a command position.

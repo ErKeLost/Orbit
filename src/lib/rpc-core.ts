@@ -42,7 +42,7 @@ export const queryClient=new QueryClient({defaultOptions:{queries:{retry:false,r
 export type Snapshot=Pick<Workspace,'transcript'|'telemetry'|'state'|'connection'|'error'|'draft'|'dialogs'|'notices'|'statuses'|'widgets'|'agents'>
 type Pending={project:string;resolve:(value:unknown)=>void;reject:(error:Error)=>void;timeout:ReturnType<typeof setTimeout>}
 const SESSION_FILES_KEY='pi-gui.sessionFiles.v1',LEGACY_SESSION_FILES_KEY=['pi-gui','sessionFiles'].join('.')
-const pending=new Map<string,Pending>(),snapshots=new Map<string,Snapshot>(),connections=new Map<string,{token:symbol;cwd:string;v3SessionId?:string}>(),projectActive=new Map<string,string>(),sessionOwners=new Map<string,string>(),eventQueues=new Map<string,Event[]>()
+const pending=new Map<string,Pending>(),snapshots=new Map<string,Snapshot>(),connections=new Map<string,{token:symbol;cwd:string}>(),projectActive=new Map<string,string>(),sessionOwners=new Map<string,string>(),eventQueues=new Map<string,Event[]>()
 const sessionMetadataPending=new Set<string>()
 const reconnectingProjects=new Map<string,Promise<void>>()
 /** 正在拉历史消息的连接（计数：被取代的旧装载和新装载会短暂同时在飞）。切回这种连接时不能把骨架屏收掉，否则会先闪一下空首页。 */
@@ -537,13 +537,17 @@ export const interruptSubagent=(targetAgent:string,connection=activeTarget())=>r
 export const syncComputerUseMode=(target:string,enabled=useWorkspace.getState().computerUseEnabled)=>request(computerUseModeCommand(enabled),30000,target)
 export const syncBrowserUseMode=(target:string,enabled=useWorkspace.getState().browserUseEnabled)=>request(browserUseModeCommand(enabled),30000,target)
 // 模式开关记在 Pi 进程内，会话文件和开关值不变时没必要在每次发送前再往返两次。
-// key = 会话文件 + 两个开关值；切会话/开关变化/连接关闭时自然失效。
+// key = 会话文件 + 三个开关值；切会话/开关变化/连接关闭时自然失效。
 const syncedModes=new Map<string,string>()
-const modesKey=(id:string)=>{const s=useWorkspace.getState();return `${current(id).state?.sessionFile??''}|${s.multiAgentEnabled}|${s.computerUseEnabled}|${s.browserUseEnabled}`}
+const computerUseOverrides=new Map<string,boolean>()
+/** Session-scoped Computer Use override (used by Companion so a global `false` never disables its `gui_task`). */
+export function setSessionComputerUseOverride(target:string,enabled:boolean|null){const id=route(target);if(enabled===null)computerUseOverrides.delete(id);else computerUseOverrides.set(id,enabled);syncedModes.delete(id)}
+const effectiveComputerUse=(id:string)=>computerUseOverrides.get(id)??useWorkspace.getState().computerUseEnabled
+const modesKey=(id:string)=>{const s=useWorkspace.getState();return `${current(id).state?.sessionFile??''}|${s.multiAgentEnabled}|${effectiveComputerUse(id)}|${s.browserUseEnabled}`}
 const syncSessionModes=async(target:string)=>{
  const id=route(target),key=modesKey(id)
  syncedModes.delete(id)
- await Promise.all([syncMultiAgentMode(target),syncComputerUseMode(target),syncBrowserUseMode(target)])
+ await Promise.all([syncMultiAgentMode(target),syncComputerUseMode(target,effectiveComputerUse(id)),syncBrowserUseMode(target)])
  syncedModes.set(id,key)
 }
 /** 让当前会话拿到项目的附加 root（`gui-workspace-set`，扩展写会话记录并注入 prompt）。 */

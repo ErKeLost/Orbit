@@ -1,4 +1,4 @@
-import { owningProject, rememberWorktreeProjects, sessionProject } from "../lib/worktree-projects";
+import { owningProject, rememberWorktreeProjects } from "../lib/worktree-projects";
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { readKeepAwake, writeKeepAwake } from "../lib/desktop-integration";
 import { saveFileDraft } from "../lib/file-save";
@@ -288,7 +288,7 @@ export function useWorkspaceBootstrap() {
     }
     const path = (storedPath ? normalizeProjectPath(storedPath) : "") || savedProjects[0]?.path || normalizeProjectPath(discovery.data.cwd);
     useProjects.getState().add([owningProject(path)]);
-    setDesktopScope(sessionProject(path), "project");
+    setDesktopScope(path, "project");
   }, [runtimeTarget, discovery.data]);
 
   useEffect(() => {

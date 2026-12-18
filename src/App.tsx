@@ -16,7 +16,7 @@ import { flushForegroundEvents } from "./lib/rpc";
 import { useArtifactIntake } from "./features/artifacts/useArtifactIntake";
 import { useQuickSend } from "./features/quick-composer/useQuickSend";
 import { installQuickComposerShortcut } from "./lib/desktop-integration";
-import { installCompanion } from "./features/companion/controller";
+import { installDesktopCompanion } from "./features/desktop-companion/controller";
 import { ArtifactPanel, InspectorPanel } from "./features/shell/inspector/InspectorPanel";
 import { ProjectRail } from "./features/shell/project/ProjectRail";
 import { CompactRail } from "./features/shell/rail/CompactRail";
@@ -363,9 +363,8 @@ export default function App() {
   useLinkedSessionActivityPoller();
   // 唤起小窗的全局快捷键：主窗口活着就一直在（小窗自己起不了快捷键）。
   useEffect(installQuickComposerShortcut, []);
-  // Companion overlay: hold ⌃⇧Space to talk, the ring follows gui_task's target. The
-  // main window owns the call and the session; the overlay only renders.
-  useEffect(installCompanion, []);
+  // 独立桌面操控模块：原生透明 NSPanel Orbit Logo + 独立视觉操控循环，不走 Pi 会话。
+  useEffect(installDesktopCompanion, []);
   // The browser column's own startup (orphaned views, `browser:open`) belongs to
   // the browser feature, not to this root.
   useBrowserViews();

@@ -42,17 +42,6 @@ mod sessions;
 mod sessions_cmd;
 mod session_fork;
 #[cfg(desktop)]
-mod shadow_git;
-#[cfg(desktop)]
-mod shadow_ipc;
-#[cfg(desktop)]
-mod shadow_v3;
-mod shadow_v3_watcher;
-#[cfg(desktop)]
-mod shadow_v3_environment;
-#[cfg(desktop)]
-mod workspace_coordinator;
-#[cfg(desktop)]
 mod session_worktrees;
 #[cfg(desktop)]
 mod session_worktree_remove;
@@ -72,6 +61,10 @@ mod secrets;
 mod text_gen;
 mod web_search;
 mod speech;
+#[cfg(desktop)]
+mod native_overlay;
+#[cfg(desktop)]
+mod desktop_agent;
 // 语音 Agent 的 STT/TTS 都建立在 tungstenite + openssl 上，那两个 crate 是桌面专属依赖
 // （见 Cargo.toml 的 `cfg(not(any(android, ios)))` 段）。这里跟着一起门控，否则 Android
 // 目标会在 `cargo check --target aarch64-linux-android` 上找不到 crate。
@@ -428,18 +421,6 @@ pub fn run() {
                 filelog::install(&dir);
             }
             lap!("log");
-            #[cfg(desktop)]
-            if let Ok(dir) = app.path().app_data_dir() {
-                let boot_app = app.handle().clone();
-                let shadow_base = dir.join("shadow-git");
-                shadow_git::start_recovery_with_after(
-                    shadow_base.clone(),
-                    Some(Box::new(move || pi_session::prewarm_boot_scope(boot_app))),
-                );
-                if let Err(error) = shadow_v3::on_host_start(&shadow_base) {
-                    log::error!("[shadow-v3] 启动恢复未完成：{error}");
-                }
-            }
             // The screen channel pushes status changes to the UI instead of
             // being polled, and the pipeline thread — not the webview — is what
             // knows them.
@@ -566,7 +547,6 @@ pub fn run() {
             text_gen::save_text_gen,
             text_gen::text_generate,
             pi_session::pi_oneshot,
-            pi_session::pi_prewarm,
             pi_session::pi_connect,
             pi_session::pi_send,
             pi_session::pi_disconnect,
@@ -622,40 +602,6 @@ pub fn run() {
             git::git_pr_status,
             git::git_pr_create,
             #[cfg(desktop)]
-            shadow_git::shadow_git_status,
-            #[cfg(desktop)]
-            shadow_git::shadow_git_turn_changes,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_ensure_project,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_create_session,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_get_session,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_restore_session,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_remove_session,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_begin_run,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_checkpoint_iteration,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_list_checkpoints,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_merge_run,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_sync_run,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_restore_checkpoint,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_fork_from_checkpoint,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_revert_run,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_recover_transactions,
-            #[cfg(desktop)]
-            shadow_v3::shadow_v3_finish_run,
-            #[cfg(desktop)]
             session_worktree_remove::remove_session_worktree,
             #[cfg(desktop)]
             session_worktrees::create_session_worktree,
@@ -710,6 +656,35 @@ pub fn run() {
             speech::save_speech_config,
             speech::save_speech_api_key,
             speech::transcribe_audio,
+            speech::speech_test,
+            speech::speech_speak,
+            speech::speech_stop_speak,
+            #[cfg(desktop)]
+            speech::speech_stream_start,
+            #[cfg(desktop)]
+            speech::speech_stream_audio,
+            #[cfg(desktop)]
+            speech::speech_stream_finish,
+            #[cfg(desktop)]
+            speech::speech_stream_cancel,
+            #[cfg(desktop)]
+            desktop_agent::desktop_agent_capabilities,
+            #[cfg(desktop)]
+            desktop_agent::desktop_agent_start,
+            #[cfg(desktop)]
+            desktop_agent::desktop_agent_exit,
+            #[cfg(desktop)]
+            desktop_agent::desktop_agent_demo,
+            #[cfg(desktop)]
+            desktop_agent::desktop_agent_run,
+            #[cfg(desktop)]
+            desktop_agent::desktop_agent_stop,
+            #[cfg(desktop)]
+            desktop_agent::desktop_agent_confirm,
+            #[cfg(desktop)]
+            desktop_agent::desktop_agent_overlay_update,
+            #[cfg(desktop)]
+            desktop_agent::desktop_agent_apply_prefs,
             #[cfg(desktop)]
             voice_gate::voice_classify,
             filelog::log_write,
@@ -753,7 +728,10 @@ pub fn run() {
             companion::companion_hide,
             companion::companion_geometry,
             companion::companion_set_pill,
+            companion::companion_set_hotzones,
             companion::companion_visible,
+            companion::companion_permissions_status,
+            companion::companion_open_permission_settings,
             killswitch::companion_escape_watch,
             killswitch::companion_escape_status,
             artifacts::artifacts_list,

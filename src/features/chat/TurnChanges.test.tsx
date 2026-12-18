@@ -5,15 +5,11 @@ import { workspaceStore } from "../../lib/store";
 import { newWorkspaceTab, useShell } from "../shell/shellStore";
 import { TurnChangesCard } from "./TurnChanges";
 import { turnDiffSnapshot } from "./turnDiffTab";
-import { invoke } from "../../lib/native";
-
-vi.mock("../../lib/native", () => ({ invoke: vi.fn() }));
 
 let host: HTMLDivElement;
 let root: Root;
 
 beforeEach(() => {
-  vi.mocked(invoke).mockReset().mockResolvedValue([]);
   workspaceStore.setState({
     ...workspaceStore.getInitialState(),
     cwd: "/work/app",
@@ -153,31 +149,5 @@ describe("本轮改动卡", () => {
     expect(useShell.getState().sidebarTab).toBe("changes");
     expect(useShell.getState().inspectorOpen).toBe(true);
     expect(useShell.getState().inspectorTab).toBe("history");
-  });
-
-  test("tool 只用了 bash 改文件时，用 shadow checkpoint 的 tree diff 补上本轮改动", async () => {
-    workspaceStore.setState({
-      ...workspaceStore.getState(),
-      transcript: {
-        ...workspaceStore.getState().transcript,
-        messages: [
-          { id: "u1", message: { role: "user", content: "用脚本改文件" } },
-          { id: "a1", message: { role: "assistant", content: [{ type: "toolCall", id: "call-bash", name: "bash", arguments: { command: "python3 patch.py" } }] } },
-          { id: "r1", message: { role: "toolResult", toolCallId: "call-bash", toolName: "bash", content: "ok" } },
-        ],
-        tools: { "call-bash": { name: "bash", details: undefined } },
-      },
-    } as never);
-    vi.mocked(invoke).mockResolvedValue([
-      { path: "/work/app/src/from-bash.ts", additions: 3, deletions: 1, patch: "diff --git a/src/from-bash.ts b/src/from-bash.ts\n--- a/src/from-bash.ts\n+++ b/src/from-bash.ts\n@@ -1 +1 @@\n-old\n+new" },
-    ]);
-    await act(async () => root.render(<TurnChangesCard items={items()} tools={tools()} sessionId="session-1" sinceMs={1000} running={false} />));
-    expect(invoke).toHaveBeenCalledWith("shadow_git_turn_changes", { sessionId: "session-1", sinceMs: 1000 });
-    expect(host.querySelector("[data-turn-changes]")?.textContent).toContain("1 个文件改动");
-    await act(async () => header()?.click());
-    expect(rows()).toHaveLength(1);
-    expect(rows()[0]?.textContent).toContain("src/from-bash.ts");
-    expect(rows()[0]?.textContent).toContain("+3");
-    expect(rows()[0]?.textContent).toContain("−1");
   });
 });

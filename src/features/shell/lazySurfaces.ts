@@ -10,3 +10,4 @@ export const DingtalkView = lazy(() => import("../dingtalk/DingtalkView").then(m
 export const DouyinView = lazy(() => import("../douyin/DouyinView").then(m => ({ default: m.DouyinView })));
 export const FileView = lazy(() => import("./files/FileView").then(m => ({ default: m.FileView })));
 export const VoicePage = lazy(() => import("../voice/ui/VoicePage").then(m => ({ default: m.VoicePage })));
+export const DesktopCompanionPage = lazy(() => import("../desktop-companion/DesktopCompanionPage").then(m => ({ default: m.DesktopCompanionPage })));

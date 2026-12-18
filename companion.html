@@ -12,23 +12,49 @@
       } catch {}
     </script>
     <style>
-      /* 透明无边框浮层：桌面上只浮一只球、一个环、一行字。整个窗口默认点击穿透，
-         只有控件那一块（Rust 侧按指针位置切换）接收鼠标。 */
-      html, body { margin: 0; height: 100%; background: transparent; overflow: hidden; }
+      /* 全屏透明无边框桌面伙伴画布：默认点击穿透，只在 Orbit 伙伴控件 / 确认药丸区域接收鼠标。 */
+      html, body, #root { margin: 0; height: 100%; background: transparent !important; overflow: hidden; }
       * { box-sizing: border-box; }
       body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif; -webkit-user-select: none; user-select: none; }
       @keyframes companion-pulse {
-        0% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.55); }
-        70% { box-shadow: 0 0 0 10px rgba(59, 130, 246, 0); }
-        100% { box-shadow: 0 0 0 0 rgba(59, 130, 246, 0); }
+        0% { box-shadow: 0 0 0 0 rgba(99, 102, 241, 0.52); }
+        70% { box-shadow: 0 0 0 10px rgba(99, 102, 241, 0); }
+        100% { box-shadow: 0 0 0 0 rgba(99, 102, 241, 0); }
       }
-      @keyframes companion-breathe {
-        0%, 100% { transform: scale(1); }
-        50% { transform: scale(1.08); }
+      @keyframes companion-ripple {
+        0% { transform: translate(-50%, -50%) scale(0.35); opacity: 0.82; }
+        100% { transform: translate(-50%, -50%) scale(1.75); opacity: 0; }
       }
       @keyframes companion-rise {
         from { opacity: 0; transform: translateY(6px); }
         to { opacity: 1; transform: translateY(0); }
+      }
+      @keyframes orbit-buddy-float {
+        0%, 100% { transform: translateY(0px) scale(1); }
+        50% { transform: translateY(-3px) scale(1.02); }
+      }
+      @keyframes orbit-buddy-shimmer {
+        0% { transform: translateX(-140%) rotate(25deg); }
+        100% { transform: translateX(220%) rotate(25deg); }
+      }
+      @keyframes orbit-buddy-ring {
+        0% { transform: scale(0.92); opacity: 0.7; }
+        100% { transform: scale(1.75); opacity: 0; }
+      }
+      @keyframes orbit-buddy-burst {
+        0% { transform: scale(0.65); opacity: 0.8; }
+        100% { transform: scale(1.85); opacity: 0; }
+      }
+      @keyframes orbit-buddy-shake {
+        0%, 100% { transform: translateX(0); }
+        20% { transform: translateX(-4px); }
+        45% { transform: translateX(4px); }
+        70% { transform: translateX(-2.5px); }
+        88% { transform: translateX(2px); }
+      }
+      @keyframes orbit-buddy-work {
+        0%, 100% { transform: rotate(-6deg) scale(1.03); }
+        50% { transform: rotate(-2deg) scale(1.07); }
       }
     </style>
   </head>

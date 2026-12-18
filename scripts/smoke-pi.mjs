@@ -25,8 +25,6 @@ cpSync(resolve(root,'src-tauri/resources/context-payload.ts'),resolve(resources,
 cpSync(resolve(root,'src-tauri/resources/request-budget.ts'),resolve(resources,'request-budget.ts'))
 cpSync(resolve(root,'src-tauri/resources/question.ts'),resolve(resources,'question.ts'))
 cpSync(resolve(root,'src-tauri/resources/workspace.ts'),resolve(resources,'workspace.ts'))
-cpSync(resolve(root,'src-tauri/resources/shadow-checkpoint.ts'),resolve(resources,'shadow-checkpoint.ts'))
-cpSync(resolve(root,'src-tauri/resources/shadow-v3-paths.ts'),resolve(resources,'shadow-v3-paths.ts'))
 cpSync(resolve(root,'src-tauri/resources/session-guard.ts'),resolve(resources,'session-guard.ts'))
 cpSync(resolve(root,'src-tauri/resources/git-archaeology.ts'),resolve(resources,'git-archaeology.ts'))
 cpSync(resolve(root,'src-tauri/resources/channel-context.ts'),resolve(resources,'channel-context.ts'))

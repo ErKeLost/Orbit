@@ -200,7 +200,6 @@ pub fn save_mcp_server(name: String, config: Value) -> Result<Value, String> {
     }
     servers[name.as_str()] = Value::Object(entry.clone());
     write_mcp_config(&path, &root)?;
-    crate::pi_session::invalidate_standby();
     Ok(mcp_server_view(&name, &config))
 }
 
@@ -225,7 +224,6 @@ pub fn delete_mcp_server(name: String) -> Result<Value, String> {
     }
     let _ = fs::copy(&path, dir.join("mcp.json.pi-gui.bak"));
     write_mcp_config(&path, &root)?;
-    crate::pi_session::invalidate_standby();
     Ok(json!({"name": name, "deleted": true}))
 }
 
@@ -246,7 +244,6 @@ pub fn set_mcp_auto_codemode(enabled: bool) -> Result<Value, String> {
         .unwrap()
         .insert("autoEnableCodemode".into(), Value::Bool(enabled));
     write_mcp_config(&path, &root)?;
-    crate::pi_session::invalidate_standby();
     Ok(json!({"autoEnableCodemode": enabled}))
 }
 

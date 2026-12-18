@@ -8,7 +8,6 @@ import type { RpcSessionState } from "./protocol";
 import { useWorkspace } from "./store";
 import { current, deferModel, deferThinkingLevel, pendingModel, pendingThinkingLevel } from "./rpc-core";
 import { startConnection } from "./rpc-connection";
-import { forgetCatalog, recallCatalog } from "./model-catalog";
 
 const { invoke } = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("./native", () => ({ invoke }));
@@ -52,13 +51,13 @@ function piState(): RpcSessionState {
  * 真实链路里 `pi_send` 只写 stdin，回包是 reader 线程从 stdout 读出来经 Channel 送回的。
  * 这里让 `pi_send` 按 Pi 的真实状态立刻回一包。
  */
-function bridge(configuredModel?: { provider: string; id: string }, options?: { honorDirectSession?: boolean; warmModels?: Array<typeof defaultModel> }) {
+function bridge(configuredModel?: { provider: string; id: string }, options?: { honorDirectSession?: boolean }) {
   let channel: { onmessage(event: unknown): void };
   invoke.mockImplementation(async (name, args) => {
     if (name === "pi_connect") {
       channel = args.onEvent;
       if (options?.honorDirectSession && typeof args.sessionPath === "string") piSessionFile = args.sessionPath;
-      return { pid: 1, defaultModel: configuredModel, ...(options?.warmModels ? { warmStandby: true, models: options.warmModels } : {}) };
+      return { pid: 1, defaultModel: configuredModel };
     }
     if (name === "set_default_model") return { provider: args.provider, id: args.modelId };
     if (name === "pi_disconnect") return;
@@ -152,14 +151,4 @@ it("applies a deferred thinking level after deferred model switch before going o
   expect(sent[setLevelAt]).toMatchObject({ type: "set_thinking_level", level: "max" });
   expect(current(id).state?.thinkingLevel).toBe("max");
   expect(pendingThinkingLevel(id)).toBeUndefined();
-});
-
-it("seeds the local model catalog immediately when pi_connect claims a warm standby with models", async () => {
-  localStorage.clear();
-  forgetCatalog();
-  bridge(undefined, { warmModels: [defaultModel, chosen] });
-  await startConnection(cwd, id);
-  expect(recallCatalog()?.map((item) => item.id)).toEqual(["pi-default", "glm-5.4"]);
-  localStorage.clear();
-  forgetCatalog();
 });

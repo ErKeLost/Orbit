@@ -18,8 +18,22 @@ export const COMPANION_LABEL = "companion"
 export const COMPANION_STATE_EVENT = "orbit:companion-state"
 /** Overlay → main. */
 export const COMPANION_ACTION_EVENT = "orbit:companion-action"
+/** Overlay → main: overlay mounted and ready for its initial frame. */
+export const COMPANION_READY_EVENT = "orbit:companion-ready"
 /** Rust → main: Esc×2 was pressed on the kill switch's event tap. */
 export const COMPANION_KILL_EVENT = "orbit:companion-kill"
+
+/** Companion push-to-talk engine: `stt` (Volcengine / Ark / OpenAI-compat, Chinese+English) or legacy `rime` full-duplex. */
+export type CompanionVoiceEngine = "stt" | "rime"
+export const COMPANION_VOICE_ENGINE_KEY = "pi-gui.companionVoiceEngine"
+
+export function readCompanionVoiceEngine(): CompanionVoiceEngine {
+  return readLocalState(COMPANION_VOICE_ENGINE_KEY) === "rime" ? "rime" : "stt"
+}
+
+export function writeCompanionVoiceEngine(engine: CompanionVoiceEngine): void {
+  writeLocalState(COMPANION_VOICE_ENGINE_KEY, engine)
+}
 
 /** Mirrors the extension's `/gui-companion-mode` values. */
 export type CompanionMode = "dry-run" | "background" | "drive" | "guide"
@@ -157,6 +171,15 @@ export function talkStep(pressed: boolean, callState: CallState, muted: boolean)
   return muted ? "unmute" : "none"
 }
 
+/** Live STT voice overlay status (independent of legacy Rime full-duplex call). */
+export type CompanionVoiceStatus = {
+  engine: CompanionVoiceEngine
+  status: "idle" | "listening" | "transcribing" | "error"
+  transcript: string
+  error: string | null
+  silent: boolean
+}
+
 /** What the overlay renders: the run, the call, the mode and the kill switch, in one object. */
 export type CompanionFrame = {
   state: CompanionState
@@ -164,10 +187,24 @@ export type CompanionFrame = {
   mode: CompanionMode
   /** True while Esc×2 will stop everything, so the overlay can say so. */
   escX2: boolean
+  /** Live push-to-talk STT status & partial Chinese/English transcript. */
+  voice?: CompanionVoiceStatus
 }
 
-export function buildFrame(state: CompanionState, call: CallSnapshot, mode: CompanionMode, escX2 = false): CompanionFrame {
-  return { state, call: { state: call.state, muted: call.muted, level: Number.isFinite(call.level) ? call.level : 0 }, mode, escX2: escX2 === true }
+export function buildFrame(
+  state: CompanionState,
+  call: CallSnapshot,
+  mode: CompanionMode,
+  escX2 = false,
+  voice?: CompanionVoiceStatus,
+): CompanionFrame {
+  return {
+    state,
+    call: { state: call.state, muted: call.muted, level: Number.isFinite(call.level) ? call.level : 0 },
+    mode,
+    escX2: escX2 === true,
+    ...(voice ? { voice } : {}),
+  }
 }
 
 /** True while a run is in flight and the overlay has something to show or ask. */
@@ -185,7 +222,8 @@ function isTerminalPhase(phase: CompanionState["phase"]): boolean {
  * the call down leaves the screen to the person.
  */
 export function shouldShowOverlay(frame: CompanionFrame): boolean {
-  return frame.call.state !== "off" || runActive(frame.state)
+  const voiceActive = frame.voice?.status === "listening" || frame.voice?.status === "transcribing"
+  return frame.call.state !== "off" || voiceActive || runActive(frame.state)
 }
 
 /** The newest confirmation dialog, which is the one a pill click answers. */

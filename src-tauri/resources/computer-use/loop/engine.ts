@@ -506,18 +506,31 @@ export async function runCuaTask(
     // chooser advances to the next step instead of naming the same target.
     if (guide) {
       entry.outcome = "guide_pointed"
-      history.push(`guide: ${selected.legacyOperation} ${selected.label ?? selected.description.split(";")[0]} was pointed at, not delivered`)
+      const label = selected.label ?? selected.description.split(";")[0]
+      emit({
+        type: "acted",
+        step: decisions,
+        status: "running",
+        payload: {
+          operation: selected.legacyOperation,
+          candidate: selected.description,
+          outcome: "guide_pointed",
+          guide: true,
+          label,
+          target: targetOf(selected, before),
+        },
+      })
+      history.push(`guide: ${selected.legacyOperation} ${label} was pointed at, not delivered`)
       // Spend the target only while others remain: emptying the offer set
       // would end the run as blocked before the chooser can say done.
       if (offered.filter(candidate => candidate.tool).length > 1) triedHere.add(selected.id)
       continue
     }
     // A label that names a hard-to-undo action (the goal allowed it, but that is
-    // not a confirmation), and a change-class delivery that exists only on the
-    // escalated rung, both need a human before they run. Without a confirmation
-    // surface the step does not execute at all, exactly as the browser engine's
-    // risk gate behaves.
-    if (requiresConfirmation(selected, approvedEscalations, { autoApproveEscalation: drive })) {
+    // not a confirmation), Return in a focused chat/text field (Freefall 9f629e4),
+    // and a change-class delivery that exists only on the escalated rung, all
+    // need a human before they run.
+    if (requiresConfirmation(selected, approvedEscalations, { autoApproveEscalation: drive, observation: before })) {
       const summary = confirmationSummary(selected)
       // The companion shows the pill on this event; the prompt itself is `confirm`.
       emit({ type: "confirming", step: decisions, status: "running", payload: { summary, operation: selected.legacyOperation, candidate: selected.description, target: targetOf(selected, before) } })
@@ -794,8 +807,34 @@ const EMPTY_APPROVALS: ReadonlySet<string> = new Set()
  *   UI and tedious with one. The first escalation at a target is approved once;
  *   that target's later attempts are the same decision the user already made.
  */
-export function requiresConfirmation(candidate: CuaCandidate, approved: ReadonlySet<string> = EMPTY_APPROVALS, options: { autoApproveEscalation?: boolean } = {}): boolean {
+const TEXT_INPUT_ROLES = new Set(["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox", "document"])
+const EDITOR_APP_PATTERN = /^(?:notes|备忘录|textedit|文本编辑|code|visual studio code|cursor|xcode|obsidian|notion|typora|sublime text|pages|word|zed)$/i
+const SEARCH_OR_ADDRESS_PATTERN = /(search|搜索|查找|地址|address|urlbar|omnibox|location)/i
+
+function isReturnInTextInput(candidate: CuaCandidate, observation: CuaObservation | undefined): boolean {
+  const isReturn = candidate.legacyOperation === "PRESS_ENTER"
+    || (candidate.operation === "press_key" && /^(?:return|enter|kp_enter)$/i.test(String((candidate.args as { key?: unknown } | undefined)?.key ?? "")))
+  if (!isReturn || !observation) return false
+  if (EDITOR_APP_PATTERN.test(observation.app.trim())) return false
+  const element = candidate.elementToken
+    ? observation.elements.find(el => el.elementToken === candidate.elementToken)
+    : undefined
+  const role = element?.role ?? observation.focus?.role ?? ""
+  const label = element?.label ?? observation.focus?.label ?? ""
+  if (!role || !TEXT_INPUT_ROLES.has(role)) return false
+  // Pure search/address fields only navigate or search; chat/message fields may send.
+  if (role === "AXSearchField") return false
+  if (SEARCH_OR_ADDRESS_PATTERN.test(label)) return false
+  return true
+}
+
+export function requiresConfirmation(
+  candidate: CuaCandidate,
+  approved: ReadonlySet<string> = EMPTY_APPROVALS,
+  options: { autoApproveEscalation?: boolean; observation?: CuaObservation } = {},
+): boolean {
   if (candidate.risky === true) return true
+  if (isReturnInTextInput(candidate, options.observation)) return true
   if (candidate.escalated !== true || !CHANGE_OPERATIONS.has(candidate.operation)) return false
   // Drive mode approves escalation up front; a risky label above still asks.
   if (options.autoApproveEscalation) return false

@@ -20,6 +20,7 @@ import {
   Search,
   Settings,
   SmartPhone,
+  Sparkles,
   Zap,
   type IconComponent,
 } from "../../../shared/ui/icons";
@@ -84,9 +85,10 @@ const WORKSPACE_TABS: { id: SidebarTab; label: string; icon: IconComponent }[] =
 ];
 
 /** 与展开项目栏一致的导航面板（设置里可撤下的那组）。 */
-const NAV_PANELS: { id: "inbox" | "notes" | "automations" | "dingtalk" | "douyin" | "mobile-access"; label: string; icon: IconComponent; brand?: boolean }[] = [
+const NAV_PANELS: { id: "inbox" | "notes" | "desktop-companion" | "automations" | "dingtalk" | "douyin" | "mobile-access"; label: string; icon: IconComponent; brand?: boolean }[] = [
   { id: "inbox", label: "收件箱", icon: InboxIcon },
   { id: "notes", label: "笔记", icon: File },
+  { id: "desktop-companion", label: "桌面操控", icon: Sparkles },
   { id: "automations", label: "自动化", icon: Zap },
   { id: "dingtalk", label: "钉钉", icon: DingTalkMark, brand: true },
   // { id: "douyin", label: "抖音", icon: DouyinMark, brand: true },
@@ -113,7 +115,7 @@ export function CompactRail() {
   const hasChanges = (stats?.files ?? 0) > 0;
   const inboxUnseen = useInboxUnseenCount();
   const dingtalkWaiting = useDingtalkWaiting();
-  const chromeless = panel === "settings" || panel === "inbox" || panel === "search" || panel === "automations" || panel === "dingtalk" || panel === "douyin" || panel === "mobile-access" || panel === "notes";
+  const chromeless = panel === "settings" || panel === "inbox" || panel === "search" || panel === "desktop-companion" || panel === "automations" || panel === "dingtalk" || panel === "douyin" || panel === "mobile-access" || panel === "notes";
 
   const openWorkspaceTab = (next: SidebarTab) => {
     // 先退出当前全屏面板（搜索/设置等），否则工作台被 chromeless 规则藏着。
@@ -128,7 +130,7 @@ export function CompactRail() {
     });
   };
 
-  const togglePanel = (id: "inbox" | "notes" | "automations" | "dingtalk" | "douyin" | "mobile-access") => {
+  const togglePanel = (id: "inbox" | "notes" | "desktop-companion" | "automations" | "dingtalk" | "douyin" | "mobile-access") => {
     useWorkspace.getState().set({ panel: panel === id ? "chat" : id });
   };
 

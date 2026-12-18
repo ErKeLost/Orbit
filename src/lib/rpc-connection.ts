@@ -4,9 +4,8 @@ import { Channel } from "@tauri-apps/api/core";
 import { invoke } from "./native";
 import type { RpcCommand } from "@earendil-works/pi-coding-agent";
 import { useWorkspace, type WorkspaceMode } from "./store";
-import { configuredExtraRoots, normalizeProjectPath, sessionPathKey } from "./projects";
-import { reconnectKeepsTranscript, sameModel, transcriptLoading, withPendingModel, type Event, type Model, type RpcSessionState } from "./protocol";
-import { recallCatalog, rememberCatalog } from "./model-catalog";
+import { normalizeProjectPath, sessionPathKey } from "./projects";
+import { reconnectKeepsTranscript, sameModel, transcriptLoading, withPendingModel, type Event, type RpcSessionState } from "./protocol";
 import { findRemoteConnection, type RemoteConnection, type RemoteJson } from "./remote-protocol";
 import { persistDefaultModel } from "./rpc-projects";
 import {
@@ -72,30 +71,6 @@ import { mobileRuntime, native, report } from "./runtime";
 /** Connection lifecycle: start / activate / close a pi process, and the
  * workspace-tab wrappers the shell controller uses. */
 export { startConnection, activateConnection, closeConnection };
-const prewarmInFlight = new Map<string, Promise<void>>();
-/**
- * 桌面端后台静默预热 1 个待命 Pi + V3 Worktree：用于切到已有标签的项目或打开历史会话后
- * 提前把下一次「新建会话」的 Node/V8、扩展和工作树准备好。
- */
-export function prewarmWorkspaceConnection(cwd: string) {
- if (!native || mobileRuntime() || !cwd) return
- const normalized = normalizeProjectPath(cwd)
- if (!normalized || prewarmInFlight.has(normalized)) return
- const needModels = !recallCatalog()?.length
- const task = invoke<{ warmed?: boolean; models?: Model[] }>('pi_prewarm', {
-  cwd: normalized,
-  roots: [normalized, ...configuredExtraRoots(normalized)],
-  needModels,
- })
-  .then((result) => {
-   if (result?.models?.length) rememberCatalog(result.models)
-  })
-  .catch(() => undefined)
-  .finally(() => {
-   if (prewarmInFlight.get(normalized) === task) prewarmInFlight.delete(normalized)
-  })
- prewarmInFlight.set(normalized, task)
-}
 function describeConnections(connections:readonly RemoteConnection[]){return connections.length?connections.map(item=>item.cwd).join('、'):'无'}
 function asConnection(value:RemoteJson|undefined):RemoteConnection|undefined{
  if(typeof value!=='object'||value===null||Array.isArray(value))return undefined
@@ -159,11 +134,14 @@ async function startConnection(cwd:string,id:string,options?:{restoreLast?:boole
  if(starting&&starting.cwd===cwd){
   const wanted=options?.sessionPath
   if(!wanted||sessionPathKey(wanted)===sessionPathKey(starting.sessionPath??''))return starting.task
-  // A different V3 transcript must get its own host-prepared worktree.
+  // 要的是另一个会话：等它连上，再在这条连接上切过去，而不是另起一个进程。
   await starting.task
   if(!connections.has(id))throw new Error('连接已关闭')
-  if(sessionPathKey(current(id).state?.sessionFile??'')===sessionPathKey(wanted))return
-  return startConnection(cwd,id,options)
+  if(sessionPathKey(current(id).state?.sessionFile??'')!==sessionPathKey(wanted)){
+   try{await request({type:'switch_session',sessionPath:wanted},45000,id)}catch{patch(id,{notices:['会话无法读取，已打开新会话']})}
+   await loadMessages(id,wanted)
+  }
+  return
  }
  const task=runStartConnection(cwd,id,options).finally(()=>{if(startingConnections.get(id)?.task===task)startingConnections.delete(id)})
  startingConnections.set(id,{cwd,sessionPath:options?.sessionPath,task})
@@ -304,11 +282,7 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
     patch(id,{transcript:primed.transcript})
    }).catch(()=>undefined)
   }
-  const projectRootsForLaunch = [cwd, ...configuredExtraRoots(cwd)]
-  const launch = await invoke<{ defaultModel?: { provider: string; id: string } | null; v3SessionId?:string; models?: Model[] | null }>('pi_connect',{cwd,roots:projectRootsForLaunch,onEvent,connectionId:id,...(initialSessionPath?{sessionPath:initialSessionPath}:{})})
-  if (launch?.models?.length) rememberCatalog(launch.models)
-  const metadata=connections.get(id)
-  if(metadata?.token===token&&launch?.v3SessionId)metadata.v3SessionId=launch.v3SessionId
+  const launch = await invoke<{ defaultModel?: { provider: string; id: string } | null }>('pi_connect',{cwd,onEvent,connectionId:id,...(initialSessionPath?{sessionPath:initialSessionPath}:{})})
   const defaultModel = launch?.defaultModel
   if(options?.signal?.aborted){await invoke('pi_disconnect',{project:id}).catch(()=>{});throw new DOMException("Aborted","AbortError")}
   const state=await request<RpcSessionState>({type:'get_state'},45000,id)
@@ -341,7 +315,6 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   // switch_session 成功（或 --session 已直达目标会话）才有资格把路径当作投影预告：否则先画的会是别人的历史。
   let switchedTo:string|undefined=alreadyOnTarget?wantedSessionPath:undefined
   if(targetSessionPath){
-   if(launch?.v3SessionId)throw new Error('Pi 未加载 Host 指定的 V3 会话')
    try{await request({type:'switch_session',sessionPath:targetSessionPath},45000,id);switchedTo=targetSessionPath}
    catch{patch(id,{notices:[options?.sessionPath?'会话无法读取，已打开新会话':'上次会话无法读取，已打开新会话']})}
   }

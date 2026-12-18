@@ -388,47 +388,17 @@ describe("assistant turns", () => {
     const html = render([{ id: "err", message: { role: "assistant", content: [], errorMessage: "Our servers are currently overloaded." } }], {}, true);
     expect(html).not.toContain("最终结果");
   });
-});
 
-
-describe("workspace contention UI", () => {
-  const busyResult = JSON.stringify({
-    code: "WORKSPACE_BUSY",
-    message: "The workspace is currently being modified by another agent. Please try again shortly.",
-    retryable: true,
-  });
-  const items: DisplayMessage[] = [
-    { id: "a1", message: { role: "assistant", stopReason: "toolUse", content: [
-      { type: "text", text: "我来写入文件" },
-      { type: "toolCall", id: "blocked", name: "edit", arguments: { path: "/work/app/src/a.ts", oldText: "old", newText: "new" } },
-      { type: "toolCall", id: "sibling", name: "bash", arguments: { command: "bun test" } },
-    ] } },
-    { id: "a2", message: { role: "assistant", stopReason: "aborted", errorMessage: "Request was aborted" } },
-  ];
-  const tools: Record<string, Tool> = {
-    blocked: { name: "edit", running: false, isError: true, result: busyResult },
-    sibling: { name: "bash", running: false, isError: true, result: "Operation aborted" },
-  };
-
-  test("shows WORKSPACE_BUSY and distinguishes contention aborts from normal failures", () => {
+  test("a failed edit never renders the requested replacement as a successful diff", () => {
+    const items: DisplayMessage[] = [
+      { id: "a1", message: { role: "assistant", stopReason: "toolUse", content: [
+        { type: "toolCall", id: "failed-edit", name: "edit", arguments: { path: "/work/app/src/a.ts", oldText: "old", newText: "new" } },
+      ] } },
+    ];
+    const tools: Record<string, Tool> = {
+      "failed-edit": { name: "edit", running: false, isError: true, result: "oldText not found" },
+    };
     const html = render(items, tools, false, 2_000);
-    expect(html).toContain("data-workspace-busy");
-    expect(text(html)).toContain("WORKSPACE_BUSY");
-    expect(text(html)).toContain("当前工作区被其他 Session 占用");
-    expect(text(html)).toContain("本轮运行已终止");
-    // The generic abort error is replaced by the workspace-contention notice.
-    expect(html).not.toContain("Request was aborted");
-    // Blocked/sibling tools are marked as contention stops when the fold is opened.
-    const workHtml = renderToStaticMarkup(
-      <WorkSteps steps={projectTurn(items, tools, false).work} tools={tools} done openSteps workspaceBusy />,
-    );
-    expect(text(workHtml)).toContain("WORKSPACE_BUSY");
-    expect(text(workHtml)).toContain("并发终止");
-    expect(text(html)).toContain("我来写入文件");
-  });
-
-  test("a blocked edit never renders the requested replacement as a successful diff", () => {
-    const html = render([items[0]!], tools, false, 2_000);
     expect(html).not.toContain("text-diff-add-fg");
     expect(html).not.toContain("text-diff-del-fg");
   });

@@ -26,7 +26,6 @@ import {
   Bot,
   Check,
   ChevronRight,
-  CircleAlert,
   CodeSimple,
   Copy,
   CursorMagicSelection,
@@ -72,7 +71,6 @@ import { setQuote } from "./quoteStore";
 import { isTodoStep } from "./todos";
 import { QuestionResult } from "./QuestionResult";
 import { isPendingQuestion, isQuestionStep } from "./questionStep";
-import { isOperationAbortedResult, parseWorkspaceBusyText, workspaceBusyForItems, type WorkspaceBusyInfo } from "./workspaceBusy";
 
 const clockFormatter = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 
@@ -360,7 +358,7 @@ function ArtifactToolRow({ part, tool }: { part: Part; tool: Tool }) {
 }
 
 /** A tool call in Orbit's "<Verb> <file chip>" form; opens onto its result. */
-function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Record<string, Tool>; workspaceBusy?: boolean }) {
+function ToolRow({ part, tools }: { part: Part; tools: Record<string, Tool> }) {
   const tool = tools[part.id ?? ""];
   const name = toolName(part, tools);
   const codemode = isCodemodeCall(part, tools);
@@ -374,13 +372,6 @@ function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Re
   const failed = Boolean(tool?.isError);
   const running = Boolean(tool?.running);
   const rawResult = toolResultText(tool?.result);
-  const busyInfo = parseWorkspaceBusyText(rawResult);
-  const stoppedByContention = Boolean(busyInfo) || (workspaceBusy && isOperationAbortedResult(rawResult));
-  const result = busyInfo
-    ? `当前工作区被其他 Session 占用，本轮运行已终止，请稍后重试。\n${busyInfo.message}`
-    : stoppedByContention
-      ? "因工作区被其他 Session 占用，本轮运行已终止；此工具未执行。"
-      : undefined;
   // Reads of images, PDFs, exports: anything the tool handed back as pixels is
   // shown here rather than described. Only the image tool renders its own card.
   // (Not memoized: the compiler gives up on the whole row when a memo's deps are
@@ -388,7 +379,7 @@ function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Re
   const previews = failed ? EMPTY_IMAGES : tool?.images ?? EMPTY_IMAGES;
   // 状态行的小缩略图也用同一套解析：历史图片的字节在会话文件里。
   const firstPreview = useImageSrc(previews[0]);
-  const resultText = result ?? (previews.length ? withoutImageNotes(rawResult) : rawResult);
+  const resultText = previews.length ? withoutImageNotes(rawResult) : rawResult;
   const previewPath = typeof part.arguments?.path === "string" && isAbsolutePath(part.arguments.path) ? part.arguments.path : undefined;
   const searched = useMemo(() => (web && !href && !failed ? resultSites(resultText) : []), [web, href, failed, resultText]);
   const request = useMemo(() => part.argsText ?? JSON.stringify(part.arguments ?? {}), [part.argsText, part.arguments]);
@@ -397,8 +388,8 @@ function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Re
     [open, failed, name, part.arguments, resultText, tool?.details],
   );
   const fileName = target.split(/[\\/]/).filter(Boolean).at(-1) ?? target;
-  const actionTone = stoppedByContention ? "text-warning" : failed ? "text-negative" : "text-ink-3";
-  const targetTone = stoppedByContention ? "text-warning" : failed ? "text-negative" : "text-ink-2";
+  const actionTone = failed ? "text-negative" : "text-ink-3";
+  const targetTone = failed ? "text-negative" : "text-ink-2";
   const patch = failed ? undefined : tool?.details?.patch;
   // patch 的增删行数扫两遍全量 diff：流式时这一行每帧重渲染，没必要重算。
   const { additions, deletions } = useMemo(() => {
@@ -416,7 +407,7 @@ function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Re
       <button
         type="button"
         aria-expanded={open}
-        aria-label={`${stoppedByContention ? "被工作区并发拦截的" : failed ? "失败的" : ""}工具调用：${action} ${target}`}
+        aria-label={`${failed ? "失败的" : ""}工具调用：${action} ${target}`}
         onClick={() => setOpen((value) => !value)}
         className="group flex min-w-0 items-center gap-1.5 py-1 text-left"
       >
@@ -424,9 +415,9 @@ function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Re
           {running ? (
             <Loader className="size-3.5 shrink-0 animate-spin text-ink-3" strokeWidth={1.75} />
           ) : codemode ? (
-            <CodeSimple className={`size-3.5 shrink-0 ${stoppedByContention ? "text-warning/80" : failed ? "text-negative/70" : ""}`} strokeWidth={1.75} />
+            <CodeSimple className={`size-3.5 shrink-0 ${failed ? "text-negative/70" : ""}`} strokeWidth={1.75} />
           ) : (
-            <PhaseIcon kind={workCategory(name)} className={stoppedByContention ? "text-warning/80" : failed ? "text-negative/70" : ""} />
+            <PhaseIcon kind={workCategory(name)} className={failed ? "text-negative/70" : ""} />
           )}
         </span>
         <span className="flex min-w-0 flex-1 items-center gap-1.5 font-mono text-ui">
@@ -458,11 +449,6 @@ function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Re
               {searched.map((host) => <SiteLogo key={host} origin={`https://${host}`} />)}
             </span>
           ) : null}
-          {stoppedByContention ? (
-            <span className={`shrink-0 rounded px-1 font-sans text-2xs ${busyInfo ? "bg-warning/15 text-warning" : "bg-fill-strong text-ink-3"}`}>
-              {busyInfo ? "WORKSPACE_BUSY" : "并发终止"}
-            </span>
-          ) : null}
           {additions || deletions ? (
             <span className="shrink-0 font-sans text-2xs font-semibold tabular-nums">
               <span className="text-diff-add-fg">+{additions}</span> <span className="text-diff-del-fg">-{deletions}</span>
@@ -474,7 +460,7 @@ function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Re
             {(tool.durationMs / 1000).toFixed(1)}s
           </span>
         ) : null}
-        {failed ? (stoppedByContention ? <CircleAlert className="size-3.5 shrink-0 text-warning" strokeWidth={1.75} /> : <X className="size-3.5 shrink-0 text-negative" strokeWidth={2} />) : null}
+        {failed ? <X className="size-3.5 shrink-0 text-negative" strokeWidth={2} /> : null}
         <ChevronRight className={`size-3.5 shrink-0 text-ink-3 opacity-0 transition-[opacity,transform] group-hover:opacity-100 ${open ? "rotate-90 opacity-100" : ""}`} strokeWidth={1.75} />
       </button>
       {previews.length ? (
@@ -484,7 +470,7 @@ function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Re
           ))}
         </div>
       ) : null}
-      {open && codemode ? <CodemodeDetail script={script} output={resultText} running={running} tone={stoppedByContention ? "text-warning/90" : failed ? "text-negative/80" : "text-ink-2"} /> : null}
+      {open && codemode ? <CodemodeDetail script={script} output={resultText} running={running} tone={failed ? "text-negative/80" : "text-ink-2"} /> : null}
       {open && !codemode ? (
         <div className="min-w-0 pb-1.5">
           {code.request ? <CodeChange change={code.request} compact /> : null}
@@ -495,7 +481,7 @@ function ToolRow({ part, tools, workspaceBusy = false }: { part: Part; tools: Re
           {!code.result && !previews.length && (resultText || !running) ? (
             <pre
               className={`mt-1 max-h-72 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-fill-weak px-2.5 py-2 font-mono text-xs leading-5 ${
-                stoppedByContention ? "text-warning/90" : failed ? "text-negative/80" : "text-ink-2"
+                failed ? "text-negative/80" : "text-ink-2"
               }`}
             >
               {resultText || "未返回输出"}
@@ -602,7 +588,7 @@ function GeneratedImage({ src, knownAspect, prompt }: { src: string | null; know
   );
 }
 
-function StepRow({ step, tools, workspaceBusy = false }: { step: TurnStep; tools: Record<string, Tool>; workspaceBusy?: boolean }) {
+function StepRow({ step, tools }: { step: TurnStep; tools: Record<string, Tool> }) {
   if (step.kind === "think") return <ThinkingRow step={step} />;
   if (step.kind === "note") return <NoteRow step={step} />;
   if (step.kind === "image" && step.part?.type === "toolCall") return <GeneratedImageStep part={step.part} tools={tools} />;
@@ -612,7 +598,7 @@ function StepRow({ step, tools, workspaceBusy = false }: { step: TurnStep; tools
     if (isQuestionStep(step, tools) && step.part) {
       if (isPendingQuestion(step, tools)) return null;
       const questionTool = tools[step.part.id ?? ""];
-      if (questionTool?.isError && !String(questionTool.result ?? "").includes("dismissed this question")) return <ToolRow part={step.part} tools={tools} workspaceBusy={workspaceBusy} />;
+      if (questionTool?.isError && !String(questionTool.result ?? "").includes("dismissed this question")) return <ToolRow part={step.part} tools={tools} />;
       return <QuestionResult part={step.part} tool={questionTool} />;
     }
     // 产物写完就是那张卡片；还在跑或者失败的时候仍然是一行工具调用。
@@ -628,7 +614,7 @@ function StepRow({ step, tools, workspaceBusy = false }: { step: TurnStep; tools
       return <ArtifactToolRow part={step.part} tool={tool} />;
     if (toolName(step.part, tools) === "run_workflow")
       return <WorkflowToolRow part={step.part} tools={tools} />;
-    return <ToolRow part={step.part} tools={tools} workspaceBusy={workspaceBusy} />;
+    return <ToolRow part={step.part} tools={tools} />;
   }
   return null;
 }
@@ -639,7 +625,7 @@ function StepRow({ step, tools, workspaceBusy = false }: { step: TurnStep; tools
  * is in the timeline; its individual steps (tools, thinking) open/close on
  * their own (global fold + per-group toggle), without affecting prose.
  */
-function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false, workspaceBusy = false }: { phase: Phase; tools: Record<string, Tool>; live: boolean; foldOpen: boolean; defaultOpen?: boolean; workspaceBusy?: boolean }) {
+function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false }: { phase: Phase; tools: Record<string, Tool>; live: boolean; foldOpen: boolean; defaultOpen?: boolean }) {
   const [override, setOverride] = useState<boolean | null>(null);
   const hasWorkflow = phase.steps.some((step) => step.part && toolName(step.part, tools) === "run_workflow");
   const hasCodemode = phase.steps.some((step) => isCodemodeCall(step.part, tools));
@@ -649,12 +635,12 @@ function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false, workspa
   if (phase.steps.length === 1 && phase.kind !== "think" && !phase.headline && !foldOpen) return null;
   if (phase.steps.length === 1 && phase.kind !== "think" && !phase.headline) {
     if (isPendingQuestion(phase.steps[0], tools)) return null;
-    if (isQuestionStep(phase.steps[0], tools)) return <StepRow step={phase.steps[0]} tools={tools} workspaceBusy={workspaceBusy} />;
+    if (isQuestionStep(phase.steps[0], tools)) return <StepRow step={phase.steps[0]} tools={tools} />;
     return (
       <div className="flex min-w-0 items-start gap-1.5">
         <PhaseIcon kind={phase.kind} className="mt-[7px]" />
         <div className="min-w-0 flex-1">
-          <StepRow step={phase.steps[0]} tools={tools} workspaceBusy={workspaceBusy} />
+          <StepRow step={phase.steps[0]} tools={tools} />
         </div>
       </div>
     );
@@ -704,7 +690,7 @@ function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false, workspa
             <div className="flex min-w-0 flex-col">
               {phase.steps.map((step) => (
                 <div key={step.key} className="zen-phase-step">
-                  <StepRow step={step} tools={tools} workspaceBusy={workspaceBusy} />
+                  <StepRow step={step} tools={tools} />
                 </div>
               ))}
             </div>
@@ -727,7 +713,6 @@ const ActivityPhases = memo(function ActivityPhases({
   done,
   foldOpen = true,
   defaultOpen = false,
-  workspaceBusy = false,
   onContextMenuItems,
 }: {
   timeline: TimelineSegment[];
@@ -735,7 +720,6 @@ const ActivityPhases = memo(function ActivityPhases({
   done: boolean;
   foldOpen: boolean;
   defaultOpen?: boolean;
-  workspaceBusy?: boolean;
   /** Context menu for assistant prose segments (the final answer carries copy/branch/quote). */
   onContextMenuItems?: () => ContextMenuEntry[];
 }) {
@@ -755,7 +739,6 @@ const ActivityPhases = memo(function ActivityPhases({
           live={!done && index === lastWorkIndex}
           foldOpen={foldOpen}
           defaultOpen={defaultOpen}
-          workspaceBusy={workspaceBusy}
         />
       ) : segment.step.kind === "note" ? (
         <div
@@ -769,7 +752,7 @@ const ActivityPhases = memo(function ActivityPhases({
         </div>
       ) : segment.step.part ? (
         <div key={segment.key} className="px-0 py-1">
-          <StepRow step={segment.step} tools={tools} workspaceBusy={workspaceBusy} />
+          <StepRow step={segment.step} tools={tools} />
         </div>
       ) : null)}
     </div>
@@ -780,16 +763,15 @@ const ActivityPhases = memo(function ActivityPhases({
  * Compatibility wrapper for callers/tests that still hand `ActivityPhases`
  * raw work steps instead of a projected timeline.
  */
-export function WorkSteps({ steps, tools, done, openSteps = false, foldOpen = true, workspaceBusy = false }: {
+export function WorkSteps({ steps, tools, done, openSteps = false, foldOpen = true }: {
   steps: TurnStep[];
   tools: Record<string, Tool>;
   done: boolean;
   openSteps?: boolean;
   foldOpen?: boolean;
-  workspaceBusy?: boolean;
 }) {
   const timeline = useMemo(() => buildTurnTimeline(steps, tools), [steps, tools]);
-  return <ActivityPhases timeline={timeline} tools={tools} done={done} foldOpen={foldOpen} defaultOpen={openSteps} workspaceBusy={workspaceBusy} />;
+  return <ActivityPhases timeline={timeline} tools={tools} done={done} foldOpen={foldOpen} defaultOpen={openSteps} />;
 }
 
 /* ---------------------------------------------------------------- footers */
@@ -1158,28 +1140,6 @@ export function ErrorRow({ error }: { error: string }) {
   );
 }
 
-function WorkspaceBusyNotice({ info }: { info: WorkspaceBusyInfo }) {
-  return (
-    <div
-      role="alert"
-      data-workspace-busy
-      className="mx-4 my-1 min-w-0 overflow-hidden rounded-lg border border-warning/30 bg-warning/10 px-3 py-2 text-ui leading-relaxed break-words text-ink-1 [overflow-wrap:anywhere]"
-    >
-      <div className="flex items-center gap-1.5 font-mono text-xs font-medium text-warning">
-        <CircleAlert className="size-3.5 shrink-0" strokeWidth={1.75} />
-        <span>WORKSPACE_BUSY</span>
-        <span className="font-sans text-ink-2">当前工作区被其他 Session 占用</span>
-      </div>
-      <p className="mt-1 text-xs text-ink-2">
-        本轮运行已终止，没有写入任何被拦截的修改；请等待另一个 Session 完成后重试。
-      </p>
-      {info.message && info.message !== "The workspace is currently being modified by another agent. Please try again shortly." ? (
-        <p className="mt-1 font-mono text-2xs text-ink-3">{info.message}</p>
-      ) : null}
-    </div>
-  );
-}
-
 type AssistantTurnProps = {
   items: DisplayMessage[];
   tools: Record<string, Tool>;
@@ -1193,7 +1153,6 @@ type AssistantTurnProps = {
 const AssistantTurn = memo(
   function AssistantTurn({ items, tools, streaming, startedAt, elapsedMs, activity }: AssistantTurnProps) {
     const turn = useMemo(() => projectTurn(items, tools, streaming), [items, tools, streaming]);
-    const workspaceBusy = useMemo(() => workspaceBusyForItems(items, tools), [items, tools]);
     const [workOverride, setWorkOverride] = useState<boolean | null>(null);
     const liveElapsed = useElapsed(startedAt, streaming);
     // A search is the pages it found, not a step in the fold. The fold closes
@@ -1293,7 +1252,7 @@ const AssistantTurn = memo(
           </TurnRow>
         ) : null}
         {timeline.length ? (
-          <ActivityPhases timeline={timeline} tools={tools} done={!streaming || answered} foldOpen={workOpen} workspaceBusy={Boolean(workspaceBusy)} onContextMenuItems={assistantMenuItems} />
+          <ActivityPhases timeline={timeline} tools={tools} done={!streaming || answered} foldOpen={workOpen} onContextMenuItems={assistantMenuItems} />
         ) : turn.answer.length ? (
           turn.answer.map((step) =>
             step.kind === "note" ? (
@@ -1308,7 +1267,7 @@ const AssistantTurn = memo(
               </div>
             ) : (
               <div key={step.key} className="px-4 py-1">
-                <StepRow step={step} tools={tools} workspaceBusy={Boolean(workspaceBusy)} />
+                <StepRow step={step} tools={tools} />
               </div>
             ),
           )
@@ -1319,7 +1278,6 @@ const AssistantTurn = memo(
             {searches.map((step) => (step.part ? <WebSearchTool key={step.key} part={step.part} tools={tools} /> : null))}
           </div>
         ) : null}
-        {workspaceBusy ? <WorkspaceBusyNotice info={workspaceBusy} /> : null}
         {turn.images.length ? (
           <div className="flex min-w-0 flex-col px-4 pb-1">
             {turn.images.map((step) => (
@@ -1327,7 +1285,7 @@ const AssistantTurn = memo(
             ))}
           </div>
         ) : null}
-        {turn.last?.message.errorMessage && !streaming && !workspaceBusy ? <ErrorRow error={turn.last.message.errorMessage} /> : null}
+        {turn.last?.message.errorMessage && !streaming ? <ErrorRow error={turn.last.message.errorMessage} /> : null}
         {!streaming ? <SourcesRow sources={sources} /> : null}
         {!streaming && (answered || hasWork) ? (
           <TurnFooter

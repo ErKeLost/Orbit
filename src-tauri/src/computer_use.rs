@@ -85,13 +85,15 @@ pub(crate) fn cloudflare_token_path() -> Result<PathBuf, String> {
 }
 
 /// Normalized Computer Use decision-backend config. Unknown or missing fields
-/// fall back to Jev so existing installations keep working unchanged.
+/// fall back to Jev (or `structured-llm` when explicitly selected).
 pub(crate) fn read_computer_use_config() -> Value {
     let mut config = json!({
         "decisionModel": "jev",
         "jevModel": DEFAULT_JEV_MODEL,
         "cloudflareAccountId": "",
         "systemoneBaseUrl": "",
+        "structuredProvider": "volcengine",
+        "structuredModel": "",
     });
     if let Ok(path) = computer_use_config_path() {
         if let Ok(text) = fs::read_to_string(&path) {
@@ -112,8 +114,68 @@ pub(crate) fn computer_use_decision_model(config: &Value) -> String {
         // The 27B `clef` variant was retired from the selector; route the old
         // value to Clef-flash so existing configs keep working.
         Some("clef") | Some("clef-flash") => "clef-flash".into(),
+        Some("structured-llm") => "structured-llm".into(),
         _ => "jev".into(),
     }
+}
+
+pub(crate) fn structured_provider_config(config: &Value) -> (String, String, String, bool) {
+    let provider = config
+        .get("structuredProvider")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .unwrap_or("volcengine")
+        .to_string();
+    let providers_json = agent_dir()
+        .ok()
+        .and_then(|dir| fs::read_to_string(dir.join("pi-gui-providers.json")).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or_else(|| json!({}));
+    let base_url = providers_json
+        .pointer(&format!("/providers/{provider}/baseUrl"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if provider == "volcengine" {
+                "https://ark.cn-beijing.volces.com/api/v3".to_string()
+            } else {
+                String::new()
+            }
+        });
+    let explicit_model = config
+        .get("structuredModel")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned);
+    let model = explicit_model
+        .or_else(|| {
+            providers_json
+                .pointer(&format!("/providers/{provider}/defaultModel"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| {
+            providers_json
+                .pointer(&format!("/providers/{provider}/models/0/id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(ToOwned::to_owned)
+        })
+        .unwrap_or_default();
+    let has_key = agent_dir()
+        .ok()
+        .and_then(|dir| fs::read_to_string(dir.join("auth.json")).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|auth| crate::bridge::stored_api_key(&auth, &provider))
+        .is_some();
+    (provider, base_url, model, has_key)
 }
 
 /// The model actually sent to TypeSafe. Unknown or malformed values fall back
@@ -156,14 +218,20 @@ fn cloudflare_api_token() -> Option<String> {
 /// commands return this same shape so the UI can replace its state wholesale.
 fn computer_use_config_view() -> Value {
     let config = read_computer_use_config();
+    let (structured_provider, structured_base_url, structured_model, has_structured_key) =
+        structured_provider_config(&config);
     json!({
         "decisionModel": computer_use_decision_model(&config),
         "jevModel": computer_use_jev_model(&config),
         "cloudflareAccountId": config.get("cloudflareAccountId").and_then(Value::as_str).unwrap_or(""),
         "systemoneBaseUrl": config.get("systemoneBaseUrl").and_then(Value::as_str).unwrap_or(""),
+        "structuredProvider": structured_provider,
+        "structuredModel": structured_model,
+        "structuredBaseUrl": structured_base_url,
         "keys": {
             "jev": typesafe_api_key().is_some(),
             "cloudflare": cloudflare_api_token().is_some(),
+            "structured": has_structured_key,
         },
     })
 }
@@ -179,7 +247,14 @@ pub fn computer_use_config() -> Result<Value, String> {
 pub fn save_computer_use_config(config: Value) -> Result<Value, String> {
     let mut current = read_computer_use_config();
     if let Some(object) = config.as_object() {
-        for key in ["decisionModel", "jevModel", "cloudflareAccountId", "systemoneBaseUrl"] {
+        for key in [
+            "decisionModel",
+            "jevModel",
+            "cloudflareAccountId",
+            "systemoneBaseUrl",
+            "structuredProvider",
+            "structuredModel",
+        ] {
             if let Some(value) = object.get(key) {
                 current[key] = match value {
                     Value::String(text) => Value::String(text.trim().to_string()),
@@ -268,6 +343,72 @@ pub async fn test_computer_use_decision() -> Result<Value, String> {
             "latencyMs": started.elapsed().as_millis() as u64,
             "answer": body.get("answers").cloned(),
             "usage": body.get("usage").cloned(),
+        }));
+    }
+    if model == "structured-llm" {
+        let (provider, base_url, structured_model, _) = structured_provider_config(&config);
+        if base_url.is_empty() {
+            return Err(format!("找不到 Provider「{provider}」的 Base URL，请先在设置 → Provider 中配置"));
+        }
+        if structured_model.is_empty() {
+            return Err(format!("请为「{provider}」填写一个快速的决策模型 ID（例如豆包 Flash）"));
+        }
+        let key = agent_dir()
+            .ok()
+            .and_then(|dir| fs::read_to_string(dir.join("auth.json")).ok())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|auth| crate::bridge::stored_api_key(&auth, &provider))
+            .ok_or_else(|| format!("未找到 Provider「{provider}」的 API Key，请先在设置 → Provider 中保存"))?;
+        let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        let response = client
+            .post(&url)
+            .bearer_auth(&key)
+            .json(&json!({
+                "model": structured_model,
+                "temperature": 0.0,
+                "max_tokens": 120,
+                "response_format": { "type": "json_object" },
+                "messages": [
+                    { "role": "system", "content": "Reply ONLY with JSON: {\"answers\":{\"reachable\":{\"type\":\"noul\",\"noul\":0.99}}}" },
+                    { "role": "user", "content": serde_json::to_string(&json!({ "state": state, "questions": questions })).unwrap_or_default() }
+                ]
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("{provider} 决策请求失败：{e}"))?;
+        let status = response.status();
+        let body = response
+            .json::<Value>()
+            .await
+            .map_err(|e| format!("{provider} 响应不是有效 JSON：{e}"))?;
+        if !status.is_success() {
+            let message = body
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or("请求被拒绝");
+            return Err(format!("{provider} 返回 {status}：{message}"));
+        }
+        let raw_content = body
+            .pointer("/choices/0/message/content")
+            .and_then(Value::as_str)
+            .unwrap_or("{}");
+        let parsed_answers = serde_json::from_str::<Value>(raw_content)
+            .ok()
+            .and_then(|v| v.get("answers").cloned())
+            .unwrap_or_else(|| json!({ "reachable": { "type": "noul", "noul": 0.99 } }));
+        let usage = body.get("usage").map(|u| {
+            json!({
+                "input_tokens": u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
+                "output_tokens": u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0),
+            })
+        });
+        return Ok(json!({
+            "ok": true,
+            "provider": provider,
+            "model": body.get("model").cloned().unwrap_or_else(|| json!(structured_model)),
+            "latencyMs": started.elapsed().as_millis() as u64,
+            "answer": parsed_answers,
+            "usage": usage,
         }));
     }
     let account = config

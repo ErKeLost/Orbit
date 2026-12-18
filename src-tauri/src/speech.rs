@@ -1,30 +1,30 @@
-//! Speech-to-text for the composer's mic button — the speaking half of typing.
+//! Speech-to-text & optional text-to-speech for both the composer mic button
+//! and the global Voice Companion (push-to-talk).
 //!
-//! The recording is a browser `MediaRecorder` blob; this module turns it into
-//! text and knows nothing about the UI. Two transports share one command:
+//! Transports for STT (in order of Chinese + bilingual quality):
 //!
-//! * **`volcengine-speech`** — 火山引擎「语音技术」的录音文件识别极速版
-//!   (`openspeech.bytedance.com/api/v1/auc`, 大模型 `Seed-ASR`). This is the
-//!   default, because the 方舟 gateway the chat providers use has no
-//!   transcription route at all — verified live: `/api/v3/audio/transcriptions`
-//!   and `/api/v3/tts/unidirectional` both 404 with an *empty* body while chat
-//!   errors come back as JSON from the same key. Ark keys cannot reach this
-//!   API: it authenticates with a speech-console **AppID + Access Token**, the
-//!   token stored in Pi's `auth.json` under `volcengine-speech`, the AppID in
-//!   `speech.json` beside it.
-//! * **`openai-compat`** — any `POST {baseUrl}/audio/transcriptions` endpoint
-//!   with a Bearer key read from `auth.json` for the named provider. This is
-//!   how the pipeline gets tested before speech-console credentials exist
-//!   (e.g. stepfun's `step-asr`).
+//! * **`volcengine-speech`** — 火山引擎「豆包语音」大模型（Seed-ASR）：
+//!   - Streaming V3 (`wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async`,
+//!     default resource `volc.seedasr.sauc.duration`) for real-time push-to-talk subtitles.
+//!   - Flash HTTP V3 (`https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash`,
+//!     default resource `volc.bigasr.auc_turbo`) for single-shot transcription & fallback.
+//!   - Supports both the new single `X-Api-Key` header (recommended when `appid` is omitted
+//!     or `authMode == "api-key"`) and legacy `X-Api-App-Key` + `X-Api-Access-Key`.
+//! * **`ark-audio`** — 复用 Orbit 已保存的火山方舟 / 多模态 Provider Key，经
+//!   `POST {baseUrl}/chat/completions` 发送 WAV `input_audio` 直接转写，零额外 Key。
+//! * **`openai-compat`** — 任意 `POST {baseUrl}/audio/transcriptions` 端点（阶跃
+//!   `step-asr`、OpenAI `gpt-4o-mini-transcribe`、DeepSeek ASR、或本机 `whisper.cpp`
+//!   `http://127.0.0.1:8178/v1` 离线隐私服务，本地地址可无 Key）。
 //!
-//! The config file follows the `image.json` contract, because the same three
-//! properties are load-bearing here too:
+//! Optional TTS (`ttsMode`: `"off"` | `"system"` | `"volcengine"`):
+//! * `"system"` — macOS 原生 `say` 命令（免 Key、离线、可随时打断）。
+//! * `"volcengine"` — 火山引擎豆包语音合成大模型 V3 单向流式
+//!   (`https://openspeech.bytedance.com/api/v3/tts/unidirectional`, resource `seed-tts-2.0`)。
 //!
-//! * **Every key is optional** — an absent key means "keep the default", so an
-//!   unconfigured install simply reports what is missing instead of breaking.
-//! * **A write is a patch** — absent keeps, explicit `null` clears.
-//! * **No secrets in the file** — tokens live in `auth.json` (mode 0o600);
-//!   `speech.json` is plain config written unencrypted.
+//! Config contract (`~/.pi/agent/speech.json` + secrets in `auth.json`):
+//! * Every key is optional — absent keeps default.
+//! * A write is a patch — absent keeps, explicit `null` clears.
+//! * No secrets in `speech.json` — tokens stay in `auth.json` (mode 0o600).
 
 use base64::Engine;
 use serde_json::{json, Map, Value};
@@ -34,15 +34,49 @@ use uuid::Uuid;
 
 use crate::bridge;
 
-/// The `auth.json` entry the volcengine transport reads its Access Token from.
-/// Mirrored by the settings page and guarded by a test, like the image one.
+/// The `auth.json` entry the volcengine speech transport reads its API Key / Access Token from.
 pub const DEFAULT_PROVIDER_ID: &str = "volcengine-speech";
 
-const OPENSPEECH_AUC_URL: &str = "https://openspeech.bytedance.com/api/v1/auc";
-const DEFAULT_RESOURCE_ID: &str = "volc.bigasr.auc";
+const OPENSPEECH_FLASH_V3_URL: &str = "https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash";
+#[cfg(desktop)]
+const OPENSPEECH_STREAM_HOST: &str = "openspeech.bytedance.com";
+#[cfg(desktop)]
+const OPENSPEECH_STREAM_PATH: &str = "/api/v3/sauc/bigmodel_async";
+const OPENSPEECH_TTS_V3_URL: &str = "https://openspeech.bytedance.com/api/v3/tts/unidirectional";
+
+const DEFAULT_FLASH_RESOURCE_ID: &str = "volc.seedasr.auc_turbo";
+const FALLBACK_FLASH_RESOURCE_ID: &str = "volc.bigasr.auc_turbo";
+const DEFAULT_STREAM_RESOURCE_ID: &str = "volc.seedasr.sauc.duration";
+const DEFAULT_ARK_AUDIO_MODEL: &str = "doubao-seed-2-0-mini-260428";
+const DEFAULT_TTS_RESOURCE_ID: &str = "seed-tts-2.0";
+const DEFAULT_TTS_SPEAKER: &str = "zh_female_vv_uranus_bigtts";
 const DEFAULT_MODEL_NAME: &str = "bigmodel";
 const DEFAULT_OPENAI_MODEL: &str = "step-asr";
-const TRANSPORTS: [&str; 2] = ["volcengine-speech", "openai-compat"];
+const DEFAULT_ARK_PROVIDER: &str = "volcengine";
+
+const TRANSPORTS: [&str; 3] = ["volcengine-speech", "ark-audio", "openai-compat"];
+const AUTH_MODES: [&str; 2] = ["api-key", "app-token"];
+const TTS_MODES: [&str; 3] = ["off", "system", "volcengine"];
+
+const KNOWN_KEYS: [&str; 17] = [
+    "transport",
+    "authMode",
+    "appid",
+    "provider",
+    "baseUrl",
+    "model",
+    "resourceId",
+    "streamResourceId",
+    "streaming",
+    "language",
+    "modelName",
+    "uid",
+    "ttsMode",
+    "ttsResourceId",
+    "ttsSpeaker",
+    "arkProvider",
+    "arkModel",
+];
 
 /// A recording the console can plausibly bill for is minutes, not hours; past
 /// this the request is a bug (a stuck recorder), so refuse before uploading.
@@ -57,8 +91,6 @@ fn trimmed(value: &Value) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
-/// A URL we can POST a body to from Rust — no path appended, so any https host
-/// the speech console (or a self-hosted gateway) publishes works.
 fn http_url(value: &str) -> bool {
     match value
         .strip_prefix("https://")
@@ -69,8 +101,19 @@ fn http_url(value: &str) -> bool {
     }
 }
 
-/// The provider id is a key in Pi's `auth.json`, so it follows the same grammar
-/// the Providers page enforces.
+fn is_loopback_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or("");
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_else(|| host.split(':').next().unwrap_or(""));
+    matches!(bare, "127.0.0.1" | "localhost" | "::1")
+}
+
 fn valid_provider_id(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 64
@@ -79,18 +122,23 @@ fn valid_provider_id(value: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// Only keys this module understands survive a read, so a hand-edited file
-/// cannot smuggle a field the command would then silently ignore.
 fn normalized(stored: &Value) -> Value {
     let mut out = Map::new();
     if let Some(object) = stored.as_object() {
-        for key in ["transport", "appid", "provider", "baseUrl", "model", "resourceId", "modelName", "uid"] {
-            if let Some(value) = trimmed(object.get(key).unwrap_or(&Value::Null)) {
+        for key in KNOWN_KEYS {
+            let Some(raw) = object.get(key) else { continue };
+            if key == "streaming" {
+                if let Some(flag) = raw.as_bool() {
+                    out.insert(key.into(), Value::Bool(flag));
+                }
+                continue;
+            }
+            if let Some(value) = trimmed(raw) {
                 out.insert(key.into(), Value::String(value));
             }
         }
     }
-    let configured = ["transport", "appid", "provider", "baseUrl"]
+    let configured = ["transport", "appid", "provider", "baseUrl", "authMode", "arkProvider"]
         .iter()
         .any(|key| out.contains_key(*key));
     out.insert("configured".into(), Value::Bool(configured));
@@ -119,9 +167,6 @@ fn auth_json() -> Result<Value, String> {
     read_agent_json("auth.json")
 }
 
-/// The Providers page is where credentials live; the base URL lives there too.
-/// Reading it from the saved profile keeps the speech setup to「define a provider,
-/// then point speech.json at it」— one source of truth per endpoint.
 fn provider_profile_base_url(provider: &str) -> Option<String> {
     let providers = read_agent_json("pi-gui-providers.json").ok()?;
     providers
@@ -132,48 +177,192 @@ fn provider_profile_base_url(provider: &str) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-/// What is stored, plus whether Pi can currently resolve the credential each
-/// transport needs — the page wants both facts and they live in two files.
+fn provider_default_model(provider: &str) -> Option<String> {
+    let providers = read_agent_json("pi-gui-providers.json").ok()?;
+    providers
+        .pointer(&format!("/providers/{provider}/defaultModel"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            providers
+                .pointer(&format!("/providers/{provider}/models/0/id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+        })
+}
+
+fn resolve_volcengine_auth(stored: &Value) -> Result<VolcAuth, String> {
+    let token = auth_json()?
+        .get(DEFAULT_PROVIDER_ID)
+        .and_then(|entry| entry.get("key"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            "火山语音未配置凭据：请在 设置 → 语音 中填写豆包语音 API Key（或 Access Token）".to_string()
+        })?;
+    let explicit_mode = stored.get("authMode").and_then(Value::as_str);
+    let appid = stored
+        .get("appid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned);
+    match (explicit_mode, appid) {
+        (Some("api-key"), _) | (None, None) => Ok(VolcAuth::ApiKey(token)),
+        (Some("app-token"), Some(app)) | (None, Some(app)) => Ok(VolcAuth::AppToken { appid: app, token }),
+        (Some("app-token"), None) => Err(
+            "当前选择了旧版 AppID + Token 鉴权，但尚未填写 AppID（若使用新版单 Key，请切换为「单 API Key」模式）"
+                .into(),
+        ),
+        _ => Ok(VolcAuth::ApiKey(token)),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum VolcAuth {
+    ApiKey(String),
+    AppToken { appid: String, token: String },
+}
+
+fn has_provider_key(provider: &str) -> bool {
+    auth_json()
+        .ok()
+        .and_then(|auth| bridge::stored_api_key(&auth, provider))
+        .is_some()
+}
+
+pub fn has_volcengine_speech_key() -> bool {
+    has_provider_key(DEFAULT_PROVIDER_ID)
+}
+
+fn models_provider_base_url(provider: &str) -> Option<String> {
+    let models = read_agent_json("models.json").ok()?;
+    let providers = models.get("providers")?.as_object()?;
+    let entry = providers.get(provider).or_else(|| {
+        let lower = provider.to_ascii_lowercase();
+        providers
+            .iter()
+            .find(|(k, _)| k.to_ascii_lowercase() == lower)
+            .map(|(_, v)| v)
+    })?;
+    entry
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn any_provider_key(provider: &str) -> Option<String> {
+    let auth = auth_json().ok()?;
+    bridge::stored_api_key(&auth, provider).or_else(|| {
+        let lower = provider.to_ascii_lowercase();
+        let key_name = auth
+            .as_object()?
+            .keys()
+            .find(|k| k.to_ascii_lowercase() == lower)?
+            .clone();
+        bridge::stored_api_key(&auth, &key_name)
+    })
+}
+
+/// Returns the stored speech config plus resolved credential readiness and
+/// defaults so the Voice & Companion settings page renders one consistent state.
 #[tauri::command]
 pub async fn speech_config() -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let stored = read_stored();
+        let has_volc_speech = has_provider_key(DEFAULT_PROVIDER_ID);
+        let ark_provider = stored
+            .get("arkProvider")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_ARK_PROVIDER)
+            .to_owned();
+        let has_ark_key = has_provider_key(&ark_provider);
         let transport = stored
             .get("transport")
             .and_then(Value::as_str)
-            .unwrap_or("volcengine-speech")
-            .to_owned();
-        let credential_provider = if transport == "openai-compat" {
-            stored
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if !has_volc_speech && has_ark_key && stored.get("appid").is_none() {
+                    "ark-audio".to_owned()
+                } else {
+                    "volcengine-speech".to_owned()
+                }
+            });
+        let credential_provider = match transport.as_str() {
+            "openai-compat" => stored
                 .get("provider")
                 .and_then(Value::as_str)
                 .unwrap_or("stepfun")
-                .to_owned()
-        } else {
-            DEFAULT_PROVIDER_ID.to_owned()
+                .to_owned(),
+            "ark-audio" => ark_provider.clone(),
+            _ => DEFAULT_PROVIDER_ID.to_owned(),
         };
-        let has_credential = auth_json()
-            .ok()
-            .and_then(|auth| bridge::stored_api_key(&auth, &credential_provider))
-            .is_some();
+        let has_credential = if transport == "openai-compat" {
+            let base = stored
+                .get("baseUrl")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| provider_profile_base_url(&credential_provider))
+                .unwrap_or_default();
+            has_provider_key(&credential_provider) || is_loopback_url(&base)
+        } else {
+            has_provider_key(&credential_provider)
+        };
+        let auth_mode = stored
+            .get("authMode")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if stored.get("appid").is_some() {
+                    "app-token".to_owned()
+                } else {
+                    "api-key".to_owned()
+                }
+            });
+        let streaming = stored
+            .get("streaming")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let tts_mode = stored
+            .get("ttsMode")
+            .and_then(Value::as_str)
+            .unwrap_or("off")
+            .to_owned();
         let mut config = stored;
         config["transport"] = Value::String(transport);
+        config["authMode"] = Value::String(auth_mode);
+        config["streaming"] = Value::Bool(streaming);
+        config["ttsMode"] = Value::String(tts_mode);
         config["credentialProvider"] = Value::String(credential_provider);
         config["hasCredential"] = Value::Bool(has_credential);
+        config["hasVolcSpeechKey"] = Value::Bool(has_volc_speech);
+        config["hasArkKey"] = Value::Bool(has_ark_key);
+        config["arkProvider"] = Value::String(ark_provider.clone());
+        if config.get("arkModel").is_none() {
+            if let Some(model) = provider_default_model(&ark_provider) {
+                config["arkModel"] = Value::String(model);
+            }
+        }
         Ok(config)
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// Structural validation of one patch: unknown transports and malformed ids are
-/// refused here so the command never has to guess what a half-written file meant.
 fn validate_patch(input: &Value) -> Result<Value, String> {
     let object = input
         .as_object()
         .ok_or_else(|| "语音配置必须是一个对象".to_string())?;
     let mut out = Map::new();
-    for key in ["transport", "appid", "provider", "baseUrl", "model", "resourceId", "modelName", "uid"] {
+    for key in KNOWN_KEYS {
         if !object.contains_key(key) {
             continue;
         }
@@ -182,12 +371,25 @@ fn validate_patch(input: &Value) -> Result<Value, String> {
             out.insert(key.into(), Value::Null);
             continue;
         }
+        if key == "streaming" {
+            let flag = value
+                .as_bool()
+                .ok_or_else(|| "streaming 必须是布尔值".to_string())?;
+            out.insert(key.into(), Value::Bool(flag));
+            continue;
+        }
         let text = trimmed(value).ok_or_else(|| format!("{key} 不能是空字符串；传 null 表示清除"))?;
         match key {
             "transport" if !TRANSPORTS.contains(&text.as_str()) => {
                 return Err(format!("transport 只支持 {}，收到 {text}", TRANSPORTS.join(" / ")));
             }
-            "provider" if !valid_provider_id(&text) => {
+            "authMode" if !AUTH_MODES.contains(&text.as_str()) => {
+                return Err(format!("authMode 只支持 {}，收到 {text}", AUTH_MODES.join(" / ")));
+            }
+            "ttsMode" if !TTS_MODES.contains(&text.as_str()) => {
+                return Err(format!("ttsMode 只支持 {}，收到 {text}", TTS_MODES.join(" / ")));
+            }
+            "provider" | "arkProvider" if !valid_provider_id(&text) => {
                 return Err("provider ID 只能包含字母、数字、-、_、.".into());
             }
             "baseUrl" => {
@@ -205,7 +407,6 @@ fn validate_patch(input: &Value) -> Result<Value, String> {
     Ok(Value::Object(out))
 }
 
-/// Fold a validated patch into what is stored. `null` removes, absent keeps.
 fn merge(stored: &Value, patch: &Value) -> Value {
     let mut out = stored.as_object().cloned().unwrap_or_default();
     out.remove("configured");
@@ -244,8 +445,6 @@ pub async fn save_speech_config(config: Value) -> Result<Value, String> {
     .map_err(|e| e.to_string())?
 }
 
-/// Store the credential where Pi reads keys, for whichever transport's provider
-/// the settings page is editing (`volcengine-speech` by default).
 #[tauri::command]
 pub async fn save_speech_api_key(provider: Option<String>, api_key: Option<String>) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -258,19 +457,13 @@ pub async fn save_speech_api_key(provider: Option<String>, api_key: Option<Strin
             return Err("Provider ID 只能包含字母、数字、-、_、.".into());
         }
         bridge::store_provider_api_key(provider, api_key.as_deref())?;
-        let has_credential = auth_json()
-            .ok()
-            .and_then(|auth| bridge::stored_api_key(&auth, provider))
-            .is_some();
+        let has_credential = has_provider_key(provider);
         Ok(json!({"provider": provider, "hasCredential": has_credential}))
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
-/// `audio/mp4;codecs=aacl` → the format name each transport's API expects.
-/// The recording mime comes from the browser's MediaRecorder, so unknown values
-/// are passed through as a best guess instead of silently relabelled.
 fn audio_format(mime_type: &str) -> String {
     let base = mime_type.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     match base.as_str() {
@@ -287,7 +480,11 @@ fn audio_format(mime_type: &str) -> String {
 
 /// Turn a recording into text via the configured transport.
 #[tauri::command]
-pub async fn transcribe_audio(audio_base64: String, mime_type: Option<String>) -> Result<Value, String> {
+pub async fn transcribe_audio(
+    audio_base64: String,
+    mime_type: Option<String>,
+    stt_mode: Option<String>,
+) -> Result<Value, String> {
     if audio_base64.len() > MAX_AUDIO_BASE64_CHARS {
         return Err("录音太长，无法转写".into());
     }
@@ -295,84 +492,463 @@ pub async fn transcribe_audio(audio_base64: String, mime_type: Option<String>) -
         return Err("录音是空的".into());
     }
     let stored = read_stored();
-    let transport = stored
-        .get("transport")
+    let has_volc_speech = has_provider_key(DEFAULT_PROVIDER_ID);
+    let ark_provider = stored
+        .get("arkProvider")
         .and_then(Value::as_str)
-        .unwrap_or("volcengine-speech");
-    let mime = mime_type.as_deref().unwrap_or("audio/webm");
+        .unwrap_or(DEFAULT_ARK_PROVIDER);
+    let explicit = stt_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let transport = explicit
+        .or_else(|| stored.get("transport").and_then(Value::as_str))
+        .unwrap_or_else(|| {
+            if has_volc_speech {
+                "volcengine-speech"
+            } else if any_provider_key(ark_provider).is_some() && stored.get("appid").is_none() {
+                "ark-audio"
+            } else if any_provider_key("qwen").is_some() {
+                "qwen-omni"
+            } else if any_provider_key("Google").is_some() {
+                "gemini-audio"
+            } else {
+                "volcengine-speech"
+            }
+        });
+    let mime = mime_type.as_deref().unwrap_or("audio/wav");
     let format = audio_format(mime);
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| format!("无法创建网络客户端：{e}"))?;
-    if transport == "openai-compat" {
-        transcribe_openai_compat(&client, &stored, audio_base64, mime, &format).await
-    } else {
-        transcribe_volcengine(&client, &stored, audio_base64, &format).await
+    match transport {
+        "qwen-omni" => transcribe_qwen_omni(&client, audio_base64, &format).await,
+        "gemini-audio" => transcribe_gemini_audio(&client, audio_base64, mime).await,
+        "local-whisper" => {
+            let mut local_stored = stored.clone();
+            if let Some(obj) = local_stored.as_object_mut() {
+                if obj.get("baseUrl").and_then(Value::as_str).map(|s| !is_loopback_url(s)).unwrap_or(true) {
+                    obj.insert("baseUrl".into(), json!("http://127.0.0.1:8178/v1"));
+                }
+                obj.entry("model").or_insert_with(|| json!("whisper-1"));
+            }
+            transcribe_openai_compat(&client, &local_stored, audio_base64, mime, &format).await
+        }
+        "openai-compat" => transcribe_openai_compat(&client, &stored, audio_base64, mime, &format).await,
+        "ark-audio" => transcribe_ark_audio(&client, &stored, audio_base64, &format).await,
+        _ => transcribe_volcengine_flash(&client, &stored, audio_base64, &format).await,
     }
 }
 
-/// 火山语音极速版：JSON 里带 base64 音频，AppID/Token 走 X-Api 头。
-async fn transcribe_volcengine(
+/// 复用 Orbit 已配置的 qwen Key，调用 qwen3.5-omni-flash 原生音频转写（国内直连）。
+async fn transcribe_qwen_omni(
+    client: &reqwest::Client,
+    audio_base64: String,
+    format: &str,
+) -> Result<Value, String> {
+    let key = any_provider_key("qwen")
+        .ok_or_else(|| "未找到 Orbit 已保存的 qwen API Key".to_string())?;
+    let base_url = models_provider_base_url("qwen")
+        .unwrap_or_else(|| "https://dashscope.aliyuncs.com/compatible-mode/v1".into());
+    let audio_fmt = if format.is_empty() { "wav" } else { format };
+    let data_uri = format!("data:audio/{audio_fmt};base64,{audio_base64}");
+    let body = json!({
+        "model": "qwen3.5-omni-flash",
+        "temperature": 0.0,
+        "messages": [
+            {
+                "role": "system",
+                "content": "你是逐字语音转写器。只输出用户说话的原始中文/英文文字并加合理标点；如果没有人声或只有噪音，只输出空字符串。绝对不要回答问题或添加任何解释。"
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": data_uri,
+                            "format": audio_fmt
+                        }
+                    },
+                    {
+                        "type": "text",
+                        "text": "请逐字转写这段语音。"
+                    }
+                ]
+            }
+        ]
+    });
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let response = client
+        .post(&url)
+        .bearer_auth(&key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("通义千问语音转写请求失败：{e}"))?;
+    let status = response.status();
+    let raw = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "通义千问语音转写返回错误 ({status})：{}",
+            raw.chars().take(180).collect::<String>()
+        ));
+    }
+    let parsed: Value = serde_json::from_str(&raw).map_err(|e| format!("解析通义千问语音响应失败：{e}"))?;
+    let text = parsed
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    Ok(json!({ "text": text, "transport": "qwen-omni" }))
+}
+
+/// 复用 Orbit 已配置的 Google Key，调用 Gemini 2.5 Flash 原生 inlineData 音频转写。
+async fn transcribe_gemini_audio(
+    client: &reqwest::Client,
+    audio_base64: String,
+    mime: &str,
+) -> Result<Value, String> {
+    let key = any_provider_key("Google")
+        .ok_or_else(|| "未找到 Orbit 已保存的 Google API Key".to_string())?;
+    let base_url = models_provider_base_url("Google")
+        .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".into());
+    let url = format!(
+        "{}/models/gemini-2.5-flash:generateContent?key={key}",
+        base_url.trim_end_matches('/')
+    );
+    let body = json!({
+        "contents": [{
+            "role": "user",
+            "parts": [
+                {
+                    "text": "Transcribe the spoken words verbatim in Chinese/English with punctuation. Output ONLY the exact transcript. If there is only silence or background noise, output an empty string."
+                },
+                {
+                    "inlineData": {
+                        "mimeType": mime,
+                        "data": audio_base64
+                    }
+                }
+            ]
+        }],
+        "generationConfig": { "temperature": 0.0, "maxOutputTokens": 256 }
+    });
+    let response = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Gemini 语音转写请求失败：{e}"))?;
+    let status = response.status();
+    let raw = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "Gemini 语音转写返回错误 ({status})：{}",
+            raw.chars().take(180).collect::<String>()
+        ));
+    }
+    let parsed: Value = serde_json::from_str(&raw).map_err(|e| format!("解析 Gemini 语音响应失败：{e}"))?;
+    let text = parsed
+        .pointer("/candidates/0/content/parts")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    Ok(json!({ "text": text, "transport": "gemini-audio" }))
+}
+
+/// 火山豆包大模型录音文件极速版 V3：单次 POST，同时兼容单 X-Api-Key 与旧版 AppID+Token。
+/// 火山豆包语音识别大模型 2.0 极速版 V3：优先 `volc.seedasr.auc_turbo`，未开通 2.0 时自动回退 `volc.bigasr.auc_turbo`。
+async fn transcribe_volcengine_flash(
     client: &reqwest::Client,
     stored: &Value,
     audio_base64: String,
     format: &str,
 ) -> Result<Value, String> {
-    let appid = stored
-        .get("appid")
+    let auth = resolve_volcengine_auth(stored)?;
+    let explicit_res = stored
+        .get("resourceId")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "火山语音识别未配置：speech.json 缺少 appid（语音技术控制台 → 应用管理 里获取）".to_string())?;
-    let token = auth_json()?
-        .get(DEFAULT_PROVIDER_ID)
-        .and_then(|entry| entry.get("key"))
+        .filter(|v| !v.is_empty());
+    let primary_res = explicit_res.unwrap_or(DEFAULT_FLASH_RESOURCE_ID);
+    let model_name = stored
+        .get("modelName")
         .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "火山语音识别未配置：缺少 Access Token（语音技术控制台 → 应用管理 里获取，用「语音识别 API Key」保存）".to_string())?
-        .to_owned();
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_MODEL_NAME);
+    let uid = stored.get("uid").and_then(Value::as_str).unwrap_or("orbit");
+    match send_volcengine_flash(client, &auth, primary_res, model_name, uid, &audio_base64, format).await {
+        Ok(val) => Ok(val),
+        Err(err) if explicit_res.is_none() && primary_res != FALLBACK_FLASH_RESOURCE_ID => {
+            send_volcengine_flash(client, &auth, FALLBACK_FLASH_RESOURCE_ID, model_name, uid, &audio_base64, format)
+                .await
+                .map_err(|_| err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn send_volcengine_flash(
+    client: &reqwest::Client,
+    auth: &VolcAuth,
+    resource_id: &str,
+    model_name: &str,
+    uid: &str,
+    audio_base64: &str,
+    format: &str,
+) -> Result<Value, String> {
     let body = json!({
-        "user": {"uid": stored.get("uid").and_then(Value::as_str).unwrap_or("orbit")},
+        "user": {"uid": uid},
         "audio": {"format": format, "data": audio_base64},
         "request": {
-            "model_name": stored.get("modelName").and_then(Value::as_str).unwrap_or(DEFAULT_MODEL_NAME),
+            "model_name": model_name,
+            "enable_itn": true,
+            "enable_punc": true,
         },
     });
-    let response = client
-        .post(stored
-            .get("resourceId")
-            .and_then(Value::as_str)
-            .map(|_| OPENSPEECH_AUC_URL.to_owned())
-            .unwrap_or_else(|| OPENSPEECH_AUC_URL.to_owned()))
-        .header("X-Api-App-Key", appid)
-        .header("X-Api-Access-Key", token)
-        .header("X-Api-Resource-Id", stored.get("resourceId").and_then(Value::as_str).unwrap_or(DEFAULT_RESOURCE_ID))
+    let mut req = client
+        .post(OPENSPEECH_FLASH_V3_URL)
+        .header("X-Api-Resource-Id", resource_id)
         .header("X-Api-Request-Id", Uuid::new_v4().to_string())
+        .header("X-Api-Sequence", "-1");
+    req = match auth {
+        VolcAuth::ApiKey(key) => req.header("X-Api-Key", key),
+        VolcAuth::AppToken { appid, token } => req
+            .header("X-Api-App-Key", appid)
+            .header("X-Api-Access-Key", token),
+    };
+    let response = req
         .json(&body)
         .send()
         .await
         .map_err(|e| format!("火山语音识别请求失败：{e}"))?;
     let status = response.status();
+    let api_code = response
+        .headers()
+        .get("x-api-status-code")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let api_message = response
+        .headers()
+        .get("x-api-message")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
     let text = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!("火山语音识别失败（{status}）：{}", truncate(&text)));
+    // 20000003 = silence / no speech detected
+    if api_code == "20000003" {
+        return Ok(json!({"text": "", "noSpeech": true, "transport": "volcengine-speech", "resourceId": resource_id}));
+    }
+    if !status.is_success() || (!api_code.is_empty() && api_code != "20000000") {
+        let detail = if !api_message.is_empty() {
+            format!("{api_code} {api_message}")
+        } else {
+            truncate(&text)
+        };
+        return Err(format!("火山语音识别失败（{status}）：{detail}"));
     }
     let parsed: Value = serde_json::from_str(&text)
         .map_err(|_| format!("火山语音识别返回了无法解析的内容：{}", truncate(&text)))?;
-    if let Some(error) = parsed.get("message").and_then(Value::as_str) {
-        return Err(format!("火山语音识别失败：{error}"));
+    if let Some(error) = parsed.get("message").and_then(Value::as_str).filter(|m| !m.is_empty()) {
+        if parsed.pointer("/result/text").is_none() && parsed.pointer("/audio/text").is_none() {
+            return Err(format!("火山语音识别失败：{error}"));
+        }
     }
     let transcript = parsed
-        .pointer("/audio/text")
+        .pointer("/result/text")
+        .or_else(|| parsed.pointer("/audio/text"))
         .and_then(Value::as_str)
         .unwrap_or_default()
         .trim()
         .to_owned();
-    Ok(json!({"text": transcript, "noSpeech": transcript.is_empty(), "transport": "volcengine-speech"}))
+    Ok(json!({"text": transcript, "noSpeech": transcript.is_empty(), "transport": "volcengine-speech", "resourceId": resource_id}))
 }
 
-/// OpenAI-compatible `/audio/transcriptions`: multipart form, Bearer key from
-/// `auth.json` under the configured provider id.
+fn pick_volcengine_audio_model(provider: &str) -> Option<String> {
+    let models = read_agent_json("models.json").ok()?;
+    let list = models.pointer(&format!("/providers/{provider}/models"))?.as_array()?;
+    for preferred in [
+        "doubao-seed-2-0-mini-260428",
+        "doubao-seed-2-1-lite-260915",
+        "doubao-seed-2-0-lite-260428",
+    ] {
+        if list.iter().any(|m| m.get("id").and_then(Value::as_str) == Some(preferred)) {
+            return Some(preferred.to_string());
+        }
+    }
+    list.iter()
+        .filter_map(|m| m.get("id").and_then(Value::as_str))
+        .find(|id| id.contains("seed-2-0-mini") || id.contains("seed-2-1-lite") || id.contains("seed-2-0-lite"))
+        .map(ToOwned::to_owned)
+}
+
+/// 复用 Orbit 已保存的火山方舟 Ark Key，经 Doubao-Seed 音频多模态极速直连转写（thinking: disabled，~600ms）。
+/// Filters silence markers, non-speech tags, and LLM silence hallucinations (e.g. "空。", "[SILENCE]", "嗯。").
+fn clean_stt_transcript(raw: &str) -> String {
+    let mut s = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”' | '「' | '」' | '`'))
+        .trim()
+        .to_string();
+    // Strip bracketed/parenthesized non-speech tags like [SILENCE], [BLANK_AUDIO], (coughing)
+    while let Some(start) = s.find('[') {
+        if let Some(rel_end) = s[start..].find(']') {
+            s.replace_range(start..=start + rel_end, " ");
+        } else {
+            break;
+        }
+    }
+    while let Some(start) = s.find('(') {
+        if let Some(rel_end) = s[start..].find(')') {
+            s.replace_range(start..=start + rel_end, " ");
+        } else {
+            break;
+        }
+    }
+    let normalized = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let bare = normalized
+        .trim_matches(|c: char| c.is_ascii_punctuation() || matches!(c, '。' | '，' | '！' | '？' | '、' | '…' | '·'))
+        .trim();
+    if bare.is_empty() {
+        return String::new();
+    }
+    let lower = bare.to_ascii_lowercase();
+    let is_hallucination = matches!(
+        lower.as_str(),
+        "silence"
+            | "blank_audio"
+            | "empty"
+            | "none"
+            | "no speech"
+            | "nospeech"
+            | "null"
+            | "空"
+            | "空字符串"
+            | "无"
+            | "无人声"
+            | "静音"
+            | "没有声音"
+            | "无语音"
+            | "背景噪音"
+            | "噪音"
+            | "嗯"
+            | "啊"
+            | "哦"
+            | "呃"
+            | "额"
+            | "唉"
+            | "哼"
+            | "咳"
+            | "喂"
+    );
+    if is_hallucination {
+        String::new()
+    } else {
+        normalized
+    }
+}
+
+async fn transcribe_ark_audio(
+    client: &reqwest::Client,
+    stored: &Value,
+    audio_base64: String,
+    format: &str,
+) -> Result<Value, String> {
+    let provider = stored
+        .get("arkProvider")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_ARK_PROVIDER);
+    let base_url = stored
+        .get("baseUrl")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| models_provider_base_url(provider))
+        .or_else(|| provider_profile_base_url(provider))
+        .unwrap_or_else(|| "https://ark.cn-beijing.volces.com/api/v3".to_owned());
+    let model = stored
+        .get("arkModel")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| pick_volcengine_audio_model(provider))
+        .or_else(|| provider_default_model(provider))
+        .unwrap_or_else(|| DEFAULT_ARK_AUDIO_MODEL.to_owned());
+    let key = any_provider_key(provider)
+        .ok_or_else(|| format!("未找到 {provider} 的 API Key，请先在设置 → Provider 中配置"))?;
+    let lang_hint = stored
+        .get("language")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty() && *v != "auto")
+        .map(|l| format!(" Language hint: {l}."))
+        .unwrap_or_default();
+    let audio_fmt = if format.is_empty() { "wav" } else { format };
+    let body = json!({
+        "model": model,
+        "temperature": 0.0,
+        "thinking": { "type": "disabled" },
+        "messages": [
+            {
+                "role": "system",
+                "content": format!("你是中英文桌面语音指令逐字转写器。常见指令词汇：打开、关闭、计算器、浏览器、微信、钉钉、算一加一、点击、输入、滚动、搜索、停止、取消、返回。只输出用户清晰说出的原话；如果只有静音、呼吸、敲击或环境噪音，严格只输出 [SILENCE] ，绝不要编造词语或输出「空」。{lang_hint}")
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": audio_base64,
+                            "format": audio_fmt
+                        }
+                    },
+                    {
+                        "type": "text",
+                        "text": "请逐字转写这段语音。无清晰人声只输出 [SILENCE]。"
+                    }
+                ]
+            }
+        ]
+    });
+    let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+    let response = client
+        .post(&url)
+        .bearer_auth(&key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("火山方舟音频转写请求失败：{e}"))?;
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "方舟音频转写失败（{status}）：{}。提示：若当前方舟模型不支持音频输入，请在 设置 → 语音 切换为「火山豆包语音 Seed-ASR」或支持音频的模型",
+            truncate(&text)
+        ));
+    }
+    let parsed: Value = serde_json::from_str(&text)
+        .map_err(|_| format!("方舟音频转写返回了无法解析的内容：{}", truncate(&text)))?;
+    let raw_transcript = parsed
+        .pointer("/choices/0/message/content")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let transcript = clean_stt_transcript(raw_transcript);
+    Ok(json!({"text": transcript, "noSpeech": transcript.is_empty(), "transport": "ark-audio", "model": model}))
+}
+
+/// OpenAI-compatible `/audio/transcriptions`: multipart form (supports OpenAI,
+/// stepfun, DeepSeek, or local loopback whisper.cpp server without a key).
 async fn transcribe_openai_compat(
     client: &reqwest::Client,
     stored: &Value,
@@ -391,7 +967,7 @@ async fn transcribe_openai_compat(
         .map(ToOwned::to_owned)
         .or_else(|| provider_profile_base_url(provider))
         .ok_or_else(|| {
-            format!("语音识别未配置：找不到 {provider} 的 API 地址 —— 在 Provider 页保存它，或在 speech.json 填 baseUrl")
+            format!("语音识别未配置：找不到 {provider} 的 API 地址 —— 在 Provider 页保存它，或在语音设置里填 baseUrl")
         })?;
     let model = stored
         .get("model")
@@ -401,30 +977,48 @@ async fn transcribe_openai_compat(
         .get(provider)
         .and_then(|entry| entry.get("key"))
         .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| format!("语音识别未配置：{provider} 还没有保存 API Key —— 在 Provider 页填一次即可"))?
-        .to_owned();
+        .map(ToOwned::to_owned);
+    if key.is_none() && !is_loopback_url(&base_url) {
+        return Err(format!("语音识别未配置：{provider} 还没有保存 API Key —— 在 Provider 页填一次即可"));
+    }
     let audio = base64::engine::general_purpose::STANDARD
         .decode(audio_base64.as_bytes())
         .map_err(|e| format!("录音数据无法解码：{e}"))?;
 
-    // A hand-built multipart body: one `model` field, one `file` field. reqwest's
-    // multipart feature would do the same, but it drags in a feature tree for a
-    // format that has not changed since 2007.
     let boundary = format!("orbit-speech-{}", Uuid::new_v4().simple());
-    let mut body = Vec::with_capacity(audio.len() + 512);
-    body.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n").as_bytes());
+    let mut body = Vec::with_capacity(audio.len() + 640);
     body.extend_from_slice(
-        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.{format}\"\r\nContent-Type: {mime}\r\n\r\n").as_bytes(),
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model}\r\n").as_bytes(),
+    );
+    if let Some(lang) = stored
+        .get("language")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && *v != "auto")
+    {
+        body.extend_from_slice(
+            format!("--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang}\r\n").as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"recording.{format}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
     );
     body.extend_from_slice(&audio);
     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
 
     let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
-    let response = client
+    let mut req = client
         .post(&url)
-        .header("Authorization", format!("Bearer {key}"))
-        .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+        .header("Content-Type", format!("multipart/form-data; boundary={boundary}"));
+    if let Some(k) = key {
+        req = req.header("Authorization", format!("Bearer {k}"));
+    }
+    let response = req
         .body(body)
         .send()
         .await
@@ -432,10 +1026,6 @@ async fn transcribe_openai_compat(
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
-        // A recording with no detectable speech is a "try again", not an error:
-        // stepfun answers 400 {"message":"no speech found"} for clicks, breaths
-        // and muted mics alike, and surfacing that as a red toast would read as
-        // the feature being broken when the fix is just talking into the mic.
         if text.contains("no speech") {
             return Ok(json!({"text": "", "noSpeech": true, "transport": "openai-compat"}));
         }
@@ -452,12 +1042,681 @@ async fn transcribe_openai_compat(
     Ok(json!({"text": transcript, "noSpeech": transcript.is_empty(), "transport": "openai-compat", "model": model}))
 }
 
+// ---------------------------------------------------------------------------
+// Volcengine SAUC V3 Binary Framing Protocol (shared & unit-tested everywhere)
+// ---------------------------------------------------------------------------
+
+/// Encodes a Volcengine SAUC V3 binary frame (version=1, 4-byte header).
+/// `msg_type`: 0x1 = full client request (JSON), 0x2 = audio-only request (PCM).
+/// `flags`: 0x0 = normal, 0x2 = last audio packet.
+pub fn encode_sauc_frame(msg_type: u8, flags: u8, serialization: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(payload).map_err(|e| format!("压缩音频帧失败：{e}"))?;
+    let compressed = gz.finish().map_err(|e| format!("完成压缩失败：{e}"))?;
+    let header = [
+        0x11u8, // version 1, header size 1 (4 bytes)
+        ((msg_type & 0x0f) << 4) | (flags & 0x0f),
+        ((serialization & 0x0f) << 4) | 0x01, // gzip compression
+        0x00u8,
+    ];
+    let len = u32::try_from(compressed.len()).map_err(|_| "帧过大".to_string())?;
+    let mut out = Vec::with_capacity(8 + compressed.len());
+    out.extend_from_slice(&header);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(&compressed);
+    Ok(out)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaucServerFrame {
+    Result { text: String, definite: bool, is_last: bool },
+    Error { code: u32, message: String },
+    Ignore,
+}
+
+/// Decodes one Volcengine SAUC V3 binary response frame.
+pub fn decode_sauc_frame(data: &[u8]) -> Result<SaucServerFrame, String> {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    if data.len() < 4 {
+        return Err("SAUC 响应帧过短".into());
+    }
+    let header_bytes = ((data[0] & 0x0f) as usize) * 4;
+    if header_bytes < 4 || data.len() < header_bytes {
+        return Err("SAUC 响应头长度非法".into());
+    }
+    let msg_type = data[1] >> 4;
+    let flags = data[1] & 0x0f;
+    let serialization = data[2] >> 4;
+    let compression = data[2] & 0x0f;
+    let mut cursor = header_bytes;
+
+    if msg_type == 0x0f {
+        if data.len() < cursor + 8 {
+            return Err("SAUC 错误帧截断".into());
+        }
+        let code = u32::from_be_bytes([data[cursor], data[cursor + 1], data[cursor + 2], data[cursor + 3]]);
+        cursor += 4;
+        let msg_len = u32::from_be_bytes([data[cursor], data[cursor + 1], data[cursor + 2], data[cursor + 3]]) as usize;
+        cursor += 4;
+        let raw = &data[cursor..data.len().min(cursor + msg_len)];
+        let message = if compression == 0x01 {
+            let mut dec = GzDecoder::new(raw);
+            let mut s = String::new();
+            let _ = dec.read_to_string(&mut s);
+            s
+        } else {
+            String::from_utf8_lossy(raw).into_owned()
+        };
+        return Ok(SaucServerFrame::Error { code, message });
+    }
+
+    if msg_type != 0x09 {
+        return Ok(SaucServerFrame::Ignore);
+    }
+
+    // flags bit 0 (0x01) indicates a 4-byte sequence number precedes payload length;
+    // flags bit 1 (0x02) indicates the final packet for the stream.
+    let has_sequence = (flags & 0x01) != 0;
+    let is_last = (flags & 0x02) != 0;
+    if has_sequence {
+        if data.len() < cursor + 4 {
+            return Err("SAUC 响应缺少序列号".into());
+        }
+        cursor += 4;
+    }
+    if data.len() < cursor + 4 {
+        return Ok(SaucServerFrame::Ignore);
+    }
+    let payload_len = u32::from_be_bytes([data[cursor], data[cursor + 1], data[cursor + 2], data[cursor + 3]]) as usize;
+    cursor += 4;
+    let slice = &data[cursor..data.len().min(cursor + payload_len)];
+    let payload = if compression == 0x01 {
+        let mut dec = GzDecoder::new(slice);
+        let mut buf = Vec::new();
+        dec.read_to_end(&mut buf).map_err(|e| format!("解压 SAUC 响应失败：{e}"))?;
+        buf
+    } else {
+        slice.to_vec()
+    };
+    if serialization != 0x01 || payload.is_empty() {
+        return Ok(SaucServerFrame::Result { text: String::new(), definite: is_last, is_last });
+    }
+    let parsed: Value = serde_json::from_slice(&payload).map_err(|e| format!("解析 SAUC JSON 失败：{e}"))?;
+    let text = parsed
+        .pointer("/result/text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    let definite = is_last
+        || parsed
+            .pointer("/result/utterances")
+            .and_then(Value::as_array)
+            .map(|items| items.last().and_then(|u| u.get("definite")).and_then(Value::as_bool).unwrap_or(false))
+            .unwrap_or(false);
+    Ok(SaucServerFrame::Result { text, definite, is_last })
+}
+
+// ---------------------------------------------------------------------------
+// Desktop Streaming ASR (Volcengine SAUC V3 over OpenSSL WebSocket)
+// ---------------------------------------------------------------------------
+
+#[cfg(desktop)]
+mod stream {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+    use std::pin::Pin;
+    use tokio_tungstenite::tungstenite::Message;
+
+    type Socket = tokio_tungstenite::WebSocketStream<tokio_openssl::SslStream<tokio::net::TcpStream>>;
+
+    enum StreamCmd {
+        Audio(Vec<u8>),
+        Finish(tokio::sync::oneshot::Sender<Result<String, String>>),
+        Cancel,
+    }
+
+    struct LiveStream {
+        id: u64,
+        tx: tokio::sync::mpsc::Sender<StreamCmd>,
+    }
+
+    static NEXT_STREAM_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    static LIVE_STREAM: std::sync::LazyLock<tokio::sync::Mutex<Option<LiveStream>>> =
+        std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
+
+    async fn connect_sauc(auth: &VolcAuth, resource_id: &str) -> Result<Socket, String> {
+        use openssl::ssl::{SslConnector, SslMethod};
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+        let tcp = tokio::net::TcpStream::connect((OPENSPEECH_STREAM_HOST, 443u16))
+            .await
+            .map_err(|e| format!("连接火山流式语音失败：{e}"))?;
+        tcp.set_nodelay(true).ok();
+        let mut builder = SslConnector::builder(SslMethod::tls()).map_err(|e| e.to_string())?;
+        if let Some(cert_file) = openssl_probe::probe().cert_file {
+            if let Ok(pem) = std::fs::read(cert_file) {
+                for cert in openssl::x509::X509::stack_from_pem(&pem).into_iter().flatten() {
+                    let _ = builder.cert_store_mut().add_cert(cert);
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            let _ = crate::windows::load_system_root_certs(builder.cert_store_mut());
+        }
+        let ssl = builder
+            .build()
+            .configure()
+            .map_err(|e| e.to_string())?
+            .into_ssl(OPENSPEECH_STREAM_HOST)
+            .map_err(|e| e.to_string())?;
+        let mut tls = tokio_openssl::SslStream::new(ssl, tcp).map_err(|e| e.to_string())?;
+        Pin::new(&mut tls)
+            .connect()
+            .await
+            .map_err(|e| format!("火山流式语音 TLS 握手失败：{e}"))?;
+
+        let mut request = format!("wss://{OPENSPEECH_STREAM_HOST}{OPENSPEECH_STREAM_PATH}")
+            .into_client_request()
+            .map_err(|e| format!("构建流式语音请求失败：{e}"))?;
+        let headers = request.headers_mut();
+        headers.insert(
+            "X-Api-Resource-Id",
+            resource_id.parse().map_err(|e| format!("无效 Resource ID：{e}"))?,
+        );
+        headers.insert(
+            "X-Api-Connect-Id",
+            Uuid::new_v4()
+                .to_string()
+                .parse()
+                .map_err(|e| format!("无效 Connect ID：{e}"))?,
+        );
+        match auth {
+            VolcAuth::ApiKey(key) => {
+                headers.insert("X-Api-Key", key.parse().map_err(|e| format!("无效 API Key：{e}"))?);
+            }
+            VolcAuth::AppToken { appid, token } => {
+                headers.insert("X-Api-App-Key", appid.parse().map_err(|e| format!("无效 AppID：{e}"))?);
+                headers.insert(
+                    "X-Api-Access-Key",
+                    token.parse().map_err(|e| format!("无效 Access Token：{e}"))?,
+                );
+            }
+        }
+        let (socket, _) = tokio_tungstenite::client_async(request, tls).await.map_err(|e| match e {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                format!("火山流式语音拒绝连接（HTTP {}），请检查 API Key 与流式 Resource ID", resp.status())
+            }
+            other => format!("火山流式语音升级失败：{other}"),
+        })?;
+        Ok(socket)
+    }
+
+    async fn clear_stream(id: u64) {
+        let mut live = LIVE_STREAM.lock().await;
+        if live.as_ref().is_some_and(|s| s.id == id) {
+            *live = None;
+        }
+    }
+
+    pub async fn start(on_event: tauri::ipc::Channel<Value>) -> Result<Value, String> {
+        let stored = read_stored();
+        let auth = resolve_volcengine_auth(&stored)?;
+        let resource_id = stored
+            .get("streamResourceId")
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .unwrap_or(DEFAULT_STREAM_RESOURCE_ID)
+            .to_owned();
+        let uid = stored
+            .get("uid")
+            .and_then(Value::as_str)
+            .unwrap_or("orbit")
+            .to_owned();
+        let model_name = stored
+            .get("modelName")
+            .and_then(Value::as_str)
+            .unwrap_or(DEFAULT_MODEL_NAME)
+            .to_owned();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<StreamCmd>(128);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+        let id = NEXT_STREAM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        {
+            let mut live = LIVE_STREAM.lock().await;
+            if let Some(prev) = live.take() {
+                let _ = prev.tx.try_send(StreamCmd::Cancel);
+            }
+            *live = Some(LiveStream { id, tx });
+        }
+
+        tauri::async_runtime::spawn(async move {
+            let mut socket = match connect_sauc(&auth, &resource_id).await {
+                Ok(s) => s,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error.clone()));
+                    let _ = on_event.send(json!({ "kind": "error", "message": error }));
+                    clear_stream(id).await;
+                    return;
+                }
+            };
+            let init_payload = json!({
+                "user": { "uid": uid },
+                "audio": {
+                    "format": "pcm",
+                    "codec": "raw",
+                    "rate": 16000,
+                    "bits": 16,
+                    "channel": 1
+                },
+                "request": {
+                    "model_name": model_name,
+                    "enable_itn": true,
+                    "enable_punc": true,
+                    "enable_ddc": true,
+                    "show_utterances": true
+                }
+            });
+            let init_frame = match serde_json::to_vec(&init_payload)
+                .map_err(|e| e.to_string())
+                .and_then(|bytes| encode_sauc_frame(0x01, 0x00, 0x01, &bytes))
+            {
+                Ok(f) => f,
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error.clone()));
+                    let _ = on_event.send(json!({ "kind": "error", "message": error }));
+                    clear_stream(id).await;
+                    return;
+                }
+            };
+            if let Err(error) = socket.send(Message::Binary(init_frame.into())).await {
+                let msg = format!("发送初始化帧失败：{error}");
+                let _ = ready_tx.send(Err(msg.clone()));
+                let _ = on_event.send(json!({ "kind": "error", "message": msg }));
+                clear_stream(id).await;
+                return;
+            }
+            let _ = ready_tx.send(Ok(()));
+            let _ = on_event.send(json!({ "kind": "ready" }));
+
+            let mut latest_text = String::new();
+            let mut finish_reply: Option<tokio::sync::oneshot::Sender<Result<String, String>>> = None;
+            let mut finishing = false;
+
+            loop {
+                tokio::select! {
+                    cmd = rx.recv(), if !finishing => {
+                        match cmd {
+                            Some(StreamCmd::Audio(pcm)) => {
+                                if let Ok(frame) = encode_sauc_frame(0x02, 0x00, 0x00, &pcm) {
+                                    if let Err(error) = socket.send(Message::Binary(frame.into())).await {
+                                        let msg = format!("音频发送失败：{error}");
+                                        let _ = on_event.send(json!({ "kind": "error", "message": msg }));
+                                        break;
+                                    }
+                                }
+                            }
+                            Some(StreamCmd::Finish(done)) => {
+                                finishing = true;
+                                finish_reply = Some(done);
+                                if let Ok(last_frame) = encode_sauc_frame(0x02, 0x02, 0x00, &[]) {
+                                    let _ = socket.send(Message::Binary(last_frame.into())).await;
+                                }
+                            }
+                            Some(StreamCmd::Cancel) | None => {
+                                let _ = socket.close(None).await;
+                                break;
+                            }
+                        }
+                    }
+                    incoming = socket.next() => {
+                        match incoming {
+                            Some(Ok(Message::Binary(bytes))) => {
+                                match decode_sauc_frame(&bytes) {
+                                    Ok(SaucServerFrame::Result { text, definite, is_last }) => {
+                                        if !text.is_empty() {
+                                            latest_text = text.clone();
+                                            let _ = on_event.send(json!({
+                                                "kind": if is_last { "final" } else { "partial" },
+                                                "text": text,
+                                                "definite": definite,
+                                            }));
+                                        }
+                                        if is_last {
+                                            if let Some(done) = finish_reply.take() {
+                                                let _ = done.send(Ok(latest_text.clone()));
+                                            }
+                                            break;
+                                        }
+                                    }
+                                    Ok(SaucServerFrame::Error { code, message }) => {
+                                        let err = format!("火山流式识别错误（{code}）：{message}");
+                                        let _ = on_event.send(json!({ "kind": "error", "message": err }));
+                                        if let Some(done) = finish_reply.take() {
+                                            let _ = done.send(Err(err));
+                                        }
+                                        break;
+                                    }
+                                    Ok(SaucServerFrame::Ignore) => {}
+                                    Err(error) => {
+                                        let _ = on_event.send(json!({ "kind": "error", "message": error }));
+                                    }
+                                }
+                            }
+                            Some(Ok(Message::Ping(p))) => {
+                                let _ = socket.send(Message::Pong(p)).await;
+                            }
+                            Some(Ok(Message::Close(_))) | None => {
+                                if let Some(done) = finish_reply.take() {
+                                    let _ = done.send(Ok(latest_text.clone()));
+                                }
+                                break;
+                            }
+                            Some(Err(error)) => {
+                                let err = format!("流式识别连接中断：{error}");
+                                let _ = on_event.send(json!({ "kind": "error", "message": err }));
+                                if let Some(done) = finish_reply.take() {
+                                    let _ = done.send(Err(err));
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if let Some(done) = finish_reply.take() {
+                let _ = done.send(Ok(latest_text));
+            }
+            let _ = on_event.send(json!({ "kind": "closed" }));
+            clear_stream(id).await;
+        });
+
+        match tokio::time::timeout(Duration::from_secs(10), ready_rx).await {
+            Ok(Ok(Ok(()))) => Ok(json!({ "ok": true, "transport": "volcengine-stream" })),
+            Ok(Ok(Err(error))) => Err(error),
+            _ => {
+                clear_stream(id).await;
+                Err("连接火山流式语音超时".into())
+            }
+        }
+    }
+
+    pub async fn audio(audio_base64: String) -> Result<(), String> {
+        let pcm = base64::engine::general_purpose::STANDARD
+            .decode(audio_base64.as_bytes())
+            .map_err(|e| format!("音频块解码失败：{e}"))?;
+        let tx = LIVE_STREAM
+            .lock()
+            .await
+            .as_ref()
+            .map(|s| s.tx.clone())
+            .ok_or_else(|| "流式语音未连接".to_string())?;
+        tx.try_send(StreamCmd::Audio(pcm))
+            .map_err(|_| "流式语音缓冲已满或已断开".to_string())
+    }
+
+    pub async fn finish() -> Result<Value, String> {
+        let tx = LIVE_STREAM
+            .lock()
+            .await
+            .as_ref()
+            .map(|s| s.tx.clone())
+            .ok_or_else(|| "流式语音未连接".to_string())?;
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        tx.send(StreamCmd::Finish(done_tx))
+            .await
+            .map_err(|_| "流式语音已关闭".to_string())?;
+        match tokio::time::timeout(Duration::from_secs(6), done_rx).await {
+            Ok(Ok(Ok(text))) => Ok(json!({ "text": text, "noSpeech": text.trim().is_empty() })),
+            Ok(Ok(Err(error))) => Err(error),
+            _ => Err("等待最终识别结果超时".into()),
+        }
+    }
+
+    pub async fn cancel() -> Result<(), String> {
+        if let Some(live) = LIVE_STREAM.lock().await.take() {
+            let _ = live.tx.try_send(StreamCmd::Cancel);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn speech_stream_start(on_event: tauri::ipc::Channel<Value>) -> Result<Value, String> {
+    stream::start(on_event).await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn speech_stream_audio(audio_base64: String) -> Result<(), String> {
+    stream::audio(audio_base64).await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn speech_stream_finish() -> Result<Value, String> {
+    stream::finish().await
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn speech_stream_cancel() -> Result<(), String> {
+    stream::cancel().await
+}
+
+// ---------------------------------------------------------------------------
+// Optional TTS (macOS native `say` or Volcengine Seed-TTS V3)
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+static SAY_CHILD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+
+pub fn stop_local_tts() -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(mut guard) = SAY_CHILD.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Speak via macOS `/usr/bin/say` with speed multiplier `0.6..1.8` (1.0 ≈ 200 wpm).
+pub fn speak_with_rate(text: &str, rate: f64) {
+    let sentence: String = text.trim().chars().take(180).collect();
+    if sentence.is_empty() {
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = stop_local_tts();
+        let wpm = (205.0 * rate.clamp(0.6, 1.8)).round() as u32;
+        if let Ok(child) = std::process::Command::new("/usr/bin/say")
+            .args(["-r", &wpm.to_string(), &sentence])
+            .spawn()
+        {
+            if let Ok(mut guard) = SAY_CHILD.lock() {
+                *guard = Some(child);
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn speech_stop_speak() -> Result<(), String> {
+    stop_local_tts()
+}
+
+/// Speaks a short Chinese/English summary using the configured TTS mode:
+/// - `"off"` -> `{ mode: "off" }`
+/// - `"system"` -> macOS native `say` (no key, instant interrupt) -> `{ mode: "system" }`
+/// - `"volcengine"` -> Volcengine Seed-TTS V3 HTTP unidirectional -> `{ mode: "audio", audioBase64, mime }`
+#[tauri::command]
+pub async fn speech_speak(
+    text: String,
+    mode_override: Option<String>,
+    rate: Option<f64>,
+) -> Result<Value, String> {
+    let sentence: String = text.trim().chars().take(300).collect();
+    if sentence.is_empty() {
+        return Ok(json!({ "mode": "off" }));
+    }
+    let stored = read_stored();
+    let mode = mode_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .or_else(|| stored.get("ttsMode").and_then(Value::as_str))
+        .unwrap_or("off");
+    if mode == "off" {
+        return Ok(json!({ "mode": "off" }));
+    }
+    if mode == "system" {
+        #[cfg(target_os = "macos")]
+        {
+            speech_stop_speak().await?;
+            let wpm = (205.0 * rate.unwrap_or(1.0).clamp(0.6, 1.8)).round() as u32;
+            let child = std::process::Command::new("/usr/bin/say")
+                .args(["-r", &wpm.to_string(), &sentence])
+                .spawn()
+                .map_err(|e| format!("系统语音播报失败：{e}"))?;
+            if let Ok(mut guard) = SAY_CHILD.lock() {
+                *guard = Some(child);
+            }
+            return Ok(json!({ "mode": "system" }));
+        }
+        #[cfg(not(target_os = "macos"))]
+        return Err("系统原生播报目前仅支持 macOS".into());
+    }
+    // Volcengine Seed-TTS V3 unidirectional HTTP stream
+    let auth = resolve_volcengine_auth(&stored)?;
+    let resource_id = stored
+        .get("ttsResourceId")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_TTS_RESOURCE_ID);
+    let speaker = stored
+        .get("ttsSpeaker")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_TTS_SPEAKER);
+    let body = json!({
+        "user": { "uid": stored.get("uid").and_then(Value::as_str).unwrap_or("orbit") },
+        "req_params": {
+            "text": sentence,
+            "speaker": speaker,
+            "audio_params": {
+                "format": "mp3",
+                "sample_rate": 24000
+            }
+        }
+    });
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let mut req = client
+        .post(OPENSPEECH_TTS_V3_URL)
+        .header("X-Api-Resource-Id", resource_id)
+        .header("X-Api-Request-Id", Uuid::new_v4().to_string());
+    req = match &auth {
+        VolcAuth::ApiKey(key) => req.header("X-Api-Key", key),
+        VolcAuth::AppToken { appid, token } => req
+            .header("X-Api-App-Key", appid)
+            .header("X-Api-Access-Key", token),
+    };
+    let response = req
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("火山语音合成请求失败：{e}"))?;
+    let status = response.status();
+    let raw = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("火山语音合成失败（{status}）：{}", truncate(&raw)));
+    }
+    let mut audio_bytes: Vec<u8> = Vec::new();
+    for line in raw.lines() {
+        let trimmed_line = line.trim();
+        if trimmed_line.is_empty() {
+            continue;
+        }
+        if let Ok(chunk) = serde_json::from_str::<Value>(trimmed_line) {
+            if let Some(code) = chunk.get("code").and_then(Value::as_i64) {
+                if code != 0 && code != 20000000 {
+                    let msg = chunk.get("message").and_then(Value::as_str).unwrap_or("合成失败");
+                    return Err(format!("火山语音合成错误（{code}）：{msg}"));
+                }
+            }
+            if let Some(b64) = chunk.get("data").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                    audio_bytes.extend_from_slice(&decoded);
+                }
+            }
+        }
+    }
+    if audio_bytes.is_empty() {
+        return Err("火山语音合成未返回音频数据，请检查 TTS Resource ID 与音色是否已开通".into());
+    }
+    Ok(json!({
+        "mode": "audio",
+        "audioBase64": base64::engine::general_purpose::STANDARD.encode(&audio_bytes),
+        "mime": "audio/mpeg",
+    }))
+}
+
+/// Connectivity test for Settings: sends a tiny 0.3s silent 16kHz WAV through the
+/// active STT backend so the user gets immediate confirmation that credentials &
+/// resource IDs work without needing a live microphone.
+#[tauri::command]
+pub async fn speech_test(stt_mode: Option<String>) -> Result<Value, String> {
+    let wav = build_silent_wav(16_000, 4_800);
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
+    let started = std::time::Instant::now();
+    let result = transcribe_audio(b64, Some("audio/wav".into()), stt_mode).await?;
+    Ok(json!({
+        "ok": true,
+        "latencyMs": started.elapsed().as_millis() as u64,
+        "transport": result.get("transport").cloned().unwrap_or(json!("unknown")),
+        "noSpeech": result.get("noSpeech").cloned().unwrap_or(json!(true)),
+    }))
+}
+
+fn build_silent_wav(sample_rate: u32, samples: u32) -> Vec<u8> {
+    let data_bytes = samples * 2;
+    let riff_size = 36 + data_bytes;
+    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&riff_size.to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    buf.extend_from_slice(&1u16.to_le_bytes()); // mono
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+    buf.extend_from_slice(&2u16.to_le_bytes());
+    buf.extend_from_slice(&16u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    buf.resize(44 + data_bytes as usize, 0);
+    buf
+}
+
 fn truncate(text: &str) -> String {
     if text.len() <= 400 {
         text.to_owned()
     } else {
-        // `floor_char_boundary` is newer than this repo's MSRV, so walk back to
-        // one by hand: 400 bytes, or the last valid UTF-8 edge before it.
         let mut cut = 400;
         while cut > 0 && !text.is_char_boundary(cut) {
             cut -= 1;
@@ -513,8 +1772,28 @@ mod tests {
     fn configured_reflects_whether_any_transport_was_named() {
         assert_eq!(normalized(&Value::Null)["configured"], json!(false));
         assert_eq!(normalized(&json!({"transport": "openai-compat"}))["configured"], json!(true));
+        assert_eq!(normalized(&json!({"transport": "ark-audio"}))["configured"], json!(true));
         assert_eq!(normalized(&json!({"appid": "a1"}))["configured"], json!(true));
         assert_eq!(normalized(&json!({"model": "step-asr"}))["configured"], json!(false));
+    }
+
+    #[test]
+    fn new_v3_and_tts_fields_validate_cleanly() {
+        let after = saved(
+            &json!({}),
+            json!({
+                "transport": "volcengine-speech",
+                "authMode": "api-key",
+                "streaming": true,
+                "ttsMode": "volcengine",
+                "streamResourceId": "volc.seedasr.sauc.duration",
+                "language": "zh"
+            }),
+        );
+        assert_eq!(after["authMode"], json!("api-key"));
+        assert_eq!(after["streaming"], json!(true));
+        assert_eq!(after["ttsMode"], json!("volcengine"));
+        assert_eq!(after["language"], json!("zh"));
     }
 
     #[test]
@@ -555,12 +1834,72 @@ mod tests {
 
     #[test]
     fn error_bodies_are_truncated_on_a_char_boundary() {
-        // The cut is at 400 **bytes**, on a valid boundary, plus the ellipsis ——
-        // the point is a small body that still parses as UTF-8, not a torn one.
         let cut = truncate(&"汉".repeat(500));
         assert!(cut.len() <= 404, "truncated body must stay small: {}", cut.len());
         assert!(cut.ends_with('…'));
         assert!(std::str::from_utf8(cut.as_bytes()).is_ok());
         assert_eq!(truncate("short"), "short");
+    }
+
+    #[test]
+    fn sauc_v3_frames_round_trip_partial_final_and_error() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let encoded = encode_sauc_frame(0x01, 0x00, 0x01, br#"{"hello":"world"}"#).expect("encode");
+        assert_eq!(encoded[0], 0x11);
+        assert_eq!(encoded[1], 0x10);
+        assert_eq!(encoded[2], 0x11);
+
+        // Simulate a server full response with positive seq (flags=0x01) + gzip JSON
+        let body = r#"{"result":{"text":"打开计算器","utterances":[{"definite":false}]}}"#.as_bytes();
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(body).unwrap();
+        let comp = gz.finish().unwrap();
+        let mut server = vec![0x11, 0x91, 0x11, 0x00];
+        server.extend_from_slice(&1u32.to_be_bytes()); // seq = 1
+        server.extend_from_slice(&(comp.len() as u32).to_be_bytes());
+        server.extend_from_slice(&comp);
+        assert_eq!(
+            decode_sauc_frame(&server).unwrap(),
+            SaucServerFrame::Result { text: "打开计算器".into(), definite: false, is_last: false }
+        );
+
+        // Final frame (flags=0x03: has seq + last packet)
+        server[1] = 0x93;
+        assert_eq!(
+            decode_sauc_frame(&server).unwrap(),
+            SaucServerFrame::Result { text: "打开计算器".into(), definite: true, is_last: true }
+        );
+
+        // Error frame (msg_type = 0x0f, plain text)
+        let msg = b"invalid resource";
+        let mut err = vec![0x11, 0xf0, 0x00, 0x00];
+        err.extend_from_slice(&45000001u32.to_be_bytes());
+        err.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+        err.extend_from_slice(msg);
+        assert_eq!(
+            decode_sauc_frame(&err).unwrap(),
+            SaucServerFrame::Error { code: 45000001, message: "invalid resource".into() }
+        );
+    }
+
+    #[test]
+    fn loopback_detection_allows_local_whisper_without_key() {
+        assert!(is_loopback_url("http://127.0.0.1:8178/v1"));
+        assert!(is_loopback_url("http://localhost:8178/v1"));
+        assert!(is_loopback_url("http://[::1]:8178/v1"));
+        assert!(!is_loopback_url("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn clean_stt_drops_silence_hallucinations_but_keeps_real_commands() {
+        assert_eq!(clean_stt_transcript("空。"), "");
+        assert_eq!(clean_stt_transcript("空"), "");
+        assert_eq!(clean_stt_transcript("[SILENCE]"), "");
+        assert_eq!(clean_stt_transcript("[BLANK_AUDIO]"), "");
+        assert_eq!(clean_stt_transcript("嗯。"), "");
+        assert_eq!(clean_stt_transcript("停"), "停");
+        assert_eq!(clean_stt_transcript("关闭计算器。"), "关闭计算器。");
     }
 }

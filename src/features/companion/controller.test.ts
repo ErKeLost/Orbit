@@ -27,16 +27,34 @@ const world = {
   requested: [] as Array<[unknown, number | undefined, string | undefined]>,
   answered: [] as Array<[unknown, unknown, string | undefined]>,
   syncedModes: [] as Array<[string, boolean]>,
+  modeOverrides: [] as Array<[string, boolean | null]>,
+  prompts: [] as Array<[unknown, string | undefined]>,
+  connects: [] as string[],
+  spoken: [] as string[],
   dialogs: [] as Array<{ id: string; method: string }>,
+  cwd: "/p",
+  homeDir: "/Users/test",
+  connection: "online" as "online" | "offline",
+  connectionId: "conn-1",
   binding: null as null | { connectionId: string; sessionFile: string; cwd: string },
   call: { state: "off" as CallState, error: null as string | null, muted: false, turns: [], level: 0, outputLevel: 0, engineId: "" },
   callListeners: new Set<() => void>(),
   callStarts: 0,
   mutes: [] as boolean[],
   interrupts: 0,
+  capture: {
+    recording: false,
+    starts: 0,
+    cancels: 0,
+    finishText: "打开计算器",
+    callbacks: null as null | { onLevel: (n: number) => void; onPartial: (t: string) => void; onSilent: (s: boolean) => void; onError: (m: string) => void },
+  },
 };
 
-vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => world.tauri }));
+vi.mock("@tauri-apps/api/core", () => ({
+  isTauri: () => world.tauri,
+  Channel: class { onmessage: ((ev: unknown) => void) | null = null },
+}));
 vi.mock("@tauri-apps/api/event", () => ({
   listen: (name: string, handler: (event: { payload: unknown }) => void) => {
     const set = world.listeners.get(name) ?? new Set();
@@ -62,9 +80,46 @@ vi.mock("@/lib/rpc", () => ({
   request: async (command: unknown, timeout?: number, target?: string) => { world.requested.push([command, timeout, target]); return undefined; },
   subscribeSessionEvents: (id: string, listener: (event: { event: unknown }) => void) => { world.subscribers.set(id, listener); return () => { world.unsubscribed.push(id); world.subscribers.delete(id) }; },
   syncComputerUseMode: async (target: string, enabled: boolean) => { world.syncedModes.push([target, enabled]); },
+  setSessionComputerUseOverride: (target: string, enabled: boolean | null) => { world.modeOverrides.push([target, enabled]); },
   answerDialog: async (request: unknown, answer: unknown, target?: string) => { world.answered.push([request, answer, target]); },
+  connect: async (cwd: string) => { world.connects.push(cwd); world.connection = "online"; world.connectionId = cwd; },
+  connections: { has: (id: string) => world.connection === "online" && id === world.connectionId },
+  connectionSnapshot: () => ({ transcript: { running: false, messages: [] } }),
+  sendPrompt: async (command: unknown, target?: string) => { world.prompts.push([command, target]); },
+  speakSpeech: async (text: string) => { world.spoken.push(text); return { mode: "off" }; },
+  stopSpeechSpeak: async () => undefined,
 }));
-vi.mock("@/lib/store", () => ({ useWorkspace: { getState: () => ({ dialogs: [...world.dialogs], computerUseEnabled: false }) } }));
+vi.mock("@/lib/store", () => ({
+  useWorkspace: {
+    getState: () => ({
+      dialogs: [...world.dialogs],
+      computerUseEnabled: false,
+      cwd: world.cwd,
+      homeDir: world.homeDir,
+      connection: world.connection,
+      connectionId: world.connectionId,
+      transcript: { running: false },
+    }),
+  },
+}));
+vi.mock("./voiceCapture", () => ({
+  CompanionVoiceCapture: class {
+    isRecording() { return world.capture.recording; }
+    async start(callbacks: typeof world.capture.callbacks) {
+      world.capture.recording = true;
+      world.capture.starts++;
+      world.capture.callbacks = callbacks;
+    }
+    async finish() {
+      world.capture.recording = false;
+      return { text: world.capture.finishText, noSpeech: !world.capture.finishText };
+    }
+    cancel() {
+      world.capture.recording = false;
+      world.capture.cancels++;
+    }
+  },
+}));
 vi.mock("@/features/voice/model/call", () => ({
   voiceCall: {
     getSnapshot: () => world.call,
@@ -150,14 +205,25 @@ beforeEach(() => {
   world.requested = [];
   world.answered = [];
   world.syncedModes = [];
+  world.modeOverrides = [];
+  world.prompts = [];
+  world.connects = [];
+  world.spoken = [];
   world.dialogs = [];
+  world.cwd = "/p";
+  world.homeDir = "/Users/test";
+  world.connection = "online";
+  world.connectionId = "conn-1";
   world.binding = null;
   world.call = { state: "off", error: null, muted: false, turns: [], level: 0, outputLevel: 0, engineId: "" };
   world.callListeners.clear();
   world.callStarts = 0;
   world.mutes = [];
   world.interrupts = 0;
+  world.capture = { recording: false, starts: 0, cancels: 0, finishText: "打开计算器", callbacks: null };
   localStorage.removeItem("pi-gui.companionTalkShortcut");
+  // Existing suite exercises the legacy Rime call path; STT default path is tested in its own block below.
+  localStorage.setItem("pi-gui.companionVoiceEngine", "rime");
 });
 
 afterEach(async () => {
@@ -438,5 +504,60 @@ describe("companion controller", () => {
     expect(world.callStarts).toBe(1);
     overlayAction({ type: "stop" });
     expect(world.interrupts).toBe(1);
+  });
+
+  test("default STT push-to-talk streams Chinese subtitles, locks Computer Use override, and dispatches even without an open project", async () => {
+    localStorage.removeItem("pi-gui.companionVoiceEngine");
+    world.cwd = "";
+    world.connection = "offline";
+    world.connectionId = "";
+    world.capture.finishText = "打开计算器算 123 乘 456";
+    await install();
+
+    shortcut("Control+Shift+Space", "Pressed");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(world.callStarts).toBe(0);
+    expect(world.capture.starts).toBe(1);
+    expect(invokes("companion_show").length).toBe(1);
+
+    world.capture.callbacks?.onPartial("打开计算器");
+    expect(lastFrame().voice).toMatchObject({ engine: "stt", status: "listening", transcript: "打开计算器" });
+
+    shortcut("Control+Shift+Space", "Released");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(world.connects).toEqual(["/Users/test"]);
+    expect(world.modeOverrides).toContainEqual(["/Users/test", true]);
+    expect(world.syncedModes).toContainEqual(["/Users/test", true]);
+    expect(world.prompts).toEqual([[{ type: "prompt", message: "打开计算器算 123 乘 456" }, "/Users/test"]]);
+  });
+
+  test("spoken '可以' during confirming answers the dialog directly instead of prompting Pi", async () => {
+    localStorage.removeItem("pi-gui.companionVoiceEngine");
+    world.connection = "online";
+    world.connectionId = "conn-1";
+    await install();
+
+    // First voice command attaches to conn-1.
+    world.capture.finishText = "删除草稿";
+    shortcut("Control+Shift+Space", "Pressed");
+    await vi.advanceTimersByTimeAsync(0);
+    shortcut("Control+Shift+Space", "Released");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(world.prompts).toHaveLength(1);
+
+    // Driver asks for confirmation.
+    sessionEvent({ type: "tool_execution_start" });
+    sessionEvent(progress("confirming", { summary: "点击「删除」？", target: { frame: FRAME, window: WINDOW } }));
+    world.dialogs.push({ id: "d-confirm", method: "confirm" });
+    expect(lastFrame().state.phase).toBe("confirming");
+
+    // User holds talk and says "可以" -> answers dialog directly, no new Pi prompt!
+    world.capture.finishText = "可以。";
+    shortcut("Control+Shift+Space", "Pressed");
+    await vi.advanceTimersByTimeAsync(0);
+    shortcut("Control+Shift+Space", "Released");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(world.answered).toEqual([[{ id: "d-confirm", method: "confirm" }, { confirmed: true }, "conn-1"]]);
+    expect(world.prompts).toHaveLength(1);
   });
 });

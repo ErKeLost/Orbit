@@ -19,7 +19,7 @@ use tauri::{path::BaseDirectory, AppHandle, Manager};
 
 use crate::computer_use::{
     cloudflare_token_path, computer_use_decision_model, computer_use_jev_model,
-    read_computer_use_config, typesafe_key_path,
+    read_computer_use_config, structured_provider_config, typesafe_key_path,
 };
 
 // Pi credentials are written by the Providers page and read by the image, web
@@ -33,8 +33,6 @@ pub(crate) struct Worker {
     pub(crate) child: Arc<Mutex<Child>>,
     pub(crate) stdin: Arc<Mutex<ChildStdin>>,
     pub(crate) cwd: PathBuf,
-    pub(crate) v3_session_id: Option<String>,
-    pub(crate) shadow_connection_id: Option<String>,
 }
 #[derive(Default)]
 pub struct Bridge(pub(crate) Arc<Mutex<HashMap<String, Worker>>>);
@@ -81,11 +79,6 @@ fn worker_key(workers: &HashMap<String, Worker>, project: &str) -> Option<String
 }
 
 impl Bridge {
-    #[cfg(desktop)]
-    pub(crate) fn has_v3_worker(&self, session_id: &str) -> Result<bool, String> {
-        Ok(self.0.lock().map_err(|e| e.to_string())?.values().any(|worker| worker.v3_session_id.as_deref() == Some(session_id)))
-    }
-
     pub fn send(&self, project: &str, command: Value) -> Result<(), String> {
         if !command.is_object() || command.get("type").and_then(Value::as_str).is_none() {
             return Err("RPC command requires a type".into());
@@ -98,9 +91,6 @@ impl Bridge {
             let mut slot = self.0.lock().map_err(|e| e.to_string())?;
             let key = worker_key(&slot, project).ok_or("项目尚未连接")?;
             let worker = slot.get_mut(&key).ok_or("项目尚未连接")?;
-            if worker.v3_session_id.is_some() && matches!(command["type"].as_str(), Some("new_session" | "switch_session" | "clone" | "fork")) {
-                return Err("V3 会话必须通过 Host 重新打开，不能在 Pi worker 中替换会话".into());
-            }
             worker.stdin.clone()
         };
         let mut stdin = stdin.lock().map_err(|e| e.to_string())?;
@@ -143,7 +133,6 @@ impl Bridge {
         stop_worker_by_id(&self.0, project);
     }
     pub fn stop(&self) {
-        crate::pi_session::shutdown_standby();
         let projects = self
             .0
             .lock()
@@ -165,8 +154,7 @@ pub(crate) fn stop_worker_by_id(
         .and_then(|mut map| map.remove(project));
     // Do not hold the registry across process teardown: wait() can take
     // arbitrarily long and other connections still need to make progress.
-    let shadow_id = if let Some(worker) = worker {
-        let sid = worker.shadow_connection_id;
+    if let Some(worker) = worker {
         drop(worker.stdin);
         if let Ok(mut child) = worker.child.lock() {
             #[cfg(windows)]
@@ -174,22 +162,7 @@ pub(crate) fn stop_worker_by_id(
             let _ = child.kill();
             let _ = child.wait();
         }
-        sid
-    } else {
-        None
-    };
-    #[cfg(desktop)]
-    {
-        let coordinator = crate::workspace_coordinator::coordinator();
-        coordinator.release_connection(project);
-        if let Some(sid) = shadow_id.as_deref() {
-            if sid != project {
-                coordinator.release_connection(sid);
-            }
-        }
     }
-    #[cfg(not(desktop))]
-    let _ = shadow_id;
 }
 
 #[cfg(unix)]
@@ -1389,6 +1362,20 @@ pub(crate) fn apply_orbit_runtime_env(
     }
     if let Ok(token_path) = cloudflare_token_path() {
         command.env("ORBIT_CF_API_TOKEN_PATH", token_path);
+    }
+    let (structured_provider, structured_base_url, structured_model, _) =
+        structured_provider_config(&computer_use);
+    if !structured_provider.is_empty() {
+        command.env("ORBIT_CU_STRUCTURED_PROVIDER", structured_provider);
+    }
+    if !structured_base_url.is_empty() {
+        command.env("ORBIT_CU_STRUCTURED_BASE_URL", structured_base_url);
+    }
+    if !structured_model.is_empty() {
+        command.env("ORBIT_CU_STRUCTURED_MODEL", structured_model);
+    }
+    if let Ok(dir) = agent_dir() {
+        command.env("ORBIT_CU_AUTH_PATH", dir.join("auth.json"));
     }
     // Extension imports are resolved only from Orbit's pinned resources.
     // User NODE_PATH entries can contain incompatible copies of these packages.

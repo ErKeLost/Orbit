@@ -65,9 +65,12 @@ const DURABLE_KEYS = [
   "orbit.steerMode",
   // 用户在顶部标签栏主动关掉的会话：不能因为窗口重载或 WebView 存储被清又整排冒出来。
   "orbit.closedTitleSessions.v1",
-  // Companion（按住说话的浮层）：快捷键和模式都是用户特意设的，清掉就得重新教一遍。
+  // Companion（按住说话的浮层）：快捷键、语音引擎和模式都是用户特意设的，清掉就得重新教一遍。
   "pi-gui.companionTalkShortcut",
   "pi-gui.companionMode",
+  "pi-gui.companionVoiceEngine",
+  // 独立桌面操控模块（Orbit Desktop Companion）全部偏好设置
+  "pi-gui.desktopCompanionPrefs",
 ] as const
 
 const STORE_FILE = "orbit-state.json"

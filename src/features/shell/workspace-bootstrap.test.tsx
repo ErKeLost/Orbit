@@ -10,7 +10,7 @@ const { detect, restore, restoreHost, discovery } = vi.hoisted(() => ({
   detect: vi.fn(async () => ({ target: "desktop", platform: "macos" })),
   restore: vi.fn<() => Promise<void>>(),
   restoreHost: vi.fn(async () => null),
-  discovery: { data: undefined as { cwd: string; home: string; piVersion: string; worktreeProjects?: { cwd: string; project: string; shadow?: boolean }[] } | undefined },
+  discovery: { data: undefined as { cwd: string; home: string; piVersion: string; worktreeProjects?: { cwd: string; project: string }[] } | undefined },
 }));
 vi.mock("../../lib/runtime-environment", () => ({ detectRuntimeEnvironment: detect }));
 vi.mock("../../lib/persistent", () => ({ restorePersistentState: restore, persistState: vi.fn() }));
@@ -55,21 +55,21 @@ it("keeps the first click and project selection when StrictMode startup finishes
   }
 });
 
-it.each([false, true])("restores the launch directory after restart (private shadow checkout: %s)", async shadow => {
+it("restores the launch directory after restart for a managed worktree checkout", async () => {
   const host = document.createElement("div");
   const root = createRoot(host);
-  const checkout = shadow ? "/shadow/worktree" : "/managed/worktree";
+  const checkout = "/managed/worktree";
   const project = "/project";
   const oldOwners = useWorktreeProjects.getState();
   const oldProjects = useProjects.getState().projects;
   useProjects.setState({ projects: [] });
   useWorkspace.getState().set({ runtimeTarget: "desktop", cwd: "", workspaceMode: "project" });
   localStorage.setItem("pi-gui.cwd", checkout);
-  discovery.data = { cwd: "/fallback", home: "/home", piVersion: "1", worktreeProjects: [{ cwd: checkout, project, shadow }] };
+  discovery.data = { cwd: "/fallback", home: "/home", piVersion: "1", worktreeProjects: [{ cwd: checkout, project }] };
   restore.mockResolvedValue(undefined);
   try {
     await act(async () => root.render(<Shell />));
-    expect(useWorkspace.getState().cwd).toBe(shadow ? project : checkout);
+    expect(useWorkspace.getState().cwd).toBe(checkout);
     expect(useProjects.getState().projects.map(p => p.path)).toEqual([project]);
   } finally {
     await act(async () => root.unmount());

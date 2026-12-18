@@ -1,13 +1,12 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import { normalizeProjectPath } from "../../lib/projects";
 import { useWorkspace } from "../../lib/store";
 import { useShell } from "../shell/shellStore";
 import { ChevronRight, ExternalLink, Eye, FileDiff } from "../../shared/ui/icons";
 import { buildFilePathMenuItems, openContextMenu } from "../../shared/ui/contextMenu";
-import { checkpointTurnFileChanges, mergeTurnFileChanges, turnChangeTotals, turnFileChanges, turnFileKey, type TurnDiffFile } from "./turnChangeSummary";
+import { turnChangeTotals, turnFileChanges, turnFileKey } from "./turnChangeSummary";
 import type { PiMessage, Tool } from "../../lib/protocol";
 import { openTurnDiff } from "./turnDiffTab";
-import { invoke } from "../../lib/native";
 
 /** 列表里显示相对项目目录的路径（`src/App.tsx`），不在项目下的照旧全路径。 */
 function displayPath(path: string, cwd: string) {
@@ -23,39 +22,12 @@ function displayPath(path: string, cwd: string) {
  * 底部切换栏位置不变。点文件在右侧编辑面板打开「本轮改动」标签页；这一轮没碰文件就
  * 整块不渲染，不留空行。
  */
-export const TurnChangesCard = memo(function TurnChangesCard({ items, tools, sessionId, sinceMs, running }: {
+export const TurnChangesCard = memo(function TurnChangesCard({ items, tools }: {
   items: readonly { id?: string; message: PiMessage }[];
   tools: Record<string, Tool>;
-  sessionId?: string;
-  sinceMs?: number;
-  running?: boolean;
 }) {
   const cwd = useWorkspace((state) => state.cwd);
-  const runtimeTarget = useWorkspace((state) => state.runtimeTarget);
-  const toolFiles = useMemo(() => turnFileChanges(items, tools), [items, tools]);
-  const [checkpointFiles, setCheckpointFiles] = useState<TurnDiffFile[]>([]);
-  const lastItemKey = items.at(-1)?.id ?? "";
-  useEffect(() => {
-    if (!sessionId || runtimeTarget === "mobile" || running) {
-      if (!sessionId || runtimeTarget === "mobile") setCheckpointFiles([]);
-      return;
-    }
-    let cancelled = false;
-    void invoke<TurnDiffFile[]>("shadow_git_turn_changes", { sessionId, sinceMs: sinceMs ?? 0 })
-      .then((files) => {
-        if (!cancelled) setCheckpointFiles(Array.isArray(files) ? files : []);
-      })
-      .catch(() => {
-        if (!cancelled) setCheckpointFiles([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [sessionId, sinceMs, running, lastItemKey, runtimeTarget]);
-  const files = useMemo(
-    () => mergeTurnFileChanges(checkpointTurnFileChanges(checkpointFiles), toolFiles, cwd),
-    [checkpointFiles, toolFiles, cwd],
-  );
+  const files = useMemo(() => turnFileChanges(items, tools), [items, tools]);
   const totals = useMemo(() => turnChangeTotals(files), [files]);
   const [open, setOpen] = useState(false);
 

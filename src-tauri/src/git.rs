@@ -635,38 +635,10 @@ pub async fn file_meta(path: String) -> Result<Option<FileMeta>, String> {
 pub async fn write_text_file(path: String, contents: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let file = expand_home(&path);
-        #[cfg(desktop)]
-        let editor_lock: Option<crate::workspace_coordinator::WorkspaceLockOwner> = {
-            let target = std::fs::canonicalize(&file).ok().or_else(|| {
-                file.parent()
-                    .and_then(|parent| std::fs::canonicalize(parent).ok())
-                    .map(|parent| parent.join(file.file_name().unwrap_or_default()))
-            });
-            target.and_then(|target| {
-                let coordinator = crate::workspace_coordinator::coordinator();
-                let roots = coordinator.workspace_roots_for_path(&target)?;
-                let input = crate::workspace_coordinator::LockOwnerInput {
-                    session_id: "orbit-editor".into(),
-                    run_id: "save".into(),
-                    iteration_id: uuid::Uuid::new_v4().to_string(),
-                };
-                // Best-effort coordination only: never fail a user file save just because
-                // a concurrent agent session is active in the same workspace.
-                let acquired = coordinator.try_acquire(&roots, &input, None);
-                acquired.ok.then_some(acquired.owner).flatten()
-            })
-        };
-        let write_result = (|| -> Result<(), String> {
-            if let Some(parent) = file.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-            std::fs::write(&file, contents).map_err(|e| e.to_string())
-        })();
-        #[cfg(desktop)]
-        if let Some(owner) = editor_lock {
-            crate::workspace_coordinator::coordinator().release(&owner);
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        write_result
+        std::fs::write(&file, contents).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

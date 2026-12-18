@@ -47,6 +47,7 @@ import {
   Search,
   Settings,
   SmartPhone,
+  Sparkles,
   File,
   GitBranch,
   Zap,
@@ -325,6 +326,8 @@ export const NAV: { id: Panel; label: string; icon: IconComponent; brand?: boole
   // 语音 Agent 是一个独立页面，不是会话里的一个按钮：它的输入是嘴、输出是扬声器，
   // 放进 composer 就只能退化成“语音输入法”，那正是它要避开的东西。
   { id: "voice", label: "语音", icon: Voice },
+  // 独立桌面操控模块：不走项目 Pi 会话，开启后收起主窗口，由原生透明悬浮的 Orbit Logo 伴随操控电脑。
+  { id: "desktop-companion", label: "桌面操控", icon: Sparkles },
   { id: "automations", label: "自动化", icon: Zap },
   // 钉钉桥接：群里 @ 你 → 在群绑定的项目里起草回复 → 这里确认。
   { id: "dingtalk", label: "钉钉", icon: DingTalkMark, brand: true },
@@ -565,7 +568,7 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
             {NAV
               // 「移动端」是电脑上的 Host 页面（开关 + 二维码），手机点进去只能看自己的配对页，
               // 所以在手机上不占一行。
-              .filter((item) => !(runtimeTarget === "mobile" && item.id === "mobile-access"))
+              .filter((item) => !(runtimeTarget === "mobile" && (item.id === "mobile-access" || item.id === "desktop-companion")))
               .map((item) => (
                 <RailAction
                   key={item.id}

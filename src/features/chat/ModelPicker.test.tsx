@@ -365,7 +365,7 @@ test("shows a clean retry state when offline with a connection error", async () 
   expect(document.body.textContent).not.toContain("Pi");
 });
 
-test("re-renders an open connecting picker as soon as warm standby populates the catalog cache", async () => {
+test("re-renders an open connecting picker as soon as the catalog cache is populated", async () => {
   const { rememberCatalog } = await import("../../lib/model-catalog");
   useWorkspace.setState({
     state: null,
