@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.164
+
+- **聊天流式输出动效**：AI 输出正文的新块从下方轻轻上浮淡入，末尾带呼吸光标；等待首字与流式计时行旁新增三点呼吸指示；流式过程中工具阶段行、步骤和图标柔和入场/切换，详情展开淡入；回合结束时计时、来源与操作栏柔和落定，代码块从纯文本升级为高亮时平滑过渡。所有动效只使用 opacity / transform，并尊重 `prefers-reduced-motion`、低配档与运行时降级开关。
+- **聊天过程折叠 rail**：助手的中间叙述与工具/思考步骤统一收进 `Working / Worked for` 折叠区，回合结束后随整条 rail 平滑收起，只保留最终回答；同一段叙述下的连续思考与工具批次合并为一个工作块，只显示一条摘要行。
+
 ## v1.0.163
 
 - **新增独立「桌面操控」页与 macOS 原生透明浮层（Desktop Companion）**：新增 `DesktopCompanionPage`、本地 VAD 语音采集与路由、原生 AppKit `NSPanel` 透明浮层（支持 7 态 Orbit 徽标动画、贝塞尔飞线、风险操作确认胶囊、实时字幕与隐私/接管偏好）及独立桌面视觉操控 Agent（`desktop_agent`），支持实时流式语音识别与播报；更新 `references/freefall` 参考子模块至 `4ddb9ab`。

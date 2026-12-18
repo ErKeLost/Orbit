@@ -267,7 +267,22 @@ const Highlighted = memo<{ code: string; language: string; settleDelay: number }
 
     // 缓存命中的块直接渲染，不再走一次 state 回写（那是同步 setState 警告的来源）。
     const html = cached ?? (highlighted?.key === key ? highlighted.html : "");
-    if (!html || settled !== code) {
+    const plain = !html || settled !== code;
+    // 从纯文本升级到高亮时轻轻落定一次；历史里直接带着缓存挂载的块不重播。
+    const [settleAnim, setSettleAnim] = useState(false);
+    const sawPlain = useRef(false);
+    useEffect(() => {
+      if (plain) {
+        sawPlain.current = true;
+        return;
+      }
+      if (!sawPlain.current) return;
+      sawPlain.current = false;
+      setSettleAnim(true);
+      const timer = window.setTimeout(() => setSettleAnim(false), 320);
+      return () => window.clearTimeout(timer);
+    }, [plain]);
+    if (plain) {
       return (
         <div ref={rootRef}>
           <pre>
@@ -277,7 +292,13 @@ const Highlighted = memo<{ code: string; language: string; settleDelay: number }
       );
     }
 
-    return <div className="highlighted" ref={rootRef} dangerouslySetInnerHTML={{ __html: html }} />;
+    return (
+      <div
+        className={`highlighted${settleAnim ? " orbit-code-settle" : ""}`}
+        ref={rootRef}
+        dangerouslySetInnerHTML={{ __html: html }}
+      />
+    );
   },
 );
 

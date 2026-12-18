@@ -56,7 +56,7 @@ function SourceRow({ source }: { source: TurnSource }) {
  * click — each page by name. Only pages the turn actually opened count, so a
  * turn that never fetched says nothing at all.
  */
-export function SourcesRow({ sources }: { sources: TurnSource[] }) {
+export function SourcesRow({ sources, className }: { sources: TurnSource[]; className?: string }) {
   const [hovered, setHovered] = useState(false);
   const [pinned, setPinned] = useState(false);
   const chip = useRef<HTMLButtonElement>(null);
@@ -84,7 +84,7 @@ export function SourcesRow({ sources }: { sources: TurnSource[] }) {
   const sites = sourceSites(sources);
   const pages = `${sources.length} 个来源`;
   return (
-    <div className="flex min-w-0 px-4 pb-1 pt-2">
+    <div className={`flex min-w-0 px-4 pb-1 pt-2${className ? ` ${className}` : ""}`}>
       <button
         ref={chip}
         type="button"

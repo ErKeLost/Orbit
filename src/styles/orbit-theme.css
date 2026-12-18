@@ -2034,13 +2034,133 @@ header[data-tauri-drag-region] button {
   animation: zen-thinking-pulse 1.8s ease-in-out infinite;
 }
 
+/*
+ * Chat motion: the live turn is the only place these play. History mounts
+ * settled, so opening a long conversation does not replay every entrance.
+ */
+
+/* Three quiet pulses beside Working / Working for Ns. */
+.agent-chat-typing {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  padding-left: 1px;
+}
+
+.agent-chat-typing-dot {
+  width: 3px;
+  height: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-content) 55%, transparent);
+  opacity: 0.55;
+  animation: orbit-typing-dot 1.2s ease-in-out infinite;
+}
+
+.agent-chat-typing-dot:nth-child(2) {
+  animation-delay: 160ms;
+}
+
+.agent-chat-typing-dot:nth-child(3) {
+  animation-delay: 320ms;
+}
+
+@keyframes orbit-typing-dot {
+  0%,
+  60%,
+  100% {
+    opacity: 0.3;
+    transform: translateY(0);
+  }
+  30% {
+    opacity: 1;
+    transform: translateY(-2px);
+  }
+}
+
+/* Work rows arrive with the run; a tool's spinner gives way to its icon softly. */
+@media (prefers-reduced-motion: no-preference) {
+  .transcript-turn-live .zen-phase-group,
+  .transcript-turn-live .zen-phase-step {
+    transition:
+      opacity 280ms var(--motion-ease-out),
+      transform 280ms var(--motion-ease-out);
+
+    @starting-style {
+      opacity: 0;
+      transform: translateY(5px);
+    }
+  }
+
+  .transcript-turn-live .zen-step-icon > svg {
+    transition:
+      opacity 180ms ease-out,
+      transform 220ms var(--motion-ease-out);
+
+    @starting-style {
+      opacity: 0;
+      transform: scale(0.72);
+    }
+  }
+}
+
+/* Opened details fade in instead of snapping in. */
+.orbit-expand-in {
+  animation: orbit-expand-in 220ms var(--motion-ease-out) both;
+}
+
+@keyframes orbit-expand-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Footer, sources and the settled timer land softly when the stream ends. */
+.orbit-settle-in {
+  animation: orbit-settle-in 320ms var(--motion-ease-out) both;
+}
+
+@keyframes orbit-settle-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* Syntax colours settle in after a streaming fence pauses. */
+.orbit-code-settle {
+  animation: orbit-code-settle 280ms ease-out both;
+}
+
+@keyframes orbit-code-settle {
+  from {
+    opacity: 0.65;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .agent-markdown.word-fading [data-word-fade],
   .zen-phase-step[data-entering],
   .zen-phase-step[data-entering]::before,
   .zen-phase-step[data-entering]::after,
   .zen-tool-spin,
-  .zen-thinking-pulse {
+  .zen-thinking-pulse,
+  .agent-chat-typing-dot,
+  .orbit-expand-in,
+  .orbit-settle-in,
+  .orbit-code-settle {
     animation: none;
   }
 
@@ -2075,6 +2195,7 @@ header[data-tauri-drag-region] button {
     animation: none;
   }
 }
+
 
 /* Menus sit on the overlay step of the ramp. Keep the dark glass tint and
    cover the content underneath completely in light mode. */

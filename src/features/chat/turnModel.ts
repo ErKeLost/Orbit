@@ -339,7 +339,10 @@ export function buildPhases(steps: TurnStep[], tools: Record<string, Tool>): Pha
       continue;
     }
     if (step.kind === "think") {
-      if (!current || current.steps.some((earlier) => earlier.kind === "tool" || earlier.kind === "image")) current = open("think");
+      // Thinking never opens a new phase on its own: consecutive tool batches
+      // between two narration paragraphs are one work group with one summary
+      // row, instead of a stack of identical "运行了 2 条命令" rows.
+      if (!current) current = open("think");
       current.steps.push(step);
       if (!current.key) current.key = step.key;
       continue;

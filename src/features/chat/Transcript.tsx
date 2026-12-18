@@ -177,7 +177,7 @@ function messageTime(message?: PiMessage) {
 /* ---------------------------------------------------------------- fold rows */
 
 /** Orbit `TurnRow`: animates a row into and out of the fold. */
-function TurnRow({ folded, children }: { folded: boolean; children: ReactNode | (() => ReactNode) }) {
+function TurnRow({ folded, children, contentClassName = "pb-1" }: { folded: boolean; children: ReactNode | (() => ReactNode); contentClassName?: string }) {
   const [state, setState] = useState<"open" | "opening" | "closing" | "closed">(folded ? "closed" : "open");
   useLayoutEffect(() => {
     setState((current) => {
@@ -201,9 +201,20 @@ function TurnRow({ folded, children }: { folded: boolean; children: ReactNode | 
       }}
     >
       <div>
-        <div className="pb-1">{typeof children === "function" ? children() : children}</div>
+        <div className={contentClassName || undefined}>{typeof children === "function" ? children() : children}</div>
       </div>
     </div>
+  );
+}
+
+/** Three quiet pulses that say "still working" beside an elapsed timer. */
+function TypingDots() {
+  return (
+    <span aria-hidden className="agent-chat-typing">
+      <span className="agent-chat-typing-dot" />
+      <span className="agent-chat-typing-dot" />
+      <span className="agent-chat-typing-dot" />
+    </span>
   );
 }
 
@@ -222,20 +233,25 @@ function useElapsed(startedAt: number | undefined, running: boolean) {
 function WorkFoldLine({
   title,
   live,
+  settle = false,
   expandable,
   open,
   onToggle,
 }: {
   title: ReactNode;
   live: boolean;
+  settle?: boolean;
   expandable: boolean;
   open: boolean;
   onToggle: () => void;
 }) {
   const label = live ? (
-    title
+    <span className="flex min-w-0 flex-1 items-center gap-1.5">
+      {title}
+      <TypingDots />
+    </span>
   ) : (
-    <span className="min-w-0 flex-1 truncate font-sans text-sm text-ink-3 transition-colors duration-200 group-hover:text-ink-1">{title}</span>
+    <span className={`min-w-0 flex-1 truncate font-sans text-sm text-ink-3 transition-colors duration-200 group-hover:text-ink-1${settle ? " orbit-settle-in" : ""}`}>{title}</span>
   );
   const row = `flex w-full min-w-0 items-center gap-1.5 px-4 pb-1 pt-1.5 text-left${open ? " zen-fold-drop" : ""}`;
   // The caret leads the line, hugging the left edge like the rest of the turn.
@@ -299,7 +315,7 @@ function ThinkingRow({ step }: { step: TurnStep }) {
         <div className="flex min-w-0 items-center gap-1.5 py-1">{label}</div>
       )}
       {open && expandable ? (
-        <div className="min-w-0 pb-2">
+        <div className="orbit-expand-in min-w-0 pb-2">
           <Markdown className="agent-reasoning" content={full} links="panel" />
         </div>
       ) : null}
@@ -325,7 +341,7 @@ function NoteRow({ step }: { step: TurnStep }) {
         <div className="flex min-w-0 items-center gap-1.5 py-1">{label}</div>
       )}
       {open && expandable ? (
-        <div className="min-w-0 pb-2">
+        <div className="orbit-expand-in min-w-0 pb-2">
           <Markdown content={full} links="panel" />
         </div>
       ) : null}
@@ -411,7 +427,7 @@ function ToolRow({ part, tools }: { part: Part; tools: Record<string, Tool> }) {
         onClick={() => setOpen((value) => !value)}
         className="group flex min-w-0 items-center gap-1.5 py-1 text-left"
       >
-        <span className="grid size-3.5 shrink-0 place-items-center">
+        <span className="zen-step-icon grid size-3.5 shrink-0 place-items-center">
           {running ? (
             <Loader className="size-3.5 shrink-0 animate-spin text-ink-3" strokeWidth={1.75} />
           ) : codemode ? (
@@ -464,15 +480,15 @@ function ToolRow({ part, tools }: { part: Part; tools: Record<string, Tool> }) {
         <ChevronRight className={`size-3.5 shrink-0 text-ink-3 opacity-0 transition-[opacity,transform] group-hover:opacity-100 ${open ? "rotate-90 opacity-100" : ""}`} strokeWidth={1.75} />
       </button>
       {previews.length ? (
-        <div className="flex flex-wrap gap-1.5 py-1 pl-5">
+        <div className="orbit-expand-in flex flex-wrap gap-1.5 py-1 pl-5">
           {previews.map((image, index) => (
             <PreviewImage key={`${part.id ?? "preview"}-${index}`} image={image} path={previewPath} label={`${fileName} 预览`} />
           ))}
         </div>
       ) : null}
-      {open && codemode ? <CodemodeDetail script={script} output={resultText} running={running} tone={failed ? "text-negative/80" : "text-ink-2"} /> : null}
+      {open && codemode ? <div className="orbit-expand-in"><CodemodeDetail script={script} output={resultText} running={running} tone={failed ? "text-negative/80" : "text-ink-2"} /></div> : null}
       {open && !codemode ? (
-        <div className="min-w-0 pb-1.5">
+        <div className="orbit-expand-in min-w-0 pb-1.5">
           {code.request ? <CodeChange change={code.request} compact /> : null}
           {!code.request && !code.result ? (
             <pre className="mt-1 max-h-64 min-w-0 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-fill-weak px-2.5 py-2 font-mono text-xs leading-5 text-ink-2">{request}</pre>
@@ -625,19 +641,17 @@ function StepRow({ step, tools }: { step: TurnStep; tools: Record<string, Tool> 
  * is in the timeline; its individual steps (tools, thinking) open/close on
  * their own (global fold + per-group toggle), without affecting prose.
  */
-function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false }: { phase: Phase; tools: Record<string, Tool>; live: boolean; foldOpen: boolean; defaultOpen?: boolean }) {
+function PhaseGroup({ phase, tools, live, defaultOpen = false }: { phase: Phase; tools: Record<string, Tool>; live: boolean; defaultOpen?: boolean }) {
   const [override, setOverride] = useState<boolean | null>(null);
   const hasWorkflow = phase.steps.some((step) => step.part && toolName(step.part, tools) === "run_workflow");
   const hasCodemode = phase.steps.some((step) => isCodemodeCall(step.part, tools));
-  // A single non-thinking step has no second level to disclose: show the row
-  // itself (the global fold still controls whether the work area is visible).
-  // A lone thinking step still gets the summary row + expandable reasoning.
-  if (phase.steps.length === 1 && phase.kind !== "think" && !phase.headline && !foldOpen) return null;
+  // The turn's fold (AssistantTurn's TurnRow) wraps the whole rail, so the group
+  // keeps its own layout while that wrapper animates it shut.
   if (phase.steps.length === 1 && phase.kind !== "think" && !phase.headline) {
     if (isPendingQuestion(phase.steps[0], tools)) return null;
-    if (isQuestionStep(phase.steps[0], tools)) return <StepRow step={phase.steps[0]} tools={tools} />;
+    if (isQuestionStep(phase.steps[0], tools)) return <div className="zen-phase-group min-w-0"><StepRow step={phase.steps[0]} tools={tools} /></div>;
     return (
-      <div className="flex min-w-0 items-start gap-1.5">
+      <div className="zen-phase-group flex min-w-0 items-start gap-1.5">
         <PhaseIcon kind={phase.kind} className="mt-[7px]" />
         <div className="min-w-0 flex-1">
           <StepRow step={phase.steps[0]} tools={tools} />
@@ -647,7 +661,7 @@ function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false }: { pha
   }
   if (phase.steps.length === 0 && phase.headline?.text) {
     return (
-      <div className="flex min-w-0 items-start gap-1.5">
+      <div className="zen-phase-group flex min-w-0 items-start gap-1.5">
         <PhaseIcon kind={phase.kind} className="mt-[7px]" />
         <div className="min-w-0 flex-1">
           <Markdown content={phase.headline.text} animated={live} links="panel" />
@@ -655,19 +669,17 @@ function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false }: { pha
       </div>
     );
   }
-  // Auto-open workflow/codemode groups only while the work fold itself is open.
-  // With the fold closed nothing is mounted; handing the user their own toggle
+  // Auto-open workflow/codemode groups; handing the user their own toggle
   // also keeps a settled turn light on long conversations.
-  const open = override ?? (foldOpen && (defaultOpen || hasWorkflow || hasCodemode));
+  const open = override ?? (defaultOpen || hasWorkflow || hasCodemode);
   const title = phaseTitle(phase, tools, live);
   const label = live ? (
     <Shimmer className="min-w-0 truncate font-sans text-sm" duration={1.6}>{title}</Shimmer>
   ) : (
     <span className="min-w-0 flex-1 truncate font-sans text-sm text-ink-3 transition-colors duration-200 group-hover:text-ink-1">{title}</span>
   );
-  if (!foldOpen && override === null) return null;
   return (
-    <div className="flex min-w-0 flex-col">
+    <div className="zen-phase-group flex min-w-0 flex-col">
       <button
         type="button"
         aria-expanded={open}
@@ -702,23 +714,21 @@ function PhaseGroup({ phase, tools, live, foldOpen, defaultOpen = false }: { pha
 }
 
 /**
- * Ordered timeline: prose paragraphs and work groups are siblings in the
- * order they happened. One global fold state (the top Working/Worked line)
- * opens or closes every work group at once; each group can also be toggled
- * individually. Prose is never hidden by either.
+ * Ordered timeline: prose paragraphs and work groups in the order they
+ * happened. Work lives inside the turn's single fold; the final answer is
+ * rendered by its own timeline outside it. When the fold closes, narration
+ * prose folds with the work groups and only the answer stays on screen.
  */
 const ActivityPhases = memo(function ActivityPhases({
   timeline,
   tools,
   done,
-  foldOpen = true,
   defaultOpen = false,
   onContextMenuItems,
 }: {
   timeline: TimelineSegment[];
   tools: Record<string, Tool>;
   done: boolean;
-  foldOpen: boolean;
   defaultOpen?: boolean;
   /** Context menu for assistant prose segments (the final answer carries copy/branch/quote). */
   onContextMenuItems?: () => ContextMenuEntry[];
@@ -737,7 +747,6 @@ const ActivityPhases = memo(function ActivityPhases({
           phase={segment.phase}
           tools={tools}
           live={!done && index === lastWorkIndex}
-          foldOpen={foldOpen}
           defaultOpen={defaultOpen}
         />
       ) : segment.step.kind === "note" ? (
@@ -763,15 +772,14 @@ const ActivityPhases = memo(function ActivityPhases({
  * Compatibility wrapper for callers/tests that still hand `ActivityPhases`
  * raw work steps instead of a projected timeline.
  */
-export function WorkSteps({ steps, tools, done, openSteps = false, foldOpen = true }: {
+export function WorkSteps({ steps, tools, done, openSteps = false }: {
   steps: TurnStep[];
   tools: Record<string, Tool>;
   done: boolean;
   openSteps?: boolean;
-  foldOpen?: boolean;
 }) {
   const timeline = useMemo(() => buildTurnTimeline(steps, tools), [steps, tools]);
-  return <ActivityPhases timeline={timeline} tools={tools} done={done} foldOpen={foldOpen} defaultOpen={openSteps} />;
+  return <ActivityPhases timeline={timeline} tools={tools} done={done} defaultOpen={openSteps} />;
 }
 
 /* ---------------------------------------------------------------- footers */
@@ -894,16 +902,18 @@ function TurnFooter({
   label,
   labelHidden,
   completedAt,
+  className,
 }: {
   copyText: string;
   last?: PiMessage;
   label: string;
   labelHidden: boolean;
   completedAt?: number;
+  className?: string;
 }) {
   const dot = <span aria-hidden className="size-[3px] shrink-0 rounded-full bg-fill-strong" />;
   return (
-    <div aria-label={label} className="flex w-full min-w-0 max-w-full items-center gap-2.5 overflow-hidden px-4 pb-3 pt-1 font-sans text-sm text-ink-3">
+    <div aria-label={label} className={`flex w-full min-w-0 max-w-full items-center gap-2.5 overflow-hidden px-4 pb-3 pt-1 font-sans text-sm text-ink-3${className ? ` ${className}` : ""}`}>
       <span className="flex shrink-0 items-center gap-1">
         {copyText ? (
           <button
@@ -1155,23 +1165,36 @@ const AssistantTurn = memo(
     const turn = useMemo(() => projectTurn(items, tools, streaming), [items, tools, streaming]);
     const [workOverride, setWorkOverride] = useState<boolean | null>(null);
     const liveElapsed = useElapsed(startedAt, streaming);
+    // A one-shot settle class: the footer, sources and fold label fade into
+    // place when the stream ends, never when history mounts.
+    const previousStreaming = useRef(streaming);
+    const [settledPulse, setSettledPulse] = useState(false);
+    useEffect(() => {
+      const wasStreaming = previousStreaming.current;
+      previousStreaming.current = streaming;
+      if (!wasStreaming || streaming) return;
+      setSettledPulse(true);
+      const timer = window.setTimeout(() => setSettledPulse(false), 700);
+      return () => window.clearTimeout(timer);
+    }, [streaming]);
     // A search is the pages it found, not a step in the fold. The fold closes
     // when the turn settles, and the results would go with it. The plan lives
     // on the composer, not in this turn.
     const searches = useMemo(() => turn.work.filter((step) => step.part && isSearchWidget(step.part, tools)), [turn.work, tools]);
+    const workTimeline = useMemo(() => buildTurnTimeline(turn.work, tools), [turn.work, tools]);
     // Final answer segments take the `answer` styling; work steps and prose
-    // keys are disjoint, so pass the work keys only to mark trailing prose.
-    const timeline = useMemo(() => {
-      return buildTurnTimeline(turn.work.concat(turn.answer), tools, new Set(turn.answer.filter((s) => s.kind === "note").map((s) => s.key)));
-    }, [turn.work, turn.answer, tools]);
-    const hasWork = timeline.some((segment) => segment.kind === "work") || Boolean(activity);
-    const hasFold = hasWork;
+    // keys are disjoint, so pass the answer keys only to mark trailing prose.
+    const answerTimeline = useMemo(() => {
+      const answerKeys = new Set(turn.answer.filter((step) => step.kind === "note").map((step) => step.key));
+      return buildTurnTimeline(turn.answer, tools, answerKeys);
+    }, [turn.answer, tools]);
+    const hasFold = workTimeline.length > 0 || Boolean(activity);
+    const hasWork = hasFold;
     const answered = turn.answer.length > 0;
-    // Work folds behind the "worked for" line. While a turn is running the fold
-    // opens on its own to the work groups — that is the summary the reader is
-    // watching — but each group keeps its own steps shut until someone asks for
-    // them. Once the turn settles the whole fold closes again, leaving just the
-    // timer and the assistant prose. The reader's own toggle always wins.
+    // The whole turn folds behind the "worked for" line: narration and work
+    // share one rail. While a turn is running the fold opens on its own — that
+    // is the progress the reader is watching — and once it settles the whole
+    // rail closes, leaving only the final answer. The reader's own toggle wins.
     const workOpen = workOverride ?? streaming;
     const duration = elapsedMs ?? (streaming ? liveElapsed : null);
     const foldTitle = streaming ? (
@@ -1248,11 +1271,21 @@ const AssistantTurn = memo(
         )}
         {hasFold || streaming ? (
           <TurnRow folded={false}>
-            <WorkFoldLine title={foldTitle} live={streaming} expandable={hasFold} open={workOpen && hasFold} onToggle={() => setWorkOverride(!workOpen)} />
+            <WorkFoldLine title={foldTitle} live={streaming} settle={settledPulse} expandable={hasFold} open={workOpen && hasFold} onToggle={() => setWorkOverride(!workOpen)} />
           </TurnRow>
         ) : null}
-        {timeline.length ? (
-          <ActivityPhases timeline={timeline} tools={tools} done={!streaming || answered} foldOpen={workOpen} onContextMenuItems={assistantMenuItems} />
+        {hasFold ? (
+          <TurnRow folded={!workOpen}>
+            {() => (
+              <div className="zen-fold-rail zen-fold-tail flow-root pl-5">
+                <ActivityPhases timeline={workTimeline} tools={tools} done={!streaming || answered} onContextMenuItems={assistantMenuItems} />
+                {activity}
+              </div>
+            )}
+          </TurnRow>
+        ) : null}
+        {answerTimeline.length ? (
+          <ActivityPhases timeline={answerTimeline} tools={tools} done={!streaming || answered} onContextMenuItems={assistantMenuItems} />
         ) : turn.answer.length ? (
           turn.answer.map((step) =>
             step.kind === "note" ? (
@@ -1272,7 +1305,6 @@ const AssistantTurn = memo(
             ),
           )
         ) : null}
-        {activity ? <TurnRow folded={false}>{activity}</TurnRow> : null}
         {searches.length ? (
           <div className="flex min-w-0 flex-col gap-2 px-4 pt-1.5 pb-1">
             {searches.map((step) => (step.part ? <WebSearchTool key={step.key} part={step.part} tools={tools} /> : null))}
@@ -1286,7 +1318,7 @@ const AssistantTurn = memo(
           </div>
         ) : null}
         {turn.last?.message.errorMessage && !streaming ? <ErrorRow error={turn.last.message.errorMessage} /> : null}
-        {!streaming ? <SourcesRow sources={sources} /> : null}
+        {!streaming ? <SourcesRow sources={sources} className={settledPulse ? "orbit-settle-in" : undefined} /> : null}
         {!streaming && (answered || hasWork) ? (
           <TurnFooter
             copyText={answerText}
@@ -1294,6 +1326,7 @@ const AssistantTurn = memo(
             label={formatWorkingDuration(duration, undefined, true)}
             labelHidden={hasFold}
             completedAt={lastTime}
+            className={settledPulse ? "orbit-settle-in" : undefined}
           />
         ) : null}
       </div>
@@ -1428,6 +1461,7 @@ export function InitialWorking({ startedAt, compacting }: {
       <Shimmer className="min-w-0 truncate font-sans text-sm" duration={1.6}>
         {status}
       </Shimmer>
+      <TypingDots />
     </div>
   );
 }

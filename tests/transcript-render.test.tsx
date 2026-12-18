@@ -37,16 +37,49 @@ describe("work fold rendering", () => {
     const html = renderToStaticMarkup(
       <TranscriptGroupView group={{ id: "g", items }} tools={{} as Record<string, Tool>} streaming />,
     );
-    // 第二层可见：计时行展开，阶段行就在里面。
+    // 第二层可见：计时行展开，阶段行就在同一条折叠 rail 下面。
     expect(html).toContain('aria-label="收起过程"');
     expect(html).toContain('aria-expanded="true"');
-    expect(html).not.toContain("zen-fold-rail");
+    expect(html).toContain("zen-fold-rail");
     expect(html).toContain("shimmer-text");
     expect(html).toContain("正在运行命令");
     // 第三层（思考原文、具体命令）默认不开。
     expect(visibleCount(html, "先看一下目录。")).toBe(0);
     expect(visibleCount(html, "Run ")).toBe(0);
     expect(html).toContain('aria-label="展开 正在运行命令 的步骤"');
+  });
+
+  test("consecutive tool batches without narration share one summary row", () => {
+    const items = [
+      item("m1", {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "第一批。", thinkingComplete: true },
+          { type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } },
+          { type: "toolCall", id: "c2", name: "bash", arguments: { command: "pwd" } },
+        ],
+      }),
+      item("m2", {
+        role: "assistant",
+        content: [
+          { type: "thinking", thinking: "第二批。", thinkingComplete: true },
+          { type: "toolCall", id: "c3", name: "bash", arguments: { command: "git status" } },
+          { type: "toolCall", id: "c4", name: "bash", arguments: { command: "git diff" } },
+        ],
+      }),
+    ];
+    const tools = {
+      c1: { name: "bash", running: false, result: "ok" },
+      c2: { name: "bash", running: false, result: "ok" },
+      c3: { name: "bash", running: false, result: "ok" },
+      c4: { name: "bash", running: false, result: "ok" },
+    } as Record<string, Tool>;
+    const html = renderToStaticMarkup(
+      <TranscriptGroupView group={{ id: "g", items }} tools={tools} streaming />,
+    );
+    expect(visibleCount(html, "正在运行 4 条命令")).toBe(1);
+    expect(html.split('aria-label="展开 正在运行 4 条命令 的步骤"').length - 1).toBe(1);
+    expect(visibleCount(html, "运行了 2 条命令")).toBe(0);
   });
 
   test("a short reasoning block prints once", () => {

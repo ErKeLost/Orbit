@@ -78,9 +78,10 @@ describe("turn projection", () => {
     const turn = projectTurn(phases, phaseTools, false);
     expect(turn.answer.map((step) => step.text)).toEqual(["最终结果：已完成"]);
     expect(turn.work.some((step) => step.kind === "tool")).toBe(true);
-    // 后面还跟着工具调用的叙述留在有序时间线里，作为独立正文节点（不是阶段标题）。
+    // 后面还跟着工具调用的叙述留在有序时间线里，跟随折叠区一起收起。
     expect(notes(turn)).toEqual(["先检查实现", "现在运行验证"]);
-    expect(turn.timeline.map((segment) => segment.kind)).toEqual(["work", "prose", "work", "prose", "work", "work", "prose"]);
+    // 没有旁白隔开的连续思考/工具批次合并成一个工作块，只有一条摘要行。
+    expect(turn.timeline.map((segment) => segment.kind)).toEqual(["work", "prose", "work", "prose", "work", "prose"]);
     expect(turn.timeline.filter((segment) => segment.kind === "prose").map((segment) => segment.step.text)).toEqual(["先检查实现", "现在运行验证", "最终结果：已完成"]);
     expect(buildPhases(turn.work, phaseTools).map((phase) => phase.headline?.text)).toEqual([undefined, undefined]);
   });
@@ -126,9 +127,9 @@ describe("turn projection", () => {
     const turn = projectTurn(live, tools, true);
     expect(turn.answer).toEqual([]);
     expect(notes(turn)).toEqual(["我先看一下入口"]);
-    // 运行中正文是独立节点，整段可见，不在折叠 rail 里。
+    // 运行中折叠区默认展开，正文在折叠 rail 里整段可见。
     const html = render(live, tools, true);
-    expect(html).not.toContain("zen-fold-rail");
+    expect(html).toContain("zen-fold-rail");
     expect(text(html)).toContain("我先看一下入口");
     expect(html).toContain('data-chat-message-role="assistant"');
   });
@@ -177,7 +178,7 @@ describe("turn projection", () => {
     expect(built[1]?.kind).toBe("run");
   });
 
-  test("thinking after a tool call joins the narration it precedes", () => {
+  test("thinking and tool calls between narration form one work group", () => {
     const steps = [
       { key: "t1", kind: "note" as const, text: "先检查实现", messageIndex: 0, role: "assistant", live: false },
       { key: "r1", kind: "tool" as const, part: { type: "toolCall" as const, id: "read", name: "read", arguments: { path: "src/app.ts" } }, messageIndex: 0, role: "assistant", live: false },
@@ -186,10 +187,9 @@ describe("turn projection", () => {
       { key: "r2", kind: "tool" as const, part: { type: "toolCall" as const, id: "test", name: "bash", arguments: { command: "bun test" } }, messageIndex: 1, role: "assistant", live: false },
     ];
     const built = buildPhases(steps, phaseTools);
-    // assistant 叙述现在是独立时间线段；工作步骤按连续块分组。
-    expect(built.map((phase) => phase.headline?.text)).toEqual([undefined, undefined]);
-    expect(built[0]?.steps.map((step) => step.key)).toEqual(["r1"]);
-    expect(built[1]?.steps.map((step) => step.key)).toEqual(["k2", "r2"]);
+    // assistant 叙述是独立时间线段；它引出的连续思考/工具步骤合成一个工作块。
+    expect(built.map((phase) => phase.headline?.text)).toEqual([undefined]);
+    expect(built[0]?.steps.map((step) => step.key)).toEqual(["r1", "k2", "r2"]);
   });
 
   test("summarises work the way Orbit does, in Chinese", () => {
@@ -235,27 +235,25 @@ describe("turn projection", () => {
 });
 
 describe("assistant turns", () => {
-  test("folds settled work behind the worked-for line; prose stays visible and ordered, answer stays full size", () => {
+  test("folds settled narration and work behind the worked-for line; only the final answer stays", () => {
     const html = render(phases, phaseTools, false, 14_000);
     expect(text(html)).toContain("Worked for 14s");
     expect(html).toContain('aria-label="展开过程"');
-    // 收起的是工具行和思考原文；正文是独立节点，位置不变，不截断。
+    // 收起后旁白、工具行和思考原文一起收掉，只留最终回答。
     expect(html).not.toContain("zen-fold-rail");
+    expect(html).not.toContain("agent-chat-typing-dot");
+    expect(text(html)).not.toContain("先检查实现");
+    expect(text(html)).not.toContain("现在运行验证");
     expect(text(html)).not.toContain("Run ");
     expect(text(html)).not.toContain("Read ");
     expect(text(html)).not.toContain("第一轮思考");
     expect(text(html)).not.toContain("准备总结");
-    expect(text(html)).toContain("先检查实现");
-    expect(text(html)).toContain("现在运行验证");
     expect(text(html)).toContain("最终结果：已完成");
     expect(html).toContain('aria-label="复制回复"');
     expect(html).toContain('aria-label="分支到新聊天"');
-    // 顺序：叙述 -> 工作组 -> 叙述 -> 工作组 -> 最终回答。
-    const positions = ["先检查实现", "现在运行验证", "最终结果：已完成"].map((needle) => text(html).indexOf(needle));
-    expect(positions).toEqual([...positions].sort((a, b) => a - b));
   });
 
-  test("a closed fold does not mount codemode scripts behind its narration", () => {
+  test("a closed fold does not mount narration or codemode scripts", () => {
     const items: DisplayMessage[] = [
       { id: "code-narr", message: { role: "assistant", stopReason: "toolUse", content: [
         { type: "text", text: "我先运行一段脚本" },
@@ -265,7 +263,7 @@ describe("assistant turns", () => {
     ];
     const tools = { "code-1": { name: "codemode", running: false, result: "ok" } } as Record<string, Tool>;
     const html = render(items, tools, false, 3_000);
-    expect(text(html)).toContain("我先运行一段脚本");
+    expect(text(html)).not.toContain("我先运行一段脚本");
     expect(text(html)).toContain("完成了");
     expect(html).not.toContain("SECRET_SCRIPT_BODY");
   });
@@ -283,20 +281,24 @@ describe("assistant turns", () => {
     expect(text(html)).not.toContain("Read ");
   });
 
-  test("narration is rendered in full, outside the step toggle, and expands its steps on request", () => {
+  test("narration renders in full inside the open fold while live, and folds up once settled", () => {
     const items: DisplayMessage[] = [
       { id: "n1", message: { role: "assistant", stopReason: "toolUse", content: [
         { type: "text", text: "先看 `src/app.ts` 的入口，**再**跑测试。" },
         { type: "toolCall", id: "read", name: "read", arguments: { path: "src/app.ts" } },
       ] } },
     ];
-    const html = render(items, phaseTools, false, 3_000);
+    const streamingHtml = render(items, phaseTools, true);
     // 整段 markdown 都在，不是 proseSummary 的一行摘要。
-    expect(text(html)).toContain("先看 src/app.ts 的入口，再跑测试。");
-    // 正文是独立节点，不在按钮/折叠容器里（要能选、能复制）。
-    expect(html).not.toContain("zen-fold-rail");
-    expect(html).not.toContain("zen-phase-step");
-    expect(html).not.toContain("展开这段叙述之后的步骤");
+    expect(text(streamingHtml)).toContain("先看 src/app.ts 的入口，再跑测试。");
+    // 旁白在折叠 rail 里，不在步骤开关按钮里（要能选、能复制）。
+    expect(streamingHtml).toContain("zen-fold-rail");
+    expect(streamingHtml).not.toContain("zen-phase-step");
+    expect(streamingHtml).not.toContain("展开这段叙述之后的步骤");
+
+    const settledHtml = render(items, phaseTools, false, 3_000);
+    expect(text(settledHtml)).not.toContain("先看 src/app.ts 的入口，再跑测试。");
+    expect(settledHtml).toContain('aria-label="展开过程"');
   });
 
   test("opens a live turn to its phase row, with the step detail still shut", () => {
@@ -310,14 +312,16 @@ describe("assistant turns", () => {
     // 层级：计时行是展开的，第二层（正在做什么）一眼可见，第三层（每一步）
     // 默认收着；折行上也不再拼一句尾啜摘要。
     expect(html).toContain('aria-expanded="true"');
-    expect(html).not.toContain("zen-fold-rail");
+    expect(html).toContain("zen-fold-rail");
+    // 等待中的计时行带着三个呼吸点，停下来的回合不再有。
+    expect(html).toContain("agent-chat-typing-dot");
     // 步骤（thinking + bash）在第二层默认收起：计时行下显示摘要行，细节要展开才看。
     expect(text(html)).toContain("正在运行命令");
     expect(html).toContain('aria-label="展开 正在运行命令 的步骤"');
     expect(html).not.toContain('aria-label="复制回复"');
   });
 
-  test("ordered timeline keeps prose and work groups as siblings; fold never hides prose", () => {
+  test("a settled turn folds narration and work with the final answer kept outside", () => {
     const items: DisplayMessage[] = [
       { id: "t1", message: { role: "assistant", stopReason: "toolUse", content: [
         { type: "text", text: "先核对数据库导入结果。" },
@@ -339,18 +343,15 @@ describe("assistant turns", () => {
     };
     const html = render(items, tools, false, 64_000);
     const plain = text(html);
-    // 正文是平级独立节点，不在 zen-fold-rail 里。
-    expect(html).not.toContain("zen-fold-rail");
-    const positions = ["先核对数据库导入结果。", "数据库导入已经完成，我继续检查助手服务。", "数据库已经导入完成，但助手服务还没就绪。"].map((needle) => plain.indexOf(needle));
-    expect(positions.every((index) => index >= 0)).toBe(true);
-    expect(positions).toEqual([...positions].sort((a, b) => a - b));
-    // 顶部是全局计时/折叠开关，工作组默认收起但正文仍在。
     expect(plain).toContain("Worked for 1m 4s");
     expect(html).toContain('aria-label="展开过程"');
+    // 中间旁白和工具步骤都随折叠区收起，只剩最终回答。
+    expect(html).not.toContain("zen-fold-rail");
     expect(html).not.toContain("zen-phase-body");
-    // 收起状态下工作组完全收起（不挂载隐藏脚本/步骤）；点击顶部展开后才显示各组。
-    expect(html).not.toContain("zen-phase-body");
-    expect(html).not.toContain("curl localhost:8080/health");
+    expect(plain).not.toContain("先核对数据库导入结果。");
+    expect(plain).not.toContain("数据库导入已经完成，我继续检查助手服务。");
+    expect(plain).toContain("数据库已经导入完成，但助手服务还没就绪。");
+    expect(plain).not.toContain("curl localhost:8080/health");
   });
 
   test("streams an unanswered reply as full-size prose in the answer area", () => {

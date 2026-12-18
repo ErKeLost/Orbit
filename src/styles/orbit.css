@@ -565,6 +565,12 @@ html[data-perf-degraded="1"] .agent-feed-shimmer {
   animation: none;
 }
 
+/* 流式光标同样只在正常档呼吸；低配 / 降级下留在原位不动。 */
+html[data-perf-tier="low"] .chat-markdown[data-streaming],
+html[data-perf-degraded="1"] .chat-markdown[data-streaming] {
+  --stream-caret-animation: none;
+}
+
 /* 降级时把半透明底压成主题色，少一层混合。 */
 html[data-perf-degraded="1"],
 html[data-perf-degraded="1"] body,
