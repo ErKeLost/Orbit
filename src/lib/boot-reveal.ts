@@ -1,4 +1,5 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
+import { isTauri } from "@tauri-apps/api/core";
+import { invoke } from "./native";
 import { perfMark } from "./perf-monitor";
 
 /**
@@ -64,7 +65,8 @@ export function decodeHomeWallpaper(source = HOME_WALLPAPER_SOURCE): Promise<voi
   });
 }
 
-/** 向 Rust 报就绪。`perfMark` 落在时间线上，HUD 里能看到 splash 换掉的那一刻。 */
+/** 向 Rust 报就绪。`perfMark` 落在时间线上，HUD 里能看到 splash 换掉的那一刻。
+ * 只在桌面端被调用；`invoke` 仍走 `lib/native.ts` 的路由，和其它命令一样。 */
 export async function revealMainWindow(reason: RevealReason): Promise<void> {
   perfMark("reveal", reason);
   if (!isTauri()) return;

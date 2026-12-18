@@ -178,6 +178,9 @@ const EXCLUDED: Record<string, string> = {
   quick_hide: "hides a desktop-only window",
   quick_send: "delivers into the desktop's main window",
   quick_scope: "tells the desktop-only window where the main window is",
+  // 启动画面是桌面窗口的事：手机没有 splash，主窗口由 setup 直接显示。
+  splash_painted: "the desktop's own splash window reports its first frame",
+  reveal_main_window: "swaps the desktop's splash for the main window; the phone has neither",
   companion_show: "shows the desktop-only overlay; the phone has no screen to draw a ring on",
   companion_hide: "hides the desktop-only overlay",
   companion_geometry: "places the desktop-only overlay over a window on the desktop's screen",

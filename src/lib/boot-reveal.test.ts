@@ -5,7 +5,8 @@ const fake = vi.hoisted(() => ({
   invoke: vi.fn(async () => undefined),
   perfMark: vi.fn(),
 }));
-vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => fake.isTauri(), invoke: (...args: unknown[]) => fake.invoke(...args) }));
+vi.mock("@tauri-apps/api/core", () => ({ isTauri: () => fake.isTauri() }));
+vi.mock("./native", () => ({ invoke: (...args: unknown[]) => fake.invoke(...args) }));
 vi.mock("./perf-monitor", () => ({ perfMark: (...args: unknown[]) => fake.perfMark(...args) }));
 
 /** `requestAnimationFrame` 是模块里运行时读的：每个用例按自己的环境重新加载一遍。 */
