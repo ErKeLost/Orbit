@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.165
+
+- **启动不再「闪好几下」**：主窗口改为 `visible: false` 启动，由一块同位置同尺寸的启动画面（Orbit 徽标轻浮、卫星绕行、首页同款终端网格，跟随主题亮暗、尊重减少动态效果）盖住整个启动期——CEF 占位页的白、主题换色、窗口几何恢复、启动页切换、首页银河出现这些跳变全部发生在画面底下。启动画面画出来后主窗口显示在它下面继续启动，页面就绪（运行时发现落位、下一帧画完、银河已解码、会话连上或短暂等待）后淡出换成真界面；任意环节卡住都有 3s / 4s / 10s 三层看门狗兜底，第二次启动、点 Dock 图标、⌘R 重载均幂等。
+- **流式输出不再重挂载 Markdown**：代码块高亮的 settleDelay 改走 context、组件映射表改为模块级单例，流式开始/结束切换时不再重建整张组件表（入场动画重播、代码高亮重算）；`ToolRow` / `PhaseGroup` 按自己的工具/片段对象 memo，只有正在输出的尾部段落带流式标记，改动行数按 change 对象缓存。
+
 ## v1.0.164
 
 - **聊天流式输出动效**：AI 输出正文的新块从下方轻轻上浮淡入，末尾带呼吸光标；等待首字与流式计时行旁新增三点呼吸指示；流式过程中工具阶段行、步骤和图标柔和入场/切换，详情展开淡入；回合结束时计时、来源与操作栏柔和落定，代码块从纯文本升级为高亮时平滑过渡。所有动效只使用 opacity / transform，并尊重 `prefers-reduced-motion`、低配档与运行时降级开关。
