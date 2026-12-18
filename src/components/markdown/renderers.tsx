@@ -8,7 +8,7 @@
  * 身份，页面上每个链接都会重新挂载、丢掉焦点和 hover。
  */
 import { InfoIcon, LightbulbIcon, MessageSquareWarningIcon, OctagonAlertIcon, TriangleAlertIcon } from "lucide-react";
-import { Children, createElement, type ComponentPropsWithoutRef, type ComponentType, type CSSProperties, type ElementType, type ReactNode } from "react";
+import { Children, createContext, createElement, useContext, type ComponentPropsWithoutRef, type ComponentType, type CSSProperties, type ElementType, type ReactNode } from "react";
 import type { Components, ExtraProps } from "react-markdown";
 import { MarkdownLink, Pre } from "../CodeBlock";
 import { PathChip } from "../PathChip";
@@ -63,7 +63,14 @@ function readAlertKind(node: ExtraProps["node"] | undefined): string | undefined
   return typeof value === "string" ? value : undefined;
 }
 
-export function createMarkdownComponents(settleDelay: number): Components {
+/**
+ * 代码块高亮防抖的 settleDelay 走 context，而不是当成 components map 的生成参数：
+ * 流式开始/结束时它会在 180 与 0 之间切换，若因此重建整张 components map，
+ * 每个标签的函数身份都会变，整段 Markdown 就会卸载重挂载（入场动画重播、代码高亮重算）。
+ */
+export const MarkdownSettleDelayContext = createContext(180);
+
+function createMarkdownComponents(): Components {
   return {
     h1: heading(1),
     h2: heading(2),
@@ -166,8 +173,11 @@ export function createMarkdownComponents(settleDelay: number): Components {
       );
     },
     pre: function MarkdownPre(props) {
-      return <Pre {...props} settleDelay={settleDelay} />;
+      return <Pre {...props} settleDelay={useContext(MarkdownSettleDelayContext)} />;
     },
     table: MarkdownTable,
   };
 }
+
+/** 模块级单例：所有 Markdown 共用同一批稳定组件类型，流式切换不会重建 DOM。 */
+export const MARKDOWN_COMPONENTS: Components = createMarkdownComponents();

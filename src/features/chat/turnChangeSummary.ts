@@ -25,21 +25,31 @@ type TurnFileChange = {
 /** 工具卡里的合成名字，不是文件。 */
 const SYNTHETIC = new Set(["command-output.diff", "修改文件", "terminal-output.log", "command.sh"]);
 
+/** 行数统计按 `change` 对象缓存：`collectChanges` 已经按工具调用复用同一个 change
+ * 对象（直到 patch/写入真的变化），所以流式期间每帧重跑 `turnFileChanges` 时，
+ * 已统计过的改动直接命中，不再重跑 unified diff / patch 解析。 */
+const countCache = new WeakMap<Change, { additions: number; deletions: number }>();
+
 function changeCounts(change: Change): { additions: number; deletions: number } {
+  const cached = countCache.get(change);
+  if (cached) return cached;
+  let result: { additions: number; deletions: number };
   if (change.kind === "patch") {
     const files = parsePrPatch(change.patch);
-    if (files.length) return {
+    if (files.length) result = {
       additions: files.reduce((sum, file) => sum + file.additions, 0),
       deletions: files.reduce((sum, file) => sum + file.deletions, 0),
     };
-    return { additions: 0, deletions: 0 };
-  }
-  if (change.kind === "snippet") {
+    else result = { additions: 0, deletions: 0 };
+  } else if (change.kind === "snippet") {
     const built = buildUnifiedFile(change.before, change.after);
-    return { additions: built.additions, deletions: built.deletions };
+    result = { additions: built.additions, deletions: built.deletions };
+  } else {
+    // `file` 是读取/命令输出，不是变更。
+    result = { additions: 0, deletions: 0 };
   }
-  // `file` 是读取/命令输出，不是变更。
-  return { additions: 0, deletions: 0 };
+  countCache.set(change, result);
+  return result;
 }
 
 /** 这些消息里所有工具调用的 id。 */

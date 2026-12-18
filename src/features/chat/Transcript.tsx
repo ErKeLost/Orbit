@@ -374,7 +374,7 @@ function ArtifactToolRow({ part, tool }: { part: Part; tool: Tool }) {
 }
 
 /** A tool call in Orbit's "<Verb> <file chip>" form; opens onto its result. */
-function ToolRow({ part, tools }: { part: Part; tools: Record<string, Tool> }) {
+const ToolRow = memo(function ToolRow({ part, tools }: { part: Part; tools: Record<string, Tool> }) {
   const tool = tools[part.id ?? ""];
   const name = toolName(part, tools);
   const codemode = isCodemodeCall(part, tools);
@@ -387,7 +387,7 @@ function ToolRow({ part, tools }: { part: Part; tools: Record<string, Tool> }) {
   const siteHost = web && href ? urlHost(href) : undefined;
   const failed = Boolean(tool?.isError);
   const running = Boolean(tool?.running);
-  const rawResult = toolResultText(tool?.result);
+  const rawResult = useMemo(() => toolResultText(tool?.result), [tool?.result]);
   // Reads of images, PDFs, exports: anything the tool handed back as pixels is
   // shown here rather than described. Only the image tool renders its own card.
   // (Not memoized: the compiler gives up on the whole row when a memo's deps are
@@ -507,7 +507,12 @@ function ToolRow({ part, tools }: { part: Part; tools: Record<string, Tool> }) {
       ) : null}
     </div>
   );
-}
+}, (previous, next) => {
+  // 工具批量更新会换掉整张 tools map；这一行只看自己的那条工具对象。
+  if (previous.part !== next.part) return false;
+  const id = previous.part.id ?? "";
+  return previous.tools[id] === next.tools[id];
+});
 
 const CODEMODE_RESULT_HEADER = /^Script (?:completed|failed)\nWall time [\d.]+ seconds\nOutput:\n/;
 
@@ -641,7 +646,7 @@ function StepRow({ step, tools }: { step: TurnStep; tools: Record<string, Tool> 
  * is in the timeline; its individual steps (tools, thinking) open/close on
  * their own (global fold + per-group toggle), without affecting prose.
  */
-function PhaseGroup({ phase, tools, live, defaultOpen = false }: { phase: Phase; tools: Record<string, Tool>; live: boolean; defaultOpen?: boolean }) {
+const PhaseGroup = memo(function PhaseGroup({ phase, tools, live, defaultOpen = false }: { phase: Phase; tools: Record<string, Tool>; live: boolean; defaultOpen?: boolean }) {
   const [override, setOverride] = useState<boolean | null>(null);
   const hasWorkflow = phase.steps.some((step) => step.part && toolName(step.part, tools) === "run_workflow");
   const hasCodemode = phase.steps.some((step) => isCodemodeCall(step.part, tools));
@@ -664,7 +669,7 @@ function PhaseGroup({ phase, tools, live, defaultOpen = false }: { phase: Phase;
       <div className="zen-phase-group flex min-w-0 items-start gap-1.5">
         <PhaseIcon kind={phase.kind} className="mt-[7px]" />
         <div className="min-w-0 flex-1">
-          <Markdown content={phase.headline.text} animated={live} links="panel" />
+          <Markdown content={phase.headline.text} animated={phase.headline.live === true} links="panel" />
         </div>
       </div>
     );
@@ -711,7 +716,24 @@ function PhaseGroup({ phase, tools, live, defaultOpen = false }: { phase: Phase;
       </div>
     </div>
   );
-}
+}, (previous, next) => {
+  // 流式期间每个 token 都会重建整条 timeline；内容没变的旧阶段行直接跳过重渲染。
+  if (previous.live !== next.live || previous.defaultOpen !== next.defaultOpen) return false;
+  const a = previous.phase;
+  const b = next.phase;
+  if (a.key !== b.key || a.kind !== b.kind) return false;
+  if (a.headline?.key !== b.headline?.key || a.headline?.text !== b.headline?.text || a.headline?.live !== b.headline?.live) return false;
+  if (a.steps.length !== b.steps.length) return false;
+  for (let index = 0; index < a.steps.length; index += 1) {
+    const before = a.steps[index]!;
+    const after = b.steps[index]!;
+    if (before.key !== after.key || before.kind !== after.kind || before.text !== after.text || before.part !== after.part || before.live !== after.live) return false;
+    // 工具状态按 id 比较：工具批量更新会换整张 map，但其它行的工具对象引用没变。
+    const id = before.part?.id ?? "";
+    if (id && previous.tools[id] !== next.tools[id]) return false;
+  }
+  return true;
+});
 
 /**
  * Ordered timeline: prose paragraphs and work groups in the order they
@@ -757,7 +779,9 @@ const ActivityPhases = memo(function ActivityPhases({
           data-chat-message-role="assistant"
           className={`min-w-0 text-ink-1 ${segment.answer ? "pt-3" : "py-1"}`}
         >
-          <Markdown content={segment.step.text ?? ""} animated={!done || (segment.step.live === true)} links="panel" contextMenuItems={segment.answer ? onContextMenuItems : undefined} />
+          {/* 只给正在流式输出的尾部正文挂动画：历史旁白不能因为 answered 翻转
+              被重新标成 streaming（会重挂载 Markdown 并重播入场动画）。 */}
+          <Markdown content={segment.step.text ?? ""} animated={segment.step.live === true} links="panel" contextMenuItems={segment.answer ? onContextMenuItems : undefined} />
         </div>
       ) : segment.step.part ? (
         <div key={segment.key} className="px-0 py-1">

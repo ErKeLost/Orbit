@@ -354,6 +354,44 @@ describe("assistant turns", () => {
     expect(plain).not.toContain("curl localhost:8080/health");
   });
 
+  test("historical narration stays static while tools run (no streaming restyle replay)", () => {
+    const items: DisplayMessage[] = [
+      { id: "r1", message: { role: "assistant", stopReason: "toolUse", content: [
+        { type: "text", text: "第 1 次调用：运行 ls。" },
+        { type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } },
+      ] } },
+      { id: "r2", message: { role: "assistant", content: [
+        { type: "text", text: "第 2 次调用：运行 pwd。" },
+        { type: "toolCall", id: "c2", name: "bash", arguments: { command: "pwd" } },
+      ] } },
+    ];
+    const tools = {
+      c1: { name: "bash", running: false, result: "ok" },
+      c2: { name: "bash", running: true },
+    } as Record<string, Tool>;
+    const html = render(items, tools, true);
+    expect(text(html)).toContain("第 1 次调用：运行 ls。");
+    expect(text(html)).toContain("第 2 次调用：运行 pwd。");
+    // 工具执行期间没有流式正文，历史旁白必须保持静态，不能挂上流式入场标记。
+    expect(html).not.toContain('data-streaming=""');
+    expect(html).not.toContain("is-streaming");
+  });
+
+  test("only the live tail answer carries the streaming flag", () => {
+    const items: DisplayMessage[] = [
+      { id: "r1", message: { role: "assistant", stopReason: "toolUse", content: [
+        { type: "text", text: "先看目录。" },
+        { type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } },
+      ] } },
+      { id: "r2", message: { role: "assistant", content: [{ type: "text", text: "正在写最终总结" }] } },
+    ];
+    const tools = { c1: { name: "bash", running: false, result: "ok" } } as Record<string, Tool>;
+    const html = render(items, tools, true);
+    expect(text(html)).toContain("先看目录。");
+    expect(text(html)).toContain("正在写最终总结");
+    expect(html.split('data-streaming=""').length - 1).toBe(1);
+  });
+
   test("streams an unanswered reply as full-size prose in the answer area", () => {
     // 回归：之前要等 message_end 才把正文提升到回答区，整段回答就一次性出现
     // （“不是流式输出了”）。流式中的尾部正文必须立即在回答区渲染 markdown。

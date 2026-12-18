@@ -2,7 +2,7 @@ import { memo, useMemo, useSyncExternalStore } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import type { PluggableList } from "unified";
 import { remarkMentions } from "../lib/remark-mentions";
-import { createMarkdownComponents } from "./markdown/renderers";
+import { MARKDOWN_COMPONENTS, MarkdownSettleDelayContext } from "./markdown/renderers";
 import { handleMarkdownContextMenu } from "./markdown/markdownContextMenu";
 import { rehypeHeadingIds } from "./markdown/markdownFragments";
 import type { ContextMenuEntry } from "../shared/ui/contextMenu";
@@ -109,30 +109,30 @@ export const Markdown = memo(function Markdown({
     return list;
   }, [hasMath, plugins]);
 
-  const components = useMemo(() => createMarkdownComponents(settleDelay), [settleDelay]);
-
   return (
-    <div
-      // 链接该开在哪个表面：data 属性而不是 prop，`a` 组件才能保持稳定身份。
-      data-link-surface={links}
-      data-streaming={animated ? "" : undefined}
-      onContextMenu={(event) => {
-        handleMarkdownContextMenu(event, {
-          content,
-          links,
-          extraItems: contextMenuItems?.(),
-        });
-      }}
-      className={`agent-markdown chat-markdown min-w-0 font-sans text-sm leading-6 ${className} ${animated ? "is-streaming" : "markdown-static"}`.trim()}
-    >
-      <ReactMarkdown
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={rehypePlugins}
-        urlTransform={urlTransform}
-        components={components}
+    <MarkdownSettleDelayContext.Provider value={settleDelay}>
+      <div
+        // 链接该开在哪个表面：data 属性而不是 prop，`a` 组件才能保持稳定身份。
+        data-link-surface={links}
+        data-streaming={animated ? "" : undefined}
+        onContextMenu={(event) => {
+          handleMarkdownContextMenu(event, {
+            content,
+            links,
+            extraItems: contextMenuItems?.(),
+          });
+        }}
+        className={`agent-markdown chat-markdown min-w-0 font-sans text-sm leading-6 ${className} ${animated ? "is-streaming" : "markdown-static"}`.trim()}
       >
-        {source}
-      </ReactMarkdown>
-    </div>
+        <ReactMarkdown
+          remarkPlugins={remarkPlugins}
+          rehypePlugins={rehypePlugins}
+          urlTransform={urlTransform}
+          components={MARKDOWN_COMPONENTS}
+        >
+          {source}
+        </ReactMarkdown>
+      </div>
+    </MarkdownSettleDelayContext.Provider>
   );
 });
