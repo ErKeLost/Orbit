@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Orbit</title>
+    <!--
+      启动画面。和 index.html 同一段外观引导：主题色相/饱和度/暗部亮度与亮暗
+      都在首帧之前落到 <html>，splash 的底色就是主窗口揭示后的底色——两个窗口
+      交接的那一帧，除了 logo 消失、界面出现，什么都不该变。
+    -->
+    <script>
+      (function () {
+        try {
+          var root = document.documentElement;
+          var hue = localStorage.getItem("orbit.themeHue");
+          var sat = localStorage.getItem("orbit.themeSaturation");
+          var darkLightness = localStorage.getItem("orbit.themeDarkLightness");
+          if (hue != null) root.style.setProperty("--theme-hue", String(Math.max(0, Math.min(360, Number(hue) || 0))));
+          if (sat != null) root.style.setProperty("--theme-saturation", Math.max(0, Math.min(100, Number(sat) || 0)) + "%");
+          if (darkLightness != null) root.style.setProperty("--theme-dark-lightness", Math.max(0, Math.min(30, Number(darkLightness) || 0)) + "%");
+          var scheme = localStorage.getItem("orbit.colorScheme") || localStorage.getItem("pi-gui.theme") || "system";
+          if (scheme === "system") scheme = window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark";
+          if (scheme === "light") root.classList.add("theme-light");
+          root.style.colorScheme = scheme === "light" ? "light" : "dark";
+        } catch (_) {}
+      })();
+    </script>
+    <style>
+      :root {
+        --theme-hue: 240;
+        --theme-saturation: 0%;
+        --theme-dark-lightness: 9%;
+        --background-lightness: var(--theme-dark-lightness);
+        --content-lightness: 92%;
+        --bg: hsl(var(--theme-hue) var(--theme-saturation) var(--background-lightness));
+        --ink: hsl(var(--theme-hue) var(--theme-saturation) var(--content-lightness));
+        --ink-2: color-mix(in srgb, var(--ink) 62%, var(--bg));
+        --ink-3: color-mix(in srgb, var(--ink) 42%, var(--bg));
+        --grid: color-mix(in srgb, var(--ink) 7%, transparent);
+        --ring: color-mix(in srgb, var(--ink) 11%, transparent);
+      }
+      html.theme-light {
+        --background-lightness: 97%;
+        --content-lightness: 18%;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: var(--bg);
+        color: var(--ink);
+        overflow: hidden;
+        user-select: none;
+        -webkit-user-select: none;
+        cursor: default;
+      }
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+        -webkit-font-smoothing: antialiased;
+      }
+
+      /* 整张画布：首页那块 6px 终端网格，只在中间 logo 周围显出来，向四周化开。 */
+      .stage {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        background-image:
+          linear-gradient(var(--grid) 1px, transparent 1px),
+          linear-gradient(90deg, var(--grid) 1px, transparent 1px);
+        background-size: 7px 7px;
+        background-position: -1px -1px;
+        -webkit-mask-image: radial-gradient(ellipse 60% 60% at 50% 50%, #000 20%, transparent 100%);
+        mask-image: radial-gradient(ellipse 60% 60% at 50% 50%, #000 20%, transparent 100%);
+        transition:
+          opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
+          transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+      html.is-leaving .stage {
+        opacity: 0;
+        transform: scale(0.985);
+      }
+
+      .piece {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 26px;
+      }
+
+      .mark {
+        position: relative;
+        width: 116px;
+        height: 116px;
+      }
+      /* 光晕就是 logo 自己的颜色化开：不是另加一层渐变，是把它模糊后垫在底下。 */
+      .mark .halo {
+        position: absolute;
+        inset: -18%;
+        width: 136%;
+        height: 136%;
+        object-fit: contain;
+        filter: blur(30px) saturate(130%);
+        opacity: 0.34;
+        transform: translateY(10px);
+      }
+      /* 轨道：一圈细线，一颗小卫星绕着走，经过云朵后面时被挡住。 */
+      .mark .orbit {
+        position: absolute;
+        inset: -30px;
+        border: 1px solid var(--ring);
+        border-radius: 50%;
+        animation: orbit 5.2s linear infinite;
+      }
+      .mark .orbit::after {
+        content: "";
+        position: absolute;
+        top: -3px;
+        left: 50%;
+        width: 5px;
+        height: 5px;
+        margin-left: -2.5px;
+        border-radius: 50%;
+        background: var(--ink);
+        box-shadow: 0 0 6px color-mix(in srgb, var(--ink) 55%, transparent);
+      }
+      .mark .logo {
+        position: relative;
+        display: block;
+        width: 100%;
+        height: 100%;
+        animation: float 3.6s ease-in-out infinite;
+        filter: drop-shadow(0 18px 26px rgba(0, 0, 0, 0.32));
+      }
+      html.theme-light .mark .logo {
+        filter: drop-shadow(0 14px 22px rgba(0, 0, 0, 0.12));
+      }
+
+      .wordmark {
+        font-size: 15px;
+        font-weight: 600;
+        letter-spacing: 0.01em;
+        color: var(--ink);
+      }
+      .status {
+        display: flex;
+        align-items: baseline;
+        gap: 2px;
+        margin-top: -14px;
+        font-size: 12px;
+        color: var(--ink-3);
+      }
+      .status i {
+        font-style: normal;
+      }
+      .status i::before {
+        content: ".";
+        animation: blink 1.4s ease-in-out infinite;
+      }
+      .status i:nth-child(2)::before { animation-delay: 0.2s; }
+      .status i:nth-child(3)::before { animation-delay: 0.4s; }
+
+      @keyframes float {
+        0%, 100% { transform: translateY(0); }
+        50% { transform: translateY(-5px); }
+      }
+      @keyframes orbit {
+        to { transform: rotate(360deg); }
+      }
+      @keyframes blink {
+        0%, 100% { opacity: 0.25; }
+        50% { opacity: 1; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .mark .logo,
+        .mark .orbit,
+        .status i::before {
+          animation: none;
+        }
+        .stage {
+          transition: opacity 180ms linear;
+        }
+        html.is-leaving .stage {
+          transform: none;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div class="stage" aria-hidden="true">
+      <div class="piece">
+        <div class="mark">
+          <img class="halo" src="/orbit-mark.png" alt="" draggable="false" />
+          <span class="orbit"></span>
+          <img class="logo" src="/orbit-mark.png" alt="" draggable="false" />
+        </div>
+        <div class="wordmark">Orbit</div>
+        <div class="status">正在启动<i></i><i></i><i></i></div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var internals = window.__TAURI_INTERNALS__;
+        if (!internals || typeof internals.invoke !== "function") return;
+        // 两帧之后再报：第一帧提交，第二帧确认已经上屏。Rust 那边收到才会把
+        // 主窗口显示到这块下面，早一帧就会露出主窗口的启动期跳变。
+        requestAnimationFrame(function () {
+          requestAnimationFrame(function () {
+            try {
+              var pending = internals.invoke("splash_painted");
+              if (pending && typeof pending.catch === "function") pending.catch(function () {});
+            } catch (_) {}
+          });
+        });
+      })();
+    </script>
+  </body>
+</html>

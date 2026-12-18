@@ -30,6 +30,8 @@ mod attachments;
 mod bridge;
 mod computer_use;
 mod companion;
+#[cfg(desktop)]
+mod splash;
 mod killswitch;
 mod gui_settings;
 mod mcp;
@@ -367,24 +369,28 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.unminimize();
-            let _ = window.show();
-            let _ = window.set_focus();
         }
+        splash::reveal(app, "second launch");
     }));
-    // Window state: geometry, maximized, visible and fullscreen are the user's
-    // and survive a restart. Decorations are not: `tauri.windows.conf.json` turns
+    // Window state: geometry, maximized and fullscreen are the user's and
+    // survive a restart. Decorations are not: `tauri.windows.conf.json` turns
     // them off and the page draws its own window buttons (`WindowControls`), but
     // the plugin's default flags include DECORATIONS, so a `.window-state.json`
     // written by a version before 1.0.99 (`decorated: true`) put the native
-    // title bar back on top of them.
+    // title bar back on top of them. VISIBLE is out too: the main window starts
+    // hidden behind the splash (`splash.rs`) and the plugin would otherwise
+    // `show` it the moment it is ready — before the splash has covered it. The
+    // splash itself is never tracked.
     #[cfg(desktop)]
     let builder = builder
         .plugin(
             tauri_plugin_window_state::Builder::default()
                 .with_state_flags(
                     tauri_plugin_window_state::StateFlags::all()
-                        & !tauri_plugin_window_state::StateFlags::DECORATIONS,
+                        & !tauri_plugin_window_state::StateFlags::DECORATIONS
+                        & !tauri_plugin_window_state::StateFlags::VISIBLE,
                 )
+                .with_denylist(&[splash::LABEL])
                 .build(),
         )
         .plugin(tauri_plugin_notification::init())
@@ -421,6 +427,19 @@ pub fn run() {
                 filelog::install(&dir);
             }
             lap!("log");
+            // 先亮 splash，再做别的：它后面的每一步都是用户盯着 splash 等的时间。
+            // 主窗口此刻已由 window-state 恢复好几何，splash 照着它建就能严丝合缝。
+            #[cfg(desktop)]
+            {
+                if let Err(error) = splash::show(app.handle()) {
+                    log::warn!("[orbit] splash unavailable: {error}; showing the main window");
+                    if let Some(main) = app.get_webview_window("main") {
+                        let _ = main.show();
+                    }
+                }
+                splash::arm_watchdogs(app.handle());
+            }
+            lap!("splash");
             // The screen channel pushes status changes to the UI instead of
             // being polled, and the pipeline thread — not the webview — is what
             // knows them.
@@ -476,6 +495,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             #[cfg(target_os = "macos")]
             ax::ax_observe,
+            #[cfg(desktop)]
+            splash::splash_painted,
+            #[cfg(desktop)]
+            splash::reveal_main_window,
             runtime::runtime_environment,
             power::set_keep_awake,
             providers::discover,
@@ -959,10 +982,7 @@ fn hid_the_window_instead_of_closing(_window: &tauri::Window, _event: &tauri::Wi
 #[cfg(target_os = "macos")]
 fn reopen_main_window(app: &tauri::AppHandle, event: tauri::RunEvent) {
     if let tauri::RunEvent::Reopen { .. } = event {
-        if let Some(window) = app.get_webview_window("main") {
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
+        splash::reveal(app, "reopen");
     }
 }
 

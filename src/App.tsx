@@ -37,6 +37,7 @@ import { useSessionTitles } from "./features/chat/sessionTitle";
 import { useBrowserViews } from "./features/browser/use-browser-views";
 import { WorkbenchLayout } from "./features/shell/WorkbenchLayout";
 import { WorkspaceSurface } from "./features/shell/WorkspaceSurface";
+import { useBootReveal } from "./features/shell/useBootReveal";
 import { paneDropFromPoint, setTitleTabDrop, titleTabDropFromPoint, useTabDrop, type PaneDrop } from "./features/shell/paneDrop";
 import { useWorkspaceTabs, useWorkspaceTabsEffects } from "./features/shell/use-workspace-tabs";
 import { setGrabbing, stableHandlerFor, suppressTextSelection } from "./shared/lib/drag";
@@ -347,6 +348,8 @@ export default function App() {
   useProjectRegistry();
   const collapsedRailMode = useShell((state) => state.collapsedRailMode);
   const bootstrap = useWorkspaceBootstrap();
+  // 桌面端：壳层就绪后把启动画面换成真界面（主窗口此前一直在 splash 底下启动）。
+  useBootReveal(bootstrap.discoverySettled);
   const online = useWorkspace((state) => state.connection === "online");
   const mobile = useMobileLayout(bootstrap.runtimeTarget === "mobile");
   useWorkspaceShortcuts(online, (value) => {

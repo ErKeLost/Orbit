@@ -4,7 +4,8 @@
       {
         "label": "main",
         "title": "Orbit",
-        "visible": true,
+        "visible": false,
+        "backgroundColor": "#171717",
         "width": 1280,
         "height": 840,
         "resizable": true,

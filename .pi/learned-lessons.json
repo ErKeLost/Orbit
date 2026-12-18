@@ -60,5 +60,28 @@
     ],
     "createdAt": 1797424878579,
     "verifiedAt": 1797424878579
+  },
+  {
+    "id": "lesson-mxsvun2n",
+    "title": "cargo 产物在 ~/.cargo/targets，不在 src-tauri/target",
+    "rule": "本机 `cargo` 是 huacnlee/cargo 1.102（rsproxy 版），构建产物不在 `src-tauri/target`（那里只有一个 .cargo-lock），而在 `~/.cargo/targets/orbit-<hash>/debug/.out/<crate>-<hash>/`，依赖在 `~/.cargo/targets/shared-deps/`。它也不打印 \"Checking orbit\" 这一行，`touch` 源文件后再 check 可能 1 秒就 Finished。验证 Rust 改动是否真的编过：看 `.out/app_lib-*/app_lib-*.d` 的 dep-info 是否列出新文件、`.rmeta` 里能否 grep 到新符号，并以 `cargo check` 退出码为准；`src-tauri/target` 为空不代表没编译。",
+    "anchors": [
+      {
+        "path": "scripts/tauri.mjs",
+        "line": 33,
+        "lineHash": "a18b31c56c5737c3",
+        "prevHash": "287ceba71d5cb9a8",
+        "nextHash": "302393a84e205222"
+      },
+      {
+        "path": "src-tauri/Cargo.toml",
+        "line": 2,
+        "lineHash": "4f330775d18edfc6",
+        "prevHash": "70acf00586aa7b90",
+        "nextHash": "d3aaec8ded206ed2"
+      }
+    ],
+    "createdAt": 1797591977807,
+    "verifiedAt": 1797591977807
   }
 ]

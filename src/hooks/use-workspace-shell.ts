@@ -295,7 +295,15 @@ export function useWorkspaceBootstrap() {
     if (discovery.error) useWorkspace.getState().set({ error: String(discovery.error) });
   }, [discovery.error]);
 
-  return { runtimeTarget, pairing, remoteRevision, setPairingUri: (uri: string) => setPairing(current => ({ ...current, uri, error: null })), connectPairing: attachRemote };
+  return {
+    runtimeTarget,
+    pairing,
+    remoteRevision,
+    // 运行时发现已经落位（成功或失败）：启动画面据此判断首页 scope 已定、可以揭示。
+    discoverySettled: discovery.isFetched || Boolean(discovery.error),
+    setPairingUri: (uri: string) => setPairing(current => ({ ...current, uri, error: null })),
+    connectPairing: attachRemote,
+  };
 }
 
 export function useWorkspaceShortcuts(
