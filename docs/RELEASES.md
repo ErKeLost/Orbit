@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.170
+
+- **修复 Android ARM64 构建阻塞（让 4 端正式发布全部绿灯）**：在 [`src-tauri/src/git.rs`](src-tauri/src/git.rs) 中将桌面端专属的 `dunce::canonicalize` 改为按平台门控（桌面端继续用 `dunce` 去除 Windows `\\?\` 前缀，Android / iOS 使用 `std::fs::canonicalize`），并消除移动端 `speech.rs` 未使用变量告警；包含 `v1.0.168` Worktree V2 与 `v1.0.169` 桌面操控 Freefall 1:1 实时引擎及 ElevenLabs / Rime 全栈语音接入的全部功能。
+
 ## v1.0.169
 
 - **桌面操控 Live 与视觉规划器全量对齐 Freefall 源码（根治 Live 丢帧与慢思考）**：
