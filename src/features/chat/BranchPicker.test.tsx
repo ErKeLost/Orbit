@@ -194,3 +194,29 @@ test("shows a failed catalog, retries and accepts a manually entered commit with
   expect(modal.querySelector('button[title="d9b2abb"]')?.getAttribute("aria-pressed")).toBe("true");
   expect(native).not.toHaveBeenCalledWith("create_session_worktree", expect.anything());
 });
+
+test("disables branches checked out in sibling worktrees and hides managed orbit/* branches until searched", async () => {
+  const standard = native.getMockImplementation()!;
+  native.mockImplementation(async (command, args) => {
+    if (command === "git_branches") {
+      return {
+        current: "feature",
+        detached: false,
+        branches: [
+          { name: "feature", current: true, remote: null, managedWorktree: false },
+          { name: "main", current: false, remote: null, checkedOutAt: "/repo", managedWorktree: false },
+          { name: "orbit/abc-123", current: false, remote: null, checkedOutAt: "/wt/abc", managedWorktree: true },
+        ],
+      };
+    }
+    return standard(command, args);
+  });
+  await render("/worktree");
+  const dialog = await openPicker();
+  const options = [...dialog.querySelectorAll<HTMLButtonElement>('button[role="option"]')];
+  // Managed `orbit/*` branch is hidden until searched.
+  expect(options.map(o => o.textContent)).not.toContain(expect.stringContaining("orbit/abc-123"));
+  const mainBtn = options.find(o => o.textContent?.includes("main"))!;
+  expect(mainBtn.disabled).toBe(true);
+  expect(mainBtn.textContent).toContain("工作树占用");
+});

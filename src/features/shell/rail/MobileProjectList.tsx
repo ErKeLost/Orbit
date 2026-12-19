@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react"
 import { useWorkspace } from "../../../lib/store";
 import { useProjects } from "../../../lib/projects";
+import { owningProject, useWorktreeProjects } from "../../../lib/worktree-projects";
 import { activeProjects, derivedProjectColor, mergeProjects, projectColor, sortPinnedFirst, type Project } from "../../../lib/projects";
 import { prettyCwd } from "../../../shared/lib/paths";
 import { Check, Folder, Loader, MessageSquare, Plus } from "../../../shared/ui/icons";
@@ -24,15 +25,17 @@ import { ProjectDirectoryPicker } from "../project/ProjectDirectoryPicker";
 export function MobileProjectList({ onNavigate }: { onNavigate?: () => void }) {
   const tabs = useWorkspaceTabs();
   const projects = useProjects((state) => state.projects);
+  const owners = useWorktreeProjects();
   const cwd = useWorkspace((state) => state.cwd);
+  const projectCwd = owningProject(cwd, owners);
   const panel = useWorkspace((state) => state.panel);
   const workspaceMode = useWorkspace((state) => state.workspaceMode);
   const homeDir = useWorkspace((state) => state.homeDir);
   const [opening, setOpening] = useState("");
   const [picker, setPicker] = useState(false);
   const list = useMemo(
-    () => sortPinnedFirst(activeProjects(mergeProjects(projects, cwd && workspaceMode === "project" ? [cwd] : []))),
-    [cwd, projects, workspaceMode],
+    () => sortPinnedFirst(activeProjects(mergeProjects(projects, projectCwd && workspaceMode === "project" ? [projectCwd] : []))),
+    [projectCwd, projects, workspaceMode],
   );
 
   async function open(path: string) {

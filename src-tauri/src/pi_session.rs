@@ -286,6 +286,23 @@ impl Drop for ReviewLease {
     }
 }
 
+/// Return currently active review worktrees so `session_worktree_remove`
+/// refuses to remove a checkout while a background MR review holds its lease.
+#[cfg(desktop)]
+pub(crate) fn active_review_worktrees() -> Vec<PathBuf> {
+    REVIEW_WORKTREES
+        .lock()
+        .map(|list| list.clone())
+        .unwrap_or_default()
+}
+
+#[cfg(desktop)]
+fn path_overlaps(a: &Path, b: &Path) -> bool {
+    crate::bridge::same_native_path(a, b)
+        || dunce::simplified(a).starts_with(dunce::simplified(b))
+        || dunce::simplified(b).starts_with(dunce::simplified(a))
+}
+
 /// Continue the original session when Orbit owns its write slot. If a live GUI
 /// worker owns that worktree, replay a stable copy and keep the result in the inbox.
 #[cfg(desktop)]
@@ -293,19 +310,22 @@ pub(crate) fn review_from_session(app: &AppHandle, cwd: &str, original: &Path, s
     use std::io::{Read, Write};
     use tauri::Manager;
 
-    let _checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|error| error.to_string())?;
     let worktree = project(cwd)?;
-    crate::session_worktrees::verify_worker_cwd(Path::new(cwd), &worktree)?;
+    // Acquire only the per-project checkout read lock for validation & lease acquisition,
+    // and release it BEFORE the long (up to 240s) LLM turn so unrelated actions never stall!
     let lease = {
+        let gate = crate::session_worktree_remove::checkout_lock(&worktree);
+        let _checkout = gate.read().map_err(|error| error.to_string())?;
+        crate::session_worktrees::verify_worker_cwd(Path::new(cwd), &worktree)?;
         let mut worktrees = REVIEW_WORKTREES.lock().map_err(|error| error.to_string())?;
         let bridge = app.state::<Bridge>();
         let workers = bridge.0.lock().map_err(|error| error.to_string())?;
         let in_use = worktrees
             .iter()
-            .any(|path| crate::bridge::same_native_path(path, &worktree))
+            .any(|path| path_overlaps(path, &worktree))
             || workers
                 .values()
-                .any(|worker| crate::bridge::same_native_path(&worker.cwd, &worktree));
+                .any(|worker| path_overlaps(&worker.cwd, &worktree));
         if in_use {
             None
         } else {
@@ -787,7 +807,6 @@ pub async fn pi_connect(
             .unwrap_or_else(|| cwd.clone());
         let workers = state.0.clone();
         tauri::async_runtime::spawn_blocking(move || {
-            crate::bridge::stop_worker_by_id(&workers, &id);
             let path = project(&cwd)?;
             let runtime = RuntimePaths::resolve(&app, &path)?;
             repair_custom_model_costs(&runtime.agent_dir)?;
@@ -797,17 +816,19 @@ pub async fn pi_connect(
             let initial_session =
                 usable_initial_session(session_path.as_deref(), &path, &runtime.launch_args);
             let mut command = pi_rpc_command(&runtime, &path, initial_session.as_deref());
-            let checkout = crate::session_worktree_remove::CHECKOUT_GATE
-                .read()
-                .map_err(|e| e.to_string())?;
+            let gate = crate::session_worktree_remove::checkout_lock(&path);
+            let checkout = gate.read().map_err(|e| e.to_string())?;
             crate::session_worktrees::verify_worker_cwd(Path::new(&cwd), &path)?;
             let review_worktrees = REVIEW_WORKTREES.lock().map_err(|error| error.to_string())?;
             if review_worktrees
                 .iter()
-                .any(|p| crate::bridge::same_native_path(p, &path))
+                .any(|p| path_overlaps(p, &path))
             {
                 return Err("原会话正在复核 GitLab MR，请稍后打开".into());
             }
+            // Only tear down a previous worker for `id` AFTER validating cwd and review locks
+            // so a rejected reconnect never destroys an existing healthy session.
+            crate::bridge::stop_worker_by_id(&workers, &id);
             command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

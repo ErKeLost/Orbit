@@ -144,7 +144,7 @@ fn fast_read_head_branch(root: &Path) -> Option<Option<String>> {
     None
 }
 
-fn read_current_branch(root: &Path) -> Option<String> {
+pub(crate) fn read_current_branch(root: &Path) -> Option<String> {
     if let Some(fast) = fast_read_head_branch(root) {
         return fast;
     }
@@ -399,6 +399,42 @@ pub struct GitBranchEntry {
     pub name: String,
     pub current: bool,
     pub remote: Option<String>,
+    /// Populated when this local branch is currently checked out in a *sibling* worktree,
+    /// so the BranchPicker can disable it cleanly instead of failing with a raw git error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked_out_at: Option<String>,
+    /// True for Orbit-managed `orbit/*` worktree branches.
+    pub managed_worktree: bool,
+}
+
+/// Parse `git worktree list --porcelain -z` into a map of `branch_short_name -> checkout_path`
+/// excluding `current_top` so callers know which branches are locked by sibling worktrees.
+fn sibling_checked_out_branches(root: &Path) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let current_top = git_stdout(root, &["rev-parse", "--show-toplevel"])
+        .map(|p| dunce::canonicalize(&p).unwrap_or_else(|_| PathBuf::from(p)));
+    let Some(raw) = git_run(root, &["worktree", "list", "--porcelain", "-z"]) else {
+        return map;
+    };
+    let mut cur_path: Option<String> = None;
+    for entry in raw.split('\0') {
+        if entry.is_empty() {
+            cur_path = None;
+            continue;
+        }
+        if let Some(p) = entry.strip_prefix("worktree ") {
+            cur_path = Some(p.to_owned());
+        } else if let Some(b) = entry.strip_prefix("branch refs/heads/") {
+            if let Some(wt_path) = cur_path.as_deref() {
+                let canon = dunce::canonicalize(wt_path).unwrap_or_else(|_| PathBuf::from(wt_path));
+                let is_self = current_top.as_ref().is_some_and(|top| top == &canon);
+                if !is_self {
+                    map.insert(b.to_owned(), wt_path.to_owned());
+                }
+            }
+        }
+    }
+    map
 }
 
 /// Local branches, plus remote-only branches that can be checked out.
@@ -414,13 +450,21 @@ pub async fn git_branches(cwd: String) -> Result<GitBranches, String> {
             .clone()
             .or_else(|| git_stdout(&root, &["rev-parse", "--short", "HEAD"]));
         let detached = current_branch.is_none() && current.is_some();
+        let locked_elsewhere = sibling_checked_out_branches(&root);
         let mut branches = Vec::new();
         let mut local = HashSet::new();
         if let Some(text) = git_run(&root, &["for-each-ref", "--format=%(refname:lstrip=2)\t%(HEAD)", "--sort=-committerdate", "refs/heads"]) {
             for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
                 let (name, head) = line.split_once('\t').unwrap_or((line, ""));
                 local.insert(name.to_string());
-                branches.push(GitBranchEntry { name: name.into(), current: head.trim() == "*", remote: None });
+                let is_cur = head.trim() == "*";
+                branches.push(GitBranchEntry {
+                    name: name.into(),
+                    current: is_cur,
+                    remote: None,
+                    checked_out_at: if is_cur { None } else { locked_elsewhere.get(name).cloned() },
+                    managed_worktree: name.starts_with("orbit/"),
+                });
             }
         }
         if let Some(remote) = git_remote_name(&root) {
@@ -431,7 +475,13 @@ pub async fn git_branches(cwd: String) -> Result<GitBranches, String> {
                     if name == "HEAD" || local.contains(name) {
                         continue;
                     }
-                    branches.push(GitBranchEntry { name: name.into(), current: false, remote: Some(remote.clone()) });
+                    branches.push(GitBranchEntry {
+                        name: name.into(),
+                        current: false,
+                        remote: Some(remote.clone()),
+                        checked_out_at: None,
+                        managed_worktree: name.starts_with("orbit/"),
+                    });
                 }
             }
         }
@@ -455,10 +505,14 @@ pub async fn git_checkout(cwd: String, name: String, remote: Option<String>) -> 
         }
         if let Some(remote) = remote.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
             git_checked(&root, &["checkout", "--track", &format!("{remote}/{name}")])?;
+            #[cfg(desktop)]
+            crate::session_worktrees::sync_branch_for_cwd(&root);
             return Ok(name);
         }
         if git_ref_exists(&root, &format!("refs/heads/{name}")) {
             git_checked(&root, &["checkout", &name])?;
+            #[cfg(desktop)]
+            crate::session_worktrees::sync_branch_for_cwd(&root);
             return Ok(name);
         }
         Err(format!("Branch {name} does not exist"))
@@ -480,6 +534,8 @@ pub async fn git_create_branch(cwd: String, name: String) -> Result<String, Stri
             return Err(format!("Branch {name} already exists"));
         }
         git_checked(&root, &["checkout", "-b", &name])?;
+        #[cfg(desktop)]
+        crate::session_worktrees::sync_branch_for_cwd(&root);
         Ok(name)
     })
     .await
@@ -1187,15 +1243,50 @@ fn diff_index(root: &Path, include_sync: bool) -> GitDiffIndex {
         };
     }
     let remote = git_remote_name(root);
-    let default_branch = remote.as_deref().and_then(|remote| default_branch(root, remote));
+    let mut default_branch = remote.as_deref().and_then(|remote| default_branch(root, remote));
     let mut ahead_of_default = 0;
     let mut head_pushed = false;
-    if let (Some(remote), Some(default_branch)) = (remote.as_deref(), default_branch.as_deref()) {
+    #[cfg(desktop)]
+    let worktree_record = crate::session_worktrees::find_worktree_for_cwd(root);
+    #[cfg(desktop)]
+    if let Some(wt) = worktree_record.as_ref() {
+        let base_label = wt
+            .base_ref
+            .as_deref()
+            .map(|r| {
+                r.strip_prefix("refs/heads/")
+                    .or_else(|| r.strip_prefix("refs/remotes/"))
+                    .or_else(|| r.strip_prefix("refs/tags/"))
+                    .unwrap_or(r)
+                    .to_owned()
+            })
+            .or_else(|| default_branch.clone());
+        default_branch = base_label;
+        let cmp_base = wt.base_ref.as_deref().unwrap_or(wt.base.as_str());
+        if !cmp_base.is_empty() {
+            if let Some(count) = git_stdout(root, &["rev-list", "--count", &format!("{cmp_base}..HEAD")]) {
+                ahead_of_default = count.parse().unwrap_or(0);
+            }
+        }
+        if remote.is_some() {
+            head_pushed = git_stdout(root, &["branch", "-r", "--contains", "HEAD"]).is_some();
+        }
+    } else if let (Some(remote), Some(default_branch)) = (remote.as_deref(), default_branch.as_deref()) {
         if let Some(count) = git_stdout(root, &["rev-list", "--count", &format!("{remote}/{default_branch}..HEAD")]) {
             ahead_of_default = count.parse().unwrap_or(0);
         }
         // An empty successful result means no remote branch contains HEAD.
         head_pushed = git_stdout(root, &["branch", "-r", "--contains", "HEAD"]).is_some();
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = &mut default_branch;
+        if let (Some(remote), Some(default_branch)) = (remote.as_deref(), default_branch.as_deref()) {
+            if let Some(count) = git_stdout(root, &["rev-list", "--count", &format!("{remote}/{default_branch}..HEAD")]) {
+                ahead_of_default = count.parse().unwrap_or(0);
+            }
+            head_pushed = git_stdout(root, &["branch", "-r", "--contains", "HEAD"]).is_some();
+        }
     }
     GitDiffIndex {
         branch,
@@ -1663,12 +1754,25 @@ pub struct GitRangeContext {
 pub async fn git_range_context(cwd: String) -> Result<GitRangeContext, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = expand_home(&cwd);
-        let remote = git_remote_name(&root).ok_or_else(|| "No remote found".to_string())?;
-        let default_branch = default_branch(&root, &remote);
-        let base = default_branch
-            .map(|branch| format!("{remote}/{branch}"))
-            .or_else(|| git_stdout(&root, &["rev-parse", "HEAD"])) 
-            .ok_or_else(|| "No default branch found".to_string())?;
+        #[cfg(desktop)]
+        let wt_base = crate::session_worktrees::find_worktree_for_cwd(&root)
+            .and_then(|wt| {
+                wt.base_ref
+                    .filter(|r| !r.is_empty())
+                    .or_else(|| (!wt.base.is_empty()).then_some(wt.base))
+            });
+        #[cfg(not(desktop))]
+        let wt_base: Option<String> = None;
+        let base = if let Some(b) = wt_base {
+            b
+        } else {
+            let remote = git_remote_name(&root).ok_or_else(|| "No remote found".to_string())?;
+            let default_branch = default_branch(&root, &remote);
+            default_branch
+                .map(|branch| format!("{remote}/{branch}"))
+                .or_else(|| git_stdout(&root, &["rev-parse", "HEAD"]))
+                .ok_or_else(|| "No default branch found".to_string())?
+        };
         let head = git_head_branch(&root).or_else(|| git_stdout(&root, &["rev-parse", "--short", "HEAD"])).ok_or_else(|| "No branch found".to_string())?;
         let range = format!("{base}..{head}");
         let commit_summary = git_run(&root, &["log", "--pretty=format:%h %s", &range]).unwrap_or_default();

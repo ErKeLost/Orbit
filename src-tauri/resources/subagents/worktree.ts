@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process"
-import { copyFileSync, existsSync, mkdirSync, rmSync, statSync } from "node:fs"
+import { copyFileSync, existsSync, lstatSync, mkdirSync, rmSync } from "node:fs"
 import { homedir } from "node:os"
 import { dirname, join, relative, resolve } from "node:path"
 
@@ -66,7 +66,9 @@ export function createSubagentWorktree(
 
   const shortId = agentId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || Date.now().toString(36)
   const branch = `orbit/agent-${slug(taskName)}-${shortId}`
-  const storageRoot = options.baseDir ?? join(agentDir(), "worktrees", "subagents")
+  // Keep subagent worktrees outside Rust `session_worktrees::storage()` (`<agentDir>/worktrees`)
+  // so `verify_worker_cwd` never mistakes them for corrupt managed session worktrees.
+  const storageRoot = options.baseDir ?? join(agentDir(), "subagent-worktrees")
   mkdirSync(storageRoot, { recursive: true })
   const worktreePath = join(storageRoot, `${slug(taskName)}-${shortId}`)
 
@@ -78,6 +80,11 @@ export function createSubagentWorktree(
     } catch {
       // Keep the clean HEAD worktree rather than failing delegation if copying dirty state fails.
     }
+  }
+  try {
+    copyWorktreeIncludedFiles(repoRoot, worktreePath)
+  } catch {
+    // Best-effort .worktreeinclude sync; never block delegation.
   }
 
   const relSubdir = relative(repoRoot, absCwd)
@@ -98,8 +105,9 @@ export function createSubagentWorktree(
 function copyUncommittedChanges(sourceRepo: string, targetWorktree: string): void {
   let status: string
   try {
+    // `-uall` expands untracked directories so every untracked file is copied.
     // Do NOT trim: porcelain entries start with significant leading spaces (e.g. " M path").
-    status = execFileSync("git", ["status", "--porcelain", "-z"], {
+    status = execFileSync("git", ["status", "--porcelain", "-z", "-uall"], {
       cwd: sourceRepo,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -117,8 +125,15 @@ function copyUncommittedChanges(sourceRepo: string, targetWorktree: string): voi
     if (entry.length < 4) continue
     const code = entry.slice(0, 2)
     const relPath = entry.slice(3)
-    // Skip rename source path emitted as the next NUL-delimited field.
-    if (code.includes("R") || code.includes("C")) i += 1
+    let oldPath: string | undefined
+    if (code.includes("R") || code.includes("C")) {
+      oldPath = entries[i + 1]
+      i += 1
+    }
+    if (code.includes("R") && oldPath && !oldPath.startsWith("..") && !oldPath.includes("\0")) {
+      const oldDst = join(targetWorktree, oldPath)
+      if (existsSync(oldDst)) rmSync(oldDst, { force: true, recursive: true })
+    }
     if (!relPath || relPath.startsWith("..") || relPath.includes("\0")) continue
     const src = join(sourceRepo, relPath)
     const dst = join(targetWorktree, relPath)
@@ -129,13 +144,67 @@ function copyUncommittedChanges(sourceRepo: string, targetWorktree: string): voi
     if (!existsSync(src)) continue
     let stat
     try {
-      stat = statSync(src)
+      stat = lstatSync(src)
     } catch {
       continue
     }
     if (stat.isFile()) {
       mkdirSync(dirname(dst), { recursive: true })
       copyFileSync(src, dst)
+    }
+  }
+}
+
+/** Mirror Rust `session_worktrees/include.rs`: copy gitignored files listed in `.worktreeinclude`. */
+function copyWorktreeIncludedFiles(sourceRepo: string, targetWorktree: string): void {
+  const includeFile = join(sourceRepo, ".worktreeinclude")
+  if (!existsSync(includeFile)) return
+  try {
+    if (!lstatSync(includeFile).isFile()) return
+  } catch {
+    return
+  }
+  let matched: string
+  try {
+    matched = execFileSync("git", ["ls-files", "-z", "--others", "--ignored", "--exclude-from=.worktreeinclude"], {
+      cwd: sourceRepo,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      timeout: 15_000,
+    })
+  } catch {
+    return
+  }
+  if (!matched) return
+  const paths = matched.split("\0").filter(Boolean).slice(0, 500)
+  if (!paths.length) return
+  let ignored: string
+  try {
+    ignored = execFileSync("git", ["check-ignore", "-z", "--stdin"], {
+      cwd: sourceRepo,
+      input: `${paths.map((p) => `./${p}`).join("\0")}\0`,
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+      timeout: 15_000,
+    })
+  } catch {
+    return
+  }
+  for (const raw of ignored.split("\0").filter(Boolean)) {
+    const rel = raw.replace(/^\.\//, "")
+    if (!rel || rel.startsWith("..") || rel.includes("\0")) continue
+    const src = join(sourceRepo, rel)
+    const dst = join(targetWorktree, rel)
+    if (existsSync(dst)) continue
+    try {
+      const st = lstatSync(src)
+      if (!st.isFile()) continue
+      mkdirSync(dirname(dst), { recursive: true })
+      copyFileSync(src, dst)
+    } catch {
+      // Skip unreadable or symlink entries safely.
     }
   }
 }
@@ -154,19 +223,42 @@ export function summarizeWorktreeChanges(worktree: SubagentWorktree): string {
   return lines.join("\n")
 }
 
-/** Clean up a subagent worktree checkout; keeps the branch if it has commits unless forced. */
+/**
+ * Clean up a subagent worktree checkout safely:
+ * - If uncommitted edits exist and `forceDeleteBranch` is not set, save them into a
+ *   checkpoint commit on `worktree.branch` BEFORE removing the checkout so work is never lost.
+ * - Never runs global `git worktree prune` (which would break sibling session worktrees).
+ */
 export function removeSubagentWorktree(
   worktree: SubagentWorktree,
   options: { deleteBranchIfEmpty?: boolean; forceDeleteBranch?: boolean } = {},
 ): void {
+  if (!options.forceDeleteBranch && existsSync(worktree.path)) {
+    const dirty = tryGit(worktree.path, ["status", "--porcelain"])
+    if (dirty) {
+      // Preserve uncommitted edits as a safety commit before tearing down the directory.
+      const staged = tryGit(worktree.path, ["add", "-A"])
+      const committed = staged !== null
+        ? tryGit(worktree.path, [
+            "-c", "commit.gpgSign=false",
+            "-c", "user.name=Orbit",
+            "-c", "user.email=orbit@localhost",
+            "commit", "-m", `chore(subagent): save uncommitted work on ${worktree.branch}`,
+          ])
+        : null
+      if (committed === null) {
+        // Could not safely checkpoint uncommitted edits; keep checkout intact instead of losing work!
+        return
+      }
+    }
+  }
   try {
-    runGit(worktree.repoRoot, ["worktree", "remove", "--force", worktree.path])
+    runGit(worktree.repoRoot, ["worktree", "remove", "--force", "--", worktree.path])
   } catch {
     try {
       if (existsSync(worktree.path)) rmSync(worktree.path, { recursive: true, force: true })
-      tryGit(worktree.repoRoot, ["worktree", "prune"])
     } catch {
-      // Best-effort cleanup.
+      // Best-effort cleanup; intentionally do NOT run global `git worktree prune`.
     }
   }
   if (options.forceDeleteBranch) {

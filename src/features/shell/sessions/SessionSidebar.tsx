@@ -3,7 +3,7 @@ import { memo, useCallback, useMemo, useRef, useState, type MouseEvent as ReactM
 import type { Session } from "../../../lib/protocol";
 import { useWorkspace } from "../../../lib/store";
 import { useRootScope } from "../../../lib/active-root";
-import { normalizeProjectPath, useProjects } from "../../../lib/projects";
+import { normalizeProjectPath, sessionPathKey, useProjects } from "../../../lib/projects";
 import { prefetchSession, primeProjection, renameSession, report } from "../../../lib/rpc";
 import { mergeProjectSessions, useProjectSessions } from "../../../hooks/use-project-sessions";
 import { useGitCurrentBranch } from "../../../lib/git";
@@ -145,10 +145,14 @@ const SessionCard = memo(function SessionCard({
           </SessionRowActions>
         </div>
         <span className="relative mt-1 flex items-center gap-2">
-          {base || branch || worktree ? (
+          {session.worktree || base || branch || worktree ? (
             <span className="flex min-w-0 flex-1 items-center gap-1 text-2xs text-ink-3">
               <GitBranch className="size-3 shrink-0" strokeWidth={1.75} />
-              {base ? <span className="min-w-0 truncate" title={base.tooltip}>独立工作树 · {base.label}</span>
+              {session.worktree ? (
+                <span className="min-w-0 truncate" title={base ? `${session.worktree.branch} · ${base.tooltip}` : session.worktree.branch}>
+                  {session.worktree.branch}{session.worktree.missing ? " · 已归档" : ""}
+                </span>
+              ) : base ? <span className="min-w-0 truncate" title={base.tooltip}>独立工作树 · {base.label}</span>
                 : worktree ? <WorktreeBranch cwd={session.cwd} /> : <span className="min-w-0 truncate">{branch}</span>}
             </span>
           ) : (
@@ -170,9 +174,10 @@ function SessionsList({ cwd, query }: { cwd: string; query: string }) {
   const sessions = useProjectSessions(cwd);
   const archivedPaths = useArchivedSessionPaths();
   const branch = useGitCurrentBranch(cwd, false).data;
-  const merged = useMemo(() => mergeProjectSessions(cwd, sessions.data ?? [], liveSessions, archivedPaths), [cwd, sessions.data, liveSessions, archivedPaths]);
-  const projectName = projects.find((project) => project.path === cwd)?.name ?? cwd.split("/").filter(Boolean).at(-1) ?? "";
   const owners = useWorktreeProjects();
+  const merged = useMemo(() => mergeProjectSessions(cwd, sessions.data ?? [], liveSessions, archivedPaths, owners), [cwd, sessions.data, liveSessions, archivedPaths, owners]);
+  const cwdNorm = normalizeProjectPath(cwd);
+  const projectName = projects.find((project) => normalizeProjectPath(project.path) === cwdNorm)?.name ?? cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? "";
   const branchLabel = branch ? `${projectName}/${branch}` : projectName;
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -181,20 +186,22 @@ function SessionsList({ cwd, query }: { cwd: string; query: string }) {
 
   const tabs = useWorkspaceTabs();
   const openSession = useCallback((session: Session) => void tabs.openSession(session).catch(report), [tabs]);
-  const running = useMemo(() => new Set(liveSessions.filter(item => item.running).map(item => item.path)), [liveSessions]);
+  const running = useMemo(() => new Set(liveSessions.filter(item => item.running).map(item => sessionPathKey(item.path))), [liveSessions]);
+  const listedKeys = useMemo(() => new Set([...merged.listedPaths].map(sessionPathKey)), [merged.listedPaths]);
+  const currentKey = currentFile ? sessionPathKey(currentFile) : "";
 
   // 行内改标题：同一时刻只允许一行在编辑，切走就当作取消。
   const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const commitRename = useCallback((session: Session, name: string) => {
     setRenamingPath(null);
     if (name.trim() === sessionTitle(session)) return;
-    void renameSession(session.path, name, useWorkspace.getState().liveSessions.find((item) => item.path === session.path)?.connectionId).catch(report);
+    void renameSession(session.path, name, useWorkspace.getState().liveSessions.find((item) => sessionPathKey(item.path) === sessionPathKey(session.path))?.connectionId).catch(report);
   }, []);
 
   const { openMenu, menuNode } = useSessionContextMenu({
     onOpen: openSession,
     onRename: (session) => setRenamingPath(session.path),
-    canDelete: (session) => merged.listedPaths.has(session.path),
+    canDelete: (session) => listedKeys.has(sessionPathKey(session.path)),
   });
 
   if (sessions.isPending && !merged.sessions.length) return null;
@@ -213,16 +220,17 @@ function SessionsList({ cwd, query }: { cwd: string; query: string }) {
     <>
       <ul data-session-list className="flex flex-col gap-0.5 p-1.5 pb-10">
         {visible.map((session) => {
-          const active = session.path === currentFile;
+          const sKey = sessionPathKey(session.path);
+          const active = Boolean(currentKey && sKey === currentKey);
           return (
             <SessionCard
               key={session.path}
               session={session}
               active={active}
-              working={running.has(session.path)}
+              working={running.has(sKey)}
               needsInput={active && dialogs > 0}
               branch={branchLabel}
-              worktree={owningProject(session.cwd, owners) !== session.cwd}
+              worktree={Boolean(session.worktree) || normalizeProjectPath(owningProject(session.cwd, owners)) !== normalizeProjectPath(session.cwd)}
               timeLabel={sessionRelativeTime(session.modified)}
               linkedUpdate={linkedUpdates.has(session.path)}
               onSelect={openSession}

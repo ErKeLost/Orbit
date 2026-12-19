@@ -185,7 +185,8 @@ impl Core {
         if referenced && workspaces.is_none() {
             return Ok("引用消息没有可核对的开发工作树。".into());
         }
-        let _checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|error| error.to_string())?;
+        let _gate = crate::session_worktree_remove::checkout_lock(&cwd);
+        let _checkout = _gate.read().map_err(|error| error.to_string())?;
         let summaries: Vec<_> = if let Some(workspaces) = workspaces {
             workspaces.into_iter().filter_map(|workspace| workspace.worktree).take(4).map(|tree| {
                 let evidence = crate::session_worktree_remove::verify_checkout(&tree).ok()

@@ -1,4 +1,6 @@
 import { invoke } from "./native";
+import { invalidateCheckoutSessions } from "./rpc-core";
+import { owningProject, rememberWorktreeProjects } from "./worktree-projects";
 
 type ForkMode = "same_cwd" | "worktree" | "btw";
 
@@ -6,6 +8,7 @@ type ForkResult = {
   sessionPath: string;
   sessionId: string;
   cwd: string;
+  project?: string;
   parentSession: string;
   mode: ForkMode;
   worktreeBranch?: string;
@@ -24,7 +27,16 @@ type ForkLineage = {
   forkedFromEntryId?: string;
 };
 
-export function forkSession(options: {
+function registerForkWorktree(result: ForkResult, fallbackCwd: string) {
+  if (result.mode !== "worktree") return;
+  const project = result.project || owningProject(fallbackCwd);
+  if (result.cwd && project) {
+    rememberWorktreeProjects([{ cwd: result.cwd, project }]);
+  }
+  void invalidateCheckoutSessions(result.cwd);
+}
+
+export async function forkSession(options: {
   sourcePath: string;
   cwd: string;
   mode: ForkMode;
@@ -34,7 +46,7 @@ export function forkSession(options: {
   copyUncommitted?: boolean;
   title?: string;
 }): Promise<ForkResult> {
-  return invoke<ForkResult>("fork_session", {
+  const result = await invoke<ForkResult>("fork_session", {
     sourcePath: options.sourcePath,
     cwd: options.cwd,
     mode: options.mode,
@@ -44,22 +56,26 @@ export function forkSession(options: {
     copyUncommitted: options.copyUncommitted ?? true,
     title: options.title ?? null,
   });
+  registerForkWorktree(result, options.cwd);
+  return result;
 }
 
 export function getSessionForkLineage(sessionPath: string): Promise<ForkLineage | null> {
   return invoke<ForkLineage | null>("session_fork_lineage", { sessionPath });
 }
 
-export function promoteBtwSession(options: {
+export async function promoteBtwSession(options: {
   btwSessionPath: string;
   targetCwd: string;
   mode: "same_cwd" | "worktree";
   title?: string;
 }): Promise<ForkResult> {
-  return invoke<ForkResult>("promote_btw_session", {
+  const result = await invoke<ForkResult>("promote_btw_session", {
     btwSessionPath: options.btwSessionPath,
     targetCwd: options.targetCwd,
     mode: options.mode,
     title: options.title ?? null,
   });
+  registerForkWorktree(result, options.targetCwd);
+  return result;
 }

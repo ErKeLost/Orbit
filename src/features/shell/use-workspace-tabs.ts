@@ -2,7 +2,9 @@ import { useEffect } from "react";
 import type { Session } from "../../lib/protocol";
 import { isQueuedPreview } from "../../lib/protocol/grouping";
 import { isSessionBusy, useWorkspace, type WorkspaceMode } from "../../lib/store";
+import { invoke } from "../../lib/native";
 import { normalizeProjectPath, sessionPathKey } from "../../lib/projects";
+import { isManagedWorktree, owningProject, rememberWorktreeProjects } from "../../lib/worktree-projects";
 import { useArchivedSessionPaths } from "../../lib/session-archive";
 import {
   cachedPreviewTranscript,
@@ -74,7 +76,11 @@ const sameProject = (left: string | null | undefined, right: string | null | und
  * 那不是这个标签页换范围 —— 把它的 cwd 改掉，下一次 `show` 就会拿它的连接 id 去 `pi_connect`
  * 另一个目录（Rust 先 stop_project，正在跑的会话就此被杀），再去打开另一个项目的会话文件。
  */
-export function tabMayFollowScope(workspace: Pick<WorkspaceTab, "connectionId">, cwd: string): boolean {
+export function tabMayFollowScope(workspace: Pick<WorkspaceTab, "connectionId"> & Partial<Pick<WorkspaceTab, "cwd" | "sessionPath">>, cwd: string): boolean {
+  // Never overwrite a managed worktree tab's cwd or a tab anchored to a real session file
+  // when global scope transiently changes (e.g. during `selectProject` before `show` finishes).
+  if (workspace.cwd && isManagedWorktree(workspace.cwd)) return false;
+  if (workspace.sessionPath) return false;
   const bound = workspace.connectionId;
   if (!bound || !hasWorkspaceConnection(bound)) return true;
   return sameProject(connectionCwd(bound), cwd);
@@ -406,9 +412,10 @@ async function create(projectCwd?: string) {
   shell.restoreHomeSessionPane();
   const active = shell.workspaces.find((item) => item.id === shell.activeWorkspaceId);
   const workspace = useWorkspace.getState();
-  // 没显式给项目时用当前范围。首页的 cwd 可能是上次切项目留下的旧值，
-  // 直接 `show(首页)` 会跳到那个旧项目里去。
-  const target = projectCwd ?? (workspace.cwd || active?.cwd || "");
+  // When creating a fresh blank session without an explicit checkout target, land in the
+  // owning project rather than accidentally stacking a second session inside an existing worktree.
+  const inferred = workspace.cwd || active?.cwd || "";
+  const target = projectCwd ?? (inferred ? owningProject(inferred) : "");
   if (!target) {
     await show(HOME_WORKSPACE_ID);
     return;
@@ -452,8 +459,9 @@ async function close(id: string, keepRunning = false) {
   const leaveRunning = snapshot && (isSessionBusy(snapshot) || snapshot.dialogs.length > 0);
   const connection = leaveRunning || connectionInUseElsewhere(workspace.connectionId, id) ? "" : workspace.connectionId;
   // 先标记再切面：对账不能把正在关闭的连接当成孤儿收养回来。
-  // 这个项目的最后一个标签关掉时，首页要落在**这个项目**上，不能被带到别的项目。
-  const closedCwd = workspace.cwd;
+  // 这个项目的最后一个标签关掉时，首页要落在原项目上（而非被关掉的 worktree 目录），
+  // 避免 HOME 自己又在该 worktree 里拉起一个进程、反而锁死工作树移除。
+  const closedCwd = owningProject(workspace.cwd);
   const closedMode: WorkspaceMode = sameProject(closedCwd, useWorkspace.getState().homeDir) ? "home" : "project";
   if (connection) transitions.markClosing(connection);
   shell.closeWorkspace(id);
@@ -550,8 +558,9 @@ async function closeTitleTabs(
 
   const wasActive = closingIds.has(shell.activeWorkspaceId);
   const activeClosing = wasActive ? shell.workspaces.find((item) => item.id === shell.activeWorkspaceId) : undefined;
-  const closedCwd = activeClosing?.cwd || targets.find((item) => item.cwd)?.cwd || useWorkspace.getState().cwd;
-  const closedMode: WorkspaceMode = closedCwd && closedCwd === useWorkspace.getState().homeDir ? "home" : "project";
+  const rawClosedCwd = activeClosing?.cwd || targets.find((item) => item.cwd)?.cwd || useWorkspace.getState().cwd;
+  const closedCwd = rawClosedCwd ? owningProject(rawClosedCwd) : "";
+  const closedMode: WorkspaceMode = closedCwd && sameProject(closedCwd, useWorkspace.getState().homeDir) ? "home" : "project";
 
   let fallback: string = HOME_WORKSPACE_ID;
   if (wasActive && activeClosing && !keep) {
@@ -662,7 +671,7 @@ function deleteSession(path: string): Promise<void> {
     if (next !== shell) useShell.setState(next);
     if (removedActive || next.activeWorkspaceId !== shell.activeWorkspaceId) {
       if (next.activeWorkspaceId === HOME_WORKSPACE_ID && next.activeWorkspaceId !== shell.activeWorkspaceId && current.cwd) {
-        useShell.getState().setWorkspaceCwd(HOME_WORKSPACE_ID, current.cwd);
+        useShell.getState().setWorkspaceCwd(HOME_WORKSPACE_ID, owningProject(current.cwd));
       }
       // Switch as soon as the tab state commits. Loading the next connection need not hold the delete dialog open.
       void show(next.activeWorkspaceId).catch(error => {
@@ -686,7 +695,7 @@ function promoteHome() {
  * 打开一个已存在的会话：它是一条真实会话，所以出现在 header 的标签页里。
  * 已经开着的会话切到原标签页，不开第二个。
  */
-function openSession(session: Pick<Session, "path"> & { cwd?: string }): Promise<void> {
+function openSession(session: Pick<Session, "path"> & { cwd?: string; worktree?: Session["worktree"] }): Promise<void> {
   const key = sessionPathKey(session.path);
   if (deletingSessions.has(key)) return Promise.resolve();
   useShell.getState().setTitleSessionClosed(key, false);
@@ -701,9 +710,18 @@ function openSession(session: Pick<Session, "path"> & { cwd?: string }): Promise
   return task;
 }
 
-async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string }) {
+async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string; worktree?: Session["worktree"] }) {
   const span = perfSpan("open-session", session.path.split(/[\\/]/).at(-1));
   try {
+  if (session.worktree) {
+    rememberWorktreeProjects([{ cwd: session.worktree.cwd, project: session.worktree.project }]);
+    if (session.worktree.missing && !mobileRuntime()) {
+      await invoke("restore_session_worktree", {
+        project: session.worktree.project,
+        id: session.worktree.id,
+      });
+    }
+  }
   const shell = useShell.getState();
   // 这个会话的连接正在被关（刚关掉它的标签页又点开它）：等它关完再开，否则同一个会话文件
   // 在 abort 落盘的那几秒里会有两个 pi 进程在写。
@@ -985,19 +1003,32 @@ async function openSessionInSplit(paneId: string, sessionPath: string, sessionCw
     return;
   }
   const cwd = sessionCwd || workspace.cwd;
+  // Reuse an existing live connection owning `sessionPath` instead of spawning a second
+  // Pi writer against the same JSONL file!
+  const existingOwner = connectionOwningSession(sessionPath);
+  if (existingOwner) {
+    shell.bindSessionConnection(workspace.id, newPaneId, existingOwner);
+    focusWorkspaceConnection(existingOwner, connectionCwd(existingOwner) || cwd);
+    return;
+  }
   const target = `${cwd}#${crypto.randomUUID()}`;
   shell.bindSessionConnection(workspace.id, newPaneId, target);
-  const actual = await openWorkspaceConnection(cwd, target, { sessionPath }, () => {
-    const state = useShell.getState();
-    const active = state.workspaces.find((item) => item.id === state.activeWorkspaceId);
-    return active?.id === workspace.id && active.activePane === newPaneId && active.sessions[newPaneId]?.connectionId === target;
-  });
-  const current = useShell.getState();
-  const owner = current.workspaces.find((item) => item.id === workspace.id);
-  if (owner?.sessions[newPaneId]?.connectionId !== target) return;
-  if (actual && actual !== target) {
-    primeConnectionSnapshot(actual);
-    current.bindSessionConnection(workspace.id, newPaneId, actual);
+  try {
+    const actual = await openWorkspaceConnection(cwd, target, { sessionPath }, () => {
+      const state = useShell.getState();
+      const active = state.workspaces.find((item) => item.id === state.activeWorkspaceId);
+      return active?.id === workspace.id && active.activePane === newPaneId && active.sessions[newPaneId]?.connectionId === target;
+    });
+    const current = useShell.getState();
+    const owner = current.workspaces.find((item) => item.id === workspace.id);
+    if (owner?.sessions[newPaneId]?.connectionId !== target) return;
+    if (actual && actual !== target) {
+      primeConnectionSnapshot(actual);
+      current.bindSessionConnection(workspace.id, newPaneId, actual);
+    }
+  } catch (error) {
+    useShell.getState().closePane(newPaneId);
+    throw error;
   }
 }
 
@@ -1043,7 +1074,8 @@ export function useWorkspaceTabsEffects() {
     const key = path ? normalizeProjectPath(path) : "";
     if (!key || !next.has(key) || previous.has(key)) return;
     const current = useWorkspace.getState();
-    void showHomeScope(current.cwd || active.cwd, current.workspaceMode).catch(report);
+    const fallbackCwd = owningProject(current.cwd || active.cwd);
+    void showHomeScope(fallbackCwd, sameProject(fallbackCwd, current.homeDir) ? "home" : "project").catch(report);
   }), []);
 
   // 一批更新可能同时移除和加入会话。直接订阅列表变化，避免漏掉条数不变的新会话。

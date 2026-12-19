@@ -66,6 +66,8 @@ const EXCLUDED: Record<string, string> = {
   promote_btw_session: "promotes a desktop /btw side-question JSONL into a workspace session or worktree",
   list_session_worktree_refs: "offers baseline revisions in the desktop-only independent session dialog",
   list_session_worktrees: "session checkout management is available in the desktop branch picker",
+  merge_session_worktree: "merging or applying a session worktree back to the main repo is desktop-only",
+  purge_session_worktree: "permanently deleting a session worktree and branch is desktop-only",
   remove_session_worktree: "session checkout management is available in the desktop branch picker",
   restore_session_worktree: "session checkout management is available in the desktop branch picker",
   pi_process_stats: "perf HUD instrument: pids and resident memory of this desktop's own Pi processes; the phone has none of them",

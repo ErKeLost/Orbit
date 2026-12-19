@@ -6,9 +6,9 @@ import { owningProject, useWorktreeProjects } from "../../../lib/worktree-projec
 import { developRequest } from "./autoDevelopment";
 
 const f = vi.hoisted(() => ({ prepare: vi.fn(), finish: vi.fn(), context: vi.fn(), retryMr: vi.fn(), inbox: vi.fn(), status: vi.fn(), open: vi.fn(), gitlab: vi.fn(), skills: vi.fn(),
-  cwd: vi.fn(), owner: vi.fn(), snapshot: vi.fn(), request: vi.fn(), events: vi.fn(), watch: vi.fn(), prompt: vi.fn(), roots: vi.fn() }));
+  cwd: vi.fn(), owner: vi.fn(), snapshot: vi.fn(), request: vi.fn(), events: vi.fn(), watch: vi.fn(), prompt: vi.fn(), roots: vi.fn(), close: vi.fn().mockResolvedValue(undefined), markIsolated: vi.fn() }));
 vi.mock("../../../lib/dingtalk", () => ({ dingtalkTaskPrepare: f.prepare, dingtalkTaskContext: f.context, dingtalkTaskRetryMr: f.retryMr, dingtalkTaskFinish: f.finish, dingtalkInbox: f.inbox, dingtalkStatus: f.status, dingtalkTaskGitlab: f.gitlab, dingtalkSkills: f.skills }));
-vi.mock("../../../lib/rpc", () => ({ connectionCwd: f.cwd, connectionOwningSession: f.owner, connectionSnapshot: f.snapshot, request: f.request, subscribeSessionEvents: f.events, subscribeSnapshot: f.watch, setSessionRoots: f.roots }));
+vi.mock("../../../lib/rpc", () => ({ closeWorkspaceConnection: f.close, connectionCwd: f.cwd, connectionOwningSession: f.owner, connectionSnapshot: f.snapshot, markIsolatedRootConnection: f.markIsolated, request: f.request, subscribeSessionEvents: f.events, subscribeSnapshot: f.watch, setSessionRoots: f.roots }));
 vi.mock("../../../lib/rpc-session", () => ({ sendPrompt: f.prompt }));
 vi.mock("../../shell/use-workspace-tabs", () => ({ workspaceTabs: { openBackground: f.open } }));
 
@@ -32,6 +32,7 @@ let reply: string;
 
 beforeEach(() => {
   vi.resetAllMocks();
+  f.close.mockResolvedValue(undefined);
   useProjects.setState({ projects: [{ path: "/other", name: "其他项目", roots: ["/private"] }, { path: record.cwd, name: "客户端", roots: ["/plugin", "/design"] }] });
   state = { sessionFile: task.sessionPath, messageCount: 0, isStreaming: false };
   let owner = "";
@@ -66,6 +67,7 @@ test("a group task runs once in its own checkout with every root attached where 
   await developRequest(record);
   expect(f.prepare).toHaveBeenCalledExactlyOnceWith(record.id, record.draftRun, ["/plugin", "/design"]);
   expect(f.open).toHaveBeenCalledExactlyOnceWith(task.cwd, { sessionPath: task.sessionPath });
+  expect(f.markIsolated).toHaveBeenCalledWith("project-connection");
   expect(f.roots).toHaveBeenCalledExactlyOnceWith(roots, "project-connection");
   expect(f.request.mock.calls.map(([cmd]) => cmd.message ?? cmd.type)).toEqual(["get_state", expect.stringContaining("/gui-channel-context")]);
   expect(f.prompt).toHaveBeenCalledOnce();

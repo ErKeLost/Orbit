@@ -194,6 +194,8 @@ export type RemoteHostSnapshot = {
   connections: RemoteConnection[]
   /** The desktop's project registry, as last published by its window. */
   projects?: RemoteProject[]
+  /** Worktree checkout cwd -> owning project map from desktop `session_worktrees`. */
+  worktreeProjects?: Array<{ cwd: string; project: string }>
   /** Commands this Host will answer over `host.invoke`. */
   commands?: string[]
 }

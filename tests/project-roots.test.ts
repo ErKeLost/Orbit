@@ -13,7 +13,12 @@ import {
   sessionPathKey,
   type Project,
 } from "../src/lib/projects"
-import { rememberWorktreeProjects, useWorktreeProjects } from "../src/lib/worktree-projects"
+import {
+  isManagedWorktree,
+  owningProject,
+  rememberWorktreeProjects,
+  useWorktreeProjects,
+} from "../src/lib/worktree-projects"
 
 test("saved worktree projects recover the original project and its settings", () => {
   const previous = useWorktreeProjects.getState()
@@ -25,6 +30,21 @@ test("saved worktree projects recover the original project and its settings", ()
     expect(reconcileWorktreeProjects([checkout])).toEqual([{ path: "/work/Orbit", name: "Orbit" }])
     const unchanged = [owner]
     expect(reconcileWorktreeProjects(unchanged)).toBe(unchanged)
+  } finally {
+    useWorktreeProjects.setState(previous, true)
+  }
+})
+
+test("worktree ownership matches Windows verbatim paths, slashes, and drive casing", () => {
+  const previous = useWorktreeProjects.getState()
+  try {
+    rememberWorktreeProjects([
+      { cwd: "\\\\?\\d:\\Users\\Dev\\.pi\\agent\\worktrees\\proj\\id-1\\", project: "\\\\?\\d:\\Work\\Orbit\\" },
+    ])
+    expect(isManagedWorktree("D:/users/dev/.pi/agent/worktrees/proj/id-1")).toBe(true)
+    expect(owningProject("D:\\Users\\Dev\\.pi\\agent\\worktrees\\proj\\id-1")).toBe("D:/Work/Orbit")
+    expect(isManagedWorktree("D:/Work/Orbit")).toBe(false)
+    expect(owningProject("D:/Work/Orbit")).toBe("D:/Work/Orbit")
   } finally {
     useWorktreeProjects.setState(previous, true)
   }

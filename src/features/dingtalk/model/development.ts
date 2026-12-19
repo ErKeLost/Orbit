@@ -1,4 +1,5 @@
 import { normalizeProjectPath, sessionPathKey } from "../../../lib/projects";
+import { rememberWorktreeProjects } from "../../../lib/worktree-projects";
 import { useWorkspace } from "../../../lib/store";
 import { connectionCwd, connectionOwningSession, connectionSnapshot, request, sendPrompt } from "../../../lib/rpc";
 import { attachTaskRoots, rootsAttached, taskParts, workspaceBelongsTo, workspaceRoots } from "./taskWorkspace";
@@ -47,6 +48,7 @@ export function openDevelopmentSession(record: DingtalkRecord, task: DingtalkPre
     const cwd = task.cwd;
     const cwdKey = normalizeProjectPath(cwd);
     const roots = workspaceRoots(task.workspaces);
+    rememberWorktreeProjects(task.workspaces.flatMap(ws => ws.worktree ? [{ cwd: ws.worktree.cwd, project: ws.root }] : []));
     await open({ cwd, path: task.sessionPath });
     const id = connectionOwningSession(task.sessionPath);
     const owns = () => Boolean(id && connectionOwningSession(task.sessionPath) === id && normalizeProjectPath(connectionCwd(id) ?? "") === cwdKey && sessionPathKey(connectionSnapshot(id)?.state?.sessionFile ?? "") === openKey);

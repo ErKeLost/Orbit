@@ -1,4 +1,4 @@
-import { owningProject } from "../lib/worktree-projects";
+import { owningProject, rememberWorktreeProjects, useWorktreeProjects } from "../lib/worktree-projects";
 import { useQueries, useQuery, type UseQueryResult } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { normalizeProjectPath, sessionPathKey } from "../lib/projects";
@@ -7,11 +7,20 @@ import type { LiveSession } from "../lib/store";
 import { listSessions } from "../lib/rpc";
 import { useWorkspace } from "../lib/store";
 
+async function listSessionsAndRemember(cwd: string): Promise<Session[]> {
+  const rows = await listSessions(cwd);
+  const worktrees = rows.flatMap(row =>
+    row.worktree ? [{ cwd: row.worktree.cwd, project: row.worktree.project }] : [],
+  );
+  if (worktrees.length) rememberWorktreeProjects(worktrees);
+  return rows;
+}
+
 export function useProjectSessions(cwd: string) {
   const runtimeTarget = useWorkspace(state => state.runtimeTarget);
   return useQuery({
     queryKey: ["pi", "sessions", cwd],
-    queryFn: () => listSessions(cwd),
+    queryFn: () => listSessionsAndRemember(cwd),
     enabled: (runtimeTarget === "desktop" || runtimeTarget === "mobile") && Boolean(cwd),
   });
 }
@@ -23,7 +32,7 @@ export function useProjectSessionGroups(projects: string[]) {
   const queries = useQueries({
     queries: projects.map(cwd => ({
       queryKey: ["pi", "sessions", cwd],
-      queryFn: () => listSessions(cwd),
+      queryFn: () => listSessionsAndRemember(cwd),
       enabled: (runtimeTarget === "desktop" || runtimeTarget === "mobile") && Boolean(cwd),
     })),
     combine: sessionRows,
@@ -49,20 +58,21 @@ function listedLiveSession(cwd: string, session: LiveSession): Session {
 export { sessionPathKey };
 
 /** Headers only need one row, including when a live session hasn't reached disk yet. */
-export function findProjectSession(cwd: string, path: string | undefined, listed: Session[] | undefined, live: LiveSession[]) {
+export function findProjectSession(cwd: string, path: string | undefined, listed: Session[] | undefined, live: LiveSession[], owners?: ReadonlyMap<string, string>) {
   if (!path) return undefined;
   const key = sessionPathKey(path);
   const saved = listed?.find(session => sessionPathKey(session.path) === key);
   if (saved) return saved;
   const scope = normalizeProjectPath(cwd);
-  const pending = live.find(session => sessionPathKey(session.path) === key && inSessionScope(scope, session.cwd));
+  const pending = live.find(session => sessionPathKey(session.path) === key && inSessionScope(scope, session.cwd, owners));
   return pending && listedLiveSession(cwd, pending);
 }
 
 export function useProjectSession(cwd: string, path: string | undefined) {
   const { data } = useProjectSessions(cwd);
   const live = useWorkspace(state => state.liveSessions);
-  return useMemo(() => findProjectSession(cwd, path, data, live), [cwd, path, data, live]);
+  const owners = useWorktreeProjects();
+  return useMemo(() => findProjectSession(cwd, path, data, live, owners), [cwd, path, data, live, owners]);
 }
 
 export function mergeProjectSessions(cwd: string, listed: Session[], live: LiveSession[], archived?: ReadonlySet<string>, owners?: ReadonlyMap<string, string>) {

@@ -45,6 +45,8 @@ function preferredRemoteConnection(snapshot: RemoteHostSnapshot, connectionId?: 
  * named after the account, and every scope was forced into project mode.
  */
 function adoptRemoteSnapshot(snapshot: RemoteHostSnapshot): string {
+  rememberWorktreeProjects(snapshot.worktreeProjects ?? []);
+  useProjects.getState().reconcileWorktrees();
   const home = snapshot.home ? normalizeProjectPath(snapshot.home) : "";
   const adopt: Partial<ReturnType<typeof useWorkspace.getState>> = {
     ...(snapshot.theme ? { remoteTheme: snapshot.theme } : {}),
@@ -93,7 +95,7 @@ export function useWorkspaceBootstrap() {
       // A live worker in the desktop's home directory is the home scope, not a
       // project: listing it would put 「erkelost」 in the rail as if the user had
       // opened their account folder as a project.
-      useProjects.getState().add(projectPaths(snapshot.connections.map(item => item.cwd), home));
+      useProjects.getState().add(projectPaths(snapshot.connections.map(item => owningProject(item.cwd)), home));
       // `fallbackToFirst: false` matters: a phone that was in a project must not
       // silently land in whichever connection happens to be first after a
       // reconnect. Prefer the exact connection, then the project it was in (and
@@ -174,7 +176,7 @@ export function useWorkspaceBootstrap() {
       const savedId = readLocalState("orbit.remote.connection.v1");
       const connection = preferredRemoteConnection(snapshot, savedId ?? undefined, useWorkspace.getState().cwd);
       const projects = [
-        ...projectPaths(snapshot.connections.map(item => item.cwd), home),
+        ...projectPaths(snapshot.connections.map(item => owningProject(item.cwd)), home),
         ...(snapshot.projects ?? []).map(project => project.path),
       ];
       useProjects.getState().add(projects);

@@ -5,6 +5,7 @@ import { invoke } from "./native";
 import type { RpcCommand } from "@earendil-works/pi-coding-agent";
 import { useWorkspace, type WorkspaceMode } from "./store";
 import { normalizeProjectPath, sessionPathKey } from "./projects";
+import { owningProject } from "./worktree-projects";
 import { reconnectKeepsTranscript, sameModel, transcriptLoading, withPendingModel, type Event, type RpcSessionState } from "./protocol";
 import { findRemoteConnection, type RemoteConnection, type RemoteJson } from "./remote-protocol";
 import { persistDefaultModel } from "./rpc-projects";
@@ -20,6 +21,8 @@ import {
   clearEvents,
   connections,
   connectionsFor,
+  connectionsForProject,
+  isolatedRootConnections,
   current,
   dispatch,
   failPending,
@@ -91,7 +94,7 @@ function closeConnection(id:string,message='连接已关闭'){
 async function runCloseConnection(id:string,message='连接已关闭'){
  const cwd=connections.get(id)?.cwd,s=current(id)
  if(s.transcript.running){try{await request({type:'clear_queue'},30000,id);await request({type:'abort'},60000,id)}catch{/* process may already be gone */}}
- clearEvents(id);syncedModes.delete(id);pendingModels.delete(id);deferredModels.delete(id);deferredThinkingLevels.delete(id);connections.delete(id);transcriptOwners.delete(id);connectionHandoffs.delete(id);loadGenerations.delete(id);failPending(id,message);patch(id,{connection:'offline'});snapshots.delete(id);notifySnapshot(id)
+ clearEvents(id);syncedModes.delete(id);isolatedRootConnections.delete(id);pendingModels.delete(id);deferredModels.delete(id);deferredThinkingLevels.delete(id);connections.delete(id);transcriptOwners.delete(id);connectionHandoffs.delete(id);loadGenerations.delete(id);failPending(id,message);patch(id,{connection:'offline'});snapshots.delete(id);notifySnapshot(id)
  if(cwd&&projectActive.get(cwd)===id)projectActive.delete(cwd)
  for(const [file,owner] of [...sessionOwners]) if(owner===id) sessionOwners.delete(file)
  if(mobileRuntime()){if(useWorkspace.getState().connectionId===id){useWorkspace.getState().set({connection:'offline',connectionId:''})};syncLiveSessions();return}
@@ -511,11 +514,25 @@ function retryTarget(target:string){
 }
 export async function disconnect(){const cwd=useWorkspace.getState().cwd;await Promise.all(connectionsFor(cwd).map(id=>closeConnection(id,'项目已断开')));projectActive.delete(cwd);useWorkspace.getState().set({...fresh(),cwd,connectionId:'',workspaceMode:useWorkspace.getState().workspaceMode})}
 export async function forgetProject(project:string){
- await Promise.all(connectionsFor(project).map(id=>closeConnection(id,'项目已移除')))
- projectActive.delete(project)
- queryClient.removeQueries({predicate:query=>query.queryKey.includes(project)})
- const files=readSessionFiles();delete files[project];writeSessionFiles(files)
- if(useWorkspace.getState().cwd===project)useWorkspace.getState().set({...fresh(),cwd:'',connectionId:''})
+ const projectKeyNorm=normalizeProjectPath(project)
+ const liveIds=connectionsForProject(project)
+ const ownedCwds=new Set<string>([projectKeyNorm])
+ for(const id of liveIds){
+  const meta=connections.get(id)
+  if(meta?.cwd)ownedCwds.add(normalizeProjectPath(meta.cwd))
+ }
+ await Promise.all(liveIds.map(id=>closeConnection(id,'项目已移除')))
+ for(const key of [...projectActive.keys()]){
+  if(normalizeProjectPath(owningProject(key))===projectKeyNorm||ownedCwds.has(normalizeProjectPath(key)))projectActive.delete(key)
+ }
+ queryClient.removeQueries({predicate:query=>query.queryKey.some(part=>typeof part==='string'&&(ownedCwds.has(normalizeProjectPath(part))||normalizeProjectPath(owningProject(part))===projectKeyNorm))})
+ const files=readSessionFiles()
+ const nextFiles=Object.fromEntries(Object.entries(files).filter(([k])=>!ownedCwds.has(normalizeProjectPath(k))&&normalizeProjectPath(owningProject(k))!==projectKeyNorm))
+ if(Object.keys(nextFiles).length!==Object.keys(files).length)writeSessionFiles(nextFiles)
+ const currentCwd=useWorkspace.getState().cwd
+ if(currentCwd&&(normalizeProjectPath(currentCwd)===projectKeyNorm||normalizeProjectPath(owningProject(currentCwd))===projectKeyNorm)){
+  useWorkspace.getState().set({...fresh(),cwd:'',connectionId:''})
+ }
 }
 export function hasWorkspaceConnection(id: string) { return Boolean(id) && connections.has(id) }
 /** 某个会话文件当前挂在哪条活着的连接上（没有就返回空）。 */

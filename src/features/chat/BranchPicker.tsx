@@ -3,6 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { gitCheckout, gitCreateBranch, gitCurrentBranchKey, useGitBranches, useGitCurrentBranch, type GitBranchEntry } from "../../lib/git";
 import { notifyGitChanged } from "../../platform/tauri/fs";
 import { isSessionBusy, useWorkspace, useWorkspaceStore } from "../../lib/store";
+import { isManagedWorktree, owningProject } from "../../lib/worktree-projects";
 import { SessionWorktreesDialog } from "./SessionWorktreesDialog";
 import { Popover } from "../../shared/ui/Popover";
 import { useLockOverscroll } from "../../shared/hooks/useLockOverscroll";
@@ -38,7 +39,10 @@ export function BranchPicker({ cwd, scope }: { cwd: string; scope?: string }) {
   const { data: branches, refetch: refetchBranches } = useGitBranches(cwd, open);
   const rows = useMemo(() => {
     const needle = query.trim().toLowerCase();
-    return (branches?.branches ?? []).filter((branch) => !needle || branch.name.toLowerCase().includes(needle));
+    return (branches?.branches ?? []).filter((branch) => {
+      if (!needle && branch.managedWorktree && !branch.current) return false;
+      return !needle || branch.name.toLowerCase().includes(needle);
+    });
   }, [branches, query]);
   const createName = query.trim();
   const canCreate = !locked && Boolean(createName) && !rows.some((row) => row.name === createName);
@@ -80,6 +84,7 @@ export function BranchPicker({ cwd, scope }: { cwd: string; scope?: string }) {
 
   const isCurrent = (branch: GitBranchEntry) => branch.remote == null && branch.name === current;
   const pick = (branch: GitBranchEntry) => {
+    if (branch.checkedOutAt) return;
     if (isCurrent(branch)) {
       setOpen(false);
       return;
@@ -137,6 +142,7 @@ export function BranchPicker({ cwd, scope }: { cwd: string; scope?: string }) {
             {rows.map((row, index) => {
               const highlighted = index === active;
               const selected = isCurrent(row);
+              const lockedElsewhere = Boolean(row.checkedOutAt);
               return (
                 <button
                   key={`${row.remote ?? "local"}:${row.name}`}
@@ -144,17 +150,19 @@ export function BranchPicker({ cwd, scope }: { cwd: string; scope?: string }) {
                   type="button"
                   role="option"
                   aria-selected={selected}
-                  disabled={busy || (locked && !selected)}
+                  disabled={busy || lockedElsewhere || (locked && !selected)}
+                  title={lockedElsewhere ? `已在工作树 ${row.checkedOutAt} 中检出` : row.name}
                   onMouseDown={(event) => event.preventDefault()}
-                  onMouseEnter={() => { if (!locked) setActive(index); }}
+                  onMouseEnter={() => { if (!locked && !lockedElsewhere) setActive(index); }}
                   onClick={() => pick(row)}
                   className={`flex h-8 w-full items-center gap-2 rounded-lg px-2 text-left text-ui disabled:cursor-not-allowed disabled:opacity-60 ${
-                    (!locked && highlighted) || selected ? "bg-selection text-ink-1" : "text-ink-1 enabled:hover:bg-fill"
+                    (!locked && !lockedElsewhere && highlighted) || selected ? "bg-selection text-ink-1" : "text-ink-1 enabled:hover:bg-fill"
                   }`}
                 >
                   {selected ? <Check className="size-3.5 shrink-0" strokeWidth={1.75} /> : <GitBranch className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} />}
                   <span className={`min-w-0 flex-1 truncate ${selected ? "font-medium" : ""}`}>{row.name}</span>
-                  {row.remote ? <span className="shrink-0 rounded bg-fill px-1.5 py-0.5 text-2xs text-ink-3">{row.remote}</span> : null}
+                  {lockedElsewhere ? <span className="shrink-0 rounded bg-fill px-1.5 py-0.5 text-2xs text-ink-3">工作树占用</span> : null}
+                  {!lockedElsewhere && row.remote ? <span className="shrink-0 rounded bg-fill px-1.5 py-0.5 text-2xs text-ink-3">{row.remote}</span> : null}
                 </button>
               );
             })}
@@ -184,7 +192,7 @@ export function BranchPicker({ cwd, scope }: { cwd: string; scope?: string }) {
           ) : null}
         </Popover>
       ) : null}
-      {worktreeBase !== null ? <SessionWorktreesDialog cwd={cwd} initialBase={worktreeBase} onClose={() => setWorktreeBase(null)} /> : null}
+      {worktreeBase !== null ? <SessionWorktreesDialog cwd={cwd} ownerProject={isManagedWorktree(cwd) ? owningProject(cwd) : undefined} initialBase={worktreeBase} onClose={() => setWorktreeBase(null)} /> : null}
     </div>
   );
 }

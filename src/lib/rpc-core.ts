@@ -202,6 +202,7 @@ function route(target=activeTarget()){
  return (lastKey?live.find(id=>sessionPathKey(current(id).state?.sessionFile??'')===lastKey):undefined)??live[0]
 }
 function connectionsFor(cwd:string){const key=normalizeProjectPath(cwd);return [...connections.entries()].flatMap(([id,meta])=>normalizeProjectPath(meta.cwd)===key?[id]:[])}
+function connectionsForProject(project:string){const key=normalizeProjectPath(project);return [...connections.entries()].flatMap(([id,meta])=>normalizeProjectPath(meta.cwd)===key||normalizeProjectPath(owningProject(meta.cwd))===key?[id]:[])}
 /**
  * 项目 → 上次打开的会话文件。解析一次后留在内存里：`route()` 对裸项目路径的每次请求都会读它，
  * 原来每次都要 `JSON.parse` 一遍整张表。写走 `writeSessionFiles`，缓存和磁盘始终一致。
@@ -550,9 +551,17 @@ const syncSessionModes=async(target:string)=>{
  await Promise.all([syncMultiAgentMode(target),syncComputerUseMode(target,effectiveComputerUse(id)),syncBrowserUseMode(target)])
  syncedModes.set(id,key)
 }
+const isolatedRootConnections=new Set<string>()
+/** Mark a connection as owning isolated multi-root worktrees (e.g. DingTalk tasks) so project-level root sync never clobbers them with un-isolated extra roots. */
+export function markIsolatedRootConnection(target:string){isolatedRootConnections.add(route(target))}
 /** 让当前会话拿到项目的附加 root（`gui-workspace-set`，扩展写会话记录并注入 prompt）。 */
 export const setSessionRoots=(roots:string[],target=activeTarget())=>request({type:'prompt',message:`/gui-workspace-set ${JSON.stringify({roots})}`},30000,target)
-export async function syncConfiguredProjectRoots(cwd:string,target=cwd){const project=configuredProject(cwd);if(project)await setSessionRoots(projectExtraRoots(project),target)}
+export async function syncConfiguredProjectRoots(cwd:string,target=cwd){
+ const id=route(target)
+ if(isolatedRootConnections.has(id))return
+ const project=configuredProject(cwd)
+ if(project)await setSessionRoots(projectExtraRoots(project),target)
+}
 /** 发送前调用：模式已同步过就直接返回，不再产生 RPC 往返。 */
 const modeSyncs=new Map<string,Promise<void>>()
 export async function ensureSessionModes(target=activeTarget()):Promise<void>{
@@ -964,6 +973,8 @@ export {
   route,
   activeTarget,
   connectionsFor,
+  connectionsForProject,
+  isolatedRootConnections,
   readSessionFiles,
   writeSessionFiles,
   persistSession,

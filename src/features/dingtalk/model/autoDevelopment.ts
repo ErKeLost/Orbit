@@ -1,7 +1,7 @@
-import { dingtalkInbox, dingtalkStatus, dingtalkTaskContext, dingtalkTaskFinish, dingtalkTaskPrepare, dingtalkTaskRetryMr, type DingtalkPublicationIntent, type DingtalkRecord } from "../../../lib/dingtalk";
+import { dingtalkInbox, dingtalkStatus, dingtalkTaskContext, dingtalkTaskFinish, dingtalkTaskPrepare, dingtalkTaskRetryMr, type DingtalkBinding, type DingtalkConfig, type DingtalkImage, type DingtalkPublicationIntent, type DingtalkRecord } from "../../../lib/dingtalk";
 import { normalizeProjectPath, sessionPathKey } from "../../../lib/projects";
 import { messagePlainText, type PiMessage, type RpcSessionState } from "../../../lib/protocol";
-import { connectionCwd, connectionOwningSession, connectionSnapshot, request, subscribeSessionEvents, subscribeSnapshot } from "../../../lib/rpc";
+import { closeWorkspaceConnection, connectionCwd, connectionOwningSession, connectionSnapshot, request, subscribeSessionEvents, subscribeSnapshot } from "../../../lib/rpc";
 import { sendPrompt } from "../../../lib/rpc-session";
 import { workspaceTabs } from "../../shell/use-workspace-tabs";
 import { rememberWorktreeProjects } from "../../../lib/worktree-projects";
@@ -69,39 +69,55 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
   rememberWorktreeProjects(task.workspaces.flatMap((workspace) => workspace.worktree ? [{ cwd: workspace.worktree.cwd, project: workspace.root }] : []));
   const fileKey = sessionPathKey(file);
   const cwdKey = normalizeProjectPath(cwd);
-  const id = connectionOwningSession(file) || await workspaceTabs.openBackground(cwd, { sessionPath: file });
+  const existingId = connectionOwningSession(file);
+  const id = existingId || await workspaceTabs.openBackground(cwd, { sessionPath: file });
+  const closeIfLeaked = () => {
+    if (!existingId) void closeWorkspaceConnection(id, "自动开发启动取消").catch(() => undefined);
+  };
+  let binding!: DingtalkBinding;
+  let config!: DingtalkConfig;
+  let systemPrompt = "";
+  let message = "";
+  let images: DingtalkImage[] | undefined;
+  let skillPaths: string[] = [];
+  let state!: RpcSessionState;
   const ownsSession = () => normalizeProjectPath(connectionCwd(id) ?? "") === cwdKey && connectionOwningSession(file) === id && sessionPathKey(connectionSnapshot(id)?.state?.sessionFile ?? "") === fileKey;
-  const state = await request<RpcSessionState>({ type: "get_state" }, 15_000, id);
-  if (!ownsSession() || sessionPathKey(state.sessionFile ?? "") !== fileKey || state.isStreaming || state.isCompacting || (!record.taskOriginId && state.messageCount !== 0)) {
-    throw new Error("这条需求的开发会话已有活动或已切换，请在 Orbit 中查看");
-  }
-  await attachTaskRoots(id, roots);
   const ready = () => ownsSession() && rootsAttached(id, roots);
   const liveBinding = async () => {
     const [rows, status] = await Promise.all([dingtalkInbox(), dingtalkStatus()]);
     const live = rows.find(row => row.id === record.id);
-    const binding = status.config.bindings.find(item => item.id === record.bindingId);
-    if (!ready() || !status.config.enabled || !live || !binding || live.status !== "running" || !live.orbitOnly || live.draftRun !== run || sessionPathKey(live.taskSession?.sessionPath ?? "") !== fileKey ||
+    const b = status.config.bindings.find(item => item.id === record.bindingId);
+    if (!ready() || !status.config.enabled || !live || !b || live.status !== "running" || !live.orbitOnly || live.draftRun !== run || sessionPathKey(live.taskSession?.sessionPath ?? "") !== fileKey ||
         live.taskOriginId !== record.taskOriginId || live.ownerProfile !== record.ownerProfile || live.bindingId !== record.bindingId || normalizeProjectPath(live.cwd) !== normalizeProjectPath(record.cwd) || !taskInScope(live, status) ||
-        (binding.allowedSenders?.length && !binding.allowedSenders.includes(live.senderId))) throw new Error("开发会话或群绑定已变更");
-    if (!binding.allowAutoDevelop) throw new Error("本群需要手动开始开发。请在桌面收件箱打开开发会话。");
-    return { binding, config: status.config };
+        (b.allowedSenders?.length && !b.allowedSenders.includes(live.senderId))) throw new Error("开发会话或群绑定已变更");
+    if (!b.allowAutoDevelop) throw new Error("本群需要手动开始开发。请在桌面收件箱打开开发会话。");
+    return { binding: b, config: status.config };
   };
-  const { binding, config } = await liveBinding();
-  const { systemPrompt, message, images, skillPaths } = await taskParts(record, binding, config, roots, context, task.workspaces);
-  const model = await applySessionProvider(id, config.sessionProvider, state.model, Boolean(images?.length), config.sessionModel);
-  if (images?.length && model?.input && !model.input.includes("image")) {
-    throw new Error("当前开发模型不支持图片输入");
-  }
-  // 规范进系统提示，用户消息只有需求；装不上就不开工。
-  if (!(await armContext(id, systemPrompt))) throw new Error("开发回合的规范没有装进系统提示，已停止这次开发");
-  // Settings may have changed during skill discovery, repository lookup or session setup.
-  await liveBinding();
-  if (record.taskOriginId) {
-    const current = await request<RpcSessionState>({ type: "get_state" }, 15_000, id);
-    if (!ready() || sessionPathKey(current.sessionFile ?? "") !== fileKey || current.isStreaming || current.isCompacting) {
-      throw new Error("开发会话正在使用或已切换，请在 Orbit 中查看");
+  try {
+    state = await request<RpcSessionState>({ type: "get_state" }, 15_000, id);
+    if (!ownsSession() || sessionPathKey(state.sessionFile ?? "") !== fileKey || state.isStreaming || state.isCompacting || (!record.taskOriginId && state.messageCount !== 0)) {
+      throw new Error("这条需求的开发会话已有活动或已切换，请在 Orbit 中查看");
     }
+    await attachTaskRoots(id, roots);
+    ({ binding, config } = await liveBinding());
+    ({ systemPrompt, message, images, skillPaths } = await taskParts(record, binding, config, roots, context, task.workspaces));
+    const model = await applySessionProvider(id, config.sessionProvider, state.model, Boolean(images?.length), config.sessionModel);
+    if (images?.length && model?.input && !model.input.includes("image")) {
+      throw new Error("当前开发模型不支持图片输入");
+    }
+    // 规范进系统提示，用户消息只有需求；装不上就不开工。
+    if (!(await armContext(id, systemPrompt))) throw new Error("开发回合的规范没有装进系统提示，已停止这次开发");
+    // Settings may have changed during skill discovery, repository lookup or session setup.
+    await liveBinding();
+    if (record.taskOriginId) {
+      const current = await request<RpcSessionState>({ type: "get_state" }, 15_000, id);
+      if (!ready() || sessionPathKey(current.sessionFile ?? "") !== fileKey || current.isStreaming || current.isCompacting) {
+        throw new Error("开发会话正在使用或已切换，请在 Orbit 中查看");
+      }
+    }
+  } catch (setupError) {
+    closeIfLeaked();
+    throw setupError;
   }
   let unsubscribe = () => {};
   let unsubscribeSnapshot = () => {};

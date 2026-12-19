@@ -21,6 +21,10 @@ pub struct ForkResult {
     pub session_path: String,
     pub session_id: String,
     pub cwd: String,
+    /// Canonical owning project path (resolved for managed worktrees so the frontend
+    /// immediately registers `cwd -> project` without waiting for a restart).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     pub parent_session: String,
     pub mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -453,6 +457,7 @@ pub(crate) fn fork_session_impl(
                 session_path: dest.to_string_lossy().into_owned(),
                 session_id: new_id,
                 cwd: source_cwd.to_string_lossy().into_owned(),
+                project: None,
                 parent_session: canonical_source.to_string_lossy().into_owned(),
                 mode: mode.to_string(),
                 worktree_branch: None,
@@ -481,6 +486,7 @@ pub(crate) fn fork_session_impl(
                 session_path: dest.to_string_lossy().into_owned(),
                 session_id: new_id,
                 cwd: source_cwd.to_string_lossy().into_owned(),
+                project: None,
                 parent_session: canonical_source.to_string_lossy().into_owned(),
                 mode: mode.to_string(),
                 worktree_branch: None,
@@ -496,6 +502,26 @@ pub(crate) fn fork_session_impl(
             }
             #[cfg(desktop)]
             {
+                // If promoting from an internal `_btw` drawer JSONL, point `parentSession`
+                // back to the original conversation instead of the hidden `_btw` file.
+                let effective_parent = if canonical_source
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    == Some("_btw")
+                {
+                    header
+                        .as_ref()
+                        .and_then(|h| h.get("parentSession"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| canonical_source.clone())
+                } else {
+                    canonical_source.clone()
+                };
+                let gate = crate::session_worktree_remove::checkout_lock(&source_cwd);
+                let _checkout = gate.read().map_err(|e| e.to_string())?;
                 let storage = crate::session_worktrees::storage()?;
                 let record = crate::session_worktrees::create(
                     &storage,
@@ -506,14 +532,15 @@ pub(crate) fn fork_session_impl(
                         include_changes: copy_uncommitted,
                         fetch_latest: false,
                         branch_slug: None,
+                        prefetched_base: None,
                     },
                     crate::sessions::encoded_sessions_dir,
                 )?;
-                write_forked_jsonl(
+                if let Err(err) = write_forked_jsonl(
                     &record.session_path,
                     &record.id,
                     &record.cwd,
-                    &canonical_source,
+                    &effective_parent,
                     &source_cwd,
                     &kept,
                     mode,
@@ -521,12 +548,16 @@ pub(crate) fn fork_session_impl(
                     Some(&record.tree),
                     cut_id.as_deref(),
                     default_title.as_deref(),
-                )?;
+                ) {
+                    crate::session_worktrees::rollback_created(&record);
+                    return Err(err);
+                }
                 Ok(ForkResult {
                     session_path: record.session_path.to_string_lossy().into_owned(),
                     session_id: record.id,
                     cwd: record.cwd.to_string_lossy().into_owned(),
-                    parent_session: canonical_source.to_string_lossy().into_owned(),
+                    project: Some(record.project.to_string_lossy().into_owned()),
+                    parent_session: effective_parent.to_string_lossy().into_owned(),
                     mode: mode.to_string(),
                     worktree_branch: Some(record.branch),
                     worktree_path: Some(record.tree.to_string_lossy().into_owned()),

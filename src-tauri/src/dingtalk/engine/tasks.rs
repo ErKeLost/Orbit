@@ -445,10 +445,13 @@ impl Core {
             (branches, continuation, stacked_branches)
         };
         let mut notes = Vec::new();
-        let _checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
+        let _gate = crate::session_worktree_remove::checkout_lock(&crate::git::expand_home(&claim.record.cwd));
+        let _checkout = _gate.read().map_err(|e| e.to_string())?;
         let saved = continuation.as_ref().map(|task| &task.workspaces).or(claim.record.task_workspaces.as_ref());
         // Records from before per-root checkouts keep their session in the bound directory.
         let legacy = claim.record.task_session.is_some() && saved.is_none();
+        let mut synced_branch_changed = false;
+        let mut newly_created_worktrees: Vec<crate::session_worktrees::SessionWorktree> = Vec::new();
         let workspaces = if legacy {
             roots.iter().zip(&branches).map(|(root, branch)| TaskWorkspace {
                 root: root.clone(),
@@ -469,6 +472,7 @@ impl Core {
                         if let Some(worktree) = workspace.worktree.as_mut() {
                             if let Some(updated) = crate::session_worktrees::sync_branch_from_checkout(worktree) {
                                 *worktree = updated;
+                                synced_branch_changed = true;
                             }
                             crate::session_worktrees::ensure_present(worktree)?;
                             if continuation.is_some() {
@@ -483,14 +487,28 @@ impl Core {
                     let mut workspaces = Vec::with_capacity(roots.len());
                     for (root, branch) in roots.iter().zip(&branches) {
                         let upstream = stacked_branches.get(root).map(String::as_str);
-                        workspaces.push(Self::open_task_workspace(
+                        match Self::open_task_workspace(
                             storage,
                             root,
                             branch.as_deref(),
                             target_branch,
                             upstream,
                             &mut notes,
-                        )?);
+                        ) {
+                            Ok(ws) => {
+                                if let Some(wt) = &ws.worktree {
+                                    newly_created_worktrees.push(wt.clone());
+                                }
+                                workspaces.push(ws);
+                            }
+                            Err(err) => {
+                                // Roll back any earlier roots' worktrees created in this multi-root batch.
+                                for wt in &newly_created_worktrees {
+                                    crate::session_worktrees::rollback_created(wt);
+                                }
+                                return Err(err);
+                            }
+                        }
                     }
                     workspaces
                 }
@@ -529,14 +547,27 @@ impl Core {
         claim.check_account()?;
         match &claim.record.task_session {
             Some(saved) if !legacy && saved != &session => return Err("开发会话的项目或归属已变更".into()),
-            Some(_) => check_session(&self.lock())?,
+            Some(_) => {
+                check_session(&self.lock())?;
+                if synced_branch_changed {
+                    let updated = workspaces.clone();
+                    let _ = claim.save(|row| {
+                        row.task_workspaces = Some(updated.clone());
+                    });
+                }
+            }
             None => {
-                claim.save_checked(check_session, |row| {
+                if let Err(err) = claim.save_checked(check_session, |row| {
                     row.task_session = Some(session.clone());
                     row.task_workspaces = Some(workspaces.clone());
                     row.task_started_at = Some(now_ms());
                     row.notes.extend(notes);
-                })?;
+                }) {
+                    for wt in &newly_created_worktrees {
+                        crate::session_worktrees::rollback_created(wt);
+                    }
+                    return Err(err);
+                }
             }
         }
         Ok(PreparedTask { session, workspaces })
@@ -549,7 +580,8 @@ impl Core {
         let norm = |p: &str| p.trim().trim_end_matches(['/', '\\']).to_owned();
         let wanted = norm(root);
         let mut renamed = false;
-        let _checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
+        let _gate = crate::session_worktree_remove::checkout_lock(&crate::git::expand_home(&claim.record.cwd));
+        let _checkout = _gate.read().map_err(|e| e.to_string())?;
         for workspace in &mut workspaces {
             let root_norm = norm(&workspace.root);
             let matches = wanted.is_empty()
@@ -731,7 +763,8 @@ impl Core {
         }
         // 同步开发会话中可能按 `uniapp.md` 重命名的合规分支名回 Worktree 元数据与台账。
         let synced_workspaces = claim.record.task_workspaces.as_ref().map(|list| {
-            let _checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().ok();
+            let _gate = crate::session_worktree_remove::checkout_lock(&crate::git::expand_home(&claim.record.cwd));
+            let _checkout = _gate.read().ok();
             list.iter()
                 .map(|ws| {
                     let mut next = ws.clone();

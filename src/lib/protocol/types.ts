@@ -27,6 +27,15 @@ export const emptyTranscript = (): Transcript => ({ messages: [], active: -1, ru
 /** 用户已经要求、但 Pi 还没确认的模型切换（provider + model id）。 */
 export type PendingModel = { provider: string; id: string }
 export type Model = NonNullable<RpcSessionState['model']>
+export type SessionWorktreeMeta = {
+  id: string
+  project: string
+  cwd: string
+  branch: string
+  base: string
+  baseRef?: string
+  missing: boolean
+}
 export type Session = {
   path: string
   id: string
@@ -37,6 +46,7 @@ export type Session = {
   messageCount: number
   firstMessage: string
   worktreeBase?: { reference?: string; commit: string }
+  worktree?: SessionWorktreeMeta
 }
 export type UiRequest = RpcExtensionUIRequest
 /**

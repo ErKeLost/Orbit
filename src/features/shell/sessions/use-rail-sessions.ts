@@ -40,7 +40,7 @@ export function useRailSessions() {
   const tabs = useWorkspaceTabs();
   const openSession = useCallback((session: Session, scope = session.cwd) => {
     const loose = homeDir && sessionPathKey(scope) === sessionPathKey(homeDir) && owningProject(session.cwd) === session.cwd;
-    void tabs.openSession({ path: session.path, cwd: loose ? homeDir : session.cwd || scope }).catch(report);
+    void tabs.openSession({ path: session.path, cwd: loose ? homeDir : session.cwd || scope, worktree: session.worktree }).catch(report);
   }, [homeDir, tabs]);
 
   return { cwd, homeDir, owners, projectCwd, sessionRoots, railSessions, listedPaths, liveSessions, openSession };

@@ -5,6 +5,28 @@ use std::io::{self, BufWriter, Seek, Write};
 use std::path::{Component, Path};
 use std::process::Output;
 
+const MAX_INCLUDED_FILES: usize = 2_000;
+const MAX_INCLUDED_BYTES: u64 = 256 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+fn try_clonefile(src: &Path, dst: &Path) -> bool {
+    use std::ffi::{c_char, c_int, CString};
+    use std::os::unix::ffi::OsStrExt;
+    const CLONE_NOFOLLOW: u32 = 0x0001;
+    extern "C" {
+        fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> c_int;
+    }
+    let Ok(c_src) = CString::new(src.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let Ok(c_dst) = CString::new(dst.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: both paths are valid NUL-terminated C strings; CLONE_NOFOLLOW avoids
+    // following symlinks and clonefile atomically fails with EEXIST if dst exists.
+    unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), CLONE_NOFOLLOW) == 0 }
+}
+
 pub(super) fn copy_included_files(source: &Path, tree: &Path) -> Result<(), String> {
     copy_files(source, tree).map_err(|error| format!("复制 .worktreeinclude 文件失败：{error}"))
 }
@@ -53,7 +75,15 @@ fn copy_files(source: &Path, tree: &Path) -> io::Result<()> {
         return Ok(());
     }
     check_git(&ignored)?;
+    let mut copied_files = 0usize;
+    let mut copied_bytes = 0u64;
     for bytes in ignored.stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        if copied_files >= MAX_INCLUDED_FILES || copied_bytes >= MAX_INCLUDED_BYTES {
+            log::warn!(
+                "[session-worktrees] .worktreeinclude copy cap reached (files={copied_files}, bytes={copied_bytes}); skipping remaining ignored files"
+            );
+            break;
+        }
         #[cfg(unix)]
         let path = {
             use std::os::unix::ffi::OsStrExt;
@@ -61,7 +91,11 @@ fn copy_files(source: &Path, tree: &Path) -> io::Result<()> {
         };
         #[cfg(not(unix))]
         let path = Path::new(std::str::from_utf8(bytes).map_err(io::Error::other)?);
-        copy_regular_file(source, tree, path.strip_prefix(".").unwrap_or(path))?;
+        let added = copy_regular_file(source, tree, path.strip_prefix(".").unwrap_or(path))?;
+        if let Some(size) = added {
+            copied_files += 1;
+            copied_bytes = copied_bytes.saturating_add(size);
+        }
     }
     Ok(())
 }
@@ -75,7 +109,7 @@ fn check_git(output: &Output) -> io::Result<()> {
     Ok(())
 }
 
-fn copy_regular_file(source: &Path, tree: &Path, relative: &Path) -> io::Result<()> {
+fn copy_regular_file(source: &Path, tree: &Path, relative: &Path) -> io::Result<Option<u64>> {
     let mut src = source.to_owned();
     let mut dst = tree.to_owned();
     let mut components = relative.components().peekable();
@@ -87,20 +121,27 @@ fn copy_regular_file(source: &Path, tree: &Path, relative: &Path) -> io::Result<
         dst.push(name);
         let meta = match fs::symlink_metadata(&src) {
             Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
         if components.peek().is_some() {
             if !meta.is_dir() {
-                return Ok(());
+                return Ok(None);
             }
             match fs::symlink_metadata(&dst) {
                 Ok(meta) if meta.is_dir() => {}
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(None),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&dst)?,
                 Err(e) => return Err(e),
             }
         } else if meta.is_file() {
+            if fs::symlink_metadata(&dst).is_ok() {
+                return Ok(None);
+            }
+            #[cfg(target_os = "macos")]
+            if try_clonefile(&src, &dst) {
+                return Ok(Some(meta.len()));
+            }
             let mut input = File::open(&src)?;
             let mut options = OpenOptions::new();
             options.write(true).create_new(true);
@@ -111,13 +152,14 @@ fn copy_regular_file(source: &Path, tree: &Path, relative: &Path) -> io::Result<
             }
             let mut output = match options.open(&dst) {
                 Ok(output) => output,
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
                 Err(e) => return Err(e),
             };
             io::copy(&mut input, &mut output)?;
+            return Ok(Some(meta.len()));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]

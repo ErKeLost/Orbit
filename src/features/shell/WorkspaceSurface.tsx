@@ -1,5 +1,6 @@
 import { memo, Suspense, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useWorkspace } from "../../lib/store";
+import { connectionCwd, focusWorkspaceConnection, hasWorkspaceConnection } from "../../lib/rpc";
 import { CHAT_PANE_ID, isHomeWorkspace, useShell, type WorkspaceTab } from "./shellStore";
 import { layoutLeaves, layoutSashes, leafIds, removePane, resetSplitRatioVisible, setSplitRatio, type LayoutNode, type PaneEdge } from "./paneLayout";
 import { PaneDropHint, PaneSash, SessionPaneHeader } from "./PaneChrome";
@@ -136,7 +137,15 @@ function SurfaceInner({
                 key={entry.id}
                 data-pane-id={entry.id}
                 data-stage-pane={entry.id}
-                onMouseDown={() => focusPane(entry.id)}
+                onMouseDown={() => {
+                  focusPane(entry.id);
+                  if (session) {
+                    const paneConn = entry.id === CHAT_PANE_ID ? workspaceConnectionId : session.connectionId || workspaceConnectionId;
+                    if (paneConn && hasWorkspaceConnection(paneConn) && useWorkspace.getState().connectionId !== paneConn) {
+                      focusWorkspaceConnection(paneConn, connectionCwd(paneConn) || cwd);
+                    }
+                  }
+                }}
                 data-pane-enter={entering[entry.id]}
                 onAnimationEnd={(event) => {
                   if (event.animationName !== "pane-enter") return;

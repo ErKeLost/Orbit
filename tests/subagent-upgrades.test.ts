@@ -143,12 +143,15 @@ describe("subagent isolated git worktree", () => {
     expect(await readFile(join(wt.path, "a.txt"), "utf8")).toBe("dirty-parent\n")
     expect(await readFile(join(wt.path, "untracked.txt"), "utf8")).toBe("hello\n")
 
-    // Modify file inside worktree; parent repo stays unaffected
+    // Modify file inside worktree (uncommitted!) and verify cleanup preserves it on the branch
     await writeFile(join(wt.path, "worker.txt"), "from-worker\n")
     expect(existsSync(join(repo, "worker.txt"))).toBe(false)
     expect(summarizeWorktreeChanges(wt)).toContain("worker.txt")
 
     removeSubagentWorktree(wt, { deleteBranchIfEmpty: true })
     expect(existsSync(wt.path)).toBe(false)
+    // Uncommitted subagent edits must be safely checkpointed onto the branch instead of wiped!
+    const preserved = git(["show", `${wt.branch}:worker.txt`])
+    expect(preserved).toBe("from-worker\n")
   })
 })

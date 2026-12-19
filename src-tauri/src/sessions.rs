@@ -484,6 +484,19 @@ pub(crate) struct WorktreeBase {
     commit: String,
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct SessionWorktreeMeta {
+    pub id: String,
+    pub project: String,
+    pub cwd: String,
+    pub branch: String,
+    pub base: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
+    pub missing: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SessionSummary {
     pub path: String,
@@ -498,6 +511,7 @@ pub(crate) struct SessionSummary {
     pub first_message: String,
     pub parent_session_path: Option<String>,
     pub worktree_base: Option<WorktreeBase>,
+    pub worktree: Option<SessionWorktreeMeta>,
 }
 
 pub(crate) fn summary_to_value(summary: &SessionSummary) -> Value {
@@ -531,6 +545,9 @@ pub(crate) fn summary_to_value(summary: &SessionSummary) -> Value {
     }
     if let Some(base) = &summary.worktree_base {
         object.insert("worktreeBase".into(), serde_json::json!(base));
+    }
+    if let Some(wt) = &summary.worktree {
+        object.insert("worktree".into(), serde_json::json!(wt));
     }
     Value::Object(object)
 }
@@ -649,6 +666,7 @@ fn scan_session_file(path: &Path, fallback_mtime_ms: i64) -> Option<SessionSumma
         first_message: first_message.unwrap_or_else(|| "(no messages)".into()),
         parent_session_path: header.parent_session,
         worktree_base: None,
+        worktree: None,
     })
 }
 
@@ -736,19 +754,39 @@ pub(crate) fn list_project_sessions(cwd: &Path) -> Result<Vec<SessionSummary>, S
     let list = {
         let mut list = list;
         for record in crate::session_worktrees::project_worktrees(cwd)? {
-            let base = WorktreeBase {
-                reference: record.base_ref,
-                commit: record.base,
+            let missing = !record.tree.exists();
+            let live_branch = if missing {
+                record.branch.clone()
+            } else {
+                crate::git::read_current_branch(&record.tree).unwrap_or_else(|| record.branch.clone())
             };
-            if record.cwd == cwd {
+            let base = WorktreeBase {
+                reference: record.base_ref.clone(),
+                commit: record.base.clone(),
+            };
+            let meta = SessionWorktreeMeta {
+                id: record.id.clone(),
+                project: record.project.to_string_lossy().into_owned(),
+                cwd: record.cwd.to_string_lossy().into_owned(),
+                branch: live_branch,
+                base: record.base.clone(),
+                base_ref: record.base_ref.clone(),
+                missing,
+            };
+            let cwd_str = cwd.to_string_lossy();
+            let rec_cwd_str = record.cwd.to_string_lossy();
+            let rec_proj_str = record.project.to_string_lossy();
+            if crate::session_worktrees::same_worktree_path(&rec_cwd_str, &cwd_str) {
                 // The list can also be requested directly for this checkout.
                 for summary in &mut list {
                     summary.worktree_base = Some(base.clone());
+                    summary.worktree = Some(meta.clone());
                 }
-            } else if record.project == cwd {
+            } else if crate::session_worktrees::same_worktree_path(&rec_proj_str, &cwd_str) {
                 let mut sessions = list_checkout_sessions(&record.cwd)?;
                 for summary in &mut sessions {
                     summary.worktree_base = Some(base.clone());
+                    summary.worktree = Some(meta.clone());
                 }
                 list.extend(sessions);
             }
@@ -1317,6 +1355,7 @@ mod tests {
             first_message: "hi".into(),
             parent_session_path: None,
             worktree_base: None,
+            worktree: None,
         };
         let value = summary_to_value(&summary);
         assert_eq!(value["path"], "/p.jsonl");

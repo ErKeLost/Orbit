@@ -1255,6 +1255,7 @@ mod desktop {
                     "home": crate::bridge::home_dir().map(|path| path.to_string_lossy().into_owned()).ok(),
                     "connections": app.state::<Bridge>().connections(),
                     "projects": app.state::<RemoteHost>().projects(),
+                    "worktreeProjects": crate::session_worktrees::project_owners().unwrap_or_default(),
                     // What this Host will answer. Advertised rather than
                     // assumed: the phone routes a command here only when it is
                     // on the list, so an older APK against a newer desktop

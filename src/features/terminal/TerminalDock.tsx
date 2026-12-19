@@ -30,6 +30,8 @@ import {
 } from "../../shared/ui/icons";
 import { useShell, type DockPosition } from "../shell/shellStore";
 import { useRootScope } from "../../lib/active-root";
+import { normalizeProjectPath } from "../../lib/projects";
+import { owningProject, useWorktreeProjects } from "../../lib/worktree-projects";
 import { currentShortcut, shortcutLabel } from "../../lib/keybindings";
 import { workspaceRootName } from "../../lib/workspace-roots";
 
@@ -160,6 +162,8 @@ export const TerminalDock = memo(function TerminalDock({
    * 名就换）。标签条上的目录下拉框是同一个开关，选它等于把整页都切到那颗目录。
    */
   const { roots, active: targetRoot, select: selectRoot } = useRootScope(cwd);
+  const worktreeOwners = useWorktreeProjects();
+  const currentOwnerKey = cwd ? normalizeProjectPath(owningProject(cwd, worktreeOwners)) : "";
   const multiRoot = roots.length > 1;
   const [rootMenu, setRootMenu] = useState<{ x: number; y: number } | null>(null);
   const rootButton = useRef<HTMLDivElement>(null);
@@ -199,8 +203,15 @@ export const TerminalDock = memo(function TerminalDock({
   // 终端面板就一直白着，直到手动收起再展开。
   useEffect(() => {
     if (roots.length === 0) return;
-    const alive = new Set(roots);
-    const stale = tabs.filter((tab) => !alive.has(tab.cwd));
+    const alive = new Set(roots.map(normalizeProjectPath));
+    const tabStillInProject = (tabCwd: string) => {
+      const norm = normalizeProjectPath(tabCwd);
+      if (alive.has(norm)) return true;
+      // Preserve worktree and main-repo terminals belonging to the SAME owning project
+      // when switching between worktree tabs instead of killing running dev servers!
+      return Boolean(currentOwnerKey && normalizeProjectPath(owningProject(tabCwd, worktreeOwners)) === currentOwnerKey);
+    };
+    const stale = tabs.filter((tab) => !tabStillInProject(tab.cwd));
     if (stale.length === 0) return;
     for (const tab of stale) {
       updateStatus(tab.id);
@@ -208,8 +219,35 @@ export const TerminalDock = memo(function TerminalDock({
     }
     // 退休的是最后一个 shell（换项目）：open effect 要能替新项目再开一个。
     if (stale.length === tabs.length) spawning.current = false;
-    setTabs((current) => current.filter((tab) => alive.has(tab.cwd)));
-  }, [roots, tabs, updateStatus]);
+    setTabs((current) => current.filter((tab) => tabStillInProject(tab.cwd)));
+  }, [roots, tabs, updateStatus, currentOwnerKey, worktreeOwners]);
+
+  // Allow worktree removal/purge to cleanly close PTYs inside a specific checkout even
+  // when the terminal dock is collapsed.
+  useEffect(() => {
+    const onCloseWorktree = (event: Event) => {
+      const target = (event as CustomEvent<{ cwd?: string }>).detail?.cwd;
+      if (!target) return;
+      const prefix = normalizeProjectPath(target);
+      const matches = (tabCwd: string) => {
+        const norm = normalizeProjectPath(tabCwd);
+        return norm === prefix || norm.startsWith(`${prefix}/`);
+      };
+      setTabs((current) => {
+        const closing = current.filter((tab) => matches(tab.cwd));
+        if (closing.length === 0) return current;
+        for (const tab of closing) {
+          updateStatus(tab.id);
+          void invoke("pty_kill", { id: tab.id }).catch(() => undefined);
+        }
+        const remaining = current.filter((tab) => !matches(tab.cwd));
+        setActiveId((active) => (active && closing.some((t) => t.id === active) ? (remaining.at(-1)?.id ?? null) : active));
+        return remaining;
+      });
+    };
+    window.addEventListener("orbit:close-worktree-terminals", onCloseWorktree);
+    return () => window.removeEventListener("orbit:close-worktree-terminals", onCloseWorktree);
+  }, [updateStatus]);
 
   // Opening comes from the footer button, ⌘J, or the "open" flag. This has to be
   // idempotent: React's StrictMode runs mount effects twice in development, and

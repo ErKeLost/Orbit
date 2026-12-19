@@ -233,9 +233,11 @@ pub fn pty_spawn(
     rows: u16,
     pi: Option<PiTerminalLaunch>,
 ) -> Result<(), String> {
-    #[cfg(desktop)]
-    let _checkout = crate::session_worktree_remove::CHECKOUT_GATE.read().map_err(|e| e.to_string())?;
     let workdir = if pi.is_some() { crate::bridge::project(&cwd)? } else { working_dir(&cwd) };
+    #[cfg(desktop)]
+    let _gate = crate::session_worktree_remove::checkout_lock(&workdir);
+    #[cfg(desktop)]
+    let _checkout = _gate.read().map_err(|e| e.to_string())?;
     let launch = pty_launch(&app, &workdir, pi)?;
     if let Some(prev) = host.remove(&id) {
         terminate(prev.pid);

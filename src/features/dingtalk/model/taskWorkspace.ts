@@ -1,6 +1,6 @@
 import { configuredExtraRoots, normalizeProjectPath } from "../../../lib/projects";
 import { dingtalkSkills, dingtalkTaskContext, dingtalkTaskGitlab, type DingtalkBinding, type DingtalkConfig, type DingtalkImage, type DingtalkRecord, type DingtalkTaskContext, type DingtalkTaskWorkspace } from "../../../lib/dingtalk";
-import { connectionSnapshot, setSessionRoots } from "../../../lib/rpc";
+import { connectionSnapshot, markIsolatedRootConnection, setSessionRoots } from "../../../lib/rpc";
 import { buildDevelopmentMessage, buildDevelopmentSystemPrompt, effectiveSkills, resolveSkills } from "./draft";
 import { withEvolvedSkills } from "./skillEvolution";
 import { attachmentSection, loadInboundAttachments } from "./inboundAttachments";
@@ -15,17 +15,24 @@ export const workspaceRoots = (workspaces: readonly DingtalkTaskWorkspace[]) => 
 const workspaceOwner = (workspace: DingtalkTaskWorkspace) => workspace.root;
 
 function sameRoots(first: readonly string[], second: readonly string[]): boolean {
-  return first.length === second.length && first.every((root, index) => root === second[index]);
+  return first.length === second.length && first.every((root, index) => normalizeProjectPath(root) === normalizeProjectPath(second[index]));
 }
 
 export function rootsAttached(connection: string, roots: string[]): boolean {
   const status = connectionSnapshot(connection)?.statuses?.["gui-workspace"];
   if (!status) return false;
-  const actual: unknown = JSON.parse(status)?.roots;
-  return Array.isArray(actual) && sameRoots(actual, roots);
+  try {
+    const actual: unknown = JSON.parse(status)?.roots;
+    return Array.isArray(actual) && sameRoots(actual, roots);
+  } catch {
+    return false;
+  }
 }
 
 export async function attachTaskRoots(connection: string, roots: string[]): Promise<void> {
+  // Guard this connection BEFORE setting isolated roots so concurrent or future
+  // `syncConfiguredProjectRoots` calls never overwrite isolated extra-root worktrees.
+  markIsolatedRootConnection(connection);
   await setSessionRoots(roots, connection);
   if (!rootsAttached(connection, roots)) throw new Error("开发会话未加载群绑定项目的目录");
 }

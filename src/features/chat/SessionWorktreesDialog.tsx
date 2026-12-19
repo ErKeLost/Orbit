@@ -1,23 +1,40 @@
 import { useState, type KeyboardEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { confirm } from "@tauri-apps/plugin-dialog";
 import { invoke } from "../../lib/native";
 import { useWorkspace } from "../../lib/store";
-import { rememberWorktreeProjects } from "../../lib/worktree-projects";
+import { owningProject, rememberWorktreeProjects } from "../../lib/worktree-projects";
+import { notifyGitChanged } from "../../platform/tauri/fs";
 import { Modal } from "../../shared/ui/Modal";
 import { Button, Input, Segmented } from "../../shared/ui/controls";
-import { Check, Folder, GitBranch, Search } from "../../shared/ui/icons";
+import { Check, Folder, GitBranch, GitMerge, Search, Trash } from "../../shared/ui/icons";
+import { toast } from "../../shared/ui/toast";
 import { workspaceTabs } from "../shell/use-workspace-tabs";
 import { WorktreeRemoveButton } from "./WorktreeRemoveButton";
 
 type SessionWorktree = {
   missing?: boolean;
   hasSession?: boolean;
+  branchExists?: boolean;
+  dirtyCount?: number;
+  ignoredCount?: number;
+  aheadCount?: number;
+  currentBranch?: string;
   id: string;
   project: string;
   cwd: string;
   branch: string;
   base: string;
+  baseRef?: string;
   sessionPath: string;
+};
+
+type MergeWorktreeResult = {
+  mergedBranch: string;
+  targetBranch: string;
+  strategy: string;
+  commits: number;
+  summary: string;
 };
 
 type WorktreeRefs = { hasHead: boolean; refs: string[] };
@@ -123,18 +140,30 @@ function BaseRevisionPicker({ cwd, base, disabled, onSelect }: { cwd: string; ba
 
 export function SessionWorktreesDialog({ cwd, ownerProject, initialBase, onClose }: { cwd: string; ownerProject?: string; initialBase: string; onClose: () => void }) {
   const sessionCwd = useWorkspace(state => state.cwd);
-  const project = ownerProject ?? (sessionCwd || cwd);
+  const project = owningProject(ownerProject ?? (sessionCwd || cwd));
   const [includeChanges, setIncludeChanges] = useState(false);
   const [fetchLatest, setFetchLatest] = useState(false);
   const client = useQueryClient();
   const [base, setBase] = useState(initialBase.trim() || "HEAD");
   const [pending, setPending] = useState("");
+  const [mergeOpenId, setMergeOpenId] = useState<string | null>(null);
   const [error, setError] = useState("");
   const inventory = useQuery({
     queryKey: ["git", "session-worktrees", project],
     queryFn: () => invoke<SessionWorktree[]>("list_session_worktrees", { project }),
     staleTime: 0,
   });
+
+  async function refreshProjectState(ownerPath: string) {
+    await Promise.all([
+      inventory.refetch(),
+      client.invalidateQueries({ queryKey: ["pi", "sessions", ownerPath] }),
+      client.invalidateQueries({ queryKey: ["git", "branches", ownerPath] }),
+      client.invalidateQueries({ queryKey: ["git", "diff-stats", ownerPath] }),
+      client.invalidateQueries({ queryKey: ["git", "changed-files", ownerPath] }),
+    ]);
+    notifyGitChanged(ownerPath);
+  }
 
   async function start(record?: SessionWorktree) {
     if (pending) return;
@@ -144,10 +173,7 @@ export function SessionWorktreesDialog({ cwd, ownerProject, initialBase, onClose
       const tree = record ?? await invoke<SessionWorktree>("create_session_worktree", { cwd, project, base, includeChanges, fetchLatest });
       rememberWorktreeProjects([tree]);
       if (!record) {
-        await Promise.all([
-          inventory.refetch(),
-          client.invalidateQueries({ queryKey: ["pi", "sessions", tree.project] }),
-        ]);
+        await refreshProjectState(tree.project);
       }
       if (record?.missing) {
         await invoke("restore_session_worktree", { project: record.project, id: record.id });
@@ -163,14 +189,70 @@ export function SessionWorktreesDialog({ cwd, ownerProject, initialBase, onClose
     }
   }
 
+  async function mergeTree(tree: SessionWorktree, strategy: "merge" | "squash" | "apply_patch") {
+    if (pending) return;
+    setPending(`merge:${tree.id}`);
+    setMergeOpenId(null);
+    setError("");
+    try {
+      const res = await invoke<MergeWorktreeResult>("merge_session_worktree", {
+        project: tree.project,
+        id: tree.id,
+        strategy,
+      });
+      toast.success("已合回主目录", { description: res.summary });
+      await refreshProjectState(tree.project);
+    } catch (reason) {
+      setError(String(reason instanceof Error ? reason.message : reason));
+    } finally {
+      setPending("");
+    }
+  }
+
+  async function purgeTree(tree: SessionWorktree) {
+    if (pending) return;
+    const branchLabel = tree.currentBranch || tree.branch;
+    const accepted = await confirm(
+      `彻底删除工作树「${branchLabel}」？这会移除工作树目录、本地分支及管理记录（对话历史文件保留）。`,
+      { title: "彻底删除工作树", kind: "warning", okLabel: "彻底删除", cancelLabel: "取消" },
+    );
+    if (!accepted) return;
+    setPending(`purge:${tree.id}`);
+    setError("");
+    try {
+      window.dispatchEvent(new CustomEvent("orbit:close-worktree-terminals", { detail: { cwd: tree.cwd } }));
+      await new Promise(resolve => setTimeout(resolve, 60));
+      try {
+        await invoke("purge_session_worktree", { project: tree.project, id: tree.id, force: false, deleteBranch: true });
+      } catch (firstErr) {
+        const msg = String(firstErr instanceof Error ? firstErr.message : firstErr);
+        if (msg.includes("强制彻底删除")) {
+          const forceAccepted = await confirm(`${msg}\n\n确认强制丢弃未提交/未合并的改动并删除该分支？`, {
+            title: "强制彻底删除工作树", kind: "warning", okLabel: "强制删除", cancelLabel: "取消",
+          });
+          if (!forceAccepted) return;
+          await invoke("purge_session_worktree", { project: tree.project, id: tree.id, force: true, deleteBranch: true });
+        } else {
+          throw firstErr;
+        }
+      }
+      toast.success("已彻底删除工作树", { description: branchLabel });
+      await refreshProjectState(tree.project);
+    } catch (reason) {
+      setError(String(reason instanceof Error ? reason.message : reason));
+    } finally {
+      setPending("");
+    }
+  }
+
   const working = Boolean(pending);
   const fetchAllowed = canFetchRevision(base);
   return <Modal title="独立工作树会话" size="md" fitViewport className="bg-background-base" onClose={() => { if (!working) onClose(); }}>
     <div className="flex flex-col gap-4 p-4 text-ui">
-      <div className="flex min-w-0 items-center gap-2 rounded-lg bg-fill px-3 py-2 text-xs text-ink-2" title={cwd}>
+      <div className="flex min-w-0 items-center gap-2 rounded-lg bg-fill px-3 py-2 text-xs text-ink-2" title={project}>
         <Folder aria-hidden="true" className="size-4 shrink-0 text-ink-3" strokeWidth={1.75} />
-        <span className="shrink-0">项目目录</span>
-        <code className="min-w-0 truncate">{cwd}</code>
+        <span className="shrink-0">所属项目</span>
+        <code className="min-w-0 truncate">{project}</code>
       </div>
       <form className="flex flex-col gap-4" onSubmit={event => { event.preventDefault(); void start(); }}>
         <BaseRevisionPicker cwd={cwd} base={base} disabled={working} onSelect={revision => {
@@ -200,23 +282,75 @@ export function SessionWorktreesDialog({ cwd, ownerProject, initialBase, onClose
         </div>
       </form>
       {inventory.data?.length ? <section className="min-w-0 border-t border-line pt-3">
-        <h3 className="text-xs font-medium text-ink-2">已有工作树</h3>
-        <ul className="mt-2 grid gap-1">
-          {inventory.data.map(tree => <li key={tree.id} className="flex min-w-0 items-center gap-2">
-            <button type="button" className="flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2 py-2 text-left enabled:hover:bg-fill disabled:opacity-50" title={tree.cwd} disabled={working} onClick={() => void start(tree)}>
-              <GitBranch aria-hidden="true" className="size-4 shrink-0 text-ink-3" strokeWidth={1.75} />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate font-mono text-xs">{tree.branch}</span>
-                {tree.missing ? <span className="block text-xs text-accent-ink">从保留的分支恢复工作树</span> : null}
-                {tree.hasSession === false ? <span className="block text-xs text-ink-3">历史已删除，在此工作树开始新会话</span> : null}
-                <span className="block truncate text-xs text-ink-3">{tree.cwd}</span>
-              </span>
-            </button>
-            {!tree.missing ? <WorktreeRemoveButton project={tree.project} id={tree.id} branch={tree.branch} onRemoved={() => {
-              void inventory.refetch();
-              void client.invalidateQueries({ queryKey: ["pi", "sessions", tree.project] });
-            }} /> : null}
-          </li>)}
+        <div className="flex items-center justify-between">
+          <h3 className="text-xs font-medium text-ink-2">已有工作树（{inventory.data.length}）</h3>
+          <span className="text-2xs text-ink-3">点击打开 · 支持合回、归档与彻底删除</span>
+        </div>
+        <ul className="mt-2 grid gap-1.5">
+          {inventory.data.map(tree => {
+            const branchName = tree.currentBranch || tree.branch;
+            const canMerge = !tree.missing && ((tree.aheadCount ?? 0) > 0 || (tree.dirtyCount ?? 0) > 0);
+            const mergeMenuOpen = mergeOpenId === tree.id;
+            return <li key={tree.id} className="rounded-lg border border-line/70 bg-fill/40 px-2 py-1.5">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <button type="button" className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1 text-left enabled:hover:bg-fill disabled:opacity-50" title={tree.cwd} disabled={working || (tree.missing && tree.branchExists === false)} onClick={() => void start(tree)}>
+                  <GitBranch aria-hidden="true" className="size-4 shrink-0 text-ink-3" strokeWidth={1.75} />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate font-mono text-xs font-medium text-ink-1">{branchName}</span>
+                      {(tree.aheadCount ?? 0) > 0 ? <span className="rounded bg-accent/15 px-1.5 py-0.5 font-mono text-2xs text-accent-ink">↑{tree.aheadCount}</span> : null}
+                      {(tree.dirtyCount ?? 0) > 0 ? <span className="rounded bg-warning/15 px-1.5 py-0.5 font-mono text-2xs text-warning">{tree.dirtyCount} 项未提交</span> : null}
+                      {tree.missing ? (
+                        <span className="rounded bg-fill-strong px-1.5 py-0.5 text-2xs text-accent-ink">
+                          {tree.branchExists === false ? "分支已删除" : "已归档 · 点击恢复"}
+                        </span>
+                      ) : null}
+                    </span>
+                    <span className="mt-0.5 block truncate text-2xs text-ink-3">
+                      {tree.baseRef ? `基线 ${refLabel(tree.baseRef)} · ` : ""}{tree.hasSession === false ? "历史已删，将新建会话 · " : ""}{tree.cwd}
+                    </span>
+                  </span>
+                </button>
+                {canMerge ? (
+                  <button type="button" disabled={working} aria-expanded={mergeMenuOpen}
+                    onClick={() => setMergeOpenId(mergeMenuOpen ? null : tree.id)}
+                    className="inline-flex shrink-0 items-center gap-1 rounded px-2 py-1 text-xs text-accent-ink hover:bg-fill-strong disabled:opacity-50"
+                    title="将工作树改动合回主目录">
+                    <GitMerge className="size-3.5" strokeWidth={1.75} />
+                    合回
+                  </button>
+                ) : null}
+                {!tree.missing ? (
+                  <WorktreeRemoveButton
+                    project={tree.project}
+                    id={tree.id}
+                    branch={branchName}
+                    cwd={tree.cwd}
+                    disabled={working}
+                    onBusyChange={(b) => setPending(b ? `remove:${tree.id}` : "")}
+                    onRemoved={() => void refreshProjectState(tree.project)}
+                  />
+                ) : null}
+                <button type="button" disabled={working} aria-label={`彻底删除工作树 ${branchName}`} title="彻底删除工作树、分支与记录"
+                  onClick={() => void purgeTree(tree)}
+                  className="grid size-7 shrink-0 place-items-center rounded text-ink-3 hover:bg-negative/15 hover:text-negative disabled:opacity-50">
+                  <Trash className="size-3.5" strokeWidth={1.75} />
+                </button>
+              </div>
+              {mergeMenuOpen ? (
+                <div className="mt-1.5 flex flex-wrap items-center gap-1.5 border-t border-line/60 pt-1.5 pl-6 text-xs">
+                  <span className="text-2xs text-ink-3">合回方式：</span>
+                  {(tree.aheadCount ?? 0) > 0 && (tree.dirtyCount ?? 0) === 0 ? (
+                    <>
+                      <Button variant="outline" className="h-6 px-2 text-2xs" disabled={working} onClick={() => void mergeTree(tree, "merge")}>合并提交 (Merge)</Button>
+                      <Button variant="outline" className="h-6 px-2 text-2xs" disabled={working} onClick={() => void mergeTree(tree, "squash")}>压缩暂存 (Squash)</Button>
+                    </>
+                  ) : null}
+                  <Button variant="outline" className="h-6 px-2 text-2xs" disabled={working} onClick={() => void mergeTree(tree, "apply_patch")}>应用改动到主目录</Button>
+                </div>
+              ) : null}
+            </li>;
+          })}
         </ul>
       </section> : null}
       {inventory.error ? <p role="alert" className="whitespace-pre-wrap break-words text-xs text-negative">{String(inventory.error)}</p> : null}

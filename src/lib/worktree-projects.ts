@@ -6,23 +6,48 @@ export type WorktreeProject = { cwd: string; project: string };
 // in the project rail, tab strip and session listing.
 export const useWorktreeProjects = create<ReadonlyMap<string, string>>(() => new Map());
 
-function pathKey(cwd: string) {
-  // Rust may report an extended-length Windows path for a live worker.
-  const plain = cwd.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
-  const path = /^(?:[a-z]:[\\/]|\\\\)/i.test(plain) ? plain.replaceAll("\\", "/").toLowerCase() : cwd;
-  return path.replace(/\/+$/, "") || "/";
+function normalizeStoredPath(raw: string): string {
+  const plain = raw.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "");
+  const isWin = /^(?:[a-z]:[\\/]|\\\\)/i.test(plain);
+  const slashed = isWin ? plain.replaceAll("\\", "/") : plain;
+  const collapsed = slashed.startsWith("//")
+    ? `//${slashed.slice(2).replace(/\/+/g, "/")}`
+    : slashed.replace(/\/+/g, "/");
+  const trimmed = collapsed.replace(/\/+$/, "") || "/";
+  return isWin && /^[a-z]:/.test(trimmed)
+    ? `${trimmed[0].toUpperCase()}${trimmed.slice(1)}`
+    : trimmed;
+}
+
+function pathKey(cwd: string): string {
+  const normalized = normalizeStoredPath(cwd);
+  return /^(?:[a-z]:\/|\/\/)/i.test(normalized) ? normalized.toLowerCase() : normalized;
 }
 
 export function rememberWorktreeProjects(records: readonly WorktreeProject[]) {
   const current = useWorktreeProjects.getState();
-  const changed = records.filter(record => record.cwd && record.project && current.get(pathKey(record.cwd)) !== record.project);
-  if (changed.length) {
+  const updates: Array<[string, string]> = [];
+  for (const record of records) {
+    if (!record.cwd || !record.project) continue;
+    const key = pathKey(record.cwd);
+    const canonicalProject = normalizeStoredPath(record.project);
+    if (current.get(key) !== canonicalProject) {
+      updates.push([key, canonicalProject]);
+    }
+  }
+  if (updates.length) {
     const next = new Map(current);
-    for (const record of changed) next.set(pathKey(record.cwd), record.project);
+    for (const [key, project] of updates) next.set(key, project);
     useWorktreeProjects.setState(next, true);
   }
 }
 
 export function owningProject(cwd: string, owners = useWorktreeProjects.getState()) {
+  if (!cwd) return cwd;
   return owners.get(pathKey(cwd)) ?? cwd;
+}
+
+export function isManagedWorktree(cwd: string, owners = useWorktreeProjects.getState()) {
+  if (!cwd) return false;
+  return owners.has(pathKey(cwd));
 }

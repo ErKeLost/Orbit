@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { DINGTALK_INBOX_KEY, DINGTALK_STATUS_KEY, dingtalkInbox, dingtalkStatus, dingtalkTaskPrepare, type DingtalkRecord, type DingtalkStatusReport } from "../../lib/dingtalk";
 import { useWorkspace } from "../../lib/store";
+import { rememberWorktreeProjects } from "../../lib/worktree-projects";
 import { SecondaryButton } from "../../shared/ui/controls";
 import { Copy } from "../../shared/ui/icons";
 import { toast } from "../../shared/ui/toast";
@@ -19,9 +20,11 @@ export function DevelopmentTask({ record }: { record: DingtalkRecord }) {
         const [status, rows] = await Promise.all([dingtalkStatus(true), dingtalkInbox()]);
         const live = rows.find(row => row.id === record.id);
         if (!live?.devTask || !taskInScope(live, status) || live.devTask.sessionPath !== record.devTask?.sessionPath) throw new Error("历史会话或群绑定已变更");
+        rememberWorktreeProjects([{ cwd: live.devTask.worktree, project: live.cwd }]);
         return tabs.openSession({ cwd: live.devTask.worktree, path: live.devTask.sessionPath });
       }
       const task = await dingtalkTaskPrepare(record.id, undefined, taskRoots(record));
+      rememberWorktreeProjects(task.workspaces.flatMap(ws => ws.worktree ? [{ cwd: ws.worktree.cwd, project: ws.root }] : []));
       client.setQueryData<DingtalkRecord[]>(DINGTALK_INBOX_KEY, rows => rows?.map(row => row.id === record.id ? { ...row, taskSession: { cwd: task.cwd, sessionPath: task.sessionPath }, taskWorkspaces: task.workspaces } : row));
       await openDevelopmentSession(record, task, tabs.openSession, () => client.getQueryData<DingtalkStatusReport>(DINGTALK_STATUS_KEY));
     },

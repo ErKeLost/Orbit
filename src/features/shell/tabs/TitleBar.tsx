@@ -1,9 +1,10 @@
 import { memo, useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { normalizeProjectPath } from "../../../lib/projects";
+import { isManagedWorktree, owningProject, useWorktreeProjects } from "../../../lib/worktree-projects";
 import { useWorkspace } from "../../../lib/store";
 import { useTitleTabDrop } from "../paneDrop";
-import { ChartBreakoutSquare, Globe, Loader, PanelLeft, PanelRightToggle, Plus, Settings, Terminal, X } from "../../../shared/ui/icons";
+import { ChartBreakoutSquare, GitBranch, Globe, Loader, PanelLeft, PanelRightToggle, Plus, Settings, Terminal, X } from "../../../shared/ui/icons";
 import { IS_MAC, MOD, TitleIconButton } from "../chrome";
 import { useWorkspaceTabs } from "../use-workspace-tabs";
 import { HOME_WORKSPACE_ID, isWorkbenchPanelVisible, projectWorkspaceTabs, sessionBrowserTabs, useShell, type WorkspaceTab } from "../shellStore";
@@ -20,8 +21,9 @@ import { MenuItem, MenuSeparator, PointMenu } from "../../../shared/ui/controls"
 /** Tab label: the project's folder name, like Orbit's workspace tabs. */
 function workspaceLabel(cwd: string, homeDir: string) {
   if (!cwd) return "工作区";
-  if (homeDir && normalizeProjectPath(cwd) === normalizeProjectPath(homeDir)) return "主目录";
-  return cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? cwd;
+  const resolved = owningProject(cwd);
+  if (homeDir && normalizeProjectPath(resolved) === normalizeProjectPath(homeDir)) return "主目录";
+  return resolved.split(/[\\/]/).filter(Boolean).at(-1) ?? resolved;
 }
 
 function sessionName(snapshot: Snapshot | null) {
@@ -79,6 +81,8 @@ function WorkspaceTabItem({
   dropHint?: "before" | "after";
 }) {
   const homeDir = useWorkspace((state) => state.homeDir);
+  const owners = useWorktreeProjects();
+  const inWorktree = isManagedWorktree(tab.cwd, owners);
   const { label, loading, working } = useTabPresentation(tab, homeDir);
   return (
     <div
@@ -122,6 +126,8 @@ function WorkspaceTabItem({
             <Loader className="size-3 shrink-0 animate-spin text-accent" strokeWidth={2} />
             <span className="sr-only">运行中</span>
           </>
+        ) : inWorktree ? (
+          <GitBranch aria-hidden className="size-3 shrink-0 text-accent-ink/80" strokeWidth={1.75} />
         ) : null}
         <span className="min-w-0 flex-1 truncate">{loading ? <span aria-hidden className="block h-3 w-20 animate-pulse rounded bg-fill-strong" /> : label}</span>
       </button>
@@ -341,7 +347,7 @@ export const TitleBar = memo(function TitleBar({ railsHidden }: { railsHidden: b
       </div>
       {menu && menuTab ? (
         <PointMenu x={menu.x} y={menu.y} label="标签页操作" onClose={() => setMenu(null)}>
-          <MenuItem onClick={() => { setMenu(null); void tabs.create(menuTab.cwd).catch(report); }}>新建会话</MenuItem>
+          <MenuItem onClick={() => { setMenu(null); void tabs.create(owningProject(menuTab.cwd)).catch(report); }}>新建会话</MenuItem>
           <MenuSeparator />
           <MenuItem disabled={titleTabs.length < 2} onClick={() => void closeOtherTabs(menuTab, false).catch(report)}>关闭其他标签页</MenuItem>
           <MenuItem disabled={menuIndex >= titleTabs.length - 1} onClick={() => void closeOtherTabs(menuTab, true).catch(report)}>关闭右侧标签页</MenuItem>

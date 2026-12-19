@@ -635,6 +635,10 @@ pub fn run() {
             #[cfg(desktop)]
             session_worktree_remove::remove_session_worktree,
             #[cfg(desktop)]
+            session_worktree_remove::purge_session_worktree,
+            #[cfg(desktop)]
+            session_worktree_remove::merge_session_worktree,
+            #[cfg(desktop)]
             session_worktrees::create_session_worktree,
             #[cfg(desktop)]
             session_worktrees::list_session_worktree_refs,

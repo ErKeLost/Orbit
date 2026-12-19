@@ -61,7 +61,7 @@ import { SessionWorktreesDialog } from "../../chat/SessionWorktreesDialog";
 import { ProjectContextMenu } from "./ProjectContextMenu";
 import { SectionHeader } from "./SectionHeader";
 import { ProjectsSection } from "./ProjectsSection";
-import { useShell } from "../shellStore";
+import { isHomeWorkspace, useShell } from "../shellStore";
 import { ProjectEditorDialog } from "./ProjectEditorDialog";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { SettingsNav } from "../../settings/SettingsNav";
@@ -295,10 +295,13 @@ const RailSessionCard = memo(function RailSessionCard({
               >
                 {title}
               </span>
-              {base ? (
-                <span title={base.tooltip} className="flex max-w-[42%] shrink-0 items-center gap-1 rounded bg-fill-strong px-1 py-0.5 font-mono text-2xs leading-none text-ink-3">
+              {session.worktree || base ? (
+                <span
+                  title={session.worktree ? (base ? `${session.worktree.branch} · ${base.tooltip}${session.worktree.missing ? "（已归档）" : ""}` : session.worktree.branch) : base?.tooltip}
+                  className={`flex max-w-[44%] shrink-0 items-center gap-1 rounded bg-fill-strong px-1 py-0.5 font-mono text-2xs leading-none ${session.worktree?.missing ? "text-ink-3/70 line-through" : "text-ink-3"}`}
+                >
                   <GitBranch aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.75} />
-                  <span className="min-w-0 truncate">{base.label}</span>
+                  <span className="min-w-0 truncate">{session.worktree?.branch ?? base?.label}</span>
                 </span>
               ) : null}
             </>
@@ -520,9 +523,16 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
         return;
       }
       await forgetProject(target.path);
+      // Close any shell workspaces belonging to this project (including managed worktrees).
+      const shellState = useShell.getState();
+      const targetKey = normalizeProjectPath(target.path);
+      const staleIds = shellState.workspaces
+        .filter((w) => !isHomeWorkspace(w) && normalizeProjectPath(owningProject(w.cwd)) === targetKey)
+        .map((w) => w.id);
+      if (staleIds.length) shellState.closeWorkspaces(staleIds);
       remove(target.path);
       setRemoving(null);
-      if (target.path === projectCwd) {
+      if (normalizeProjectPath(target.path) === normalizeProjectPath(projectCwd)) {
         // 落回另一个项目也走标签页系统：`connect()` 会直接改全局投影，正在显示的（已移除项目的）
         // 标签页就被改到别的范围里，下次 show 会拿它的连接 id 去那个目录重起进程。
         if (fallback) await tabs.selectProject(fallback.path, "project");
@@ -560,7 +570,7 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
               onClick={() => {
                 if (!cwd) return;
                 useWorkspace.getState().set({ panel: "chat" });
-                void tabs.create(cwd).catch(report);
+                void tabs.create(projectCwd || cwd).catch(report);
               }}
             />
             <RailSearch onClick={onSearch} />

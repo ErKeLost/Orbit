@@ -37,6 +37,27 @@ pub(crate) fn storage() -> Result<PathBuf, String> {
     Ok(crate::sessions::agent_dir()?.join("worktrees"))
 }
 
+/// Stable per-project shard key for `session_worktree_remove::checkout_lock`.
+/// Both `<storage>/<bucket_hex>/<uuid>/...` and `<project>` map to the exact same key
+/// in O(1) without spawning Git or reading metadata files.
+pub(crate) fn lock_bucket_key(path: &Path) -> String {
+    let normalized = dunce::canonicalize(path).unwrap_or_else(|_| dunce::simplified(path).to_path_buf());
+    if let Ok(root) = storage() {
+        let root_norm = dunce::canonicalize(&root).unwrap_or(root);
+        if let Ok(rel) = normalized.strip_prefix(&root_norm) {
+            if let Some(std::path::Component::Normal(first)) = rel.components().next() {
+                return first.to_string_lossy().into_owned();
+            }
+        }
+    }
+    let key_str = normalize_worktree_compare_path(&normalized.to_string_lossy());
+    #[cfg(windows)]
+    let key_bytes = key_str.to_ascii_lowercase();
+    #[cfg(not(windows))]
+    let key_bytes = key_str;
+    format!("{:x}", Sha256::digest(key_bytes.as_bytes()))
+}
+
 fn bucket(storage: &Path, project: &Path) -> PathBuf {
     storage.join(format!(
         "{:x}",
@@ -136,6 +157,14 @@ pub(crate) fn verify_worker_cwd(requested: &Path, resolved: &Path) -> Result<(),
         return Ok(());
     }
     let storage = canonical(&storage)?;
+    // Legacy subagent worktrees lived under `<storage>/subagents/<slug>-<id>` without
+    // session_worktrees JSON metadata; allow opening them without false rejection.
+    let legacy_subagents = storage.join("subagents");
+    if dunce::simplified(requested).starts_with(&legacy_subagents)
+        || dunce::simplified(resolved).starts_with(&legacy_subagents)
+    {
+        return Ok(());
+    }
     let tree = tree_for_path(&storage, dunce::simplified(requested))
         .or_else(|| tree_for_path(&storage, dunce::simplified(resolved)));
     if let Some(tree) = tree {
@@ -147,6 +176,58 @@ pub(crate) fn verify_worker_cwd(requested: &Path, resolved: &Path) -> Result<(),
         crate::session_worktree_remove::verify_checkout_location(&record)?;
     }
     Ok(())
+}
+
+/// Look up the managed `SessionWorktree` owning `cwd` (if `cwd` lies inside a managed checkout).
+pub(crate) fn find_worktree_for_cwd(cwd: &Path) -> Option<SessionWorktree> {
+    let storage = storage().ok()?;
+    if !storage.exists() {
+        return None;
+    }
+    let storage = canonical(&storage).ok()?;
+    let resolved = dunce::canonicalize(cwd).unwrap_or_else(|_| dunce::simplified(cwd).to_path_buf());
+    let tree = tree_for_path(&storage, &resolved)?;
+    indexed_tree(&storage, &tree)
+}
+
+/// Persist the checkout's actual Git branch into `<tree>.json` whenever the user or an agent
+/// switches/renames branches inside a managed worktree (ignoring protected shared branches).
+pub(crate) fn sync_branch_for_cwd(cwd: &Path) {
+    if let Some(record) = find_worktree_for_cwd(cwd) {
+        let _ = sync_branch_any_non_protected(&record);
+    }
+}
+
+/// Sync `<tree>.json` to the checkout's current non-protected symbolic branch (even if the user
+/// switched to another local topic branch via BranchPicker).
+pub(crate) fn sync_branch_any_non_protected(record: &SessionWorktree) -> Option<SessionWorktree> {
+    let tree = crate::session_worktree_remove::verify_checkout_location(record).ok()?;
+    let current = git_stdout(&tree, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+    if current == record.branch || !valid_task_branch(&current) {
+        return None;
+    }
+    let mut updated = record.clone();
+    updated.branch = current;
+    write_replace(&record.tree.with_extension("json"), &updated).ok()?;
+    Some(updated)
+}
+
+/// Atomically tear down a freshly-created worktree (checkout + ref + json + session file)
+/// when a downstream step (e.g. fork JSONL write or multi-root task save) fails.
+pub(crate) fn rollback_created(record: &SessionWorktree) {
+    let _ = fs::remove_file(&record.session_path);
+    let _ = fs::remove_file(record.tree.with_extension("json"));
+    if let Some(path) = record.tree.to_str() {
+        if git_checked(&record.source, &["worktree", "remove", "--force", "--", path]).is_err()
+            && record.tree.exists()
+        {
+            let _ = fs::remove_dir_all(&record.tree);
+        }
+    }
+    if !is_protected_branch(&record.branch) {
+        let reference = format!("refs/heads/{}", record.branch);
+        let _ = git_checked(&record.source, &["update-ref", "-d", &reference, &record.base]);
+    }
 }
 
 pub(crate) fn project_worktrees(project: &Path) -> Result<Vec<SessionWorktree>, String> {
@@ -268,6 +349,31 @@ pub(crate) struct SetupOptions {
     pub(crate) include_changes: bool,
     pub(crate) fetch_latest: bool,
     pub(crate) branch_slug: Option<String>,
+    /// Pre-fetched commit SHA resolved outside the checkout lock so slow network fetches
+    /// never stall concurrent project operations.
+    pub(crate) prefetched_base: Option<String>,
+}
+
+/// Pre-fetch the requested revision outside any checkout lock.
+pub(crate) fn prefetch_base(cwd: &Path, revision: &str) -> Result<String, String> {
+    let cwd = canonical(cwd)?;
+    let source = canonical(Path::new(
+        &git_stdout(&cwd, &["rev-parse", "--show-toplevel"])
+            .ok_or("请在 Git 工作区中创建独立会话")?,
+    ))?;
+    let base_ref = git_stdout(
+        &source,
+        &[
+            "rev-parse",
+            "--symbolic-full-name",
+            "--verify",
+            "--end-of-options",
+            revision,
+        ],
+    )
+    .filter(|name| name.starts_with("refs/"));
+    let start = base_ref.as_deref().unwrap_or(revision);
+    fetch::fetch_branch_base(&source, start)
 }
 
 pub(crate) fn create(
@@ -297,7 +403,9 @@ pub(crate) fn create(
     )
     .filter(|name| name.starts_with("refs/"));
     let start = base_ref.as_deref().unwrap_or(revision);
-    let base = if options.fetch_latest {
+    let base = if let Some(commit) = options.prefetched_base {
+        commit
+    } else if options.fetch_latest {
         fetch::fetch_branch_base(&source, start)?
     } else {
         git_stdout(
@@ -473,9 +581,15 @@ pub(crate) async fn create_session_worktree(
     branch_slug: Option<String>,
 ) -> Result<SessionWorktree, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _checkout = crate::session_worktree_remove::CHECKOUT_GATE
-            .read()
-            .map_err(|e| e.to_string())?;
+        // Perform any network fetch BEFORE acquiring the per-project checkout lock so
+        // slow remotes never block other operations in the same project.
+        let prefetched_base = if fetch_latest.unwrap_or(false) {
+            Some(prefetch_base(&cwd, &base)?)
+        } else {
+            None
+        };
+        let gate = crate::session_worktree_remove::checkout_lock(&project);
+        let _checkout = gate.read().map_err(|e| e.to_string())?;
         create(
             &storage()?,
             &project,
@@ -483,14 +597,39 @@ pub(crate) async fn create_session_worktree(
             &base,
             SetupOptions {
                 include_changes: include_changes.unwrap_or(false),
-                fetch_latest: fetch_latest.unwrap_or(false),
+                fetch_latest: false,
                 branch_slug,
+                prefetched_base,
             },
             crate::sessions::encoded_sessions_dir,
         )
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// Find the most recent `.jsonl` session file inside `cwd`'s encoded session directory
+/// when `record.session_path` was deleted and the user later started a new session there.
+fn resolve_latest_session_file(cwd: &Path, recorded: &Path) -> Option<PathBuf> {
+    if recorded.is_file() {
+        return Some(recorded.to_path_buf());
+    }
+    let dir = crate::sessions::encoded_sessions_dir(cwd);
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for entry in fs::read_dir(&dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") || !path.is_file() {
+            continue;
+        }
+        let mtime = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        if best.as_ref().is_none_or(|(prev, _)| mtime > *prev) {
+            best = Some((mtime, path));
+        }
+    }
+    best.map(|(_, p)| p)
 }
 
 #[derive(Serialize)]
@@ -500,6 +639,84 @@ pub(crate) struct WorktreeStatus {
     record: SessionWorktree,
     missing: bool,
     has_session: bool,
+    branch_exists: bool,
+    dirty_count: usize,
+    ignored_count: usize,
+    ahead_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_branch: Option<String>,
+}
+
+fn inspect_worktree_status(mut record: SessionWorktree) -> WorktreeStatus {
+    let missing = !record.tree.exists();
+    let mut current_branch: Option<String> = None;
+    let mut dirty_count = 0usize;
+    let mut ignored_count = 0usize;
+    let mut ahead_count = 0usize;
+
+    if !missing {
+        if let Some(synced) = sync_branch_any_non_protected(&record) {
+            record = synced;
+        }
+        current_branch = git_stdout(&record.tree, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+            .or_else(|| git_stdout(&record.tree, &["rev-parse", "--short", "HEAD"]));
+        if let Some(porcelain) = git_run(
+            &record.tree,
+            &[
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=normal",
+                "--ignored",
+                "--ignore-submodules=none",
+            ],
+        ) {
+            let mut entries = porcelain.split('\0').filter(|s| !s.is_empty());
+            while let Some(entry) = entries.next() {
+                if entry.starts_with("!!") {
+                    ignored_count += 1;
+                } else {
+                    dirty_count += 1;
+                    if entry.starts_with('R') || entry.starts_with('C') || entry.as_bytes().get(1) == Some(&b'R') || entry.as_bytes().get(1) == Some(&b'C') {
+                        let _ = entries.next();
+                    }
+                }
+            }
+        }
+        if !record.base.is_empty() {
+            if let Some(cnt) = git_stdout(&record.tree, &["rev-list", "--count", &format!("{}..HEAD", record.base)]) {
+                ahead_count = cnt.parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let branch_ref = format!("refs/heads/{}", record.branch);
+    let branch_exists = git_stdout(&record.source, &["rev-parse", "--verify", "--quiet", &branch_ref]).is_some();
+    if missing && branch_exists && !record.base.is_empty() {
+        if let Some(cnt) = git_stdout(&record.source, &["rev-list", "--count", &format!("{}..{}", record.base, record.branch)]) {
+            ahead_count = cnt.parse().unwrap_or(0);
+        }
+    }
+
+    let resolved_session = resolve_latest_session_file(&record.cwd, &record.session_path);
+    let has_session = resolved_session.is_some();
+    if let Some(path) = resolved_session {
+        if path != record.session_path {
+            record.session_path = path;
+            let _ = write_replace(&record.tree.with_extension("json"), &record);
+        }
+    }
+
+    WorktreeStatus {
+        record,
+        missing,
+        has_session,
+        branch_exists,
+        dirty_count,
+        ignored_count,
+        ahead_count,
+        current_branch,
+    }
 }
 
 #[tauri::command]
@@ -509,11 +726,7 @@ pub(crate) async fn list_session_worktrees(
     tauri::async_runtime::spawn_blocking(move || {
         Ok(project_worktrees(&project)?
             .into_iter()
-            .map(|record| WorktreeStatus {
-                missing: !record.tree.exists(),
-                has_session: record.session_path.is_file(),
-                record,
-            })
+            .map(inspect_worktree_status)
             .collect())
     })
     .await
@@ -545,7 +758,7 @@ fn normalize_worktree_compare_path(value: &str) -> String {
     normalized
 }
 
-fn same_worktree_path(listed: &str, expected: &str) -> bool {
+pub(crate) fn same_worktree_path(listed: &str, expected: &str) -> bool {
     let a = normalize_worktree_compare_path(listed);
     let b = normalize_worktree_compare_path(expected);
     if cfg!(windows) {
@@ -599,9 +812,8 @@ pub(crate) fn restore(record: &SessionWorktree) -> Result<(), String> {
 #[tauri::command]
 pub(crate) async fn restore_session_worktree(project: PathBuf, id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = crate::session_worktree_remove::CHECKOUT_GATE
-            .write()
-            .map_err(|e| e.to_string())?;
+        let gate = crate::session_worktree_remove::checkout_lock(&project);
+        let _guard = gate.write().map_err(|e| e.to_string())?;
         let record = project_worktrees(&project)?
             .into_iter()
             .find(|record| record.id == id)
