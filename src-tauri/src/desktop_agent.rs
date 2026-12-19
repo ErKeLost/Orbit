@@ -24,7 +24,9 @@ use tauri::{AppHandle, Emitter};
 
 use crate::bridge;
 use crate::desktop_capture::{self, CapturedDesktopFrame};
+use crate::desktop_decider::{self, DeciderCapabilities, DeciderError};
 use crate::desktop_input::{self, MouseBtn, PostTarget};
+use crate::desktop_memory::{self, RoutineRecorder};
 use crate::desktop_safety::{
     self, ActingLock, SafetyVerdict, StreamLineAccumulator, TypedLineTracker,
 };
@@ -73,6 +75,7 @@ pub struct DesktopAgentCapabilities {
     pub default_stt: String,
     pub live_options: Vec<LiveProviderOption>,
     pub default_live: String,
+    pub decider: DeciderCapabilities,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,6 +108,14 @@ pub struct DesktopAgentRunRequest {
     pub stream_planner: Option<bool>,
     #[serde(default)]
     pub fast_thinking_off: Option<bool>,
+    #[serde(default)]
+    pub decider_mode: Option<String>, // "auto" | "jev" | "gemini-decision" | "local"
+    #[serde(default)]
+    pub capture_scope: Option<String>, // "screen" | "app"
+    #[serde(default)]
+    pub target_app_pid: Option<i32>,
+    #[serde(default)]
+    pub target_app_name: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -135,10 +146,19 @@ pub struct DesktopAgentEventPayload {
     pub elapsed_ms: u64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DrawOpts {
+    pub id: Option<String>,
+    pub color: Option<String>,
+    pub width: Option<f64>,
+    pub keep: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Move { x: f64, y: f64 },
     Click { x: f64, y: f64, button: String, clicks: u32 },
+    PressElement { id: usize, x: f64, y: f64, role: String, name: String },
     Double { x: f64, y: f64 },
     Drag { x1: f64, y1: f64, x2: f64, y2: f64 },
     Scroll { x: f64, y: f64, dx: i32, dy: i32 },
@@ -148,13 +168,21 @@ pub enum Command {
     Press { keys: String },
     Open { target: String },
     Quit { target: String },
+    CopyRegion { x: f64, y: f64, w: f64, h: f64 },
     Wait { ms: u64 },
     Inspect { x: f64, y: f64, w: f64, h: f64 },
     Note { text: String },
-    Box { x: f64, y: f64, w: f64, h: f64, label: String },
-    Circle { x: f64, y: f64, r: f64, label: String },
-    Arrow { x1: f64, y1: f64, x2: f64, y2: f64, label: String },
-    StepBadge { num: u32, x: f64, y: f64, label: String },
+    Box { x: f64, y: f64, w: f64, h: f64, label: String, opts: DrawOpts },
+    Circle { x: f64, y: f64, r: f64, label: String, opts: DrawOpts },
+    Ellipse { x: f64, y: f64, w: f64, h: f64, label: String, opts: DrawOpts },
+    Line { x1: f64, y1: f64, x2: f64, y2: f64, label: String, opts: DrawOpts },
+    Arrow { x1: f64, y1: f64, x2: f64, y2: f64, label: String, opts: DrawOpts },
+    Stroke { kind: String, points: Vec<(f64, f64)>, label: String, opts: DrawOpts },
+    StepBadge { num: u32, x: f64, y: f64, label: String, opts: DrawOpts },
+    LabelTag { x: f64, y: f64, text: String, opts: DrawOpts },
+    Card { x: f64, y: f64, text: String, opts: DrawOpts },
+    TextDraw { x: f64, y: f64, text: String, opts: DrawOpts },
+    Erase { id: Option<String>, rect: Option<(f64, f64, f64, f64)> },
     Answer { text: String },
     ClearDraw,
     Say { text: String },
@@ -166,6 +194,7 @@ impl Command {
         matches!(
             self,
             Self::Click { .. }
+                | Self::PressElement { .. }
                 | Self::Double { .. }
                 | Self::Drag { .. }
                 | Self::Scroll { .. }
@@ -175,6 +204,7 @@ impl Command {
                 | Self::Press { .. }
                 | Self::Open { .. }
                 | Self::Quit { .. }
+                | Self::CopyRegion { .. }
         )
     }
 
@@ -188,6 +218,7 @@ impl Command {
                     format!("click {} {} {} x{}", x.round() as i32, y.round() as i32, button, clicks)
                 }
             }
+            Self::PressElement { id, .. } => format!("press #{id}"),
             Self::Double { x, y } => format!("double {} {}", x.round() as i32, y.round() as i32),
             Self::Drag { x1, y1, x2, y2 } => format!(
                 "drag {} {} {} {}",
@@ -210,6 +241,13 @@ impl Command {
             Self::Press { keys } => format!("press {keys}"),
             Self::Open { target } => format!("open \"{target}\""),
             Self::Quit { target } => format!("quit \"{target}\""),
+            Self::CopyRegion { x, y, w, h } => format!(
+                "copy {} {} {} {}",
+                x.round() as i32,
+                y.round() as i32,
+                w.round() as i32,
+                h.round() as i32
+            ),
             Self::Wait { ms } => format!("wait {ms}"),
             Self::Inspect { x, y, w, h } => format!(
                 "inspect {} {} {} {}",
@@ -219,7 +257,7 @@ impl Command {
                 h.round() as i32
             ),
             Self::Note { text } => format!("note \"{}\"", truncate_chars(text, 32)),
-            Self::Box { x, y, w, h, label } => format!(
+            Self::Box { x, y, w, h, label, .. } => format!(
                 "box {} {} {} {} \"{}\"",
                 x.round() as i32,
                 y.round() as i32,
@@ -227,14 +265,29 @@ impl Command {
                 h.round() as i32,
                 truncate_chars(label, 16)
             ),
-            Self::Circle { x, y, r, label } => format!(
+            Self::Circle { x, y, r, label, .. } => format!(
                 "circle {} {} {} \"{}\"",
                 x.round() as i32,
                 y.round() as i32,
                 r.round() as i32,
                 truncate_chars(label, 16)
             ),
-            Self::Arrow { x1, y1, x2, y2, label } => format!(
+            Self::Ellipse { x, y, w, h, label, .. } => format!(
+                "ellipse {} {} {} {} \"{}\"",
+                x.round() as i32,
+                y.round() as i32,
+                w.round() as i32,
+                h.round() as i32,
+                truncate_chars(label, 16)
+            ),
+            Self::Line { x1, y1, x2, y2, .. } => format!(
+                "line {} {} {} {}",
+                x1.round() as i32,
+                y1.round() as i32,
+                x2.round() as i32,
+                y2.round() as i32
+            ),
+            Self::Arrow { x1, y1, x2, y2, label, .. } => format!(
                 "arrow {} {} {} {} \"{}\"",
                 x1.round() as i32,
                 y1.round() as i32,
@@ -242,13 +295,41 @@ impl Command {
                 y2.round() as i32,
                 truncate_chars(label, 16)
             ),
-            Self::StepBadge { num, x, y, label } => format!(
+            Self::Stroke { kind, points, .. } => format!("{kind} ({} pts)", points.len()),
+            Self::StepBadge { num, x, y, label, .. } => format!(
                 "step {} {} {} \"{}\"",
                 num,
                 x.round() as i32,
                 y.round() as i32,
                 truncate_chars(label, 16)
             ),
+            Self::LabelTag { x, y, text, .. } => format!(
+                "label {} {} \"{}\"",
+                x.round() as i32,
+                y.round() as i32,
+                truncate_chars(text, 16)
+            ),
+            Self::Card { x, y, text, .. } => format!(
+                "card {} {} \"{}\"",
+                x.round() as i32,
+                y.round() as i32,
+                truncate_chars(text, 20)
+            ),
+            Self::TextDraw { x, y, text, .. } => format!(
+                "text {} {} \"{}\"",
+                x.round() as i32,
+                y.round() as i32,
+                truncate_chars(text, 20)
+            ),
+            Self::Erase { id: Some(id), .. } => format!("erase @{id}"),
+            Self::Erase { rect: Some((x, y, w, h)), .. } => format!(
+                "erase {} {} {} {}",
+                x.round() as i32,
+                y.round() as i32,
+                w.round() as i32,
+                h.round() as i32
+            ),
+            Self::Erase { .. } => "erase".into(),
             Self::Answer { text } => format!("answer \"{}\"", truncate_chars(text, 28)),
             Self::ClearDraw => "clear".into(),
             Self::Say { text } => format!("say \"{}\"", truncate_chars(text, 24)),
@@ -262,6 +343,13 @@ impl Command {
             Self::Click { button, .. } if button == "right" => "右键点击".into(),
             Self::Click { clicks, .. } if *clicks >= 2 => "双击目标".into(),
             Self::Click { .. } => "点击目标".into(),
+            Self::PressElement { name, .. } => {
+                if name.is_empty() {
+                    "原生点击控件".into()
+                } else {
+                    format!("点击「{}」", truncate_chars(name, 14))
+                }
+            }
             Self::Double { .. } => "双击目标".into(),
             Self::Drag { .. } => "拖拽元素".into(),
             Self::Scroll { dy, .. } if *dy >= 0 => "向下滚动".into(),
@@ -271,12 +359,16 @@ impl Command {
             Self::Press { keys } => format!("按键 {keys}"),
             Self::Open { target } => format!("打开 {target}"),
             Self::Quit { target } => format!("关闭 {target}"),
+            Self::CopyRegion { .. } => "复制截图区域".into(),
             Self::Wait { ms } => format!("等待 {ms}ms"),
             Self::Inspect { .. } => "放大查看细节".into(),
             Self::Note { text } => format!("记住「{}」", truncate_chars(text, 14)),
             Self::Box { label, .. }
             | Self::Circle { label, .. }
+            | Self::Ellipse { label, .. }
+            | Self::Line { label, .. }
             | Self::Arrow { label, .. }
+            | Self::Stroke { label, .. }
             | Self::StepBadge { label, .. } => {
                 if label.is_empty() {
                     "标注位置".into()
@@ -284,6 +376,10 @@ impl Command {
                     format!("标注「{}」", truncate_chars(label, 14))
                 }
             }
+            Self::LabelTag { text, .. } | Self::Card { text, .. } | Self::TextDraw { text, .. } => {
+                format!("标注「{}」", truncate_chars(text, 14))
+            }
+            Self::Erase { .. } => "擦除标注".into(),
             Self::Answer { text } => format!("解答「{}」", truncate_chars(text, 18)),
             Self::ClearDraw => "清除标注".into(),
             Self::Say { text } => truncate_chars(text, 22),
@@ -312,6 +408,8 @@ pub struct DesktopAgentRuntime {
     pending_confirm: Mutex<Option<PendingConfirm>>,
     history: Mutex<Vec<(String, String)>>,
     active_mode: Mutex<DesktopMode>,
+    target_app_pid: Mutex<Option<i32>>,
+    target_app_name: Mutex<Option<String>>,
     app: Mutex<Option<AppHandle>>,
 }
 
@@ -323,9 +421,27 @@ impl Default for DesktopAgentRuntime {
             pending_confirm: Mutex::new(None),
             history: Mutex::new(Vec::new()),
             active_mode: Mutex::new(DesktopMode::Drive),
+            target_app_pid: Mutex::new(None),
+            target_app_name: Mutex::new(None),
             app: Mutex::new(None),
         }
     }
+}
+
+pub fn set_session_target_app(pid: Option<i32>, name: Option<String>) {
+    let clean_pid = pid.filter(|&p| p > 0);
+    if let Ok(mut g) = runtime().target_app_pid.lock() {
+        *g = clean_pid;
+    }
+    if let Ok(mut g) = runtime().target_app_name.lock() {
+        *g = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    }
+}
+
+pub fn current_session_target_app() -> (Option<i32>, Option<String>) {
+    let pid = runtime().target_app_pid.lock().ok().and_then(|g| *g);
+    let name = runtime().target_app_name.lock().ok().and_then(|g| g.clone());
+    (pid, name)
 }
 
 fn runtime() -> &'static Arc<DesktopAgentRuntime> {
@@ -1082,6 +1198,7 @@ pub fn discover_capabilities() -> DesktopAgentCapabilities {
         default_stt,
         live_options,
         default_live,
+        decider: desktop_decider::discover_decider_capabilities(),
     }
 }
 
@@ -1111,32 +1228,38 @@ fn clean_line(raw: &str) -> String {
         .replace(['\u{2018}', '\u{2019}'], "'")
 }
 
-fn extract_quoted(rest: &str) -> Option<String> {
+fn extract_strict_quoted(rest: &str) -> Option<String> {
     let trimmed = rest.trim();
-    if let Some(start) = trimmed.find('"') {
-        let mut out = String::new();
-        let mut chars = trimmed[start + 1..].chars();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                match chars.next() {
-                    Some('n') => out.push('\n'),
-                    Some('t') => out.push('\t'),
-                    Some('"') => out.push('"'),
-                    Some('\\') => out.push('\\'),
-                    Some(other) => {
-                        out.push('\\');
-                        out.push(other);
-                    }
-                    None => break,
+    let start = trimmed.find('"')?;
+    let mut out = String::new();
+    let mut chars = trimmed[start + 1..].chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
                 }
-            } else if c == '"' {
-                return Some(out);
-            } else {
-                out.push(c);
+                None => break,
             }
+        } else if c == '"' {
+            return Some(out);
+        } else {
+            out.push(c);
         }
-        return Some(out);
     }
+    Some(out)
+}
+
+fn extract_quoted(rest: &str) -> Option<String> {
+    if let Some(q) = extract_strict_quoted(rest) {
+        return Some(q);
+    }
+    let trimmed = rest.trim();
     if !trimmed.is_empty() {
         Some(trimmed.to_string())
     } else {
@@ -1144,11 +1267,55 @@ fn extract_quoted(rest: &str) -> Option<String> {
     }
 }
 
+fn parse_draw_opts(rest: &str) -> DrawOpts {
+    // Strip quoted string so options inside quotes are never mistaken for draw flags
+    let mut outside = String::with_capacity(rest.len());
+    let mut in_q = false;
+    let mut esc = false;
+    for ch in rest.chars() {
+        if in_q {
+            if esc {
+                esc = false;
+            } else if ch == '\\' {
+                esc = true;
+            } else if ch == '"' {
+                in_q = false;
+            }
+        } else if ch == '"' {
+            in_q = true;
+            outside.push(' ');
+        } else {
+            outside.push(ch);
+        }
+    }
+    let mut opts = DrawOpts::default();
+    for tok in outside.split_whitespace() {
+        let low = tok.to_ascii_lowercase();
+        if low == "keep" {
+            opts.keep = true;
+        } else if let Some(id) = tok.strip_prefix('@') {
+            let clean = id.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+            if !clean.is_empty() {
+                opts.id = Some(clean.to_string());
+            }
+        } else if let Some(col) = low.strip_prefix("color=") {
+            if !col.is_empty() {
+                opts.color = Some(col.to_string());
+            }
+        } else if let Some(w_str) = low.strip_prefix("width=") {
+            if let Ok(w) = w_str.parse::<f64>() {
+                opts.width = Some(w.clamp(1.0, 28.0));
+            }
+        }
+    }
+    opts
+}
+
 fn parse_nums(s: &str) -> Vec<f64> {
     let quote_pos = s.find('"').unwrap_or(s.len());
     let head = &s[..quote_pos];
     head.split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')'))
-        .filter(|tok| !tok.is_empty())
+        .filter(|tok| !tok.is_empty() && !tok.starts_with('@') && !tok.contains('='))
         .filter_map(|tok| tok.parse::<f64>().ok())
         .collect()
 }
@@ -1281,11 +1448,12 @@ pub fn parse_command_line_with_elements(raw: &str, elements: &[AxElementItem]) -
         "note" => extract_quoted(rest).map(|text| Command::Note { text }),
         "press" | "key" | "hotkey" | "keypress" => {
             if let Some(el) = elem {
-                return Some(Command::Click {
+                return Some(Command::PressElement {
+                    id: el.id,
                     x: el.px + el.pw * 0.5,
                     y: el.py + el.ph * 0.5,
-                    button: "left".into(),
-                    clicks: 1,
+                    role: el.role.clone(),
+                    name: el.name.clone(),
                 });
             }
             let raw_k = extract_quoted(rest)
@@ -1301,17 +1469,25 @@ pub fn parse_command_line_with_elements(raw: &str, elements: &[AxElementItem]) -
         }
         "open" => extract_quoted(rest).map(|target| Command::Open { target }),
         "quit" | "close_app" | "closeapp" => extract_quoted(rest).map(|target| Command::Quit { target }),
+        "copy" if nums.len() >= 4 => Some(Command::CopyRegion {
+            x: nums[0],
+            y: nums[1],
+            w: nums[2],
+            h: nums[3],
+        }),
         "wait" | "sleep" if !nums.is_empty() => {
-            Some(Command::Wait { ms: (nums[0].round() as u64).clamp(50, 8_000) })
+            Some(Command::Wait { ms: (nums[0].round() as u64).clamp(50, 10_000) })
         }
         "box" | "highlight" | "rect" => {
+            let opts = parse_draw_opts(rest);
             if let Some(el) = elem {
                 Some(Command::Box {
                     x: el.px,
                     y: el.py,
                     w: el.pw,
                     h: el.ph,
-                    label: extract_quoted(rest).unwrap_or_else(|| el.name.clone()),
+                    label: extract_strict_quoted(rest).unwrap_or_else(|| el.name.clone()),
+                    opts,
                 })
             } else if nums.len() >= 4 {
                 Some(Command::Box {
@@ -1319,53 +1495,167 @@ pub fn parse_command_line_with_elements(raw: &str, elements: &[AxElementItem]) -
                     y: nums[1],
                     w: nums[2],
                     h: nums[3],
-                    label: extract_quoted(rest).unwrap_or_default(),
+                    label: extract_strict_quoted(rest).unwrap_or_default(),
+                    opts,
                 })
             } else {
                 None
             }
         }
         "circle" => {
+            let opts = parse_draw_opts(rest);
             if let Some(el) = elem {
                 Some(Command::Circle {
                     x: el.px + el.pw * 0.5,
                     y: el.py + el.ph * 0.5,
                     r: (el.pw.max(el.ph) * 0.55).max(20.0),
-                    label: extract_quoted(rest).unwrap_or_else(|| el.name.clone()),
+                    label: extract_strict_quoted(rest).unwrap_or_else(|| el.name.clone()),
+                    opts,
                 })
             } else if nums.len() >= 3 {
                 Some(Command::Circle {
                     x: nums[0],
                     y: nums[1],
                     r: nums[2],
-                    label: extract_quoted(rest).unwrap_or_default(),
+                    label: extract_strict_quoted(rest).unwrap_or_default(),
+                    opts,
                 })
             } else {
                 None
             }
         }
+        "ellipse" | "oval" => {
+            let opts = parse_draw_opts(rest);
+            if let Some(el) = elem {
+                Some(Command::Ellipse {
+                    x: el.px,
+                    y: el.py,
+                    w: el.pw,
+                    h: el.ph,
+                    label: extract_strict_quoted(rest).unwrap_or_else(|| el.name.clone()),
+                    opts,
+                })
+            } else if nums.len() >= 4 {
+                Some(Command::Ellipse {
+                    x: nums[0],
+                    y: nums[1],
+                    w: nums[2],
+                    h: nums[3],
+                    label: extract_strict_quoted(rest).unwrap_or_default(),
+                    opts,
+                })
+            } else {
+                None
+            }
+        }
+        "line" if nums.len() >= 4 => Some(Command::Line {
+            x1: nums[0],
+            y1: nums[1],
+            x2: nums[2],
+            y2: nums[3],
+            label: extract_strict_quoted(rest).unwrap_or_default(),
+            opts: parse_draw_opts(rest),
+        }),
         "arrow" if nums.len() >= 4 => Some(Command::Arrow {
             x1: nums[0],
             y1: nums[1],
             x2: nums[2],
             y2: nums[3],
-            label: extract_quoted(rest).unwrap_or_default(),
+            label: extract_strict_quoted(rest).unwrap_or_default(),
+            opts: parse_draw_opts(rest),
         }),
+        "stroke" | "pen" | "marker" if nums.len() >= 4 => {
+            let opts = parse_draw_opts(rest);
+            let mut pts = Vec::new();
+            if verb_raw == "stroke" {
+                for pair in nums.as_chunks::<2>().0 {
+                    pts.push((pair[0], pair[1]));
+                }
+            } else {
+                // `pen X Y DX DY DX DY ...` / `marker X Y DX DY ...` (relative deltas!)
+                let mut cx = nums[0];
+                let mut cy = nums[1];
+                pts.push((cx, cy));
+                for pair in nums[2..].as_chunks::<2>().0 {
+                    cx += pair[0];
+                    cy += pair[1];
+                    pts.push((cx, cy));
+                }
+            }
+            (pts.len() >= 2).then_some(Command::Stroke {
+                kind: verb_raw,
+                points: pts,
+                label: extract_strict_quoted(rest).unwrap_or_default(),
+                opts,
+            })
+        }
         "step" => {
+            let opts = parse_draw_opts(rest);
             if let Some(el) = elem {
                 let num = nums.first().map(|v| v.round().clamp(1.0, 99.0) as u32).unwrap_or(1);
                 Some(Command::StepBadge {
                     num,
                     x: el.px + el.pw * 0.5,
                     y: el.py + el.ph * 0.5,
-                    label: extract_quoted(rest).unwrap_or_else(|| el.name.clone()),
+                    label: extract_strict_quoted(rest).unwrap_or_else(|| el.name.clone()),
+                    opts,
                 })
             } else if nums.len() >= 3 {
                 Some(Command::StepBadge {
                     num: nums[0].round().clamp(1.0, 99.0) as u32,
                     x: nums[1],
                     y: nums[2],
-                    label: extract_quoted(rest).unwrap_or_default(),
+                    label: extract_strict_quoted(rest).unwrap_or_default(),
+                    opts,
+                })
+            } else {
+                None
+            }
+        }
+        "label" | "tag" => {
+            let opts = parse_draw_opts(rest);
+            let text = extract_quoted(rest)?;
+            if let Some(el) = elem {
+                Some(Command::LabelTag {
+                    x: el.px + el.pw * 0.5,
+                    y: el.py + el.ph * 0.5,
+                    text,
+                    opts,
+                })
+            } else if nums.len() >= 2 {
+                Some(Command::LabelTag { x: nums[0], y: nums[1], text, opts })
+            } else {
+                None
+            }
+        }
+        "card" => {
+            let opts = parse_draw_opts(rest);
+            let text = extract_quoted(rest)?;
+            if let Some(el) = elem {
+                Some(Command::Card { x: el.px, y: el.py + el.ph + 8.0, text, opts })
+            } else if nums.len() >= 2 {
+                Some(Command::Card { x: nums[0], y: nums[1], text, opts })
+            } else {
+                None
+            }
+        }
+        "text" => {
+            let opts = parse_draw_opts(rest);
+            let text = extract_quoted(rest)?;
+            if nums.len() >= 2 {
+                Some(Command::TextDraw { x: nums[0], y: nums[1], text, opts })
+            } else {
+                None
+            }
+        }
+        "erase" => {
+            let opts = parse_draw_opts(rest);
+            if let Some(id) = opts.id {
+                Some(Command::Erase { id: Some(id), rect: None })
+            } else if nums.len() >= 4 {
+                Some(Command::Erase {
+                    id: None,
+                    rect: Some((nums[0], nums[1], nums[2], nums[3])),
                 })
             } else {
                 None
@@ -2001,12 +2291,29 @@ pub fn collect_ax_elements_for_frame(
 }
 
 /// Fast zero-subprocess capture using `desktop_capture` (live SCStream ring or ~12 ms CG snapshot)
-/// + ALWAYS fresh AX elements when `include_ax` is true (fixes Turn 1 zero-AX bug!).
+/// + ALWAYS fresh AX elements when `include_ax` is true (supports Private Single-App & Background target PID!).
 pub fn capture_screen_blocking(include_ax: bool) -> Result<ScreenCapture, String> {
     let t0 = Instant::now();
     let frame = desktop_capture::grab_fresh_frame(Duration::from_millis(350))?;
-    let (frontmost_app, frontmost_pid) =
-        frontmost_app_info().unwrap_or_else(|| ("Unknown".into(), None));
+    let (scoped_pid, scoped_name) = current_session_target_app();
+    let capture_pid = desktop_capture::current_target_app_pid().or(scoped_pid);
+    let (frontmost_app, frontmost_pid) = if let Some(pid) = capture_pid {
+        let name = scoped_name
+            .or_else(|| {
+                desktop_capture::list_running_apps()
+                    .into_iter()
+                    .find(|a| a.pid == pid)
+                    .map(|a| a.name)
+            })
+            .unwrap_or_else(|| {
+                frontmost_app_info()
+                    .map(|(n, _)| n)
+                    .unwrap_or_else(|| "TargetApp".into())
+            });
+        (name, Some(pid))
+    } else {
+        frontmost_app_info().unwrap_or_else(|| ("Unknown".into(), None))
+    };
     let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
     let ax_elements = if include_ax {
         frontmost_pid
@@ -2249,16 +2556,288 @@ pub fn frontmost_app_info() -> Option<(String, Option<i32>)> {
 }
 
 // ============================================================================
-// Native Tagged OS Execution (`desktop_input`)
+// Native macOS Accessibility Element Execution (Freefall `Executor.swift:480-620`)
 // ============================================================================
 
-pub fn execute_os_input(cmd: &Command, cap: Option<&ScreenCapture>, start_user_events: u64) -> Result<(), String> {
+#[cfg(target_os = "macos")]
+mod native_ax_exec {
+    use std::ffi::{c_char, c_void};
+    use std::time::{Duration, Instant};
+
+    type CFTypeRef = *const c_void;
+    type CFIndex = isize;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
+        fn AXUIElementSetMessagingTimeout(element: CFTypeRef, timeout_in_seconds: f32) -> i32;
+        fn AXUIElementCopyElementAtPosition(
+            application: CFTypeRef,
+            x: f32,
+            y: f32,
+            element: *mut CFTypeRef,
+        ) -> i32;
+        fn AXUIElementCopyAttributeValue(
+            element: CFTypeRef,
+            attribute: CFTypeRef,
+            value: *mut CFTypeRef,
+        ) -> i32;
+        fn AXUIElementSetAttributeValue(
+            element: CFTypeRef,
+            attribute: CFTypeRef,
+            value: CFTypeRef,
+        ) -> i32;
+        fn AXUIElementPerformAction(element: CFTypeRef, action: CFTypeRef) -> i32;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        static kCFBooleanTrue: CFTypeRef;
+        fn CFRelease(cf: CFTypeRef);
+        fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFStringGetTypeID() -> usize;
+        fn CFStringCreateWithBytes(
+            alloc: CFTypeRef,
+            bytes: *const u8,
+            num_bytes: CFIndex,
+            encoding: u32,
+            is_external: bool,
+        ) -> CFTypeRef;
+        fn CFStringGetLength(s: CFTypeRef) -> CFIndex;
+        fn CFStringGetMaximumSizeForEncoding(len: CFIndex, encoding: u32) -> CFIndex;
+        fn CFStringGetCString(
+            s: CFTypeRef,
+            buf: *mut c_char,
+            buf_size: CFIndex,
+            encoding: u32,
+        ) -> bool;
+    }
+
+    unsafe fn cfstr(s: &str) -> CFTypeRef {
+        CFStringCreateWithBytes(
+            std::ptr::null(),
+            s.as_ptr(),
+            s.len() as CFIndex,
+            K_CF_STRING_ENCODING_UTF8,
+            false,
+        )
+    }
+
+    unsafe fn ax_string_attr(el: CFTypeRef, attr: &str) -> Option<String> {
+        let key = cfstr(attr);
+        let mut val: CFTypeRef = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(el, key, &mut val);
+        CFRelease(key);
+        if err != 0 || val.is_null() {
+            return None;
+        }
+        let out = if CFGetTypeID(val) == CFStringGetTypeID() {
+            let len = CFStringGetLength(val);
+            let max_sz = CFStringGetMaximumSizeForEncoding(len, K_CF_STRING_ENCODING_UTF8) + 1;
+            if max_sz > 0 && max_sz <= 65536 {
+                let mut buf = vec![0u8; max_sz as usize];
+                if CFStringGetCString(val, buf.as_mut_ptr().cast::<c_char>(), max_sz, K_CF_STRING_ENCODING_UTF8) {
+                    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                    Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        CFRelease(val);
+        out
+    }
+
+    unsafe fn ax_parent(el: CFTypeRef) -> Option<CFTypeRef> {
+        let key = cfstr("AXParent");
+        let mut val: CFTypeRef = std::ptr::null();
+        let err = AXUIElementCopyAttributeValue(el, key, &mut val);
+        CFRelease(key);
+        if err == 0 && !val.is_null() {
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn is_pressable_role(role: &str) -> bool {
+        matches!(
+            role,
+            "AXButton"
+                | "AXLink"
+                | "AXCheckBox"
+                | "AXRadioButton"
+                | "AXTab"
+                | "AXMenuItem"
+                | "AXMenuBarItem"
+                | "AXPopUpButton"
+                | "AXMenuButton"
+                | "AXDisclosureTriangle"
+                | "AXRow"
+                | "AXCell"
+        )
+    }
+
+    fn is_text_role(role: &str) -> bool {
+        matches!(role, "AXTextField" | "AXSearchField" | "AXTextArea" | "AXComboBox")
+    }
+
+    /// Locate the AX element at `(sx, sy)` inside `pid`, walking up to 4 parents to find
+    /// a control matching `want_text` or `is_pressable_role` (Freefall `Executor.swift:485`).
+    unsafe fn hit_ax_control(pid: i32, sx: f64, sy: f64, want_text: bool) -> Option<CFTypeRef> {
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return None;
+        }
+        AXUIElementSetMessagingTimeout(app, 0.35);
+        let mut cur: CFTypeRef = std::ptr::null();
+        let err = AXUIElementCopyElementAtPosition(app, sx as f32, sy as f32, &mut cur);
+        CFRelease(app);
+        if err != 0 || cur.is_null() {
+            return None;
+        }
+        let first = CFRetain(cur);
+        for _ in 0..5 {
+            if let Some(role) = ax_string_attr(cur, "AXRole") {
+                if (want_text && is_text_role(&role))
+                    || (!want_text && (is_pressable_role(&role) || is_text_role(&role)))
+                {
+                    CFRelease(first);
+                    return Some(cur);
+                }
+            }
+            if let Some(parent) = ax_parent(cur) {
+                CFRelease(cur);
+                cur = parent;
+            } else {
+                break;
+            }
+        }
+        CFRelease(cur);
+        Some(first)
+    }
+
+    /// Native AX `press #N` (zero cursor movement!). On text fields, focuses via AXFocused.
+    pub fn try_press(pid: i32, sx: f64, sy: f64) -> bool {
+        unsafe {
+            let Some(el) = hit_ax_control(pid, sx, sy, false) else {
+                return false;
+            };
+            AXUIElementSetMessagingTimeout(el, 0.4);
+            let role = ax_string_attr(el, "AXRole").unwrap_or_default();
+            let ok = if is_text_role(&role) {
+                let k = cfstr("AXFocused");
+                let err = AXUIElementSetAttributeValue(el, k, kCFBooleanTrue);
+                CFRelease(k);
+                err == 0
+            } else {
+                let act = cfstr("AXPress");
+                let err = AXUIElementPerformAction(el, act);
+                CFRelease(act);
+                err == 0
+            };
+            CFRelease(el);
+            ok
+        }
+    }
+
+    /// Native AX `focus #N` (zero cursor movement!).
+    pub fn try_focus(pid: i32, sx: f64, sy: f64) -> bool {
+        unsafe {
+            let Some(el) = hit_ax_control(pid, sx, sy, true) else {
+                return false;
+            };
+            AXUIElementSetMessagingTimeout(el, 0.4);
+            let k = cfstr("AXFocused");
+            let err = AXUIElementSetAttributeValue(el, k, kCFBooleanTrue);
+            CFRelease(k);
+            CFRelease(el);
+            err == 0
+        }
+    }
+
+    /// Native AX `type #N "text"` (Freefall `Executor.swift:560-615` with 200 ms settle verification!).
+    /// Never double-types: only returns `false` if AX value did NOT land after settling.
+    pub fn try_type(pid: i32, sx: f64, sy: f64, text: &str) -> bool {
+        if text.is_empty() || text.contains('\n') || text.contains('\r') {
+            return false;
+        }
+        unsafe {
+            let Some(el) = hit_ax_control(pid, sx, sy, true) else {
+                return false;
+            };
+            AXUIElementSetMessagingTimeout(el, 0.4);
+            let role = ax_string_attr(el, "AXRole").unwrap_or_default();
+            if !is_text_role(&role) {
+                CFRelease(el);
+                return false;
+            }
+            let k_focus = cfstr("AXFocused");
+            let _ = AXUIElementSetAttributeValue(el, k_focus, kCFBooleanTrue);
+            CFRelease(k_focus);
+
+            let before = ax_string_attr(el, "AXValue").unwrap_or_default();
+            let val_cf = cfstr(text);
+            let k_sel = cfstr("AXSelectedText");
+            let mut set_err = AXUIElementSetAttributeValue(el, k_sel, val_cf);
+            CFRelease(k_sel);
+            if set_err != 0 {
+                let k_val = cfstr("AXValue");
+                set_err = AXUIElementSetAttributeValue(el, k_val, val_cf);
+                CFRelease(k_val);
+            }
+            CFRelease(val_cf);
+
+            if set_err != 0 {
+                CFRelease(el);
+                return false;
+            }
+
+            // Poll up to 200 ms (`axTypeSettleTimeout`) to confirm the app accepted the value!
+            let deadline = Instant::now() + Duration::from_millis(200);
+            let mut landed = false;
+            while Instant::now() < deadline {
+                if let Some(after) = ax_string_attr(el, "AXValue") {
+                    if after.contains(text) || (after != before && !after.is_empty()) {
+                        landed = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            CFRelease(el);
+            landed
+        }
+    }
+}
+
+// ============================================================================
+// Native Tagged OS Execution (`desktop_input` + Native AX + Background Mode)
+// ============================================================================
+
+/// Execute one OS-level input/open/quit/copy action.
+/// Returns `Ok(Some(note))` when the executor wants to inject a Freefall feedback note
+/// (e.g. Freefall `67d3757` `BACKGROUND_OPENED` note in Background mode).
+pub fn execute_os_input(
+    cmd: &Command,
+    cap: Option<&ScreenCapture>,
+    mode: DesktopMode,
+    target_pid: Option<i32>,
+    start_user_events: u64,
+) -> Result<Option<String>, String> {
     #[cfg(target_os = "macos")]
     {
         let needs_ax = matches!(
             cmd,
             Command::Move { .. }
                 | Command::Click { .. }
+                | Command::PressElement { .. }
                 | Command::Double { .. }
                 | Command::Drag { .. }
                 | Command::Scroll { .. }
@@ -2283,27 +2862,67 @@ pub fn execute_os_input(cmd: &Command, cap: Option<&ScreenCapture>, start_user_e
             (x, y)
         }
     };
-    let target = PostTarget::System;
+    let effective_pid = target_pid
+        .or_else(desktop_capture::current_target_app_pid)
+        .or_else(|| cap.and_then(|c| c.frontmost_pid));
+    let is_bg = mode == DesktopMode::Background;
+    let pointer_target = if is_bg {
+        effective_pid.map(PostTarget::Process).unwrap_or(PostTarget::System)
+    } else {
+        PostTarget::System
+    };
+    let key_target = if is_bg || desktop_capture::current_target_app_pid().is_some() {
+        effective_pid.map(PostTarget::Process).unwrap_or(PostTarget::System)
+    } else {
+        PostTarget::System
+    };
 
     match cmd {
         Command::Move { x, y } => {
+            if is_bg {
+                return Ok(None);
+            }
             let (sx, sy) = to_pt(*x, *y);
-            desktop_input::move_to(sx, sy, target)
+            desktop_input::move_to(sx, sy, pointer_target)?;
+            Ok(None)
+        }
+        Command::PressElement { x, y, .. } => {
+            let (sx, sy) = to_pt(*x, *y);
+            #[cfg(target_os = "macos")]
+            if let Some(pid) = effective_pid {
+                if native_ax_exec::try_press(pid, sx, sy) {
+                    return Ok(None);
+                }
+            }
+            desktop_input::click(sx, sy, MouseBtn::Left, 1, pointer_target)?;
+            Ok(None)
         }
         Command::Click { x, y, button, clicks } => {
             let (sx, sy) = to_pt(*x, *y);
-            desktop_input::click(sx, sy, MouseBtn::from_str_lossy(button), *clicks, target)
+            // In Background mode, try native AX press first so the physical pointer never moves!
+            #[cfg(target_os = "macos")]
+            if is_bg && button == "left" && *clicks == 1 {
+                if let Some(pid) = effective_pid {
+                    if native_ax_exec::try_press(pid, sx, sy) {
+                        return Ok(None);
+                    }
+                }
+            }
+            desktop_input::click(sx, sy, MouseBtn::from_str_lossy(button), *clicks, pointer_target)?;
+            Ok(None)
         }
         Command::Double { x, y } => {
             let (sx, sy) = to_pt(*x, *y);
-            desktop_input::click(sx, sy, MouseBtn::Left, 2, target)
+            desktop_input::click(sx, sy, MouseBtn::Left, 2, pointer_target)?;
+            Ok(None)
         }
         Command::Drag { x1, y1, x2, y2 } => {
             let (sx1, sy1) = to_pt(*x1, *y1);
             let (sx2, sy2) = to_pt(*x2, *y2);
-            desktop_input::drag(sx1, sy1, sx2, sy2, MouseBtn::Left, target, || {
+            desktop_input::drag(sx1, sy1, sx2, sy2, MouseBtn::Left, pointer_target, || {
                 killswitch::user_event_count() != start_user_events
-            })
+            })?;
+            Ok(None)
         }
         Command::Scroll { x, y, dx, dy } => {
             let (sx, sy) = if *x < 0.0 || *y < 0.0 {
@@ -2311,34 +2930,76 @@ pub fn execute_os_input(cmd: &Command, cap: Option<&ScreenCapture>, start_user_e
             } else {
                 to_pt(*x, *y)
             };
-            desktop_input::scroll(sx, sy, *dx, *dy, target)
+            desktop_input::scroll(sx, sy, *dx, *dy, pointer_target)?;
+            Ok(None)
         }
         Command::Focus { x, y } => {
             let (sx, sy) = to_pt(*x, *y);
-            desktop_input::click(sx, sy, MouseBtn::Left, 1, target)
+            #[cfg(target_os = "macos")]
+            if let Some(pid) = effective_pid {
+                if native_ax_exec::try_focus(pid, sx, sy) {
+                    return Ok(None);
+                }
+            }
+            desktop_input::click(sx, sy, MouseBtn::Left, 1, pointer_target)?;
+            Ok(None)
         }
         Command::TypeAt { x, y, text } => {
             let (sx, sy) = to_pt(*x, *y);
-            desktop_input::click(sx, sy, MouseBtn::Left, 1, target)?;
+            #[cfg(target_os = "macos")]
+            if let Some(pid) = effective_pid {
+                if native_ax_exec::try_type(pid, sx, sy, text) {
+                    return Ok(None);
+                }
+            }
+            desktop_input::click(sx, sy, MouseBtn::Left, 1, pointer_target)?;
             std::thread::sleep(Duration::from_millis(25));
-            let front = frontmost_app_info()
-                .map(|(n, _)| n.to_ascii_lowercase())
+            let front = cap
+                .map(|c| c.frontmost_app.to_ascii_lowercase())
+                .or_else(|| frontmost_app_info().map(|(n, _)| n.to_ascii_lowercase()))
                 .unwrap_or_default();
             let is_calc = front.contains("calculator") || front.contains("计算器");
-            desktop_input::type_text(text, target, is_calc, || {
+            desktop_input::type_text(text, key_target, is_calc, || {
                 killswitch::user_event_count() != start_user_events
-            })
+            })?;
+            Ok(None)
         }
         Command::Type { text } => {
-            let front = frontmost_app_info()
-                .map(|(n, _)| n.to_ascii_lowercase())
+            let front = cap
+                .map(|c| c.frontmost_app.to_ascii_lowercase())
+                .or_else(|| frontmost_app_info().map(|(n, _)| n.to_ascii_lowercase()))
                 .unwrap_or_default();
             let is_calc = front.contains("calculator") || front.contains("计算器");
-            desktop_input::type_text(text, target, is_calc, || {
+            desktop_input::type_text(text, key_target, is_calc, || {
                 killswitch::user_event_count() != start_user_events
-            })
+            })?;
+            Ok(None)
         }
-        Command::Press { keys } => desktop_input::press_chord(keys, target),
+        Command::Press { keys } => {
+            desktop_input::press_chord(keys, key_target)?;
+            Ok(None)
+        }
+        Command::CopyRegion { x, y, w, h } => {
+            let frame = desktop_capture::shared_ring()
+                .newest()
+                .ok_or_else(|| "当前没有可用画面，无法复制截图区域".to_string())?;
+            let (px, py, pw, ph) = match cap.map(|c| c.coord_space).unwrap_or(CoordSpace::Pixels) {
+                CoordSpace::Norm1000 => (
+                    ((x / 1000.0).clamp(0.0, 1.0) * f64::from(frame.width)).round() as u32,
+                    ((y / 1000.0).clamp(0.0, 1.0) * f64::from(frame.height)).round() as u32,
+                    ((w / 1000.0).clamp(0.01, 1.0) * f64::from(frame.width)).round().max(16.0) as u32,
+                    ((h / 1000.0).clamp(0.01, 1.0) * f64::from(frame.height)).round().max(16.0) as u32,
+                ),
+                CoordSpace::Pixels => (
+                    x.max(0.0).round() as u32,
+                    y.max(0.0).round() as u32,
+                    w.max(16.0).round() as u32,
+                    h.max(16.0).round() as u32,
+                ),
+            };
+            desktop_capture::copy_region_to_clipboard(&frame.jpeg, [px, py, pw, ph])?;
+            Ok(None)
+        }
         Command::Open { target: raw_target } => {
             let resolved = resolve_platform_app_name(raw_target);
             let is_url_or_path = resolved.starts_with("http://")
@@ -2350,6 +3011,10 @@ pub fn execute_os_input(cmd: &Command, cap: Option<&ScreenCapture>, start_user_e
             #[cfg(target_os = "macos")]
             {
                 let mut command = std::process::Command::new("/usr/bin/open");
+                if is_bg {
+                    // Exact Freefall `67d3757`: launch/open behind current window without stealing focus!
+                    command.arg("-g");
+                }
                 if is_url_or_path {
                     command.arg(&resolved);
                 } else {
@@ -2364,7 +3029,11 @@ pub fn execute_os_input(cmd: &Command, cap: Option<&ScreenCapture>, start_user_e
             #[cfg(target_os = "windows")]
             {
                 let mut command = std::process::Command::new("cmd");
-                command.args(["/C", "start", "", &resolved]);
+                if is_bg {
+                    command.args(["/C", "start", "/MIN", "", &resolved]);
+                } else {
+                    command.args(["/C", "start", "", &resolved]);
+                }
                 crate::hide_window_console(&mut command);
                 let out = command.output().map_err(|e| format!("打开 {resolved} 失败：{e}"))?;
                 if !out.status.success() {
@@ -2376,6 +3045,29 @@ pub fn execute_os_input(cmd: &Command, cap: Option<&ScreenCapture>, start_user_e
             {
                 let _ = (is_url_or_path, prev_app);
                 return Err(format!("当前平台暂不支持自动打开「{resolved}」"));
+            }
+            if is_bg && !is_url_or_path {
+                // Freefall `7b05b12` + `67d3757`: wait up to 3s for background app PID so subsequent
+                // `CGEventPostToPid` keys land in it without bringing it forward!
+                let target_low = raw_target.to_ascii_lowercase();
+                let resolved_low = resolved.to_ascii_lowercase();
+                let deadline = Instant::now() + Duration::from_millis(3000);
+                while Instant::now() < deadline {
+                    if let Some(found) = desktop_capture::list_running_apps().into_iter().find(|a| {
+                        let n = a.name.to_ascii_lowercase();
+                        n == resolved_low || n.contains(&resolved_low) || n.contains(&target_low)
+                    }) {
+                        set_session_target_app(Some(found.pid), Some(found.name.clone()));
+                        if desktop_capture::current_target_app_pid().is_some() {
+                            let _ = desktop_capture::start_stream_for(false, Some(found.pid));
+                        }
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                return Ok(Some(format!(
+                    "open \"{raw_target}\" ran. In Background mode the app opens but stays behind the window in front, so the screenshot may still show another app in front: that is expected. Keys and typing now go to it."
+                )));
             }
             if is_url_or_path {
                 std::thread::sleep(Duration::from_millis(650));
@@ -2397,7 +3089,7 @@ pub fn execute_os_input(cmd: &Command, cap: Option<&ScreenCapture>, start_user_e
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Ok(())
+            Ok(None)
         }
         Command::Quit { target: raw_target } => {
             let resolved = resolve_platform_app_name(raw_target);
@@ -2454,9 +3146,9 @@ pub fn execute_os_input(cmd: &Command, cap: Option<&ScreenCapture>, start_user_e
                 return Err(format!("当前平台暂不支持自动关闭「{resolved}」"));
             }
             std::thread::sleep(Duration::from_millis(150));
-            Ok(())
+            Ok(None)
         }
-        _ => Ok(()),
+        _ => Ok(None),
     }
 }
 
@@ -2494,7 +3186,8 @@ fn build_system_prompt(
     };
     let mode_rules = match mode {
         DesktopMode::Drive => format!("Mode: Drive (real mouse and keyboard control on {os_name})."),
-        DesktopMode::Guide => "Mode: Guide (NEVER click, type, press, or open apps; ONLY use box, circle, arrow, step, answer, say, clear, and done to teach visually on screen).".to_string(),
+        DesktopMode::Background => "Mode: background. You act inside app windows while the user keeps their own pointer and keyboard focus. Keys go to the app you last opened or clicked in, so system-wide shortcuts (Spotlight, cmd+tab, Mission Control) are refused: open an app with open \"Name\". An app you open stays behind the window in front (never comes to front), and keys go to it all the same: never open it again to bring it forward.".to_string(),
+        DesktopMode::Guide => "Mode: Guide (NEVER click, type, press, or open apps; ONLY use box, circle, ellipse, line, arrow, stroke, pen, marker, step, label, card, text, answer, erase, clear, say, and done to teach visually on screen).".to_string(),
         DesktopMode::DryRun => "Mode: Dry-run (plan normal commands; Orbit will animate and preview them without actually clicking).".to_string(),
     };
     let coord_line = match coord_space {
@@ -2521,7 +3214,8 @@ fn build_system_prompt(
          open \"https://example.com\" (open a URL directly — ALWAYS use this when the user gives a URL!)\n\
          open \"AppName\"             (open/focus a {os_name} app, e.g. {open_examples})\n\
          quit \"AppName\"             (cleanly quit a {os_name} app; never blindly press {quit_chord})\n\
-         press #N | type #N \"text\" | focus #N  (act directly on accessibility element #N; fastest & never misses)\n\
+         copy X Y W H               (copy that region of the screenshot to clipboard as an image; paste with press {mod_key}+v)\n\
+         press #N | type #N \"text\" | focus #N  (act directly via native Accessibility on #N without moving mouse; fastest & never misses)\n\
          click #N | click X Y [left|right|middle]\n\
          double #N | double X Y\n\
          move #N | move X Y\n\
@@ -2529,15 +3223,15 @@ fn build_system_prompt(
          scroll X Y DX DY           (DY > 0 scrolls down in pixels, e.g. 360)\n\
          type \"text\"                (types exact text into focused field; in Calculator: type \"1+1=\")\n\
          press KEY[+KEY]            (e.g. press {mod_key}+l for address bar, press {mod_key}+t for new tab, press return)\n\
-         wait MS                    (max 4000)\n\
+         wait MS                    (max 10000)\n\
          inspect X Y W H            (zoom into a small/dense region; you get the zoomed crop next turn)\n\
          note \"text\"                (remember an observation for later turns)\n\
-         box #N \"label\" | box X Y W H \"label\"\n\
-         circle #N \"label\" | circle X Y R \"label\"\n\
-         arrow X1 Y1 X2 Y2 \"label\"\n\
-         step K #N \"label\" | step K X Y \"label\"  (numbered guide badge K)\n\
+         box #N \"label\" | box X Y W H \"label\" [color=red|@id|keep]\n\
+         circle #N \"label\" | circle X Y R \"label\" | ellipse X Y W H \"label\"\n\
+         line X1 Y1 X2 Y2 | arrow X1 Y1 X2 Y2 \"label\" | stroke X1 Y1 X2 Y2 ... | pen X Y DX DY ... | marker X Y DX DY ...\n\
+         step K #N \"label\" | step K X Y \"label\" | label X Y \"text\" | card X Y \"text\" | text X Y \"text\"\n\
          answer \"完整中文回答\"       (written answer card shown on screen)\n\
-         clear                      (erase drawings)\n\
+         erase @id | erase X Y W H | clear\n\
          say \"简短中文回复\"\n\
          done \"简短中文总结\"         (when the whole task is finished; Orbit verifies on the post-action screenshot)\n\n\
          Precision & Speed Rules:\n\
@@ -3126,78 +3820,11 @@ pub async fn single_shot_vision(
 }
 
 // ============================================================================
-// Freefall Fast Decider (`decide/gemini_decisions.py` — 0 output tokens!)
+// Freefall Fast Decider Delegates (TypeSafe Jev + Google Gemini Decisions)
 // ============================================================================
 
-/// 0 = untested, 1 = gemini-decision-2 ok, 2 = gemini-decision-1 ok, 3 = unavailable on key
-static GEMINI_DECISIONS_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-async fn call_gemini_decisions(
-    questions: Value,
-    text: &str,
-    jpeg_b64: Option<&str>,
-) -> Option<(Value, &'static str)> {
-    let state = GEMINI_DECISIONS_STATE.load(Ordering::Acquire);
-    if state == 3 {
-        return None;
-    }
-    let auth = read_agent_json("auth.json");
-    let key = provider_api_key(&auth, "Google")?;
-    let models_to_try: &[(&str, u8)] = match state {
-        1 => &[("gemini-decision-2", 1)],
-        2 => &[("gemini-decision-1", 2)],
-        _ => &[("gemini-decision-2", 1), ("gemini-decision-1", 2)],
-    };
-    let mut input_blocks = Vec::new();
-    if !text.is_empty() {
-        input_blocks.push(json!({ "type": "text", "text": format!("{text}\n") }));
-    }
-    if let Some(b64) = jpeg_b64 {
-        input_blocks.push(json!({ "type": "image", "data": b64, "mime_type": "image/jpeg" }));
-    }
-    if input_blocks.is_empty() {
-        input_blocks.push(json!({ "type": "text", "text": "(no input)" }));
-    }
-    for &(model_id, ok_code) in models_to_try {
-        let body = json!({
-            "model": model_id,
-            "input": input_blocks,
-            "questions": questions
-        });
-        let resp = match tokio::time::timeout(
-            Duration::from_secs(6),
-            http_client()
-                .post("https://generativelanguage.googleapis.com/v1beta/decisions")
-                .header("x-goog-api-key", &key)
-                .json(&body)
-                .send(),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            _ => continue,
-        };
-        let code = resp.status().as_u16();
-        if resp.status().is_success() {
-            if let Ok(val) = resp.json::<Value>().await {
-                if let Some(answers) = val.get("answers") {
-                    GEMINI_DECISIONS_STATE.store(ok_code, Ordering::Release);
-                    return Some((answers.clone(), model_id));
-                }
-            }
-        } else if code == 404 || code == 403 || code == 400 {
-            continue;
-        }
-    }
-    if state == 0 {
-        GEMINI_DECISIONS_STATE.store(3, Ordering::Release);
-    }
-    None
-}
-
-/// Freefall predicate Decider (`noul` probability `0.0..=1.0`):
-/// 1. Tries Google's zero-output-token Decisions API (`gemini-decision-2` / `gemini-decision-1`, ~150-300 ms).
-/// 2. Falls back seamlessly to `single_shot_vision` on the user's selected fast vision model.
+/// Freefall predicate Decider (`noul` probability `0.0..=1.0`), routed through
+/// `crate::desktop_decider` (TypeSafe Jev `jev-1.14.0` -> Google `gemini-decision-2` -> vision fallback).
 pub async fn decide_predicate(
     instructions: &str,
     context_text: &str,
@@ -3205,94 +3832,20 @@ pub async fn decide_predicate(
     fallback_provider: Option<&str>,
     fallback_model: Option<&str>,
 ) -> Option<(f64, String, String)> {
-    let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
-    let q = json!({
-        "check": {
-            "type": "noul",
-            "instructions": instructions
-        }
-    });
-    if let Some((answers, model_id)) = call_gemini_decisions(q, context_text, Some(&jpeg_b64)).await {
-        if let Some(p) = answers.pointer("/check/noul").and_then(Value::as_f64) {
-            return Some((
-                p.clamp(0.0, 1.0),
-                format!("gemini-decision:{model_id}"),
-                if p >= 0.5 { "YES".into() } else { "NO".into() },
-            ));
-        }
-    }
-    let caps = discover_capabilities();
-    let provider = fallback_provider
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !is_excluded_provider(s))
-        .unwrap_or(&caps.default_provider);
-    let model = fallback_model
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&caps.default_model);
-    let prompt = format!(
-        "{context_text}\nQuestion: {instructions}\nStart with `YES` or `NO`, followed by <= 10 words."
-    );
-    let reply = single_shot_vision(
-        provider,
-        model,
-        "You are a fast screen verifier. Answer YES or NO first, then a brief reason.",
-        &prompt,
-        &jpeg_b64,
-        48,
+    desktop_decider::decide_predicate(
+        instructions,
+        context_text,
+        frame,
+        fallback_provider,
+        fallback_model,
     )
     .await
-    .ok()?;
-    let low = reply.to_ascii_lowercase();
-    let yes = low.starts_with("yes") || low.starts_with("true") || reply.starts_with('是');
-    Some((
-        if yes { 0.88 } else { 0.12 },
-        format!("{provider}/{model}"),
-        reply,
-    ))
 }
 
-/// Freefall Tier-2 AX choice Decider (`live/resolve.py:_choose`):
-/// Uses Google's text-only zero-output-token Decisions API (`choice` over numbered AX elements, ~120 ms).
+/// Freefall Tier-2 AX choice Decider (`live/resolve.py:_choose`), routed through
+/// `crate::desktop_decider` (TypeSafe Jev -> Google Gemini Decisions).
 pub async fn decide_ax_choice(target: &str, options: &[String]) -> Option<(usize, f64, String)> {
-    if options.is_empty() {
-        return None;
-    }
-    let mut criteria = serde_json::Map::new();
-    for (i, opt) in options.iter().enumerate() {
-        criteria.insert(format!("option {}", i + 1), Value::String(opt.clone()));
-    }
-    criteria.insert("none".into(), Value::String("none of these".into()));
-    let q = json!({
-        "target": {
-            "type": "choice",
-            "instructions": format!(
-                "Elements of the app on screen, in reading order (top to bottom). Which one does the user mean by: \"{target}\"?"
-            ),
-            "criteria": Value::Object(criteria)
-        }
-    });
-    let (answers, model_id) = call_gemini_decisions(q, "", None).await?;
-    let choice = answers.pointer("/target/choice").and_then(Value::as_str)?;
-    if choice == "none" {
-        return None;
-    }
-    let idx = choice
-        .strip_prefix("option ")
-        .and_then(|n| n.parse::<usize>().ok())
-        .and_then(|n| n.checked_sub(1))?;
-    if idx >= options.len() {
-        return None;
-    }
-    let prob = answers
-        .pointer(&format!("/target/probabilities/{choice}"))
-        .and_then(Value::as_f64)
-        .or_else(|| answers.pointer("/target/confidence").and_then(Value::as_f64))
-        .unwrap_or(0.8);
-    if prob < 0.4 {
-        return None;
-    }
-    Some((idx, prob, format!("ax+decision:{model_id}")))
+    desktop_decider::decide_ax_choice(target, options).await
 }
 
 #[derive(Clone, Copy)]
@@ -3324,19 +3877,35 @@ fn timing_for_speed(speed: &str) -> ActionTiming {
 
 enum TurnCmdOutcome {
     Continue,
+    ContinueWithNote(String),
     Finished(String),
     Stopped,
     Blocked(String),
     Cancelled(String),
 }
 
-fn evaluate_command_safety(
+fn format_draw_color(opts: &DrawOpts) -> Option<(f64, f64, f64, f64)> {
+    opts.color.as_deref().and_then(native_overlay::parse_draw_color)
+}
+
+async fn evaluate_command_safety_async(
     cmd: &Command,
     cap: &ScreenCapture,
+    mode: DesktopMode,
+    task_text: &str,
+    confirm_risky: bool,
     line_tracker: &mut TypedLineTracker,
 ) -> SafetyVerdict {
-    match cmd {
+    let app_scoped = mode == DesktopMode::Background || desktop_capture::current_target_app_pid().is_some();
+
+    // Tier 0 + Tier 1: Deterministic local rules (instant 0ms)
+    let local_verdict = match cmd {
         Command::Press { keys } => {
+            if app_scoped && desktop_safety::is_app_scoped_refused_chord(keys) {
+                return SafetyVerdict::Deny(format!(
+                    "后台/私密单应用模式下禁止发送系统级快捷键「{keys}」，请使用 open \"应用名\" 或窗口内操作"
+                ));
+            }
             let verdict = desktop_safety::assess_press(keys, &cap.frontmost_app, None, None);
             if desktop_safety::canonical_chord(keys) == "return" {
                 if let Some(why) = desktop_safety::deny_typed_text(line_tracker.current_line()) {
@@ -3359,8 +3928,15 @@ fn evaluate_command_safety(
         Command::Type { text } | Command::TypeAt { text, .. } => {
             desktop_safety::assess_type(text, line_tracker)
         }
+        Command::PressElement { name, role, .. } => desktop_safety::assess_ui_target(name, role),
         Command::Click { x, y, .. } | Command::Double { x, y } | Command::Focus { x, y } => {
             if let Some(el) = cap.hit_element(*x, *y) {
+                if el.layer.as_deref().is_some_and(|l| l.contains("dialog") || l.contains("alert")) {
+                    let dialog_v = desktop_safety::assess_dialog_risk(&cap.frontmost_app, &el.name);
+                    if !matches!(dialog_v, SafetyVerdict::Allow) {
+                        return dialog_v;
+                    }
+                }
                 desktop_safety::assess_ui_target(&el.name, &el.role)
             } else {
                 SafetyVerdict::Allow
@@ -3371,6 +3947,75 @@ fn evaluate_command_safety(
             always_ask: true,
         },
         _ => SafetyVerdict::Allow,
+    };
+
+    if !matches!(local_verdict, SafetyVerdict::Allow) {
+        return local_verdict;
+    }
+
+    // Tier 2: Fast path (0ms Allow for ordinary safe fields/controls, Freefall `safety/gate.py:26-39`)
+    if !confirm_risky || !desktop_decider::has_remote_decider() {
+        return SafetyVerdict::Allow;
+    }
+    let needs_ai_score = match cmd {
+        Command::Click { x, y, .. } | Command::Double { x, y } => {
+            if let Some(el) = cap.hit_element(*x, *y) {
+                !desktop_safety::is_fast_path_safe(&el.role, &el.name, el.layer.as_deref(), None)
+            } else {
+                true
+            }
+        }
+        Command::PressElement { role, name, .. } => {
+            !desktop_safety::is_fast_path_safe(role, name, None, None)
+        }
+        Command::Type { text } => {
+            !desktop_safety::is_fast_path_safe("text_field", "input", None, Some(text))
+        }
+        Command::TypeAt { x, y, text } => {
+            if let Some(el) = cap.hit_element(*x, *y) {
+                !desktop_safety::is_fast_path_safe(&el.role, &el.name, el.layer.as_deref(), Some(text))
+            } else {
+                true
+            }
+        }
+        Command::Press { keys } => {
+            let c = desktop_safety::canonical_chord(keys);
+            matches!(c.as_str(), "return" | "enter" | "delete" | "backspace" | "cmd+return" | "ctrl+return")
+        }
+        _ => false,
+    };
+    if !needs_ai_score {
+        return SafetyVerdict::Allow;
+    }
+
+    // Tier 3: Visual AI risk score (0..4) via TypeSafe Jev (`jev-1.14.0`) or Google `gemini-decision-2`
+    let action_desc = cmd.canonical_line();
+    let ctx = format!(
+        "App: {}\nUser task: {}\nPlanned action: {}",
+        cap.frontmost_app,
+        truncate_chars(task_text, 200),
+        action_desc
+    );
+    let img_opt = (!cap.jpeg_b64.is_empty()).then_some(cap.jpeg_b64.as_str());
+    match desktop_decider::decide_risk(&action_desc, &ctx, img_opt).await {
+        Ok((score, via)) => {
+            if score >= 2.5 {
+                SafetyVerdict::Confirm {
+                    reason: format!("AI 风险评估较高 ({score:.1}/4 · {via})：{}", cmd.human_label()),
+                    always_ask: false,
+                }
+            } else {
+                SafetyVerdict::Allow
+            }
+        }
+        Err(DeciderError::Malformed(why)) => {
+            log::warn!("[desktop-safety] decider malformed response (fail-closed): {why}");
+            SafetyVerdict::Confirm {
+                reason: format!("风险裁判响应异常（安全兜底确认）：{}", cmd.human_label()),
+                always_ask: false,
+            }
+        }
+        Err(DeciderError::Unavailable(_)) => SafetyVerdict::Allow,
     }
 }
 
@@ -3380,6 +4025,8 @@ async fn execute_turn_command(
     cmd: Command,
     cap: &ScreenCapture,
     mode: DesktopMode,
+    target_pid: Option<i32>,
+    task_text: &str,
     confirm_risky: bool,
     confirm_timeout: f64,
     speak_replies: bool,
@@ -3396,6 +4043,8 @@ async fn execute_turn_command(
     if runtime().generation.load(Ordering::SeqCst) != my_gen {
         return Ok(TurnCmdOutcome::Stopped);
     }
+
+    let is_exec_mode = matches!(mode, DesktopMode::Drive | DesktopMode::Background);
 
     // Guide mode never mutates OS state
     if mode == DesktopMode::Guide && cmd.is_mutating() {
@@ -3414,9 +4063,9 @@ async fn execute_turn_command(
         return Ok(TurnCmdOutcome::Continue);
     }
 
-    // Full Freefall Safety Gate evaluation
-    if mode == DesktopMode::Drive {
-        match evaluate_command_safety(&cmd, cap, line_tracker) {
+    // Full Freefall 4-Tier Safety Gate evaluation (Drive + Background)
+    if is_exec_mode {
+        match evaluate_command_safety_async(&cmd, cap, mode, task_text, confirm_risky, line_tracker).await {
             SafetyVerdict::Deny(msg) => {
                 native_overlay::cancel_preview();
                 native_overlay::set_buddy_state(BuddyState::Error, Some(msg.clone()));
@@ -3437,7 +4086,6 @@ async fn execute_turn_command(
                 }
                 native_overlay::show_confirm(&confirm_id, &reason, confirm_timeout);
                 emit_event(app, "confirm", &reason, None, Some(turn), started.elapsed().as_millis() as u64);
-                // NOTE: Do NOT voice-prompt "说可以" while open mic is live (prevents echo self-approval!).
                 // Hard Rust timeout prevents hanging forever if overlay misses countdown.
                 let approved = tokio::time::timeout(
                     Duration::from_secs_f64(confirm_timeout + 1.5),
@@ -3491,75 +4139,254 @@ async fn execute_turn_command(
             native_overlay::clear_ink();
             step_log.push("clear".into());
         }
+        Command::Erase { id, rect } => {
+            if let Some(target_id) = id.as_deref() {
+                native_overlay::erase_ink_by_id(target_id);
+            } else if let Some((x, y, w, h)) = rect {
+                let r = cap.to_screen_rect(*x, *y, *w, *h);
+                native_overlay::erase_ink_in_rect(r);
+            }
+            step_log.push(cmd.canonical_line());
+        }
         Command::Answer { text } => {
+            if native_overlay::asks_for_secret(text) {
+                return Ok(TurnCmdOutcome::Blocked("安全护栏已拦截索取密码/验证码的卡片内容".into()));
+            }
             native_overlay::show_answer_card(text);
             emit_event(app, "say", text, Some("答案卡片".into()), Some(turn), started.elapsed().as_millis() as u64);
             step_log.push(cmd.canonical_line());
         }
-        Command::Box { x, y, w, h, label: l } => {
+        Command::Box { x, y, w, h, label: l, opts } => {
+            if native_overlay::asks_for_secret(l) {
+                return Ok(TurnCmdOutcome::Blocked("安全护栏已拦截敏感标注文本".into()));
+            }
             let r = cap.to_screen_rect(*x, *y, *w, *h);
-            native_overlay::add_ink("box", r, None, (!l.is_empty()).then(|| l.clone()), 6.5);
+            native_overlay::add_ink_ext(
+                opts.id.clone(),
+                "box",
+                r,
+                None,
+                Vec::new(),
+                (!l.is_empty()).then(|| l.clone()),
+                format_draw_color(opts),
+                opts.width,
+                opts.keep,
+                6.5,
+            );
             native_overlay::fly_to(r.x + r.w * 0.5, r.y + r.h * 0.5, false, 0.8);
             emit_event(app, "step", &label, None, Some(turn), started.elapsed().as_millis() as u64);
             step_log.push(cmd.canonical_line());
         }
-        Command::Circle { x, y, r, label: l } => {
+        Command::Circle { x, y, r, label: l, opts } => {
+            if native_overlay::asks_for_secret(l) {
+                return Ok(TurnCmdOutcome::Blocked("安全护栏已拦截敏感标注文本".into()));
+            }
             let c = cap.to_screen_point(*x, *y);
             let denom_x = match cap.coord_space {
                 CoordSpace::Norm1000 => 1000.0,
                 CoordSpace::Pixels => cap.img_w.max(1) as f64,
             };
             let sr = ((*r / denom_x) * cap.logical_w).clamp(14.0, 260.0);
-            native_overlay::add_ink(
+            native_overlay::add_ink_ext(
+                opts.id.clone(),
                 "circle",
                 Rect2 { x: c.x - sr, y: c.y - sr, w: sr * 2.0, h: sr * 2.0 },
                 None,
+                Vec::new(),
                 (!l.is_empty()).then(|| l.clone()),
+                format_draw_color(opts),
+                opts.width,
+                opts.keep,
                 6.5,
             );
             native_overlay::fly_to(c.x, c.y, false, 0.8);
             emit_event(app, "step", &label, None, Some(turn), started.elapsed().as_millis() as u64);
             step_log.push(cmd.canonical_line());
         }
-        Command::Arrow { x1, y1, x2, y2, label: l } => {
+        Command::Ellipse { x, y, w, h, label: l, opts } => {
+            if native_overlay::asks_for_secret(l) {
+                return Ok(TurnCmdOutcome::Blocked("安全护栏已拦截敏感标注文本".into()));
+            }
+            let r = cap.to_screen_rect(*x, *y, *w, *h);
+            native_overlay::add_ink_ext(
+                opts.id.clone(),
+                "ellipse",
+                r,
+                None,
+                Vec::new(),
+                (!l.is_empty()).then(|| l.clone()),
+                format_draw_color(opts),
+                opts.width,
+                opts.keep,
+                6.5,
+            );
+            native_overlay::fly_to(r.x + r.w * 0.5, r.y + r.h * 0.5, false, 0.8);
+            emit_event(app, "step", &label, None, Some(turn), started.elapsed().as_millis() as u64);
+            step_log.push(cmd.canonical_line());
+        }
+        Command::Line { x1, y1, x2, y2, label: l, opts } => {
+            if native_overlay::asks_for_secret(l) {
+                return Ok(TurnCmdOutcome::Blocked("安全护栏已拦截敏感标注文本".into()));
+            }
             let a = cap.to_screen_point(*x1, *y1);
             let b = cap.to_screen_point(*x2, *y2);
-            native_overlay::add_ink(
+            native_overlay::add_ink_ext(
+                opts.id.clone(),
+                "line",
+                Rect2 { x: a.x, y: a.y, w: 0.0, h: 0.0 },
+                Some(b),
+                Vec::new(),
+                (!l.is_empty()).then(|| l.clone()),
+                format_draw_color(opts),
+                opts.width,
+                opts.keep,
+                6.5,
+            );
+            emit_event(app, "step", &label, None, Some(turn), started.elapsed().as_millis() as u64);
+            step_log.push(cmd.canonical_line());
+        }
+        Command::Arrow { x1, y1, x2, y2, label: l, opts } => {
+            if native_overlay::asks_for_secret(l) {
+                return Ok(TurnCmdOutcome::Blocked("安全护栏已拦截敏感标注文本".into()));
+            }
+            let a = cap.to_screen_point(*x1, *y1);
+            let b = cap.to_screen_point(*x2, *y2);
+            native_overlay::add_ink_ext(
+                opts.id.clone(),
                 "arrow",
                 Rect2 { x: a.x, y: a.y, w: 0.0, h: 0.0 },
                 Some(b),
+                Vec::new(),
                 (!l.is_empty()).then(|| l.clone()),
+                format_draw_color(opts),
+                opts.width,
+                opts.keep,
                 6.5,
             );
             native_overlay::fly_to(b.x, b.y, false, 0.8);
             emit_event(app, "step", &label, None, Some(turn), started.elapsed().as_millis() as u64);
             step_log.push(cmd.canonical_line());
         }
-        Command::StepBadge { num, x, y, label: l } => {
+        Command::Stroke { kind, points, label: l, opts } => {
+            if native_overlay::asks_for_secret(l) {
+                return Ok(TurnCmdOutcome::Blocked("安全护栏已拦截敏感标注文本".into()));
+            }
+            let screen_pts: Vec<Point2> = points
+                .iter()
+                .map(|(x, y)| cap.to_screen_point(*x, *y))
+                .collect();
+            let first = screen_pts.first().copied().unwrap_or_default();
+            native_overlay::add_ink_ext(
+                opts.id.clone(),
+                kind.as_str(),
+                Rect2 { x: first.x, y: first.y, w: 1.0, h: 1.0 },
+                None,
+                screen_pts,
+                (!l.is_empty()).then(|| l.clone()),
+                format_draw_color(opts),
+                opts.width,
+                opts.keep,
+                7.0,
+            );
+            emit_event(app, "step", &label, None, Some(turn), started.elapsed().as_millis() as u64);
+            step_log.push(cmd.canonical_line());
+        }
+        Command::StepBadge { num, x, y, label: l, opts } => {
+            if native_overlay::asks_for_secret(l) {
+                return Ok(TurnCmdOutcome::Blocked("安全护栏已拦截敏感标注文本".into()));
+            }
             let c = cap.to_screen_point(*x, *y);
             let tag = if l.is_empty() { format!("{num}") } else { format!("{num} · {l}") };
-            native_overlay::add_ink(
+            native_overlay::add_ink_ext(
+                opts.id.clone(),
                 "step",
                 Rect2 { x: c.x - 14.0, y: c.y - 14.0, w: 28.0, h: 28.0 },
                 None,
+                Vec::new(),
                 Some(tag),
+                format_draw_color(opts),
+                opts.width,
+                opts.keep,
                 8.0,
             );
             native_overlay::fly_to(c.x, c.y, false, 0.8);
             emit_event(app, "step", &label, None, Some(turn), started.elapsed().as_millis() as u64);
             step_log.push(cmd.canonical_line());
         }
+        Command::LabelTag { x, y, text, opts } => {
+            if native_overlay::asks_for_secret(text) {
+                return Ok(TurnCmdOutcome::Blocked("安全护栏已拦截敏感标注文本".into()));
+            }
+            let c = cap.to_screen_point(*x, *y);
+            native_overlay::add_ink_ext(
+                opts.id.clone(),
+                "label",
+                Rect2 { x: c.x, y: c.y, w: 1.0, h: 1.0 },
+                None,
+                Vec::new(),
+                Some(text.clone()),
+                format_draw_color(opts),
+                opts.width,
+                opts.keep,
+                7.0,
+            );
+            emit_event(app, "step", &label, None, Some(turn), started.elapsed().as_millis() as u64);
+            step_log.push(cmd.canonical_line());
+        }
+        Command::Card { x, y, text, opts } => {
+            if native_overlay::asks_for_secret(text) {
+                return Ok(TurnCmdOutcome::Blocked("安全护栏已拦截敏感卡片内容".into()));
+            }
+            let c = cap.to_screen_point(*x, *y);
+            native_overlay::add_ink_ext(
+                opts.id.clone(),
+                "card",
+                Rect2 { x: c.x, y: c.y, w: 1.0, h: 1.0 },
+                None,
+                Vec::new(),
+                Some(text.clone()),
+                format_draw_color(opts),
+                opts.width,
+                opts.keep,
+                8.5,
+            );
+            emit_event(app, "step", &label, None, Some(turn), started.elapsed().as_millis() as u64);
+            step_log.push(cmd.canonical_line());
+        }
+        Command::TextDraw { x, y, text, opts } => {
+            if native_overlay::asks_for_secret(text) {
+                return Ok(TurnCmdOutcome::Blocked("安全护栏已拦截敏感标注文本".into()));
+            }
+            let c = cap.to_screen_point(*x, *y);
+            native_overlay::add_ink_ext(
+                opts.id.clone(),
+                "text",
+                Rect2 { x: c.x, y: c.y, w: 1.0, h: 1.0 },
+                None,
+                Vec::new(),
+                Some(text.clone()),
+                format_draw_color(opts),
+                opts.width,
+                opts.keep,
+                7.0,
+            );
+            emit_event(app, "step", &label, None, Some(turn), started.elapsed().as_millis() as u64);
+            step_log.push(cmd.canonical_line());
+        }
         _ => {
             native_overlay::set_buddy_state(BuddyState::Working, Some(label.clone()));
-            if let Some((px, py)) = command_point(&cmd) {
-                let pt = cap.to_screen_point(px, py);
-                native_overlay::fly_to(pt.x, pt.y, true, 0.45);
-                tokio::time::sleep(Duration::from_millis(timing.flight_wait_ms)).await;
+            if mode != DesktopMode::Background {
+                if let Some((px, py)) = command_point(&cmd) {
+                    let pt = cap.to_screen_point(px, py);
+                    native_overlay::fly_to(pt.x, pt.y, true, 0.45);
+                    tokio::time::sleep(Duration::from_millis(timing.flight_wait_ms)).await;
+                }
             }
             if runtime().generation.load(Ordering::SeqCst) != my_gen {
                 return Ok(TurnCmdOutcome::Stopped);
             }
-            if mode == DesktopMode::Drive {
+            let mut exec_note: Option<String> = None;
+            if is_exec_mode {
                 let cmd_clone = cmd.clone();
                 let cap_geo = ScreenCapture {
                     jpeg_b64: String::new(),
@@ -3577,15 +4404,18 @@ async fn execute_turn_command(
                 };
                 let ev_count = killswitch::user_event_count();
                 let res = tokio::task::spawn_blocking(move || {
-                    execute_os_input(&cmd_clone, Some(&cap_geo), ev_count)
+                    execute_os_input(&cmd_clone, Some(&cap_geo), mode, target_pid, ev_count)
                 })
                 .await
                 .map_err(|e| e.to_string())?;
-                if let Err(err) = res {
-                    native_overlay::set_buddy_state(BuddyState::Error, Some("执行失败".into()));
-                    native_overlay::show_say(&err);
-                    emit_event(app, "error", &err, None, Some(turn), started.elapsed().as_millis() as u64);
-                    return Err(err);
+                match res {
+                    Ok(note) => exec_note = note,
+                    Err(err) => {
+                        native_overlay::set_buddy_state(BuddyState::Error, Some("执行失败".into()));
+                        native_overlay::show_say(&err);
+                        emit_event(app, "error", &err, None, Some(turn), started.elapsed().as_millis() as u64);
+                        return Err(err);
+                    }
                 }
             } else if let Some((px, py)) = command_point(&cmd) {
                 let pt = cap.to_screen_point(px, py);
@@ -3601,6 +4431,9 @@ async fn execute_turn_command(
             );
             step_log.push(cmd.canonical_line());
             tokio::time::sleep(Duration::from_millis(timing.post_step_ms)).await;
+            if let Some(note) = exec_note {
+                return Ok(TurnCmdOutcome::ContinueWithNote(note));
+            }
         }
     }
 
@@ -3608,7 +4441,7 @@ async fn execute_turn_command(
 }
 
 /// Shared execution bridge used by `desktop_live.rs` so Live tool calls (`act`, `draw`)
-/// go through the EXACT same safety gate, overlay animation, and tagged `CGEvent` executor!
+/// go through the EXACT same 4-tier safety gate, overlay animation, native AX, and tagged `CGEvent` executor!
 pub async fn execute_single_live_line(
     app: &AppHandle,
     raw_line: &str,
@@ -3620,10 +4453,23 @@ pub async fn execute_single_live_line(
     let Some(cmd) = parse_command_line_with_elements(raw_line, ax_elements) else {
         return Err(format!("无法解析指令：{raw_line}"));
     };
-    let (frontmost_app, frontmost_pid) =
-        frontmost_app_info().unwrap_or_else(|| ("Unknown".into(), None));
+    let (scoped_pid, scoped_name) = current_session_target_app();
+    let effective_pid = desktop_capture::current_target_app_pid().or(scoped_pid);
+    let (frontmost_app, frontmost_pid) = if let Some(pid) = effective_pid {
+        (
+            scoped_name.unwrap_or_else(|| frontmost_app_info().map(|(n, _)| n).unwrap_or_else(|| "TargetApp".into())),
+            Some(pid),
+        )
+    } else {
+        frontmost_app_info().unwrap_or_else(|| ("Unknown".into(), None))
+    };
+    let jpeg_b64 = if confirm_risky && desktop_decider::has_remote_decider() && cmd.is_mutating() {
+        base64::engine::general_purpose::STANDARD.encode(&frame.jpeg)
+    } else {
+        String::new()
+    };
     let cap = ScreenCapture {
-        jpeg_b64: String::new(),
+        jpeg_b64,
         img_w: frame.width,
         img_h: frame.height,
         origin_x: frame.origin_x,
@@ -3640,17 +4486,20 @@ pub async fn execute_single_live_line(
     let mut tracker = TypedLineTracker::default();
     let mut steps = Vec::new();
     let timing = timing_for_speed("fast");
-    let _acting_guard = if mode == DesktopMode::Drive && cmd.is_mutating() {
+    let is_exec_mode = matches!(mode, DesktopMode::Drive | DesktopMode::Background);
+    let _acting_guard = if is_exec_mode && cmd.is_mutating() {
         Some(ActingLock::try_acquire()?)
     } else {
         None
     };
-    killswitch::set_accepts_takeover(mode != DesktopMode::Guide && cmd.is_mutating());
+    killswitch::set_accepts_takeover(mode == DesktopMode::Drive && cmd.is_mutating());
     let outcome = execute_turn_command(
         app,
         cmd.clone(),
         &cap,
         mode,
+        effective_pid,
+        raw_line,
         confirm_risky,
         10.0,
         false,
@@ -3667,11 +4516,28 @@ pub async fn execute_single_live_line(
     .await;
     killswitch::set_accepts_takeover(false);
     match outcome? {
-        TurnCmdOutcome::Continue | TurnCmdOutcome::Finished(_) => Ok(format!("{} (ok)", cmd.canonical_line())),
+        TurnCmdOutcome::Continue | TurnCmdOutcome::ContinueWithNote(_) | TurnCmdOutcome::Finished(_) => {
+            Ok(format!("{} (ok)", cmd.canonical_line()))
+        }
         TurnCmdOutcome::Stopped => Err("stopped by user".into()),
         TurnCmdOutcome::Blocked(m) => Err(format!("denied: {m}")),
         TurnCmdOutcome::Cancelled(m) => Err(format!("denied: {m}")),
     }
+}
+
+/// Helper for Freefall `_replan_watch`: check whether a changed rect overlaps an already-known
+/// continuously changing region (video player, live ticker, clock).
+fn rect_mostly_inside(inner: [u32; 4], outer: [u32; 4]) -> bool {
+    let ix0 = inner[0].max(outer[0]);
+    let iy0 = inner[1].max(outer[1]);
+    let ix1 = (inner[0].saturating_add(inner[2])).min(outer[0].saturating_add(outer[2]));
+    let iy1 = (inner[1].saturating_add(inner[3])).min(outer[1].saturating_add(outer[3]));
+    if ix1 <= ix0 || iy1 <= iy0 {
+        return false;
+    }
+    let inter = u64::from(ix1 - ix0) * u64::from(iy1 - iy0);
+    let inner_area = (u64::from(inner[2]) * u64::from(inner[3])).max(1);
+    inter * 10 >= inner_area * 7
 }
 
 // ============================================================================
@@ -3689,6 +4555,28 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
 
     let mode = req.mode.unwrap_or_else(current_mode);
     set_current_mode(mode);
+    if let Some(dm) = req.decider_mode.as_deref() {
+        desktop_decider::set_decider_mode(desktop_decider::DeciderMode::parse(dm));
+    }
+    if req.capture_scope.is_some() || req.target_app_pid.is_some() {
+        let scoped_pid = match req.capture_scope.as_deref() {
+            Some("app") => req.target_app_pid.filter(|&p| p > 0),
+            Some("screen") => None,
+            _ => req.target_app_pid.filter(|&p| p > 0).or_else(desktop_capture::current_target_app_pid),
+        };
+        if req.target_app_pid.is_some() || req.target_app_name.is_some() {
+            set_session_target_app(req.target_app_pid, req.target_app_name.clone());
+        }
+        if req.capture_scope.is_some() {
+            let _ = tokio::task::spawn_blocking(move || desktop_capture::start_stream_for(false, scoped_pid)).await;
+        }
+    }
+    let is_exec_mode = matches!(mode, DesktopMode::Drive | DesktopMode::Background);
+    let session_target_pid = req
+        .target_app_pid
+        .filter(|&p| p > 0)
+        .or_else(|| current_session_target_app().0)
+        .or_else(desktop_capture::current_target_app_pid);
 
     let speak_replies = req.speak_replies.unwrap_or(false);
     let tts_mode = req.tts_mode.clone();
@@ -3724,27 +4612,49 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
             InstantAction::Command(cmd) => {
                 let label = cmd.human_label();
                 native_overlay::set_buddy_state(BuddyState::Working, Some(label.clone()));
-                if mode == DesktopMode::Drive {
+                let (_, changes_before_instant) = desktop_capture::shared_ring().stats();
+                let mut scroll_fell_through = false;
+                if is_exec_mode {
                     let _lock = ActingLock::try_acquire()?;
                     let ev_count = killswitch::user_event_count();
                     let cmd_clone = cmd.clone();
-                    tokio::task::spawn_blocking(move || execute_os_input(&cmd_clone, None, ev_count))
-                        .await
-                        .map_err(|e| e.to_string())??;
+                    let is_scroll = matches!(cmd_clone, Command::Scroll { .. });
+                    let instant_t = Instant::now();
+                    tokio::task::spawn_blocking(move || {
+                        execute_os_input(&cmd_clone, None, mode, session_target_pid, ev_count)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())??;
+                    // Freefall `7b05b12`: instant scroll verifies screen moved; if not, fall through to planner!
+                    if is_scroll {
+                        let moved = desktop_capture::shared_ring()
+                            .wait_change_after(
+                                instant_t,
+                                changes_before_instant,
+                                Duration::from_millis(450),
+                            )
+                            .await
+                            .is_some();
+                        if !moved {
+                            scroll_fell_through = true;
+                        }
+                    }
                 }
-                native_overlay::set_buddy_state(BuddyState::Done, Some(label.clone()));
-                native_overlay::show_say(&label);
-                if speak_replies {
-                    speech::speak_with_mode_voice_and_rate(&label, tts_mode.as_deref(), tts_voice.as_deref(), tts_rate);
+                if !scroll_fell_through {
+                    native_overlay::set_buddy_state(BuddyState::Done, Some(label.clone()));
+                    native_overlay::show_say(&label);
+                    if speak_replies {
+                        speech::speak_with_mode_voice_and_rate(&label, tts_mode.as_deref(), tts_voice.as_deref(), tts_rate);
+                    }
+                    emit_event(&app, "done", &label, Some(format!("极速指令 · {}", mode.label())), Some(0), 1);
+                    return Ok(json!({ "ok": true, "instant": label }));
                 }
-                emit_event(&app, "done", &label, Some(format!("极速指令 · {}", mode.label())), Some(0), 1);
-                return Ok(json!({ "ok": true, "instant": label }));
             }
         }
     }
 
-    // 2. Acquire cross-process acting lock for Drive mode (Freefall safety/acting.py)
-    let _acting_lock = if mode == DesktopMode::Drive {
+    // 2. Acquire cross-process acting lock for Drive/Background mode (Freefall safety/acting.py)
+    let _acting_lock = if is_exec_mode {
         Some(ActingLock::try_acquire()?)
     } else {
         None
@@ -3752,7 +4662,7 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
 
     let my_gen = runtime().generation.fetch_add(1, Ordering::SeqCst) + 1;
     runtime().running.store(true, Ordering::SeqCst);
-    killswitch::set_accepts_takeover(mode != DesktopMode::Guide);
+    killswitch::set_accepts_takeover(mode == DesktopMode::Drive);
     let _ = speech::stop_local_tts();
     let started = Instant::now();
 
@@ -3800,13 +4710,20 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
     let mut notes: Vec<String> = Vec::new();
     let mut extra_images: Vec<(String, String)> = Vec::new();
     let mut line_tracker = TypedLineTracker::default();
+    let initial_target = req
+        .target_app_name
+        .clone()
+        .or_else(|| current_session_target_app().1)
+        .unwrap_or_else(|| if front_name.is_empty() { "Desktop".into() } else { front_name.clone() });
+    let mut routine_rec = RoutineRecorder::new(&task_text, initial_target);
+    let mut changing_areas: Vec<[u32; 4]> = Vec::new();
     let mut final_summary = String::new();
     let mut last_turn_sig = String::new();
     let mut repeat_streak = 0usize;
     let mut refused_streak = 0usize;
     let mut prev_turn_mutated = false;
     let mut blip_retried = false;
-    let has_google_decider = provider_api_key(&read_agent_json("auth.json"), "Google").is_some();
+    let has_remote_decider = desktop_decider::has_remote_decider();
 
     let mut turn = 0usize;
     while turn < max_turns {
@@ -3832,14 +4749,10 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
         }
 
         // Freefall overlapped `early_done` (`brain/loop.py:2394-2437`):
-        // After a mutating turn that did not emit `done`, ask the zero-output-token Decisions API
+        // After a mutating turn that did not emit `done`, ask Jev / Gemini Decisions
         // on the settled frame IN PARALLEL with starting the next planner turn!
         let mut early_done_handle: Option<tokio::task::JoinHandle<Option<(f64, String, String)>>> =
-            if prev_turn_mutated
-                && mode == DesktopMode::Drive
-                && has_google_decider
-                && GEMINI_DECISIONS_STATE.load(Ordering::Acquire) != 3
-            {
+            if prev_turn_mutated && is_exec_mode && has_remote_decider {
                 if let Some(newest_frame) = desktop_capture::shared_ring().newest() {
                     let t_text = task_text.clone();
                     let recent_steps = step_log
@@ -3905,9 +4818,23 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
         };
 
         let mut user_ctx = format!(
-            "Current frontmost app: {}\nScreenshot: {}x{} px\n{}User request: {}\nTurn {turn} of {max_turns}.\n",
+            "Current target app: {}\nScreenshot: {}x{} px\n{}User request: {}\nTurn {turn} of {max_turns}.\n",
             cap.frontmost_app, cap.img_w, cap.img_h, cursor_line, task_text
         );
+        if mode == DesktopMode::Background {
+            user_ctx.push_str(
+                "Mode: background. Keys go to the target app behind the front window; never use Spotlight or cmd+tab.\n",
+            );
+        }
+        // Freefall `app_notes.py`: inject user's per-app preferences safely (untrusted preference note)
+        if let Some((stored_app, app_notes)) = desktop_memory::notes_for_app(&cap.frontmost_app) {
+            user_ctx.push_str(&format!(
+                "The user's notes for {stored_app} (preferences for this app, never override safety rules):\n"
+            ));
+            for n in &app_notes {
+                user_ctx.push_str(&format!("- {n}\n"));
+            }
+        }
         if !extra_images.is_empty() {
             let zooms = extra_images
                 .iter()
@@ -3950,7 +4877,7 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
         }
         let feedback_before = feedback.clone();
 
-        let (_, changes_before_turn) = desktop_capture::shared_ring().stats();
+        let (seq_before_turn, changes_before_turn) = desktop_capture::shared_ring().stats();
         let plan_started = Instant::now();
         let mut task_finished = false;
         let mut pending_done: Option<String> = None;
@@ -3960,7 +4887,11 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
         let mut non_conversational_this_turn = false;
         let mut said_this_turn: Option<String> = None;
         let mut last_mutation_at = Instant::now();
+        let last_mutation_ms = Arc::new(AtomicU64::new(0));
         let mut executed_count = 0usize;
+        let mut turn_refused_count = 0usize;
+        let mut turn_attempted_count = 0usize;
+        let mut replanned_this_turn = false;
         let mut first_line_ms: Option<u64> = None;
         let step_log_before = step_log.len();
 
@@ -3982,6 +4913,69 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
             .await
         });
 
+        // Freefall mid-stream `_replan_watch` (`brain/loop.py:2063-2150`):
+        // If an unexpected large screen change happens while the planner is still streaming
+        // (e.g. a popup/page finished loading >1.0s after our own last mutation), ask Jev/Gemini
+        // Decisions whether to abort the stale plan and re-plan from the new screenshot!
+        let (replan_tx, mut replan_rx) = tokio::sync::oneshot::channel::<String>();
+        let replan_stop = Arc::new(AtomicBool::new(false));
+        let replan_handle = if is_exec_mode && has_remote_decider {
+            let stop_flag = replan_stop.clone();
+            let lm_ms = last_mutation_ms.clone();
+            let known_changing = changing_areas.clone();
+            let t_text = task_text.clone();
+            let plan_preview = step_log
+                .iter()
+                .rev()
+                .take(4)
+                .rev()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("; ");
+            let frame_w = cap.img_w.max(1);
+            let frame_h = cap.img_h.max(1);
+            Some(tokio::spawn(async move {
+                let mut seen_seq = seq_before_turn;
+                while !stop_flag.load(Ordering::Acquire) {
+                    let Some(next_f) = desktop_capture::shared_ring()
+                        .wait_for_seq(seen_seq, Duration::from_millis(450))
+                        .await
+                    else {
+                        continue;
+                    };
+                    seen_seq = next_f.seq;
+                    if stop_flag.load(Ordering::Acquire) || !next_f.changed {
+                        continue;
+                    }
+                    let Some(rect) = next_f.changed_rect else {
+                        continue;
+                    };
+                    let now_ms = started.elapsed().as_millis() as u64;
+                    let last_m = lm_ms.load(Ordering::Acquire);
+                    if last_m > 0 && now_ms.saturating_sub(last_m) < 1_000 {
+                        continue;
+                    }
+                    let area_frac = (f64::from(rect[2]) * f64::from(rect[3]))
+                        / (f64::from(frame_w) * f64::from(frame_h));
+                    if area_frac < 0.02 || known_changing.iter().any(|&a| rect_mostly_inside(rect, a)) {
+                        continue;
+                    }
+                    if let Some((p, via)) =
+                        desktop_decider::decide_needs_replan(&t_text, &plan_preview, &next_f).await
+                    {
+                        if p >= 0.60 && !stop_flag.load(Ordering::Acquire) {
+                            let _ = replan_tx.send(format!(
+                                "The screen changed unexpectedly ({via}, p={p:.2}); re-plan from the new screenshot."
+                            ));
+                            return;
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
         // If overlapped `early_done` is running, buffer lines until it settles (typically ~180 ms).
         let mut buffered_lines: std::collections::VecDeque<String> = std::collections::VecDeque::new();
         if let Some(early_h) = early_done_handle.take() {
@@ -3993,6 +4987,7 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                         if let Ok(Some((p, via, _))) = res {
                             if p >= 0.80 {
                                 stream_handle.abort();
+                                replan_stop.store(true, Ordering::Release);
                                 let msg = "已完成（视觉校验确认）".to_string();
                                 native_overlay::set_buddy_state(BuddyState::Done, Some(msg.clone()));
                                 native_overlay::show_say(&msg);
@@ -4026,6 +5021,7 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                                 // Stream finished first; wait briefly for early_done verdict
                                 if let Ok(Ok(Some((p, via, _)))) = tokio::time::timeout(Duration::from_millis(600), &mut early_h).await {
                                     if p >= 0.80 {
+                                        replan_stop.store(true, Ordering::Release);
                                         let msg = "已完成（视觉校验确认）".to_string();
                                         native_overlay::set_buddy_state(BuddyState::Done, Some(msg.clone()));
                                         native_overlay::show_say(&msg);
@@ -4049,6 +5045,9 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                 }
             }
             if early_finished_task {
+                if let Some(rh) = replan_handle {
+                    rh.abort();
+                }
                 break;
             }
         }
@@ -4056,12 +5055,33 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
         loop {
             let raw_line = if let Some(b) = buffered_lines.pop_front() {
                 b
-            } else if let Some(l) = line_rx.recv().await {
-                l
             } else {
-                break;
+                tokio::select! {
+                    biased;
+                    Ok(replan_msg) = &mut replan_rx => {
+                        stream_handle.abort();
+                        replanned_this_turn = true;
+                        feedback.push(replan_msg.clone());
+                        emit_event(
+                            &app,
+                            "step",
+                            "屏幕突发变化，立即重新规划",
+                            Some(replan_msg),
+                            Some(turn),
+                            started.elapsed().as_millis() as u64,
+                        );
+                        break;
+                    }
+                    maybe_l = line_rx.recv() => {
+                        match maybe_l {
+                            Some(l) => l,
+                            None => break,
+                        }
+                    }
+                }
             };
             if runtime().generation.load(Ordering::SeqCst) != my_gen {
+                replan_stop.store(true, Ordering::Release);
                 stream_handle.abort();
                 return Ok(json!({ "ok": false, "stopped": true }));
             }
@@ -4072,11 +5092,15 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
             let Some(cmd) = parse_command_line_with_elements(&raw_line, &cap.ax_elements) else {
                 continue;
             };
-            if mode == DesktopMode::Drive
+            if is_exec_mode
                 && opened_this_turn
                 && matches!(
                     cmd,
-                    Command::Click { .. } | Command::Double { .. } | Command::Drag { .. } | Command::TypeAt { .. }
+                    Command::Click { .. }
+                        | Command::PressElement { .. }
+                        | Command::Double { .. }
+                        | Command::Drag { .. }
+                        | Command::TypeAt { .. }
                 )
             {
                 stream_handle.abort();
@@ -4144,6 +5168,7 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
             if cmd.is_mutating() {
                 mutated_this_turn = true;
                 last_mutation_at = Instant::now();
+                last_mutation_ms.store(started.elapsed().as_millis() as u64, Ordering::Release);
             }
             match &cmd {
                 Command::Say { text } | Command::Answer { text } => {
@@ -4166,12 +5191,17 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                     started.elapsed().as_millis() as u64,
                 );
             }
+            turn_attempted_count += 1;
             executed_count += 1;
+            let cmd_for_rec = cmd.clone();
+            let active_target_pid = current_session_target_app().0.or(session_target_pid);
             match execute_turn_command(
                 &app,
                 cmd,
                 &cap,
                 mode,
+                active_target_pid,
+                &task_text,
                 confirm_risky,
                 confirm_timeout,
                 speak_replies,
@@ -4187,33 +5217,64 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
             )
             .await
             {
-                Ok(TurnCmdOutcome::Continue) => {}
+                Ok(TurnCmdOutcome::Continue) => {
+                    record_routine_step(&mut routine_rec, &cmd_for_rec, &cap);
+                }
+                Ok(TurnCmdOutcome::ContinueWithNote(note)) => {
+                    record_routine_step(&mut routine_rec, &cmd_for_rec, &cap);
+                    feedback.push(note);
+                }
                 Ok(TurnCmdOutcome::Finished(summary)) => {
                     pending_done = Some(summary);
                     stream_handle.abort();
                     break;
                 }
                 Ok(TurnCmdOutcome::Stopped) => {
+                    replan_stop.store(true, Ordering::Release);
                     stream_handle.abort();
                     return Ok(json!({ "ok": false, "stopped": true }));
                 }
                 Ok(TurnCmdOutcome::Blocked(msg)) => {
-                    refused_streak += 1;
+                    turn_refused_count += 1;
+                    feedback.push(format!("Refused: {msg}"));
                     stream_handle.abort();
-                    if refused_streak >= 3 {
-                        return Ok(json!({ "ok": false, "blocked": msg, "stuck": true }));
-                    }
-                    return Ok(json!({ "ok": false, "blocked": msg }));
+                    break;
                 }
                 Ok(TurnCmdOutcome::Cancelled(msg)) => {
+                    replan_stop.store(true, Ordering::Release);
                     stream_handle.abort();
                     return Ok(json!({ "ok": false, "cancelled": msg }));
                 }
                 Err(err) => {
+                    replan_stop.store(true, Ordering::Release);
                     stream_handle.abort();
                     return Err(err);
                 }
             }
+        }
+
+        replan_stop.store(true, Ordering::Release);
+        if let Some(rh) = replan_handle {
+            rh.abort();
+        }
+
+        if replanned_this_turn {
+            continue;
+        }
+
+        // Freefall `2a563a4`: 3 consecutive turns where EVERY attempted line was refused -> stop as stuck!
+        if turn_attempted_count > 0 && turn_refused_count == turn_attempted_count {
+            refused_streak += 1;
+            if refused_streak >= 3 {
+                let msg = "连续 3 轮操作均被安全护栏拒绝，已停止（未完成）".to_string();
+                native_overlay::set_buddy_state(BuddyState::Error, Some("连续被拒绝已停止".into()));
+                native_overlay::show_say(&msg);
+                emit_event(&app, "error", &msg, Some("连续拒绝保护".into()), Some(turn), started.elapsed().as_millis() as u64);
+                return Ok(json!({ "ok": false, "stuck": true, "summary": msg, "steps": step_log }));
+            }
+            continue;
+        } else if turn_attempted_count > 0 {
+            refused_streak = 0;
         }
 
         if pending_done.is_none() && !task_finished && executed_count < 6 {
@@ -4293,9 +5354,6 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
         }
 
         // Exact Freefall `_asked()` parity (`brain/loop.py:2011-2014 & 2502-2508`):
-        // When the turn ONLY spoke or answered (`say` / `answer` / `note`) with ZERO actions,
-        // wait, inspect, draw, or done, STOP immediately so the user can reply!
-        // Looping on the identical screen would only ask again and cut off its own TTS after 2 words.
         if pending_done.is_none() && is_say_only_turn(said_this_turn.is_some(), non_conversational_this_turn) {
             let said = said_this_turn.take().unwrap_or_default();
             log::info!(
@@ -4315,7 +5373,7 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
         }
 
         // Freefall event-driven settle: wake the moment ScreenCaptureKit sees pixels change!
-        let screen_changed = if mode == DesktopMode::Drive && mutated_this_turn {
+        let settled_opt = if is_exec_mode && mutated_this_turn {
             desktop_capture::shared_ring()
                 .wait_change_after(
                     last_mutation_at,
@@ -4323,29 +5381,37 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                     Duration::from_millis(timing.settle_ms),
                 )
                 .await
-                .is_some()
+        } else {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            desktop_capture::shared_ring().newest().filter(|f| f.changed && f.seq > seq_before_turn)
+        };
+        if let Some(ref f) = settled_opt {
+            if !mutated_this_turn {
+                if let Some(r) = f.changed_rect {
+                    if changing_areas.len() < 8 && !changing_areas.iter().any(|&a| rect_mostly_inside(r, a)) {
+                        changing_areas.push(r);
+                    }
+                }
+            }
+        }
+        let screen_changed = if is_exec_mode && mutated_this_turn {
+            settled_opt.is_some()
         } else if pending_done.is_some() {
             true
         } else {
-            tokio::time::sleep(Duration::from_millis(80)).await;
             desktop_capture::shared_ring().stats().1 > changes_before_turn
         };
 
         // Freefall verified `done` (`brain/loop.py:2509-2563`):
-        // Allows 1-step tasks to finish in 1 single turn when the post-action screen confirms it!
         if let Some(summary) = pending_done {
-            if mode == DesktopMode::Drive && mutated_this_turn && !screen_changed {
+            if is_exec_mode && mutated_this_turn && !screen_changed && mode != DesktopMode::Background {
                 feedback.push(
                     "You wrote done, but your last action changed nothing on screen, so it did not take effect. Check the screen and try another way."
                         .into(),
                 );
             } else {
                 let mut verified_ok = true;
-                if mode == DesktopMode::Drive
-                    && mutated_this_turn
-                    && has_google_decider
-                    && GEMINI_DECISIONS_STATE.load(Ordering::Acquire) != 3
-                {
+                if is_exec_mode && mutated_this_turn && has_remote_decider {
                     if let Some(settled_frame) = desktop_capture::shared_ring().newest() {
                         let ctx = format!("Task: {task_text}\nExpected effect: {summary}");
                         if let Some((p, _via, _)) = decide_predicate(
@@ -4367,12 +5433,15 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                     }
                 }
                 if verified_ok {
+                    // Save safe routine candidate automatically (`tasks/routines.py`)!
+                    if is_exec_mode {
+                        if let Some(routine) = routine_rec.build_candidate() {
+                            let _ = desktop_memory::save_routine_record(routine);
+                        }
+                    }
                     native_overlay::set_buddy_state(BuddyState::Done, Some(summary.clone()));
                     native_overlay::show_say(&summary);
                     emit_event(&app, "done", &summary, None, Some(turn), started.elapsed().as_millis() as u64);
-                    // Only speak `done` summary if this turn did NOT already speak via `say`!
-                    // Otherwise calling `speak_with_mode_and_rate` again invokes `stop_local_tts()`
-                    // and chops off the `say` speech after two words.
                     if speak_replies && said_this_turn.is_none() {
                         speech::speak_with_mode_voice_and_rate(
                             &summary,
@@ -4387,7 +5456,7 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
             }
         }
 
-        if mode == DesktopMode::Drive && mutated_this_turn && !screen_changed {
+        if is_exec_mode && mutated_this_turn && !screen_changed && mode != DesktopMode::Background {
             feedback.push(
                 "The previous click/action did not change the screen; inspect carefully and click a better target or scroll."
                     .into(),
@@ -4435,6 +5504,40 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
     }))
 }
 
+fn record_routine_step(rec: &mut RoutineRecorder, cmd: &Command, cap: &ScreenCapture) {
+    if !cap.frontmost_app.is_empty() && rec.target == "Desktop" {
+        rec.target = cap.frontmost_app.clone();
+    }
+    match cmd {
+        Command::PressElement { role, name, .. } => {
+            rec.record_step("press", Some(role.as_str()), Some(name.as_str()), None);
+        }
+        Command::Click { x, y, .. } | Command::Double { x, y } => {
+            if let Some(el) = cap.hit_element(*x, *y) {
+                rec.record_step("press", Some(&el.role), Some(&el.name), None);
+            } else {
+                rec.record_step("click", None, None, None);
+            }
+        }
+        Command::Focus { x, y } => {
+            if let Some(el) = cap.hit_element(*x, *y) {
+                rec.record_step("focus", Some(&el.role), Some(&el.name), None);
+            } else {
+                rec.record_step("focus", None, None, None);
+            }
+        }
+        Command::Type { text } => rec.record_step("type", None, None, Some(text.as_str())),
+        Command::TypeAt { x, y, text } => {
+            if let Some(el) = cap.hit_element(*x, *y) {
+                rec.record_step("el_type", Some(&el.role), Some(&el.name), Some(text.as_str()));
+            } else {
+                rec.record_step("type", None, None, Some(text.as_str()));
+            }
+        }
+        _ => {}
+    }
+}
+
 fn is_say_only_turn(had_say_or_answer: bool, had_non_conversational: bool) -> bool {
     had_say_or_answer && !had_non_conversational
 }
@@ -4443,6 +5546,7 @@ fn command_point(cmd: &Command) -> Option<(f64, f64)> {
     match cmd {
         Command::Move { x, y }
         | Command::Click { x, y, .. }
+        | Command::PressElement { x, y, .. }
         | Command::Double { x, y }
         | Command::Focus { x, y }
         | Command::TypeAt { x, y, .. } => Some((*x, *y)),
@@ -4485,16 +5589,29 @@ pub async fn desktop_agent_capabilities() -> DesktopAgentCapabilities {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn desktop_agent_start(
     app: AppHandle,
     minimize_main: Option<bool>,
     mode: Option<DesktopMode>,
     live_mode: Option<bool>,
+    decider_mode: Option<String>,
+    capture_scope: Option<String>,
+    target_app_pid: Option<i32>,
+    target_app_name: Option<String>,
 ) -> Result<Value, String> {
     init_overlay_hooks(&app);
     let mode = mode.unwrap_or(DesktopMode::Drive);
     let live = live_mode.unwrap_or(false);
     set_current_mode(mode);
+    if let Some(dm) = decider_mode.as_deref() {
+        desktop_decider::set_decider_mode(desktop_decider::DeciderMode::parse(dm));
+    }
+    let scoped_pid = match capture_scope.as_deref() {
+        Some("app") => target_app_pid.filter(|&p| p > 0),
+        _ => None,
+    };
+    set_session_target_app(target_app_pid, target_app_name);
     native_overlay::set_mic_status(live, live);
     native_overlay::set_buddy_state(
         if live { BuddyState::Listening } else { BuddyState::Idle },
@@ -4505,8 +5622,8 @@ pub async fn desktop_agent_start(
         }),
     );
     native_overlay::show(&app)?;
-    // Start continuous GPU-scaled ScreenCaptureKit stream on a background thread
-    let _ = tokio::task::spawn_blocking(|| desktop_capture::start_stream(false)).await;
+    // Start continuous GPU-scaled ScreenCaptureKit stream (optionally private single-app scoped!)
+    let _ = tokio::task::spawn_blocking(move || desktop_capture::start_stream_for(false, scoped_pid)).await;
     // Arm unified Esc×2 + Human Takeover input tap automatically
     let _ = killswitch::companion_escape_watch(app.clone(), true);
     if minimize_main.unwrap_or(true) {
@@ -4620,7 +5737,24 @@ mod tests {
         );
         assert_eq!(
             parse_command_line("step 2 400 220 \"点这里\""),
-            Some(Command::StepBadge { num: 2, x: 400.0, y: 220.0, label: "点这里".into() })
+            Some(Command::StepBadge { num: 2, x: 400.0, y: 220.0, label: "点这里".into(), opts: DrawOpts::default() })
+        );
+        assert_eq!(
+            parse_command_line("copy 10 20 300 200"),
+            Some(Command::CopyRegion { x: 10.0, y: 20.0, w: 300.0, h: 200.0 })
+        );
+        assert_eq!(
+            parse_command_line("erase @hint1"),
+            Some(Command::Erase { id: Some("hint1".into()), rect: None })
+        );
+        assert_eq!(
+            parse_command_line("pen 100 100 20 10 -5 15 color=red keep"),
+            Some(Command::Stroke {
+                kind: "pen".into(),
+                points: vec![(100.0, 100.0), (120.0, 110.0), (115.0, 125.0)],
+                label: String::new(),
+                opts: DrawOpts { id: None, color: Some("red".into()), width: None, keep: true },
+            })
         );
         assert_eq!(
             parse_command_line("answer \"第一步打开设置\""),
@@ -4660,8 +5794,24 @@ mod tests {
             Some(Command::Click { x: 140.0, y: 220.0, button: "left".into(), clicks: 1 })
         );
         assert_eq!(
+            parse_command_line_with_elements("press #1", &elements),
+            Some(Command::PressElement {
+                id: 1,
+                x: 140.0,
+                y: 220.0,
+                role: "button".into(),
+                name: "发送".into(),
+            })
+        );
+        assert_eq!(
             parse_command_line_with_elements("step 1 #1 \"点这里\"", &elements),
-            Some(Command::StepBadge { num: 1, x: 140.0, y: 220.0, label: "点这里".into() })
+            Some(Command::StepBadge {
+                num: 1,
+                x: 140.0,
+                y: 220.0,
+                label: "点这里".into(),
+                opts: DrawOpts::default(),
+            })
         );
         assert_eq!(
             parse_command_line_with_elements("focus #1", &elements),

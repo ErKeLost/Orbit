@@ -52,7 +52,9 @@ import {
 import {
   desktopCompanion,
   type ActionSpeedPreset,
+  type CaptureScope,
   type CursorSpeedPreset,
+  type DeciderMode,
   type DesktopMode,
   type SttLanguage,
   type TakeoverPreset,
@@ -74,8 +76,21 @@ const NAV_TABS: Array<{ id: SettingsTab; label: string; icon: IconComponent }> =
 
 const MODE_OPTIONS: Array<{ id: DesktopMode; label: string; desc: string }> = [
   { id: "drive", label: "操控", desc: "真实控制鼠标与键盘" },
+  { id: "background", label: "后台", desc: "不抢鼠标与前台焦点，静默操作后台窗口" },
   { id: "guide", label: "指路", desc: "仅标注方框、步骤编号与箭头，不点击" },
   { id: "dry-run", label: "演练", desc: "Orbit 飞往落点预览，不触发键鼠" },
+];
+
+const CAPTURE_SCOPE_OPTIONS: Array<{ value: CaptureScope; label: string }> = [
+  { value: "screen", label: "整个屏幕" },
+  { value: "app", label: "单应用私密" },
+];
+
+const DECIDER_MODE_OPTIONS: Array<{ value: DeciderMode; label: string }> = [
+  { value: "auto", label: "自动优选" },
+  { value: "jev", label: "TypeSafe Jev" },
+  { value: "gemini-decision", label: "Gemini Decisions" },
+  { value: "local", label: "仅本地规则" },
 ];
 
 const VOICE_ENGINE_OPTIONS: Array<{ value: VoiceEngineMode; label: string }> = [
@@ -275,10 +290,15 @@ export function DesktopCompanionPage() {
   const [volcKeyDraft, setVolcKeyDraft] = useState("");
   const [savingKey, setSavingKey] = useState(false);
   const [recordingShortcut, setRecordingShortcut] = useState(false);
+  const [noteAppDraft, setNoteAppDraft] = useState("");
+  const [noteLineDraft, setNoteLineDraft] = useState("");
+  const [savingNote, setSavingNote] = useState(false);
 
   useEffect(() => {
     void desktopCompanion.refreshCapabilities();
     void desktopCompanion.refreshPermissions();
+    void desktopCompanion.refreshRunningApps();
+    void desktopCompanion.refreshMemory();
   }, []);
 
   useEffect(() => {
@@ -433,6 +453,21 @@ export function DesktopCompanionPage() {
       });
     } finally {
       setSavingKey(false);
+    }
+  };
+
+  const handleSaveAppNote = async () => {
+    const appName = noteAppDraft.trim();
+    const line = noteLineDraft.trim();
+    if (!appName || !line || savingNote) return;
+    setSavingNote(true);
+    const res = await desktopCompanion.addAppNote(appName, line);
+    setSavingNote(false);
+    if (res.ok) {
+      setNoteLineDraft("");
+      toast.success("已保存应用专属笔记", { description: `${appName} · ${line}`, showTimestamp: false });
+    } else {
+      toast.error("保存失败", { description: res.error, showTimestamp: false });
     }
   };
 
@@ -1005,6 +1040,16 @@ export function DesktopCompanionPage() {
                     onChange={(v) => desktopCompanion.setLiveSpeak(v)}
                   />
                 </Row>
+                <Row
+                  label="已戴耳机（播报中直接开口打断）"
+                  description="戴耳机时开启可解除扬声器回声静音门控，播报到一半也能直接开口打断并切换新指令；外放喇叭建议保持关闭。"
+                >
+                  <Toggle
+                    label="已戴耳机（播报中直接开口打断）"
+                    on={snap.headphoneBargeIn}
+                    onChange={(v) => desktopCompanion.setHeadphoneBargeIn(v)}
+                  />
+                </Row>
               </Group>
 
               <Group
@@ -1225,6 +1270,47 @@ export function DesktopCompanionPage() {
                 ) : null}
               </Group>
 
+              <Group
+                title="快速裁判引擎（Jev / Gemini Decisions）"
+                description="与 Freefall 相同的零输出 token 快速裁判：负责旁人语音过滤、视觉安全风险评分、屏幕突发变化中途重规划、并行早停与 AX 语义选择。"
+              >
+                <Row
+                  label="裁判路由策略"
+                  description={
+                    snap.capabilities?.decider?.jevReady
+                      ? `已检测到 TypeSafe Jev（${snap.capabilities.decider.jevModel}）${snap.capabilities.decider.geminiReady ? " 与 Google Gemini Decisions（gemini-decision-2）" : ""}，默认自动优选。`
+                      : snap.capabilities?.decider?.geminiReady
+                        ? "已检测到 Google Gemini Decisions（gemini-decision-2），零输出 token 毫秒级裁决。"
+                        : "当前未检测到 Jev / Google Key，将仅使用本地确定性规则与主规划模型。"
+                  }
+                >
+                  <Segmented<DeciderMode>
+                    label="裁判路由策略"
+                    value={snap.deciderMode}
+                    options={DECIDER_MODE_OPTIONS}
+                    onChange={(v) => desktopCompanion.setDeciderMode(v)}
+                  />
+                </Row>
+                {snap.capabilities?.decider?.options?.length ? (
+                  <div className="divide-y divide-line border-t border-line">
+                    {snap.capabilities.decider.options.map((opt) => (
+                      <div key={opt.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-xs font-medium text-ink-1">{opt.label}</span>
+                            <span className="rounded border border-line bg-fill px-1.5 py-px font-mono text-[10px] text-ink-3">
+                              {opt.model}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate text-2xs text-ink-3">{opt.detail}</div>
+                        </div>
+                        <StatusMeta ok={opt.ready} />
+                      </div>
+                    ))}
+                  </div>
+                ) : null}
+              </Group>
+
               <Group title="视觉与执行加速">
                 <Row
                   label="SSE 边规划边执行"
@@ -1270,9 +1356,9 @@ export function DesktopCompanionPage() {
           {tab === "safety" ? (
             <div>
               <Group title="操控模式与权限边界">
-                <div className="grid grid-cols-1 gap-2 border-b border-line p-4 sm:grid-cols-3">
+                <div className="grid grid-cols-1 gap-2 border-b border-line p-4 sm:grid-cols-2">
                   {MODE_OPTIONS.map((opt) => {
-                    const locked = !snap.driveAllowed && opt.id === "drive";
+                    const locked = !snap.driveAllowed && (opt.id === "drive" || opt.id === "background");
                     const selected = snap.mode === opt.id;
                     return (
                       <button
@@ -1440,7 +1526,59 @@ export function DesktopCompanionPage() {
           {/* ================= TAB: PRIVACY & PERMISSIONS ================= */}
           {tab === "privacy" ? (
             <div>
-              <Group title="画面隐私与密码隔离">
+              <Group
+                title="画面隐私、单应用隔离与密码保护"
+                action={
+                  <SecondaryButton onClick={() => void desktopCompanion.refreshRunningApps()}>
+                    <RefreshCw className="size-3.5" strokeWidth={1.75} />
+                    刷新应用列表
+                  </SecondaryButton>
+                }
+              >
+                <Row
+                  label="屏幕采集范围"
+                  description={
+                    snap.captureScope === "app"
+                      ? "私密单应用模式（Fail-Closed）：仅捕获下方选定应用的窗口，目标窗口不可见时拒绝回退全屏。"
+                      : "默认捕获当前显示器画面；需要隔绝聊天或私密窗口时可切到「单应用私密」。"
+                  }
+                >
+                  <Segmented<CaptureScope>
+                    label="屏幕采集范围"
+                    value={snap.captureScope}
+                    options={CAPTURE_SCOPE_OPTIONS}
+                    onChange={(v) => desktopCompanion.setCaptureScope(v)}
+                  />
+                </Row>
+                {snap.captureScope === "app" || snap.mode === "background" ? (
+                  <Row
+                    label="目标应用窗口"
+                    description="单应用私密捕获与后台模式（CGEventPostToPid）优先作用于该应用。"
+                  >
+                    <Select
+                      label="目标应用窗口"
+                      value={snap.targetAppPid ? String(snap.targetAppPid) : ""}
+                      options={[
+                        { value: "", label: "自动跟随最近打开的应用" },
+                        ...snap.runningApps.map((app) => ({
+                          value: String(app.pid),
+                          label: app.name,
+                          description: app.bundleId ? `${app.bundleId} · PID ${app.pid}` : `PID ${app.pid}`,
+                        })),
+                      ]}
+                      onChange={(val) => {
+                        if (!val) {
+                          desktopCompanion.setTargetApp(null, "");
+                          return;
+                        }
+                        const pid = Number(val);
+                        const found = snap.runningApps.find((a) => a.pid === pid);
+                        desktopCompanion.setTargetApp(found ? found.pid : pid, found?.name ?? "");
+                      }}
+                      className="w-[260px]"
+                    />
+                  </Row>
+                ) : null}
                 <Row
                   label="让视觉模型看到 Orbit 悬浮层"
                   description={
@@ -1513,6 +1651,110 @@ export function DesktopCompanionPage() {
                   ok={snap.permissions?.microphone === true}
                   onFix={() => void desktopCompanion.openPermissionSettings("microphone")}
                 />
+              </Group>
+
+              <Group
+                title="应用专属笔记（App Notes）"
+                description="为特定应用保存短偏好（如「在邮件里默认落款 Best, Sam」），仅在操作该应用时注入规划器，永不绕过安全护栏。"
+              >
+                <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+                  <Input
+                    value={noteAppDraft}
+                    onChange={(e) => setNoteAppDraft(e.target.value)}
+                    placeholder="应用名，如 Safari / 微信"
+                    className="w-40"
+                  />
+                  <Input
+                    value={noteLineDraft}
+                    onChange={(e) => setNoteLineDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        void handleSaveAppNote();
+                      }
+                    }}
+                    placeholder="输入该应用的专属偏好（单行 ≤200 字）"
+                    className="min-w-[200px] flex-1"
+                  />
+                  <SecondaryButton
+                    onClick={() => void handleSaveAppNote()}
+                    disabled={!noteAppDraft.trim() || !noteLineDraft.trim() || savingNote}
+                  >
+                    添加笔记
+                  </SecondaryButton>
+                </div>
+                {snap.appNotes.length > 0 ? (
+                  <div className="divide-y divide-line border-t border-line">
+                    {snap.appNotes.map((entry) => (
+                      <div key={entry.app} className="px-4 py-2.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-ink-1">{entry.app}</span>
+                          <button
+                            type="button"
+                            onClick={() => void desktopCompanion.removeAppNote(entry.app)}
+                            className="text-2xs text-ink-3 hover:text-negative"
+                          >
+                            清空此应用
+                          </button>
+                        </div>
+                        <ul className="mt-1.5 space-y-1">
+                          {entry.lines.map((line) => (
+                            <li key={line} className="flex items-center justify-between gap-2 text-xs text-ink-2">
+                              <span className="truncate">· {line}</span>
+                              <button
+                                type="button"
+                                onClick={() => void desktopCompanion.removeAppNote(entry.app, line)}
+                                className="shrink-0 text-2xs text-ink-3 hover:text-negative"
+                              >
+                                删除
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="border-t border-line px-4 py-3 text-xs text-ink-3">
+                    暂无应用笔记（存储于本机 `~/.orbit/app-notes.json`，仅当前用户可读）。
+                  </div>
+                )}
+              </Group>
+
+              <Group
+                title="已保存安全流程（Routines）"
+                description="任务验证完成后自动记录可复用的 AX 控件步骤（自动剔除密码、敏感输入与裸坐标）。"
+              >
+                {snap.routines.length > 0 ? (
+                  <div className="divide-y divide-line">
+                    {snap.routines.map((rt) => (
+                      <div key={rt.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-xs font-medium text-ink-1">{rt.request}</div>
+                          <div className="mt-0.5 truncate text-2xs text-ink-3">
+                            {rt.target} · {rt.steps.length} 步安全控件轨迹
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-1.5">
+                          <SecondaryButton
+                            onClick={() => void desktopCompanion.runText(rt.request)}
+                            disabled={snap.running}
+                          >
+                            <Play className="size-3" strokeWidth={1.75} />
+                            执行
+                          </SecondaryButton>
+                          <SecondaryButton onClick={() => void desktopCompanion.deleteRoutine(rt.id)}>
+                            <Trash className="size-3" strokeWidth={1.75} />
+                          </SecondaryButton>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="px-4 py-3 text-xs text-ink-3">
+                    暂无已保存流程；在操控/后台模式下完成可复用任务后将自动收录于 `~/.orbit/routines.json`。
+                  </div>
+                )}
               </Group>
 
               <Group title="重置">

@@ -21,8 +21,10 @@ import { readLocalState, writeLocalState } from "@/lib/local-state";
 import { invoke } from "@/lib/native";
 import { persistState } from "@/lib/persistent";
 
-export type DesktopMode = "drive" | "guide" | "dry-run";
+export type DesktopMode = "drive" | "background" | "guide" | "dry-run";
 export type VoiceEngineMode = "ptt" | "live-vad" | "realtime-live";
+export type CaptureScope = "screen" | "app";
+export type DeciderMode = "auto" | "jev" | "gemini-decision" | "local";
 export type CursorSpeedPreset = "slow" | "normal" | "fast";
 export type ActionSpeedPreset = "careful" | "normal" | "fast";
 export type TakeoverPreset = "off" | "standard" | "sensitive";
@@ -33,6 +35,41 @@ interface VoiceOption {
   id: string;
   label: string;
   description?: string;
+}
+
+interface DeciderBackendOption {
+  id: string;
+  label: string;
+  model: string;
+  ready: boolean;
+  detail: string;
+}
+
+interface DeciderCapabilities {
+  activeMode: string;
+  jevReady: boolean;
+  jevModel: string;
+  geminiReady: boolean;
+  options: DeciderBackendOption[];
+}
+
+interface RunningDesktopApp {
+  name: string;
+  bundleId: string;
+  pid: number;
+}
+
+interface AppNoteEntry {
+  app: string;
+  lines: string[];
+}
+
+interface SavedRoutine {
+  id: string;
+  request: string;
+  target: string;
+  steps: Array<{ action: string; role?: string; label?: string; word?: number }>;
+  createdAt: number;
 }
 
 interface VisionModelOption {
@@ -66,6 +103,7 @@ interface DesktopAgentCapabilities {
   defaultStt: string;
   liveOptions: LiveProviderOption[];
   defaultLive: string;
+  decider?: DeciderCapabilities;
 }
 
 interface CompanionPermissions {
@@ -128,6 +166,11 @@ interface PersistedPrefs {
   useAxElements: boolean;
   streamPlanner: boolean;
   fastThinkingOff: boolean;
+  captureScope: CaptureScope;
+  targetAppPid: number | null;
+  targetAppName: string;
+  deciderMode: DeciderMode;
+  headphoneBargeIn: boolean;
 }
 
 interface DesktopCompanionSnapshot extends PersistedPrefs {
@@ -140,6 +183,9 @@ interface DesktopCompanionSnapshot extends PersistedPrefs {
   livePartial: string;
   liveVoices: VoiceOption[];
   ttsVoices: VoiceOption[];
+  runningApps: RunningDesktopApp[];
+  appNotes: AppNoteEntry[];
+  routines: SavedRoutine[];
   capabilities: DesktopAgentCapabilities | null;
   permissions: CompanionPermissions | null;
   lastTranscript: string;
@@ -158,7 +204,7 @@ const COMPANION_KILL_EVENT = "orbit:companion-kill";
 const COMPANION_TAKEOVER_EVENT = "orbit:companion-takeover";
 
 const DEFAULT_PREFS: PersistedPrefs = {
-  prefsVersion: 5,
+  prefsVersion: 6,
   mode: "drive",
   voiceEngine: "ptt",
   liveMode: false,
@@ -188,6 +234,11 @@ const DEFAULT_PREFS: PersistedPrefs = {
   useAxElements: true,
   streamPlanner: true,
   fastThinkingOff: true,
+  captureScope: "screen",
+  targetAppPid: null,
+  targetAppName: "",
+  deciderMode: "auto",
+  headphoneBargeIn: false,
 };
 
 function liveVoiceEngineKey(spec: string): string {
@@ -260,8 +311,8 @@ function loadPersistedPrefs(): PersistedPrefs {
     );
 
     return {
-      prefsVersion: 5,
-      mode: pickEnum(parsed.mode, ["drive", "guide", "dry-run"] as const, DEFAULT_PREFS.mode),
+      prefsVersion: 6,
+      mode: pickEnum(parsed.mode, ["drive", "background", "guide", "dry-run"] as const, DEFAULT_PREFS.mode),
       voiceEngine,
       liveMode: voiceEngine !== "ptt",
       liveProvider: rawLiveProvider,
@@ -298,6 +349,15 @@ function loadPersistedPrefs(): PersistedPrefs {
       useAxElements: pickBool(parsed.useAxElements, DEFAULT_PREFS.useAxElements),
       streamPlanner: pickBool(parsed.streamPlanner, DEFAULT_PREFS.streamPlanner),
       fastThinkingOff: pickBool(parsed.fastThinkingOff, DEFAULT_PREFS.fastThinkingOff),
+      captureScope: pickEnum(parsed.captureScope, ["screen", "app"] as const, DEFAULT_PREFS.captureScope),
+      targetAppPid: null,
+      targetAppName: pickStr(parsed.targetAppName, DEFAULT_PREFS.targetAppName),
+      deciderMode: pickEnum(
+        parsed.deciderMode,
+        ["auto", "jev", "gemini-decision", "local"] as const,
+        DEFAULT_PREFS.deciderMode,
+      ),
+      headphoneBargeIn: pickBool(parsed.headphoneBargeIn, DEFAULT_PREFS.headphoneBargeIn),
     };
   } catch {
     return { ...DEFAULT_PREFS };
@@ -316,6 +376,9 @@ class DesktopCompanionController {
     livePartial: "",
     liveVoices: [],
     ttsVoices: [],
+    runningApps: [],
+    appNotes: [],
+    routines: [],
     capabilities: null,
     permissions: null,
     lastTranscript: "",
@@ -361,7 +424,7 @@ class DesktopCompanionController {
     };
     this.set(normalizedPatch);
     const persisted: PersistedPrefs = {
-      prefsVersion: 5,
+      prefsVersion: 6,
       mode: this.snap.mode,
       voiceEngine: this.snap.voiceEngine,
       liveMode: this.snap.liveMode,
@@ -391,6 +454,11 @@ class DesktopCompanionController {
       useAxElements: this.snap.useAxElements,
       streamPlanner: this.snap.streamPlanner,
       fastThinkingOff: this.snap.fastThinkingOff,
+      captureScope: this.snap.captureScope,
+      targetAppPid: null,
+      targetAppName: this.snap.targetAppName,
+      deciderMode: this.snap.deciderMode,
+      headphoneBargeIn: this.snap.headphoneBargeIn,
     };
     const serialized = JSON.stringify(persisted);
     writeLocalState(PREFS_KEY, serialized);
@@ -415,7 +483,7 @@ class DesktopCompanionController {
   }
 
   private effectiveMode(): DesktopMode {
-    if (!this.snap.driveAllowed && this.snap.mode === "drive") {
+    if (!this.snap.driveAllowed && (this.snap.mode === "drive" || this.snap.mode === "background")) {
       return "guide";
     }
     return this.snap.mode;
@@ -438,6 +506,11 @@ class DesktopCompanionController {
       actionSpeed: this.snap.actionSpeed,
       useAxElements: this.snap.useAxElements,
       fastThinkingOff: this.snap.fastThinkingOff,
+      headphoneBargeIn: this.snap.headphoneBargeIn,
+      deciderMode: this.snap.deciderMode,
+      captureScope: this.snap.captureScope,
+      targetAppPid: this.snap.targetAppPid ?? undefined,
+      targetAppName: this.snap.targetAppName || undefined,
     };
   }
 
@@ -484,6 +557,8 @@ class DesktopCompanionController {
 
     void this.refreshCapabilities();
     void this.refreshPermissions();
+    void this.refreshRunningApps();
+    void this.refreshMemory();
     void this.syncOverlayPrefs();
 
     // 1. Native NSPanel overlay actions (Stop / Mic / Mode / Return / Takeover)
@@ -494,11 +569,12 @@ class DesktopCompanionController {
       } else if (action === "cycle-mode") {
         // Single authoritative owner of CycleMode (respects driveAllowed & persists prefs)
         const order: DesktopMode[] = this.snap.driveAllowed
-          ? ["drive", "guide", "dry-run"]
+          ? ["drive", "background", "guide", "dry-run"]
           : ["guide", "dry-run"];
         const next = order[(order.indexOf(this.effectiveMode()) + 1) % order.length];
         this.savePrefs({ mode: next });
-        const modeLabel = next === "drive" ? "操控" : next === "guide" ? "指路" : "演练";
+        const modeLabel =
+          next === "drive" ? "操控" : next === "background" ? "后台" : next === "guide" ? "指路" : "演练";
         void invoke("desktop_agent_overlay_update", {
           mode: next,
           say: `已切换到${modeLabel}模式`,
@@ -794,8 +870,87 @@ class DesktopCompanionController {
 
   // ---- preference setters (all persisted durably) ----
 
+  async refreshRunningApps() {
+    if (!isTauri()) return;
+    try {
+      const apps = await invoke<RunningDesktopApp[]>("desktop_list_running_apps");
+      const list = Array.isArray(apps) ? apps : [];
+      const matched =
+        (this.snap.targetAppPid ? list.find((a) => a.pid === this.snap.targetAppPid) : undefined) ??
+        (this.snap.targetAppName
+          ? list.find((a) => a.name.toLowerCase() === this.snap.targetAppName.toLowerCase())
+          : undefined);
+      this.set({
+        runningApps: list,
+        targetAppPid: matched ? matched.pid : null,
+        targetAppName: matched ? matched.name : this.snap.targetAppName,
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  async refreshMemory() {
+    if (!isTauri()) return;
+    const [notesRes, routinesRes] = await Promise.all([
+      invoke<{ apps?: AppNoteEntry[] }>("desktop_app_notes_list").catch(() => ({ apps: [] })),
+      invoke<{ routines?: SavedRoutine[] }>("desktop_routines_list").catch(() => ({ routines: [] })),
+    ]);
+    this.set({
+      appNotes: notesRes?.apps ?? [],
+      routines: routinesRes?.routines ?? [],
+    });
+  }
+
+  async addAppNote(appName: string, line: string): Promise<{ ok: boolean; error?: string }> {
+    if (!isTauri()) return { ok: false, error: "仅桌面端支持" };
+    try {
+      await invoke("desktop_app_notes_add", { appName, line });
+      await this.refreshMemory();
+      return { ok: true };
+    } catch (cause) {
+      return { ok: false, error: cause instanceof Error ? cause.message : String(cause) };
+    }
+  }
+
+  async removeAppNote(appName: string, line?: string) {
+    if (!isTauri()) return;
+    await invoke("desktop_app_notes_remove", { appName, line: line ?? null }).catch(() => undefined);
+    await this.refreshMemory();
+  }
+
+  async deleteRoutine(id: string) {
+    if (!isTauri()) return;
+    await invoke("desktop_routines_delete", { id }).catch(() => undefined);
+    await this.refreshMemory();
+  }
+
+  setCaptureScope(captureScope: CaptureScope) {
+    this.savePrefs({ captureScope });
+    if (captureScope === "app") {
+      void this.refreshRunningApps();
+    }
+  }
+
+  setTargetApp(pid: number | null, name: string) {
+    this.savePrefs({ targetAppPid: pid, targetAppName: name });
+  }
+
+  setDeciderMode(deciderMode: DeciderMode) {
+    this.savePrefs({ deciderMode });
+  }
+
+  setHeadphoneBargeIn(headphoneBargeIn: boolean) {
+    this.savePrefs({ headphoneBargeIn });
+    if (this.snap.active && this.snap.voiceEngine === "realtime-live" && this.snap.liveConnected) {
+      void this.startRealtimeLive();
+    } else if (this.snap.active && this.snap.voiceEngine === "live-vad" && this.snap.micOpen) {
+      void this.startNativeLiveVad();
+    }
+  }
+
   setMode(mode: DesktopMode) {
-    const resolved = !this.snap.driveAllowed && mode === "drive" ? "guide" : mode;
+    const resolved = !this.snap.driveAllowed && (mode === "drive" || mode === "background") ? "guide" : mode;
     this.savePrefs({ mode: resolved });
     if (this.snap.active) {
       void invoke("desktop_agent_overlay_update", { mode: resolved }).catch(() => undefined);
@@ -882,7 +1037,10 @@ class DesktopCompanionController {
   }
 
   setDriveAllowed(driveAllowed: boolean) {
-    const nextMode = !driveAllowed && this.snap.mode === "drive" ? "guide" : this.snap.mode;
+    const nextMode =
+      !driveAllowed && (this.snap.mode === "drive" || this.snap.mode === "background")
+        ? "guide"
+        : this.snap.mode;
     this.savePrefs({ driveAllowed, mode: nextMode });
     if (this.snap.active) {
       void invoke("desktop_agent_overlay_update", { mode: nextMode }).catch(() => undefined);
@@ -1039,6 +1197,10 @@ class DesktopCompanionController {
         minimizeMain,
         mode,
         liveMode: this.snap.voiceEngine !== "ptt",
+        deciderMode: this.snap.deciderMode,
+        captureScope: this.snap.captureScope,
+        targetAppPid: this.snap.targetAppPid ?? undefined,
+        targetAppName: this.snap.targetAppName || undefined,
       });
       this.set({ active: true });
       if (this.snap.voiceEngine === "realtime-live") {
@@ -1108,8 +1270,13 @@ class DesktopCompanionController {
           useAxElements: this.snap.useAxElements,
           streamPlanner: this.snap.streamPlanner,
           fastThinkingOff: this.snap.fastThinkingOff,
+          deciderMode: this.snap.deciderMode,
+          captureScope: this.snap.captureScope,
+          targetAppPid: this.snap.targetAppPid ?? undefined,
+          targetAppName: this.snap.targetAppName || undefined,
         },
       });
+      void this.refreshMemory();
     } catch (cause) {
       this.set({
         running: false,
@@ -1186,6 +1353,11 @@ class DesktopCompanionController {
             confirmRisky: this.snap.confirmRisky,
             plannerProvider: this.snap.provider,
             plannerModel: this.snap.model,
+            headphoneBargeIn: this.snap.headphoneBargeIn,
+            deciderMode: this.snap.deciderMode,
+            captureScope: this.snap.captureScope,
+            targetAppPid: this.snap.targetAppPid ?? undefined,
+            targetAppName: this.snap.targetAppName || undefined,
           },
         },
       );

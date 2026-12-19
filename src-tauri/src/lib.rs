@@ -71,6 +71,10 @@ mod desktop_capture;
 #[cfg(desktop)]
 mod desktop_audio;
 #[cfg(desktop)]
+mod desktop_decider;
+#[cfg(desktop)]
+mod desktop_memory;
+#[cfg(desktop)]
 mod desktop_safety;
 #[cfg(desktop)]
 mod desktop_agent;
@@ -721,6 +725,18 @@ pub fn run() {
             desktop_agent::desktop_agent_overlay_update,
             #[cfg(desktop)]
             desktop_agent::desktop_agent_apply_prefs,
+            #[cfg(desktop)]
+            desktop_capture::desktop_list_running_apps,
+            #[cfg(desktop)]
+            desktop_memory::desktop_app_notes_list,
+            #[cfg(desktop)]
+            desktop_memory::desktop_app_notes_add,
+            #[cfg(desktop)]
+            desktop_memory::desktop_app_notes_remove,
+            #[cfg(desktop)]
+            desktop_memory::desktop_routines_list,
+            #[cfg(desktop)]
+            desktop_memory::desktop_routines_delete,
             #[cfg(desktop)]
             desktop_live::desktop_live_start,
             #[cfg(desktop)]

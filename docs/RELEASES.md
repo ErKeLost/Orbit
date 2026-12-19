@@ -6,6 +6,25 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.172
+
+- **桌面操控全面补齐 Freefall (`67d3757`) 1:1 架构对等（Jev / Gemini Decisions 双裁判 + 原生 AX + 后台/私密单应用 + 中途重规划 + 记忆与完整绘图 + 真正实时语音打断）**：
+  - **TypeSafe Jev (`jev-1.14.0`) + Google Gemini Decisions (`gemini-decision-2`) 统一快速裁判引擎（[`desktop_decider.rs`](src-tauri/src/desktop_decider.rs)）**：自动复用 Orbit 已配置的 TypeSafe API Key / `computer-use.json` 与 Google Key，支持 `auto` / `jev` / `gemini-decision` / `local` 路由策略，毫秒级零输出 token 驱动全部 6 项核心裁决：
+    1. **旁人语音过滤（`addressed_to_agent`）**：在 ElevenLabs Live 与 Hands-Free VAD 模式下自动拦截环境杂音、视频背景人声与旁人闲聊，不再误触发多轮乱点；
+    2. **双层视觉安全风险评分（`decide_risk` `0..4`，`Malformed` 失败即关闭）**：叠加快路径（0ms 放行普通搜索/输入控件）、Windows 壳命令反混淆（`%COMSPEC%` / `PowerShell -enc` / `iex` / 续行拼接）、嵌套代理自启动防护、多行文本确认与连续 3 轮全拒绝止损（`2a563a4`）；
+    3. **流式中途重规划监听（`_replan_watch` + `decide_needs_replan`）**：模型仍在流式输出指令期间若屏幕出现非自身导致的突发大变化（弹窗/页面加载完成），自动排除已知视频/动效区并立即中止过时计划从新截图重规划；
+    4. **并行早停（`early_done`）+ 完工核验（`verify_done`）+ Live Tier-2 AX 语义选择（`decide_ax_choice`）**。
+  - **真正原生 macOS Accessibility 控件执行 + 后台模式（Background）+ 私密单应用捕获**：
+    - `press #N`、`focus #N`、`type #N "text"`（含 200ms 值落地校验防重复输入）直接通过原生 `AXUIElement` API 执行，无需抢占物理鼠标；
+    - 新增 **后台模式（`background`）**：`open -g -a` 静默在后方启动并等待 PID，通过 `CGEventPostToPid` 发送窗口级键盘/输入事件，并注入 Freefall `67d3757` 后台行为提示；
+    - 新增 **私密单应用捕获（Fail-Closed）**：macOS 使用 `SCContentFilter(includingApplications:)` + 窗口包围盒 `sourceRect` 裁剪，Windows 使用目标窗口 `GetWindowRect` 裁剪，目标窗口不可见时拒绝回退全屏，并支持 `desktop_list_running_apps` 运行中应用选择器。
+  - **彻底修复 Rime Prism / ElevenLabs / OpenAI Realtime / 原生 VAD 实时打断问题**：
+    - 修复 Rime Prism `no reply "item_..."`（仅追踪 `message` 音频条目不再截断 `function_call`）与 `no round of "resp_..." waits for its continuation`（同轮多工具只触发一次续接、取消轮次不续接），并在 `speech_started` 立即发送 `response.cancel` + 取消进行中工具与委托任务；
+    - 修复 ElevenLabs Live 与原生 VAD 在任务执行中用户开口插话被静默丢弃的问题，现在通过旁人过滤后立即打断旧任务并无缝切入新指令；新增 **「已戴耳机（播报中直接开口打断）」** 开关解除外放回声静音门控。
+  - **完整 Freefall 绘图语法、截图复制与本机记忆（[`desktop_memory.rs`](src-tauri/src/desktop_memory.rs)）**：
+    - macOS 与 Windows 双端原生浮层完整支持 `ellipse`、`line`、`stroke`、`pen`、`marker`、`label`、`card`、`text`、`erase @id|rect`、`copy X Y W H` 及 `@id` / `color=` / `width=` / `keep` 选项，并强制 `asks_for_secret` 拦截索取密码/验证码的提示注入标注；
+    - 新增 **应用专属笔记（`~/.orbit/app-notes.json`）** 按当前目标应用安全注入规划上下文，以及 **安全流程记录（`~/.orbit/routines.json`）** 自动收录已验证的可复用 AX 步骤（拒绝密码与裸坐标），并可在桌面操控页直接管理与一键复跑。
+
 ## v1.0.171
 
 - **彻底修复桌面操控「每说两个字被打断 + 12 轮疯狂思考死循环」**：

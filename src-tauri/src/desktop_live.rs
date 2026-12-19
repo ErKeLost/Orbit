@@ -84,6 +84,16 @@ pub struct LiveStartRequest {
     pub planner_provider: Option<String>,
     #[serde(default)]
     pub planner_model: Option<String>,
+    #[serde(default)]
+    pub headphone_barge_in: Option<bool>,
+    #[serde(default)]
+    pub decider_mode: Option<String>,
+    #[serde(default)]
+    pub capture_scope: Option<String>,
+    #[serde(default)]
+    pub target_app_pid: Option<i32>,
+    #[serde(default)]
+    pub target_app_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -119,6 +129,16 @@ pub struct NativeVoiceConfig {
     pub use_ax_elements: Option<bool>,
     #[serde(default)]
     pub fast_thinking_off: Option<bool>,
+    #[serde(default)]
+    pub headphone_barge_in: Option<bool>,
+    #[serde(default)]
+    pub decider_mode: Option<String>,
+    #[serde(default)]
+    pub capture_scope: Option<String>,
+    #[serde(default)]
+    pub target_app_pid: Option<i32>,
+    #[serde(default)]
+    pub target_app_name: Option<String>,
 }
 
 // ============================================================================
@@ -1835,6 +1855,15 @@ pub async fn desktop_live_start(
 
     let mode = request.mode.unwrap_or_else(desktop_agent::current_mode);
     desktop_agent::set_current_mode(mode);
+    if let Some(dm) = request.decider_mode.as_deref() {
+        crate::desktop_decider::set_decider_mode(crate::desktop_decider::DeciderMode::parse(dm));
+    }
+    let scoped_pid = match request.capture_scope.as_deref() {
+        Some("app") => request.target_app_pid.filter(|&p| p > 0),
+        _ => None,
+    };
+    desktop_agent::set_session_target_app(request.target_app_pid, request.target_app_name.clone());
+    let headphone_barge_in = request.headphone_barge_in.unwrap_or(false);
     let speak = request.speak.unwrap_or(false);
     let confirm_risky = request.confirm_risky.unwrap_or(true);
     let auth = desktop_agent::read_agent_json("auth.json");
@@ -1842,7 +1871,7 @@ pub async fn desktop_live_start(
 
     // Ensure native capture stream and overlay are active BEFORE connecting so Frame-0 is instant!
     native_overlay::show(&app)?;
-    let _ = tokio::task::spawn_blocking(|| desktop_capture::start_stream(false)).await;
+    let _ = tokio::task::spawn_blocking(move || desktop_capture::start_stream_for(false, scoped_pid)).await;
     let _ = crate::killswitch::companion_escape_watch(app.clone(), true);
 
     // Try chosen spec, then Freefall same-company fallbacks (`live/__init__.py:58-67`)
@@ -1967,12 +1996,10 @@ pub async fn desktop_live_start(
                 tokio::select! {
                     maybe_pcm = audio_rx.recv() => {
                         let Some(pcm) = maybe_pcm else { break };
-                        // Acoustic echo suppression gate: without hardware AEC, speaker audio
-                        // leaks right back into the mic and makes server VADs self-interrupt after
-                        // two words or loop on Orbit's own voice. While Orbit is speaking (+ 450ms
-                        // room reverb tail), stream digital silence to keep the continuous PCM
-                        // clock alive; Esc / Talk Hotkey / Stop flushes playback in <10 ms.
-                        let echo_muted = speech::is_tts_busy(Duration::from_millis(450));
+                        // Acoustic echo suppression gate: without headphones/hardware AEC, speaker audio
+                        // leaks into the mic and causes self-interruption; when `headphone_barge_in` is
+                        // enabled, keep mic hot during playback so the user can interrupt mid-sentence!
+                        let echo_muted = !headphone_barge_in && speech::is_tts_busy(Duration::from_millis(450));
                         let silence_buf;
                         let pcm_out: &[i16] = if echo_muted {
                             silence_buf = vec![0i16; pcm.len()];
@@ -2656,6 +2683,7 @@ async fn send_prism_tool_continuation(
     output: &str,
     status: &str,
     speak: bool,
+    trigger_continuation: bool,
 ) {
     let clipped: String = output.trim().chars().take(600).collect();
     let created = json!({
@@ -2667,7 +2695,7 @@ async fn send_prism_tool_continuation(
         }
     });
     let _ = out_tx.send(Message::Text(created.to_string().into())).await;
-    if status == "completed" && speak {
+    if trigger_continuation && status == "completed" && speak {
         let cont = json!({
             "type": "response.create",
             "response": {
@@ -2678,6 +2706,23 @@ async fn send_prism_tool_continuation(
             }
         });
         let _ = out_tx.send(Message::Text(cont.to_string().into())).await;
+    }
+}
+
+/// Filter out pure punctuation / 1-2 char ambient mic noise bursts (e.g. `"-т"`, `"..."`, `"uh"`).
+fn is_plausible_voice_utterance(text: &str) -> bool {
+    let meaningful: Vec<char> = text
+        .chars()
+        .filter(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(c))
+        .collect();
+    if meaningful.is_empty() {
+        return false;
+    }
+    let has_cjk = meaningful.iter().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(c));
+    if has_cjk {
+        !meaningful.is_empty()
+    } else {
+        meaningful.len() >= 2
     }
 }
 
@@ -3167,13 +3212,38 @@ fn handle_inbound_live_json(
                     desktop_agent::stop_active_run("ElevenLabs 语音急停");
                     return InboundOutcome::Continue;
                 }
-                if !desktop_agent::is_running() && !speech::is_tts_busy(Duration::from_millis(350)) {
+                if !is_plausible_voice_utterance(&clean) {
+                    log::info!("[desktop-live] elevenlabs ignored short noise={clean:?}");
+                    return InboundOutcome::Continue;
+                }
+                if !speech::is_tts_busy(Duration::from_millis(350)) {
                     let app_bg = app_loop.clone();
                     let prov_bg = planner_provider.clone();
                     let model_bg = planner_model.clone();
                     let voice_bg = live_voice.clone();
                     let label_bg = provider_label.to_string();
                     tokio::spawn(async move {
+                        // Freefall `VoicePipeline` bystander gate (`addressed_to_agent`):
+                        // Reject ambient video/TV/bystander chatter before barging in or acting!
+                        if crate::desktop_decider::has_remote_decider() {
+                            if let Some((p, via)) =
+                                crate::desktop_decider::decide_addressed_to_agent(&clean).await
+                            {
+                                if p < 0.50 {
+                                    log::info!(
+                                        "[desktop-live] elevenlabs ignored bystander speech p={p:.2} via={via} text={clean:?}"
+                                    );
+                                    return;
+                                }
+                            }
+                        }
+                        // True vocal barge-in: if a previous task is running, stop it and pivot immediately!
+                        if desktop_agent::is_running() {
+                            let _ = speech::stop_local_tts();
+                            desktop_audio::flush_player();
+                            desktop_agent::stop_active_run("语音插话打断，切换新指令");
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                        }
                         let res = desktop_agent::run_task(
                             app_bg.clone(),
                             DesktopAgentRunRequest {
@@ -3191,6 +3261,10 @@ fn handle_inbound_live_json(
                                 use_ax_elements: Some(true),
                                 stream_planner: Some(true),
                                 fast_thinking_off: Some(true),
+                                decider_mode: None,
+                                capture_scope: None,
+                                target_app_pid: None,
+                                target_app_name: None,
                             },
                         )
                         .await;
@@ -3241,17 +3315,35 @@ fn handle_inbound_live_json(
             "input_audio_buffer.speech_started" => {
                 desktop_audio::flush_player();
                 user_text.clear();
+                agent_text.clear();
                 heard_stop.store(false, Ordering::Release);
+                // True barge-in: cancel in-flight tools, stop delegated planner, and cancel/truncate ONLY active audio message!
+                barge_in_running_tools(
+                    protocol,
+                    out_tx,
+                    tool_handles,
+                    barged_calls,
+                    answered,
+                );
+                if desktop_agent::is_running() {
+                    desktop_agent::stop_active_run("Rime 语音插话打断");
+                }
+                if let Ok(mut w) = prism_waiting.lock() {
+                    w.clear();
+                }
+                let _ = out_tx.try_send(Message::Text(json!({ "type": "response.cancel" }).to_string().into()));
                 if !prism_item_id.is_empty() {
+                    let trunc_id = std::mem::take(prism_item_id);
                     let trunc = json!({
                         "type": "conversation.item.truncate",
-                        "item_id": prism_item_id.as_str(),
+                        "item_id": trunc_id,
                         "content_index": 0,
                         "audio_end_ms": 0
                     });
                     let _ = out_tx.try_send(Message::Text(trunc.to_string().into()));
                 }
                 emit_live(app_loop, "activity", true, Some(provider_label), Some("user"), None, None, Some("speech_started"));
+                emit_live(app_loop, "activity", true, Some(provider_label), Some("agent"), None, None, Some("interrupted"));
             }
             "input_audio_buffer.speech_stopped" => {
                 emit_live(app_loop, "activity", true, Some(provider_label), Some("user"), None, None, Some("speech_stopped"));
@@ -3273,8 +3365,13 @@ fn handle_inbound_live_json(
                 }
             }
             "response.output_item.added" => {
-                if let Some(id) = val.pointer("/item/id").and_then(Value::as_str) {
-                    *prism_item_id = id.to_string();
+                // Only track assistant audio/message items for `conversation.item.truncate`!
+                // Never store `function_call` item IDs (prevents Rime Prism `no reply "item_..."` error).
+                let item_type = val.pointer("/item/type").and_then(Value::as_str).unwrap_or("");
+                if item_type == "message" {
+                    if let Some(id) = val.pointer("/item/id").and_then(Value::as_str) {
+                        *prism_item_id = id.to_string();
+                    }
                 }
             }
             "response.audio.delta" if speak && !heard_stop.load(Ordering::Acquire) => {
@@ -3349,6 +3446,7 @@ fn handle_inbound_live_json(
             "response.done" => {
                 let rid = val.pointer("/response/id").and_then(Value::as_str).unwrap_or("").to_string();
                 let status = val.pointer("/response/status").and_then(Value::as_str).unwrap_or("completed").to_string();
+                prism_item_id.clear();
                 if status == "cancelled" {
                     desktop_audio::flush_player();
                     emit_live(app_loop, "activity", true, Some(provider_label), Some("agent"), None, None, Some("interrupted"));
@@ -3383,19 +3481,23 @@ fn handle_inbound_live_json(
                             matched
                         })
                         .unwrap_or_default();
-                    for item in ready_items {
+                    if status == "completed" && !ready_items.is_empty() {
                         let out_c = out_tx.clone();
                         let st = status.clone();
                         tokio::spawn(async move {
-                            send_prism_tool_continuation(
-                                &out_c,
-                                &item.call_id,
-                                &item.response_id,
-                                &item.output,
-                                &st,
-                                item.speak,
-                            )
-                            .await;
+                            let last_idx = ready_items.len().saturating_sub(1);
+                            for (idx, item) in ready_items.into_iter().enumerate() {
+                                send_prism_tool_continuation(
+                                    &out_c,
+                                    &item.call_id,
+                                    &item.response_id,
+                                    &item.output,
+                                    &st,
+                                    item.speak,
+                                    idx == last_idx,
+                                )
+                                .await;
+                            }
                         });
                     }
                 }
@@ -3419,8 +3521,20 @@ fn handle_inbound_live_json(
         "input_audio_buffer.speech_started" => {
             desktop_audio::flush_player();
             user_text.clear();
+            agent_text.clear();
             heard_stop.store(false, Ordering::Release);
+            barge_in_running_tools(
+                protocol,
+                out_tx,
+                tool_handles,
+                barged_calls,
+                answered,
+            );
+            if desktop_agent::is_running() {
+                desktop_agent::stop_active_run("语音插话打断");
+            }
             emit_live(app_loop, "activity", true, Some(provider_label), Some("user"), None, None, Some("speech_started"));
+            emit_live(app_loop, "activity", true, Some(provider_label), Some("agent"), None, None, Some("interrupted"));
         }
         "input_audio_buffer.speech_stopped" => {
             emit_live(app_loop, "activity", true, Some(provider_label), Some("user"), None, None, Some("speech_stopped"));
@@ -4048,6 +4162,10 @@ fn dispatch_live_tool(
                                         use_ax_elements: Some(true),
                                         stream_planner: Some(true),
                                         fast_thinking_off: Some(true),
+                                        decider_mode: None,
+                                        capture_scope: None,
+                                        target_app_pid: None,
+                                        target_app_name: None,
                                     },
                                 )
                                 .await;
@@ -4159,6 +4277,8 @@ fn dispatch_live_tool(
                     .ok()
                     .and_then(|fin| fin.get(&pctx.response_id).cloned());
                 if let Some(status) = ready_status {
+                    // Only trigger `tool_continuation` if no other tool calls are still in flight for this round!
+                    let no_other_active = active_tools.load(Ordering::Acquire) <= 1;
                     send_prism_tool_continuation(
                         &out_tx,
                         &call_id,
@@ -4166,6 +4286,7 @@ fn dispatch_live_tool(
                         &output,
                         &status,
                         pctx.speak,
+                        no_other_active,
                     )
                     .await;
                 } else if let Ok(mut w) = pctx.waiting.lock() {
@@ -4396,11 +4517,14 @@ pub async fn desktop_native_voice_start(
                     if NATIVE_VOICE_GEN.load(Ordering::Acquire) != my_gen {
                         break;
                     }
-                    // Acoustic echo gate: ignore mic while ANY TTS (macOS `/usr/bin/say`, Windows SAPI,
-                    // or CoreAudio/WinMM 24 kHz streaming PCM) is speaking + 550 ms room reverb tail,
-                    // AND reset VAD + cancel speculative early STT so Orbit NEVER cuts off its own
-                    // voice after two words or feeds its own echo back into STT!
-                    if speech::is_tts_busy(Duration::from_millis(550)) {
+                    // Acoustic echo gate: unless user enabled headphone barge-in, mute mic during
+                    // TTS playback + 550 ms room reverb tail to prevent speaker echo self-interruption.
+                    let headphone_barge_in = cfg_loop
+                        .lock()
+                        .ok()
+                        .and_then(|c| c.headphone_barge_in)
+                        .unwrap_or(false);
+                    if !headphone_barge_in && speech::is_tts_busy(Duration::from_millis(550)) {
                         vad.reset();
                         if let Some(t) = early_task.take() {
                             t.abort();
@@ -4413,11 +4537,9 @@ pub async fn desktop_native_voice_start(
                                 if let Some(t) = early_task.take() {
                                     t.abort();
                                 }
-                                // Only barge-in / flip buddy pill to "Listening" when no desktop task
-                                // is actively running; during a task, ambient noise must not overwrite
-                                // "思考中…" or kill narration (spoken "停"/"可以" still fires on End).
-                                if !desktop_agent::is_running() {
+                                if headphone_barge_in || !desktop_agent::is_running() {
                                     let _ = speech::stop_local_tts();
+                                    desktop_audio::flush_player();
                                     native_overlay::set_buddy_state(BuddyState::Listening, Some("正在听…".into()));
                                 }
                             }
@@ -4575,7 +4697,10 @@ async fn handle_native_transcript(app: AppHandle, text: String, cfg: Option<Nati
             _ => {}
         }
     }
-    if desktop_agent::is_running() {
+    if desktop_audio::is_stop_utterance(trimmed) {
+        let _ = speech::stop_local_tts();
+        desktop_audio::flush_player();
+        desktop_agent::stop_active_run("已语音停止");
         return;
     }
 
@@ -4595,7 +4720,40 @@ async fn handle_native_transcript(app: AppHandle, text: String, cfg: Option<Nati
         action_speed: None,
         use_ax_elements: None,
         fast_thinking_off: None,
+        headphone_barge_in: None,
+        decider_mode: None,
+        capture_scope: None,
+        target_app_pid: None,
+        target_app_name: None,
     });
+    if let Some(dm) = c.decider_mode.as_deref() {
+        crate::desktop_decider::set_decider_mode(crate::desktop_decider::DeciderMode::parse(dm));
+    }
+    // Freefall `VoicePipeline` bystander filter (`addressed_to_agent`):
+    // In open-mic hands-free VAD mode, ignore ambient speech not addressed to Orbit!
+    if c.kind == "live-vad" {
+        if !is_plausible_voice_utterance(trimmed) {
+            return;
+        }
+        if crate::desktop_decider::has_remote_decider() {
+            if let Some((p, via)) = crate::desktop_decider::decide_addressed_to_agent(trimmed).await {
+                if p < 0.50 {
+                    log::info!(
+                        "[desktop-live] native-vad ignored bystander speech p={p:.2} via={via} text={trimmed:?}"
+                    );
+                    return;
+                }
+            }
+        }
+    }
+    // True vocal barge-in: if user speaks a new addressed command while a task is running, pivot immediately!
+    if desktop_agent::is_running() {
+        let _ = speech::stop_local_tts();
+        desktop_audio::flush_player();
+        desktop_agent::stop_active_run("语音插话打断，切换新指令");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+    }
+
     let _ = desktop_agent::run_task(
         app,
         DesktopAgentRunRequest {
@@ -4613,6 +4771,10 @@ async fn handle_native_transcript(app: AppHandle, text: String, cfg: Option<Nati
             use_ax_elements: c.use_ax_elements,
             stream_planner: Some(true),
             fast_thinking_off: c.fast_thinking_off,
+            decider_mode: c.decider_mode,
+            capture_scope: c.capture_scope,
+            target_app_pid: c.target_app_pid,
+            target_app_name: c.target_app_name,
         },
     )
     .await;

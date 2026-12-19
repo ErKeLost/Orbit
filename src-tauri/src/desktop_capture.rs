@@ -10,11 +10,39 @@
 //! - Fail-closed password field redaction BEFORE JPEG leaves memory.
 //! - Explicit multi-display geometry + own-window exclusion in `SCContentFilter`.
 
+use serde::Serialize;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicI32, Ordering as AtomicOrdering};
 #[cfg(target_os = "macos")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Running GUI application descriptor (for Private Single-App Capture & Background mode).
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunningDesktopApp {
+    pub name: String,
+    pub bundle_id: String,
+    pub pid: i32,
+}
+
+static TARGET_APP_PID: AtomicI32 = AtomicI32::new(0);
+
+/// Restrict screen capture to a single app's windows (private app-scoped capture,
+/// Freefall `Capture.swift:227-234`). Pass `None` for full-display capture.
+pub fn set_target_app_pid(pid: Option<i32>) {
+    let val = pid.filter(|&p| p > 0).unwrap_or(0);
+    let prev = TARGET_APP_PID.swap(val, AtomicOrdering::AcqRel);
+    if prev != val {
+        shared_ring().clear();
+    }
+}
+
+pub fn current_target_app_pid() -> Option<i32> {
+    let v = TARGET_APP_PID.load(AtomicOrdering::Acquire);
+    (v > 0).then_some(v)
+}
 
 /// Default capture ceiling and JPEG quality matching Freefall `CaptureOptions`.
 pub const MAX_EDGE_PX: u32 = 1280;
@@ -456,12 +484,16 @@ mod macos {
     use objc2::rc::Retained;
     use objc2::runtime::{NSObjectProtocol, ProtocolObject};
     use objc2::{define_class, msg_send, AllocAnyThread, DefinedClass};
+    use objc2_app_kit::{
+        NSApplicationActivationPolicy, NSImage, NSPasteboard, NSPasteboardTypeTIFF, NSWorkspace,
+    };
+    use objc2_core_foundation::{CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{CGDisplayBounds, CGMainDisplayID, CGPreflightScreenCaptureAccess};
     use objc2_core_media::{CMSampleBuffer, CMTime};
-    use objc2_foundation::{NSArray, NSError, NSObject};
+    use objc2_foundation::{NSArray, NSData, NSError, NSObject};
     use objc2_screen_capture_kit::{
-        SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamDelegate,
-        SCStreamOutput, SCStreamOutputType, SCWindow,
+        SCContentFilter, SCRunningApplication, SCShareableContent, SCStream, SCStreamConfiguration,
+        SCStreamDelegate, SCStreamOutput, SCStreamOutputType, SCWindow,
     };
 
     const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
@@ -946,6 +978,7 @@ mod macos {
         last_sent: Mutex<Option<Instant>>,
         stopped: AtomicBool,
         display_id: u32,
+        target_pid: Option<i32>,
         origin_x: f64,
         origin_y: f64,
         logical_w: f64,
@@ -1144,7 +1177,11 @@ mod macos {
         ACTIVE.get_or_init(|| Mutex::new(None))
     }
 
-    fn open_stream_for_display(display_id: u32, include_own: bool) -> Result<ActiveStream, String> {
+    fn open_stream_for_display(
+        display_id: u32,
+        include_own: bool,
+        target_pid: Option<i32>,
+    ) -> Result<ActiveStream, String> {
         if !CGPreflightScreenCaptureAccess() {
             return Err("未获得「屏幕录制」权限，请在系统设置中允许 Orbit".into());
         }
@@ -1168,42 +1205,141 @@ mod macos {
         if displays.is_empty() {
             return Err("未找到可捕获显示器".into());
         }
+
+        let windows = unsafe { content.windows() };
+        let own_pid = std::process::id() as i32;
+
+        // If private single-app capture is active, locate the target SCRunningApplication and
+        // its on-screen normal windows union rect BEFORE choosing display (fail-closed!).
+        let mut target_app_obj: Option<Retained<SCRunningApplication>> = None;
+        let mut target_union: Option<(f64, f64, f64, f64)> = None; // (min_x, min_y, max_x, max_y)
+        if let Some(pid) = target_pid {
+            let apps = unsafe { content.applications() };
+            for i in 0..apps.len() {
+                let a = apps.objectAtIndex(i);
+                if unsafe { a.processID() } == pid {
+                    target_app_obj = Some(a);
+                    break;
+                }
+            }
+            if target_app_obj.is_none() {
+                return Err("目标应用未运行或不可捕获（隐私单应用模式不会回退全屏）".into());
+            }
+            for i in 0..windows.len() {
+                let w = windows.objectAtIndex(i);
+                let owner = unsafe { w.owningApplication().map(|a| a.processID()) };
+                let on_screen = unsafe { w.isOnScreen() };
+                let layer = unsafe { w.windowLayer() };
+                if owner == Some(pid) && on_screen && layer == 0 {
+                    let fr = unsafe { w.frame() };
+                    if fr.size.width >= 40.0 && fr.size.height >= 40.0 {
+                        let x0 = fr.origin.x;
+                        let y0 = fr.origin.y;
+                        let x1 = x0 + fr.size.width;
+                        let y1 = y0 + fr.size.height;
+                        target_union = Some(match target_union {
+                            Some((ax0, ay0, ax1, ay1)) => (ax0.min(x0), ay0.min(y0), ax1.max(x1), ay1.max(y1)),
+                            None => (x0, y0, x1, y1),
+                        });
+                    }
+                }
+            }
+            if target_union.is_none() {
+                return Err("目标应用当前没有可见窗口（隐私单应用模式不会回退全屏）".into());
+            }
+        }
+
+        // Choose display: if single-app capture has a window union, pick the display that contains its center!
         let mut chosen = displays.objectAtIndex(0);
-        for i in 0..displays.len() {
-            let d = displays.objectAtIndex(i);
-            if unsafe { d.displayID() } == display_id {
-                chosen = d;
-                break;
+        if let Some((x0, y0, x1, y1)) = target_union {
+            let cx = (x0 + x1) * 0.5;
+            let cy = (y0 + y1) * 0.5;
+            for i in 0..displays.len() {
+                let d = displays.objectAtIndex(i);
+                let b = CGDisplayBounds(unsafe { d.displayID() });
+                if cx >= b.origin.x
+                    && cx <= b.origin.x + b.size.width
+                    && cy >= b.origin.y
+                    && cy <= b.origin.y + b.size.height
+                {
+                    chosen = d;
+                    break;
+                }
+            }
+        } else {
+            for i in 0..displays.len() {
+                let d = displays.objectAtIndex(i);
+                if unsafe { d.displayID() } == display_id {
+                    chosen = d;
+                    break;
+                }
             }
         }
         let real_id = unsafe { chosen.displayID() };
         let bounds = CGDisplayBounds(real_id);
         let px_w = unsafe { chosen.width() } as u32;
         let px_h = unsafe { chosen.height() } as u32;
-        let (dst_w, dst_h) = scaled_frame_size(px_w, px_h, MAX_EDGE_PX);
+        let scale_x = if bounds.size.width > 0.0 { f64::from(px_w) / bounds.size.width } else { 1.0 };
+        let scale_y = if bounds.size.height > 0.0 { f64::from(px_h) / bounds.size.height } else { 1.0 };
 
-        // Exclude Orbit's own windows explicitly (works on macOS 14 and macOS 15+ where sharingType=.none is deprecated)
-        let own_pid = std::process::id() as i32;
-        let mut excluded: Vec<Retained<SCWindow>> = Vec::new();
-        if !include_own {
-            let windows = unsafe { content.windows() };
-            for i in 0..windows.len() {
-                let w = windows.objectAtIndex(i);
-                let owner = unsafe { w.owningApplication().map(|a| a.processID()) };
-                if owner == Some(own_pid) {
-                    excluded.push(w);
+        let (filter, origin_x, origin_y, logical_w, logical_h, source_rect_opt, dst_w, dst_h) =
+            if let (Some(app_obj), Some((ux0, uy0, ux1, uy1))) = (target_app_obj, target_union) {
+                // Clip target union to chosen display bounds
+                let bx0 = bounds.origin.x;
+                let by0 = bounds.origin.y;
+                let bx1 = bx0 + bounds.size.width;
+                let by1 = by0 + bounds.size.height;
+                let cx0 = ux0.max(bx0);
+                let cy0 = uy0.max(by0);
+                let cx1 = ux1.min(bx1);
+                let cy1 = uy1.min(by1);
+                let cw = (cx1 - cx0).max(64.0);
+                let ch = (cy1 - cy0).max(64.0);
+                let inc_slice = [&*app_obj];
+                let inc_arr = NSArray::<SCRunningApplication>::from_slice(&inc_slice);
+                let empty_excl = NSArray::<SCWindow>::from_slice(&[]);
+                let f = unsafe {
+                    SCContentFilter::initWithDisplay_includingApplications_exceptingWindows(
+                        SCContentFilter::alloc(),
+                        &chosen,
+                        &inc_arr,
+                        &empty_excl,
+                    )
+                };
+                let src_rect = CGRect::new(
+                    CGPoint::new(cx0 - bx0, cy0 - by0),
+                    CGSize::new(cw, ch),
+                );
+                let (dw, dh) = scaled_frame_size(
+                    (cw * scale_x).round().max(64.0) as u32,
+                    (ch * scale_y).round().max(64.0) as u32,
+                    MAX_EDGE_PX,
+                );
+                (f, cx0, cy0, cw, ch, Some(src_rect), dw, dh)
+            } else {
+                // Exclude Orbit's own windows explicitly (works on macOS 14 and macOS 15+)
+                let mut excluded: Vec<Retained<SCWindow>> = Vec::new();
+                if !include_own {
+                    for i in 0..windows.len() {
+                        let w = windows.objectAtIndex(i);
+                        let owner = unsafe { w.owningApplication().map(|a| a.processID()) };
+                        if owner == Some(own_pid) {
+                            excluded.push(w);
+                        }
+                    }
                 }
-            }
-        }
-        let excl_refs: Vec<&SCWindow> = excluded.iter().map(|w| &**w).collect();
-        let excl_arr = NSArray::<SCWindow>::from_slice(&excl_refs);
-        let filter = unsafe {
-            SCContentFilter::initWithDisplay_excludingWindows(
-                SCContentFilter::alloc(),
-                &chosen,
-                &excl_arr,
-            )
-        };
+                let excl_refs: Vec<&SCWindow> = excluded.iter().map(|w| &**w).collect();
+                let excl_arr = NSArray::<SCWindow>::from_slice(&excl_refs);
+                let f = unsafe {
+                    SCContentFilter::initWithDisplay_excludingWindows(
+                        SCContentFilter::alloc(),
+                        &chosen,
+                        &excl_arr,
+                    )
+                };
+                let (dw, dh) = scaled_frame_size(px_w, px_h, MAX_EDGE_PX);
+                (f, bounds.origin.x, bounds.origin.y, bounds.size.width, bounds.size.height, None, dw, dh)
+            };
 
         let shared = Arc::new(StreamShared {
             ring: shared_ring().clone(),
@@ -1211,10 +1347,11 @@ mod macos {
             last_sent: Mutex::new(None),
             stopped: AtomicBool::new(false),
             display_id: real_id,
-            origin_x: bounds.origin.x,
-            origin_y: bounds.origin.y,
-            logical_w: bounds.size.width,
-            logical_h: bounds.size.height,
+            target_pid,
+            origin_x,
+            origin_y,
+            logical_w,
+            logical_h,
         });
         let output = DesktopStreamOutput::new(shared.clone());
         let queue = DispatchQueue::new("com.orbit.desktop.capture", None);
@@ -1223,10 +1360,13 @@ mod macos {
             let cfg = SCStreamConfiguration::new();
             cfg.setWidth(dst_w as usize);
             cfg.setHeight(dst_h as usize);
+            if let Some(sr) = source_rect_opt {
+                cfg.setSourceRect(sr);
+            }
             cfg.setScalesToFit(true);
             cfg.setPreservesAspectRatio(true);
             cfg.setPixelFormat(PIXEL_FORMAT_BGRA);
-            cfg.setShowsCursor(true);
+            cfg.setShowsCursor(target_pid.is_none());
             cfg.setQueueDepth(3);
             cfg.setMinimumFrameInterval(CMTime::new(1, DEFAULT_MAX_FPS as i32));
 
@@ -1263,26 +1403,29 @@ mod macos {
         }
     }
 
-    /// Start continuous ScreenCaptureKit capture + quiet-stream watchdog.
-    pub fn start_stream(include_own: bool) -> Result<(), String> {
+    /// Start continuous ScreenCaptureKit capture (optionally scoped to `target_pid`).
+    pub fn start_stream_for(include_own: bool, target_pid: Option<i32>) -> Result<(), String> {
+        set_target_app_pid(target_pid);
         INCLUDE_OWN.store(include_own, Ordering::Release);
         WANT_RUNNING.store(true, Ordering::Release);
         let disp = active_display_id();
         {
             let mut guard = active_slot().lock().map_err(|_| "capture lock poisoned".to_string())?;
             if let Some(cur) = guard.as_ref() {
-                if !cur.shared.stopped.load(Ordering::Acquire) && cur.shared.display_id == disp {
+                let same_scope = cur.shared.target_pid == target_pid;
+                let same_disp = target_pid.is_some() || cur.shared.display_id == disp;
+                if !cur.shared.stopped.load(Ordering::Acquire) && same_scope && same_disp {
                     return Ok(());
                 }
             }
             if let Some(mut old) = guard.take() {
                 old.stop_sync();
             }
-            let opened = open_stream_for_display(disp, include_own)?;
+            let opened = open_stream_for_display(disp, include_own, target_pid)?;
             *guard = Some(opened);
         }
-        // Quiet-stream watchdog (Freefall #1307): if macOS SCStream stays silent on a
-        // static external display for >1.5s, push a fresh CGDisplayCreateImage heartbeat.
+        // Quiet-stream watchdog (Freefall #1307): ONLY runs in full-display mode; in private
+        // single-app mode we NEVER fall back to whole-display CGDisplayCreateImage!
         let my_gen = WATCHDOG_GEN.fetch_add(1, Ordering::AcqRel) + 1;
         std::thread::Builder::new()
             .name("orbit-capture-watchdog".into())
@@ -1291,6 +1434,9 @@ mod macos {
                     std::thread::sleep(Duration::from_millis(600));
                     if !WANT_RUNNING.load(Ordering::Acquire) {
                         break;
+                    }
+                    if current_target_app_pid().is_some() {
+                        continue;
                     }
                     let stale = shared_ring()
                         .newest()
@@ -1310,6 +1456,11 @@ mod macos {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub fn start_stream(include_own: bool) -> Result<(), String> {
+        start_stream_for(include_own, current_target_app_pid())
+    }
+
     pub fn stop_stream() {
         WANT_RUNNING.store(false, Ordering::Release);
         WATCHDOG_GEN.fetch_add(1, Ordering::AcqRel);
@@ -1323,15 +1474,34 @@ mod macos {
     pub fn set_include_own_windows(include_own: bool) {
         let prev = INCLUDE_OWN.swap(include_own, Ordering::AcqRel);
         if prev != include_own && WANT_RUNNING.load(Ordering::Acquire) {
-            let _ = start_stream(include_own);
+            let _ = start_stream_for(include_own, current_target_app_pid());
         }
     }
 
     /// Return the freshest frame: if the live SCStream has a frame newer than `max_age`,
-    /// return it in 0 ms; otherwise take an immediate ~12 ms in-memory snapshot of the active display.
+    /// return it in 0 ms; in single-app private mode fail closed (wait for SCStream, never snapshot whole display!).
     pub fn grab_fresh_frame(max_age: Duration) -> Result<Arc<CapturedDesktopFrame>, String> {
         if let Some(why) = shared_ring().held_reason() {
             return Err(why);
+        }
+        let scoped_pid = current_target_app_pid();
+        if scoped_pid.is_some() {
+            if let Some(newest) = shared_ring().newest() {
+                if newest.captured_at.elapsed() <= max_age.max(Duration::from_secs(3)) {
+                    return Ok(newest);
+                }
+            }
+            // Ensure app-scoped SCStream is running and wait briefly for its first frame
+            let inc = INCLUDE_OWN.load(Ordering::Acquire);
+            start_stream_for(inc, scoped_pid)?;
+            let deadline = Instant::now() + Duration::from_millis(1500);
+            while Instant::now() < deadline {
+                if let Some(newest) = shared_ring().newest() {
+                    return Ok(newest);
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            return Err("隐私单应用捕获暂未收到目标应用画面（不回退全屏）".into());
         }
         let target_disp = active_display_id();
         if let Some(newest) = shared_ring().newest() {
@@ -1349,17 +1519,69 @@ mod macos {
             if needs_retarget {
                 let inc = INCLUDE_OWN.load(Ordering::Acquire);
                 std::thread::spawn(move || {
-                    let _ = start_stream(inc);
+                    let _ = start_stream_for(inc, None);
                 });
             }
         }
         let snap = snapshot_display_now(target_disp)?;
         Ok(shared_ring().push(snap))
     }
+
+    pub fn list_running_apps() -> Vec<RunningDesktopApp> {
+        let own_pid = std::process::id() as i32;
+        let ws = NSWorkspace::sharedWorkspace();
+        let apps = ws.runningApplications();
+        let mut out = Vec::new();
+        for i in 0..apps.len() {
+            let a = apps.objectAtIndex(i);
+            let pid = a.processIdentifier();
+            if pid <= 0 || pid == own_pid {
+                continue;
+            }
+            if a.activationPolicy() != NSApplicationActivationPolicy::Regular {
+                continue;
+            }
+            let name = a
+                .localizedName()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            if name.trim().is_empty() {
+                continue;
+            }
+            let bundle_id = a
+                .bundleIdentifier()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            out.push(RunningDesktopApp { name, bundle_id, pid });
+        }
+        out.sort_by_key(|a| a.name.to_lowercase());
+        out
+    }
+
+    pub fn copy_jpeg_to_clipboard(jpeg_bytes: &[u8]) -> Result<(), String> {
+        let data = NSData::with_bytes(jpeg_bytes);
+        let img = NSImage::initWithData(NSImage::alloc(), &data)
+            .ok_or_else(|| "无法解码裁剪图片用于剪贴板".to_string())?;
+        let tiff = img
+            .TIFFRepresentation()
+            .ok_or_else(|| "无法转换图片为剪贴板 TIFF".to_string())?;
+        let pb = NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        let ok = unsafe { pb.setData_forType(Some(&tiff), NSPasteboardTypeTIFF) };
+        if ok {
+            Ok(())
+        } else {
+            Err("写入 macOS 剪贴板失败".into())
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{grab_fresh_frame, set_include_own_windows, start_stream, stop_stream};
+#[allow(unused_imports)]
+pub use macos::{
+    copy_jpeg_to_clipboard, grab_fresh_frame, list_running_apps, set_include_own_windows,
+    start_stream, start_stream_for, stop_stream,
+};
 
 #[cfg(target_os = "windows")]
 #[allow(clashing_extern_declarations, clippy::upper_case_acronyms)]
@@ -1677,9 +1899,55 @@ mod win32 {
         }
     }
 
+    fn target_window_rect(target_pid: i32) -> Option<RECT> {
+        #[link(name = "user32")]
+        extern "system" {
+            fn EnumWindows(lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32, lparam: isize) -> i32;
+            fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        }
+        struct Search {
+            pid: u32,
+            best: Option<(i64, RECT)>,
+        }
+        unsafe extern "system" fn cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut wpid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut wpid);
+            let ctx = &mut *(lparam as *mut Search);
+            if wpid != ctx.pid {
+                return 1;
+            }
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r) != 0 {
+                let w = (r.right - r.left) as i64;
+                let h = (r.bottom - r.top) as i64;
+                if w >= 64 && h >= 64 {
+                    let area = w * h;
+                    if ctx.best.map(|(a, _)| area > a).unwrap_or(true) {
+                        ctx.best = Some((area, r));
+                    }
+                }
+            }
+            1
+        }
+        let mut search = Search { pid: target_pid as u32, best: None };
+        unsafe {
+            EnumWindows(cb, (&mut search as *mut Search) as isize);
+        }
+        search.best.map(|(_, r)| r)
+    }
+
     fn capture_one(gate: Option<&mut FrameGate>, last_emit: Option<&mut Instant>) -> Result<Option<CapturedDesktopFrame>, String> {
         let _include_own = INCLUDE_OWN.load(Ordering::Acquire);
-        let (disp_id, rect) = active_monitor_rect();
+        let (disp_id, rect) = if let Some(pid) = current_target_app_pid() {
+            let win_rect = target_window_rect(pid)
+                .ok_or_else(|| "目标应用当前没有可见窗口（隐私单应用模式不会回退全屏）".to_string())?;
+            (pid as u32, win_rect)
+        } else {
+            active_monitor_rect()
+        };
         let (raw, sw, sh) = capture_raw_monitor(rect)?;
         let (dw, dh) = scaled_frame_size(sw as u32, sh as u32, MAX_EDGE_PX);
         let mut scaled = downscale_bgra(&raw, sw, sh, dw as usize, dh as usize);
@@ -1776,6 +2044,73 @@ mod win32 {
         INCLUDE_OWN.store(include_own, Ordering::Release);
     }
 
+    pub fn start_stream_for(include_own: bool, target_pid: Option<i32>) -> Result<(), String> {
+        set_target_app_pid(target_pid);
+        start_stream(include_own)
+    }
+
+    pub fn list_running_apps() -> Vec<RunningDesktopApp> {
+        #[link(name = "user32")]
+        extern "system" {
+            fn EnumWindows(lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32, lparam: isize) -> i32;
+            fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+            fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
+        }
+        unsafe extern "system" fn cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            if len <= 0 {
+                return 1;
+            }
+            let title = String::from_utf16_lossy(&buf[..len as usize]).trim().to_string();
+            if title.is_empty() {
+                return 1;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid == 0 || pid == std::process::id() {
+                return 1;
+            }
+            let list = &mut *(lparam as *mut Vec<RunningDesktopApp>);
+            if !list.iter().any(|a| a.pid == pid as i32) {
+                list.push(RunningDesktopApp {
+                    name: title,
+                    bundle_id: String::new(),
+                    pid: pid as i32,
+                });
+            }
+            1
+        }
+        let mut out: Vec<RunningDesktopApp> = Vec::new();
+        unsafe {
+            EnumWindows(cb, (&mut out as *mut Vec<RunningDesktopApp>) as isize);
+        }
+        out.sort_by_key(|a| a.name.to_lowercase());
+        out
+    }
+
+    pub fn copy_jpeg_to_clipboard(jpeg_bytes: &[u8]) -> Result<(), String> {
+        let tmp = std::env::temp_dir().join(format!("orbit-copy-{}.jpg", std::process::id()));
+        std::fs::write(&tmp, jpeg_bytes).map_err(|e| format!("写入临时图片失败：{e}"))?;
+        let path_str = tmp.to_string_lossy().replace('\'', "''");
+        let ps = format!(
+            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img=[System.Drawing.Image]::FromFile('{path_str}'); [System.Windows.Forms.Clipboard]::SetImage($img); $img.Dispose()"
+        );
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &ps])
+            .status()
+            .map_err(|e| format!("调用剪贴板失败：{e}"))?;
+        let _ = std::fs::remove_file(&tmp);
+        if status.success() {
+            Ok(())
+        } else {
+            Err("写入 Windows 剪贴板失败".into())
+        }
+    }
+
     pub fn grab_fresh_frame(max_age: Duration) -> Result<Arc<CapturedDesktopFrame>, String> {
         if let Some(reason) = shared_ring().held_reason() {
             return Err(reason);
@@ -1793,10 +2128,21 @@ mod win32 {
 }
 
 #[cfg(target_os = "windows")]
-pub use win32::{grab_fresh_frame, set_include_own_windows, start_stream, stop_stream};
+#[allow(unused_imports)]
+pub use win32::{
+    copy_jpeg_to_clipboard, grab_fresh_frame, list_running_apps, set_include_own_windows,
+    start_stream, start_stream_for, stop_stream,
+};
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[allow(dead_code)]
 pub fn start_stream(_include_own: bool) -> Result<(), String> {
+    Err("桌面捕获目前支持 macOS 与 Windows".into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn start_stream_for(_include_own: bool, target_pid: Option<i32>) -> Result<(), String> {
+    set_target_app_pid(target_pid);
     Err("桌面捕获目前支持 macOS 与 Windows".into())
 }
 
@@ -1809,6 +2155,29 @@ pub fn set_include_own_windows(_include_own: bool) {}
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn grab_fresh_frame(_max_age: Duration) -> Result<Arc<CapturedDesktopFrame>, String> {
     Err("桌面捕获目前支持 macOS 与 Windows".into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn list_running_apps() -> Vec<RunningDesktopApp> {
+    Vec::new()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn copy_jpeg_to_clipboard(_jpeg_bytes: &[u8]) -> Result<(), String> {
+    Err("剪贴板图片复制仅支持 macOS 与 Windows".into())
+}
+
+/// Crop `[x, y, w, h]` from a captured JPEG and copy the resulting image to the OS clipboard
+/// (Freefall `copy X Y W H` command).
+pub fn copy_region_to_clipboard(jpeg_bytes: &[u8], rect: [u32; 4]) -> Result<(), String> {
+    let (cropped, _, _, _) = crop_jpeg_region(jpeg_bytes, rect, 0, None, 90)
+        .ok_or_else(|| "裁剪区域超出屏幕范围".to_string())?;
+    copy_jpeg_to_clipboard(&cropped)
+}
+
+#[tauri::command]
+pub fn desktop_list_running_apps() -> Vec<RunningDesktopApp> {
+    list_running_apps()
 }
 
 #[cfg(test)]

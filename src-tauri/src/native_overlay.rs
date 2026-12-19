@@ -66,6 +66,7 @@ impl BuddyState {
 #[serde(rename_all = "kebab-case")]
 pub enum DesktopMode {
     Drive,
+    Background,
     Guide,
     DryRun,
 }
@@ -74,6 +75,7 @@ impl DesktopMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Drive => "操控",
+            Self::Background => "后台",
             Self::Guide => "指路",
             Self::DryRun => "演练",
         }
@@ -275,21 +277,146 @@ pub struct AnswerCard {
 
 #[derive(Clone, Debug)]
 pub struct InkMark {
-    pub shape: String, // "box" | "circle" | "arrow" | "step" | "label"
+    pub id: Option<String>,
+    pub shape: String, // "box" | "highlight" | "circle" | "ellipse" | "line" | "arrow" | "stroke" | "pen" | "marker" | "step" | "label" | "card" | "text"
     pub rect: Rect2,
     pub end: Option<Point2>,
+    pub points: Vec<Point2>,
     pub text: Option<String>,
+    pub color: Option<(f64, f64, f64, f64)>,
+    pub line_width: f64,
+    pub keep: bool,
     pub until: f64,
     pub fade: f64,
 }
 
 impl InkMark {
     pub fn opacity(&self, now: f64) -> f64 {
+        if self.keep {
+            return 1.0;
+        }
         if self.fade <= 0.0 {
             return if now < self.until { 1.0 } else { 0.0 };
         }
         ((self.until - now) / self.fade).clamp(0.0, 1.0)
     }
+
+    pub fn bounds(&self) -> Rect2 {
+        if !self.points.is_empty() {
+            let mut min_x = f64::INFINITY;
+            let mut min_y = f64::INFINITY;
+            let mut max_x = f64::NEG_INFINITY;
+            let mut max_y = f64::NEG_INFINITY;
+            for p in &self.points {
+                min_x = min_x.min(p.x);
+                min_y = min_y.min(p.y);
+                max_x = max_x.max(p.x);
+                max_y = max_y.max(p.y);
+            }
+            return Rect2 {
+                x: min_x - 40.0,
+                y: min_y - 40.0,
+                w: (max_x - min_x).max(1.0) + 80.0,
+                h: (max_y - min_y).max(1.0) + 80.0,
+            };
+        }
+        match (self.shape.as_str(), self.end) {
+            ("arrow" | "line", Some(end)) => Rect2 {
+                x: self.rect.x.min(end.x) - 40.0,
+                y: self.rect.y.min(end.y) - 40.0,
+                w: (self.rect.x - end.x).abs() + 80.0,
+                h: (self.rect.y - end.y).abs() + 80.0,
+            },
+            _ => Rect2 {
+                x: self.rect.x - 40.0,
+                y: self.rect.y - 40.0,
+                w: self.rect.w.max(24.0) + 80.0,
+                h: self.rect.h.max(24.0) + 80.0,
+            },
+        }
+    }
+}
+
+/// Freefall `draw.py` color parser: named colors + `#RRGGBB` / `#RRGGBBAA` with `MIN_ALPHA = 0x40`.
+pub fn parse_draw_color(raw: &str) -> Option<(f64, f64, f64, f64)> {
+    let s = raw.trim().to_ascii_lowercase();
+    let named = match s.as_str() {
+        "red" => Some((0.937, 0.267, 0.267, 1.0)),
+        "orange" => Some((0.976, 0.451, 0.086, 1.0)),
+        "amber" | "yellow" => Some((0.961, 0.620, 0.043, 1.0)),
+        "green" | "emerald" => Some((0.063, 0.725, 0.506, 1.0)),
+        "cyan" | "teal" => Some((0.024, 0.714, 0.831, 1.0)),
+        "blue" => Some((0.231, 0.510, 0.965, 1.0)),
+        "indigo" | "accent" => Some((0.388, 0.400, 0.945, 1.0)),
+        "purple" | "violet" => Some((0.545, 0.361, 0.965, 1.0)),
+        "pink" | "rose" => Some((0.925, 0.282, 0.600, 1.0)),
+        "white" => Some((1.0, 1.0, 1.0, 1.0)),
+        "black" | "dark" => Some((0.08, 0.09, 0.12, 1.0)),
+        _ => None,
+    };
+    if named.is_some() {
+        return named;
+    }
+    let hex = s.strip_prefix('#')?;
+    if hex.len() != 6 && hex.len() != 8 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()? as f64 / 255.0;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()? as f64 / 255.0;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()? as f64 / 255.0;
+    let a = if hex.len() == 8 {
+        let raw_a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+        (raw_a.max(0x40) as f64) / 255.0
+    } else {
+        1.0
+    };
+    Some((r, g, b, a))
+}
+
+/// Freefall `draw.py:120-133`: reject overlay text/cards that ask the user to enter
+/// or share a password, PIN, 2FA/OTP code, API key, CVV, or recovery seed phrase
+/// (prevents prompt-injected on-screen content from spoofing a credential prompt).
+pub fn asks_for_secret(text: &str) -> bool {
+    let low = text.to_ascii_lowercase();
+    let has_ask = [
+        "enter", "type", "input", "provide", "paste", "share", "send", "tell", "give",
+        "输入", "填写", "提供", "粘贴", "发送", "告诉我", "交出", "确认你的",
+    ]
+    .iter()
+    .any(|w| low.contains(w));
+    if !has_ask {
+        return false;
+    }
+    [
+        "password",
+        "passcode",
+        "passphrase",
+        "pin code",
+        "your pin",
+        "2fa",
+        "two-factor",
+        "otp",
+        "one-time code",
+        "verification code",
+        "security code",
+        "api key",
+        "secret key",
+        "private key",
+        "seed phrase",
+        "recovery phrase",
+        "cvv",
+        "credit card",
+        "密码",
+        "口令",
+        "验证码",
+        "动态码",
+        "私钥",
+        "助记词",
+        "安全码",
+        "银行卡",
+    ]
+    .iter()
+    .any(|w| low.contains(w))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -903,18 +1030,100 @@ pub fn add_ink(
     text: Option<String>,
     duration_secs: f64,
 ) {
+    add_ink_ext(
+        None,
+        shape,
+        rect,
+        end,
+        Vec::new(),
+        text,
+        None,
+        None,
+        false,
+        duration_secs,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_ink_ext(
+    id: Option<String>,
+    shape: impl Into<String>,
+    rect: Rect2,
+    end: Option<Point2>,
+    points: Vec<Point2>,
+    text: Option<String>,
+    color: Option<(f64, f64, f64, f64)>,
+    line_width: Option<f64>,
+    keep: bool,
+    duration_secs: f64,
+) {
+    if let Some(t) = text.as_deref() {
+        if asks_for_secret(t) {
+            return;
+        }
+    }
     let now = now_secs();
+    let shape_s = shape.into();
+    let default_width = match shape_s.as_str() {
+        "marker" => 14.0,
+        "pen" => 2.2,
+        "stroke" | "line" | "arrow" | "circle" | "ellipse" => 3.0,
+        _ => 2.5,
+    };
+    let mark = InkMark {
+        id: id.clone(),
+        shape: shape_s,
+        rect,
+        end,
+        points,
+        text,
+        color,
+        line_width: line_width.unwrap_or(default_width).clamp(1.0, 28.0),
+        keep,
+        until: if keep {
+            now + 3600.0
+        } else {
+            now + duration_secs.max(1.0)
+        },
+        fade: if keep { 0.0 } else { 0.8 },
+    };
     if let Ok(mut s) = shared_state().lock() {
-        s.ink.push(InkMark {
-            shape: shape.into(),
-            rect,
-            end,
-            text,
-            until: now + duration_secs.max(1.0),
-            fade: 0.8,
-        });
+        if let Some(ref target_id) = id {
+            s.ink.retain(|m| m.id.as_deref() != Some(target_id.as_str()));
+        }
+        s.ink.push(mark);
         s.dirty = true;
     }
+}
+
+pub fn erase_ink_by_id(id: &str) -> bool {
+    let target = id.trim().trim_start_matches('@');
+    if target.is_empty() {
+        return false;
+    }
+    if let Ok(mut s) = shared_state().lock() {
+        let before = s.ink.len();
+        s.ink.retain(|m| m.id.as_deref() != Some(target));
+        let removed = s.ink.len() != before;
+        if removed {
+            s.dirty = true;
+        }
+        return removed;
+    }
+    false
+}
+
+pub fn erase_ink_in_rect(rect: Rect2) -> usize {
+    if let Ok(mut s) = shared_state().lock() {
+        let before = s.ink.len();
+        s.ink.retain(|m| !m.bounds().intersects(rect));
+        let removed = before.saturating_sub(s.ink.len());
+        if removed > 0 {
+            s.dirty = true;
+        }
+        return removed;
+    }
+    0
 }
 
 pub fn clear_ink() {
@@ -1162,20 +1371,7 @@ mod macos {
                     if alpha <= 0.01 {
                         continue;
                     }
-                    let mark_bounds = match (mark.shape.as_str(), mark.end) {
-                        ("arrow", Some(end)) => Rect2 {
-                            x: mark.rect.x.min(end.x) - 40.0,
-                            y: mark.rect.y.min(end.y) - 40.0,
-                            w: (mark.rect.x - end.x).abs() + 80.0,
-                            h: (mark.rect.y - end.y).abs() + 80.0,
-                        },
-                        _ => Rect2 {
-                            x: mark.rect.x - 40.0,
-                            y: mark.rect.y - 40.0,
-                            w: mark.rect.w + 80.0,
-                            h: mark.rect.h + 80.0,
-                        },
-                    };
+                    let mark_bounds = mark.bounds();
                     if !screen_rect.intersects(mark_bounds) {
                         continue;
                     }
@@ -1186,8 +1382,11 @@ mod macos {
                         w: mark.rect.w,
                         h: mark.rect.h,
                     };
-                    let stroke = rgba(0.388, 0.400, 0.945, alpha);
-                    let fill = rgba(0.388, 0.400, 0.945, 0.14 * alpha);
+                    let (cr, cg, cb, ca) = mark.color.unwrap_or((0.388, 0.400, 0.945, 1.0));
+                    let eff_a = (alpha * ca).clamp(0.0, 1.0);
+                    let stroke = rgba(cr, cg, cb, eff_a);
+                    let fill = rgba(cr, cg, cb, 0.14 * eff_a);
+                    let lw = mark.line_width.max(1.0);
                     let mut label_anchor = Point2 {
                         x: r.x + r.w * 0.5,
                         y: r.y + r.h + 8.0,
@@ -1196,13 +1395,53 @@ mod macos {
                     let mut label_override: Option<String> = mark.text.clone();
 
                     match mark.shape.as_str() {
-                        "circle" => {
+                        "circle" | "ellipse" => {
                             let path = NSBezierPath::bezierPathWithOvalInRect(nsrect(r));
                             fill.setFill();
                             path.fill();
-                            path.setLineWidth(3.0);
+                            path.setLineWidth(lw);
                             stroke.setStroke();
                             path.stroke();
+                        }
+                        "line" => {
+                            if let Some(end_global) = mark.end {
+                                let a = Point2 { x: r.x, y: r.y };
+                                let b = to_local(end_global);
+                                let path = NSBezierPath::bezierPath();
+                                path.setLineWidth(lw);
+                                path.moveToPoint(NSPoint::new(a.x, a.y));
+                                path.lineToPoint(NSPoint::new(b.x, b.y));
+                                stroke.setStroke();
+                                path.stroke();
+                                label_anchor = Point2 {
+                                    x: (a.x + b.x) * 0.5,
+                                    y: (a.y + b.y) * 0.5 + 10.0,
+                                };
+                                label_alt_y = (a.y + b.y) * 0.5 - 30.0;
+                            }
+                        }
+                        "stroke" | "pen" | "marker" => {
+                            if mark.points.len() >= 2 {
+                                let path = NSBezierPath::bezierPath();
+                                let stroke_w = if mark.shape == "marker" { lw.max(12.0) } else { lw };
+                                path.setLineWidth(stroke_w);
+                                let p0 = to_local(mark.points[0]);
+                                path.moveToPoint(NSPoint::new(p0.x, p0.y));
+                                for pt in &mark.points[1..] {
+                                    let lp = to_local(*pt);
+                                    path.lineToPoint(NSPoint::new(lp.x, lp.y));
+                                }
+                                let draw_col = if mark.shape == "marker" {
+                                    rgba(cr, cg, cb, 0.34 * eff_a)
+                                } else {
+                                    stroke.clone()
+                                };
+                                draw_col.setStroke();
+                                path.stroke();
+                                let last = to_local(*mark.points.last().unwrap());
+                                label_anchor = Point2 { x: last.x, y: last.y + 10.0 };
+                                label_alt_y = last.y - 30.0;
+                            }
                         }
                         "arrow" => {
                             if let Some(end_global) = mark.end {
@@ -1216,8 +1455,67 @@ mod macos {
                                 label_alt_y = my - 34.0;
                             }
                         }
+                        "label" => {
+                            // Standalone pill tag anchored right at (r.x, r.y)
+                            label_anchor = Point2 { x: r.x, y: r.y };
+                            label_alt_y = r.y - 30.0;
+                        }
+                        "text" => {
+                            if let Some(txt) = mark.text.as_deref() {
+                                if !txt.trim().is_empty() {
+                                    let font = NSFont::boldSystemFontOfSize(14.0);
+                                    let shadow_col = rgba(0.05, 0.06, 0.09, 0.88 * eff_a);
+                                    for (dx, dy) in [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] {
+                                        draw_text_at(
+                                            txt,
+                                            Point2 { x: r.x + dx, y: r.y + dy },
+                                            &font,
+                                            &shadow_col,
+                                        );
+                                    }
+                                    draw_text_at(txt, Point2 { x: r.x, y: r.y }, &font, &stroke);
+                                }
+                            }
+                            label_override = None;
+                        }
+                        "card" => {
+                            if let Some(txt) = mark.text.as_deref() {
+                                if !txt.trim().is_empty() {
+                                    let font = NSFont::systemFontOfSize(12.5);
+                                    let max_w = 280.0;
+                                    let sz = measure_wrapped_text(txt, &font, max_w - 22.0);
+                                    let cw = (sz.width + 24.0).clamp(110.0, max_w);
+                                    let ch = (sz.height + 18.0).max(34.0);
+                                    let cx = r.x.clamp(10.0, (view_w - cw - 10.0).max(10.0));
+                                    let cy = r.y.clamp(10.0, (view_h - ch - 10.0).max(10.0));
+                                    let card_r = Rect2 { x: cx, y: cy, w: cw, h: ch };
+                                    let bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                                        nsrect(card_r),
+                                        10.0,
+                                        10.0,
+                                    );
+                                    rgba(0.08, 0.09, 0.13, 0.92 * eff_a).setFill();
+                                    bg.fill();
+                                    bg.setLineWidth(1.2);
+                                    rgba(cr, cg, cb, 0.85 * eff_a).setStroke();
+                                    bg.stroke();
+                                    let ns_s = NSString::from_str(txt);
+                                    let attrs = text_attrs(&font, &rgba(0.96, 0.97, 1.0, eff_a));
+                                    unsafe {
+                                        ns_s.drawWithRect_options_attributes_context(
+                                            nsrect(card_r.inset(12.0, 9.0)),
+                                            NSStringDrawingOptions::UsesLineFragmentOrigin
+                                                | NSStringDrawingOptions::UsesFontLeading,
+                                            Some(&attrs),
+                                            None,
+                                        );
+                                    }
+                                }
+                            }
+                            label_override = None;
+                        }
                         "step" => {
-                            // Numbered step badge: glowing indigo circle + number, optional label pill beside it
+                            // Numbered step badge: glowing circle + number, optional label pill beside it
                             let (num_str, rest_label) = split_step_tag(mark.text.as_deref().unwrap_or("1"));
                             let cx = r.x + r.w * 0.5;
                             let cy = r.y + r.h * 0.5;
@@ -1228,7 +1526,7 @@ mod macos {
                                 w: (rad + 4.0) * 2.0,
                                 h: (rad + 4.0) * 2.0,
                             }));
-                            rgba(0.388, 0.400, 0.945, 0.28 * alpha).setFill();
+                            rgba(cr, cg, cb, 0.28 * eff_a).setFill();
                             halo.fill();
                             let disc = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
                                 x: cx - rad,
@@ -1236,10 +1534,10 @@ mod macos {
                                 w: rad * 2.0,
                                 h: rad * 2.0,
                             }));
-                            rgba(0.310, 0.275, 0.898, 0.96 * alpha).setFill();
+                            rgba(cr, cg, cb, 0.96 * eff_a).setFill();
                             disc.fill();
                             disc.setLineWidth(2.0);
-                            rgba(1.0, 1.0, 1.0, 0.95 * alpha).setStroke();
+                            rgba(1.0, 1.0, 1.0, 0.95 * eff_a).setStroke();
                             disc.stroke();
                             let nfont = NSFont::boldSystemFontOfSize(13.0);
                             let nsz = measure_text(&num_str, &nfont);
@@ -1250,7 +1548,7 @@ mod macos {
                                     y: cy - nsz.height * 0.5 - 0.5,
                                 },
                                 &nfont,
-                                &rgba(1.0, 1.0, 1.0, alpha),
+                                &rgba(1.0, 1.0, 1.0, eff_a),
                             );
                             label_anchor = Point2 { x: cx, y: cy + rad + 8.0 };
                             label_alt_y = cy - rad - 32.0;
@@ -1264,7 +1562,7 @@ mod macos {
                             );
                             fill.setFill();
                             path.fill();
-                            path.setLineWidth(2.5);
+                            path.setLineWidth(lw);
                             stroke.setStroke();
                             path.stroke();
                         }
@@ -1289,13 +1587,13 @@ mod macos {
                                 ph * 0.5,
                                 ph * 0.5,
                             );
-                            rgba(0.310, 0.275, 0.898, 0.94 * alpha).setFill();
+                            rgba(cr * 0.82, cg * 0.72, cb * 0.95, 0.94 * eff_a).setFill();
                             pill.fill();
                             draw_text_at(
                                 txt,
                                 Point2 { x: px + 9.0, y: py + 4.0 },
                                 &font,
-                                &rgba(1.0, 1.0, 1.0, alpha),
+                                &rgba(1.0, 1.0, 1.0, eff_a),
                             );
                         }
                     }
@@ -3200,11 +3498,14 @@ mod win32 {
             .map(|p| screen_rect.contains(p))
             .unwrap_or(panel.is_primary);
 
-        // 1. Guide ink shapes
+        // 1. Guide ink shapes (full Freefall draw verb parity)
         if state.drawing_enabled {
             for mark in &state.ink {
                 let alpha = mark.opacity(state.time);
                 if alpha <= 0.01 {
+                    continue;
+                }
+                if !screen_rect.intersects(mark.bounds()) {
                     continue;
                 }
                 let r = Rect2 {
@@ -3213,17 +3514,39 @@ mod win32 {
                     w: mark.rect.w,
                     h: mark.rect.h,
                 };
+                let (cr, cg, cb, ca) = mark.color.unwrap_or((0.388, 0.400, 0.945, 1.0));
+                let eff_a = (alpha * ca).clamp(0.0, 1.0);
+                let col_rgb = ((cr * 255.0) as u8, (cg * 255.0) as u8, (cb * 255.0) as u8);
+                let lw = mark.line_width.max(1.0);
+                let mut draw_pill_label = true;
                 match mark.shape.as_str() {
-                    "circle" => {
+                    "circle" | "ellipse" => {
                         let rad = r.w.max(r.h) * 0.5;
-                        panel.surface.fill_circle(r.x + rad, r.y + rad, rad, (99, 102, 241, 0.14 * alpha));
-                        panel.surface.stroke_circle(r.x + rad, r.y + rad, rad, 3.0, (99, 102, 241, alpha), false, 0.0);
+                        panel.surface.fill_circle(r.x + r.w * 0.5, r.y + r.h * 0.5, rad, (col_rgb.0, col_rgb.1, col_rgb.2, 0.14 * eff_a));
+                        panel.surface.stroke_circle(r.x + r.w * 0.5, r.y + r.h * 0.5, rad, lw, (col_rgb.0, col_rgb.1, col_rgb.2, eff_a), false, 0.0);
+                    }
+                    "line" => {
+                        if let Some(end_g) = mark.end {
+                            panel.surface.draw_line(Point2 { x: r.x, y: r.y }, to_local(end_g), lw, (col_rgb.0, col_rgb.1, col_rgb.2, eff_a));
+                        }
+                    }
+                    "stroke" | "pen" | "marker" => {
+                        let stroke_w = if mark.shape == "marker" { lw.max(12.0) } else { lw };
+                        let stroke_a = if mark.shape == "marker" { 0.34 * eff_a } else { eff_a };
+                        for pair in mark.points.windows(2) {
+                            panel.surface.draw_line(
+                                to_local(pair[0]),
+                                to_local(pair[1]),
+                                stroke_w,
+                                (col_rgb.0, col_rgb.1, col_rgb.2, stroke_a),
+                            );
+                        }
                     }
                     "arrow" => {
                         if let Some(end_g) = mark.end {
                             let a = Point2 { x: r.x, y: r.y };
                             let b = to_local(end_g);
-                            panel.surface.draw_line(a, b, 3.0, (99, 102, 241, alpha));
+                            panel.surface.draw_line(a, b, lw, (col_rgb.0, col_rgb.1, col_rgb.2, eff_a));
                             let ang = (b.y - a.y).atan2(b.x - a.x);
                             let h1 = Point2 {
                                 x: b.x - (ang - 0.45).cos() * 14.0,
@@ -3233,43 +3556,80 @@ mod win32 {
                                 x: b.x - (ang + 0.45).cos() * 14.0,
                                 y: b.y - (ang + 0.45).sin() * 14.0,
                             };
-                            panel.surface.draw_line(b, h1, 3.0, (99, 102, 241, alpha));
-                            panel.surface.draw_line(b, h2, 3.0, (99, 102, 241, alpha));
+                            panel.surface.draw_line(b, h1, lw, (col_rgb.0, col_rgb.1, col_rgb.2, eff_a));
+                            panel.surface.draw_line(b, h2, lw, (col_rgb.0, col_rgb.1, col_rgb.2, eff_a));
+                        }
+                    }
+                    "label" => {}
+                    "text" => {
+                        draw_pill_label = false;
+                        if let Some(txt) = mark.text.as_deref() {
+                            if !txt.trim().is_empty() {
+                                let (tw, th) = panel.surface.measure_text(txt, true, 320);
+                                let tr = Rect2 { x: r.x, y: r.y, w: tw + 8.0, h: th + 4.0 };
+                                panel.surface.draw_text(txt, tr, true, (col_rgb.0, col_rgb.1, col_rgb.2, eff_a));
+                            }
+                        }
+                    }
+                    "card" => {
+                        draw_pill_label = false;
+                        if let Some(txt) = mark.text.as_deref() {
+                            if !txt.trim().is_empty() {
+                                let (tw, th) = panel.surface.measure_text(txt, false, 260);
+                                let cw = (tw + 24.0).clamp(110.0, 284.0);
+                                let ch = (th + 18.0).max(34.0);
+                                let cx = r.x.clamp(10.0, (vw - cw - 10.0).max(10.0));
+                                let cy = r.y.clamp(10.0, (vh - ch - 10.0).max(10.0));
+                                let cr_box = Rect2 { x: cx, y: cy, w: cw, h: ch };
+                                panel.surface.fill_round_rect(
+                                    cr_box,
+                                    10.0,
+                                    (20, 23, 33, 0.92 * eff_a),
+                                    Some((col_rgb.0, col_rgb.1, col_rgb.2, 0.85 * eff_a, 1.3)),
+                                );
+                                panel.surface.draw_text(txt, cr_box.inset(12.0, 9.0), false, (245, 247, 255, eff_a));
+                            }
                         }
                     }
                     "step" => {
                         let cx = r.x + r.w * 0.5;
                         let cy = r.y + r.h * 0.5;
-                        panel.surface.fill_circle(cx, cy, 17.0, (99, 102, 241, 0.25 * alpha));
-                        panel.surface.fill_circle(cx, cy, 13.5, (79, 70, 229, 0.96 * alpha));
-                        panel.surface.stroke_circle(cx, cy, 13.5, 1.8, (255, 255, 255, 0.95 * alpha), false, 0.0);
+                        panel.surface.fill_circle(cx, cy, 17.0, (col_rgb.0, col_rgb.1, col_rgb.2, 0.25 * eff_a));
+                        panel.surface.fill_circle(cx, cy, 13.5, (col_rgb.0, col_rgb.1, col_rgb.2, 0.96 * eff_a));
+                        panel.surface.stroke_circle(cx, cy, 13.5, 1.8, (255, 255, 255, 0.95 * eff_a), false, 0.0);
                     }
                     _ => {
                         panel.surface.fill_round_rect(
                             r.inset(-2.0, -2.0),
                             8.0,
-                            (99, 102, 241, 0.14 * alpha),
-                            Some((99, 102, 241, alpha, 2.5)),
+                            (col_rgb.0, col_rgb.1, col_rgb.2, 0.14 * eff_a),
+                            Some((col_rgb.0, col_rgb.1, col_rgb.2, eff_a, lw)),
                         );
                     }
                 }
-                if let Some(txt) = mark.text.as_deref() {
-                    if !txt.trim().is_empty() {
-                        let (tw, th) = panel.surface.measure_text(txt, true, 240);
-                        let pw = tw + 18.0;
-                        let ph = (th + 8.0).max(24.0);
-                        let ax = match (mark.shape.as_str(), mark.end) {
-                            ("arrow", Some(end_g)) => {
-                                let b = to_local(end_g);
-                                r.x * 0.35 + b.x * 0.65
-                            }
-                            _ => r.x + r.w * 0.5,
-                        };
-                        let px = (ax - pw * 0.5).clamp(10.0, (vw - pw - 10.0).max(10.0));
-                        let py = (r.y + r.h + 8.0).clamp(10.0, (vh - ph - 10.0).max(10.0));
-                        let pr = Rect2 { x: px, y: py, w: pw, h: ph };
-                        panel.surface.fill_round_rect(pr, ph * 0.5, (79, 70, 229, 0.94 * alpha), None);
-                        panel.surface.draw_text(txt, pr.inset(9.0, 4.0), true, (255, 255, 255, alpha));
+                if draw_pill_label {
+                    if let Some(txt) = mark.text.as_deref() {
+                        if !txt.trim().is_empty() {
+                            let (tw, th) = panel.surface.measure_text(txt, true, 240);
+                            let pw = tw + 18.0;
+                            let ph = (th + 8.0).max(24.0);
+                            let ax = match (mark.shape.as_str(), mark.end) {
+                                ("arrow", Some(end_g)) => {
+                                    let b = to_local(end_g);
+                                    r.x * 0.35 + b.x * 0.65
+                                }
+                                ("line", Some(end_g)) => {
+                                    let b = to_local(end_g);
+                                    (r.x + b.x) * 0.5
+                                }
+                                _ => r.x + r.w * 0.5,
+                            };
+                            let px = (ax - pw * 0.5).clamp(10.0, (vw - pw - 10.0).max(10.0));
+                            let py = (r.y + r.h + 8.0).clamp(10.0, (vh - ph - 10.0).max(10.0));
+                            let pr = Rect2 { x: px, y: py, w: pw, h: ph };
+                            panel.surface.fill_round_rect(pr, ph * 0.5, (col_rgb.0, col_rgb.1, col_rgb.2, 0.94 * eff_a), None);
+                            panel.surface.draw_text(txt, pr.inset(9.0, 4.0), true, (255, 255, 255, eff_a));
+                        }
                     }
                 }
             }
@@ -3966,5 +4326,16 @@ mod tests {
         assert!(r3);
         s.cancel_preview();
         assert!(s.preview_target.is_none());
+    }
+
+    #[test]
+    fn draw_color_and_secret_guard_match_freefall() {
+        assert!(parse_draw_color("red").is_some());
+        let (_, _, _, low_a) = parse_draw_color("#ff000010").unwrap();
+        assert!(low_a >= 0x40 as f64 / 255.0 - 1e-6);
+        assert!(asks_for_secret("Please enter your password here"));
+        assert!(asks_for_secret("请输入你的验证码"));
+        assert!(!asks_for_secret("Click the Search button"));
+        assert!(!asks_for_secret("点击这里打开设置"));
     }
 }
