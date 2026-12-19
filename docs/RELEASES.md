@@ -6,6 +6,16 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.167
+
+- **桌面操控引擎全面对标 Freefall v0.3.0+（原生 macOS + 原生 Windows 双端 1:1 落地）**：
+  - **实时多模态 Live 引擎（`desktop_live`）**：新增持久 WebSocket 全双工实时语音与画面流（支持 Google Gemini Live Duplex `interactions/live`、Gemini Bidi Live、OpenAI Realtime、通义千问 Omni Realtime），支持 24kHz 音频直出与实时说话打断（barge-in）、`check(question)` 快速视觉验证工具、瞬态层优先语义定位及多步视觉规划器流式委派；同步更新 `references/freefall` 子模块至 `67d3757`。
+  - **零子进程原生音频 / 截屏 / 键鼠 / 急停管线**：
+    - macOS：原生 CoreAudio `AudioQueue` 24kHz 收发 + 稳态风扇噪底过滤 VAD + 250ms 提前转写；原生 ScreenCaptureKit 4fps GPU 缩放流 + 256×160 `FrameGate` 变化驱动落定 + `AXSecureTextField` Fail-Closed 密码涂黑；带 `ORBIT_EVENT_TAG` 的原生 `CGEvent` 键鼠注入与只读 `CGEventTap` 统一 `Esc ×2` 急停 / 真人接管；原生多显示器透明 `NSPanel` 浮层（含 0.5s 防自点击确认胶囊、指引编号徽标与回答卡片，空闲零重绘）。
+    - Windows：完整移植 Freefall Windows 原生栈——`SendInput`（`dwExtraInfo` 标签、0..65535 虚拟桌面绝对坐标、Win11 记事本安全逐字 UTF-16 输入、全 VK + `VkKeyScanExW` 组合键）、独立线程 `WH_KEYBOARD_LL` / `WH_MOUSE_LL` 低级钩子（`Esc ×2` 急停与真人接管）、多显示器 4fps GDI 截屏流 + `ES_PASSWORD` 密码框涂黑、`winmm` `waveIn`/`waveOut` 24kHz 原生音频与 `<10ms` 打断清空、多显示器顶层分层防截屏透明浮层（`UpdateLayeredWindow` + `WDA_EXCLUDEFROMCAPTURE`）、Win32 控件树采集与 `System.Speech` 系统播报。
+  - **安全门控与护栏（`desktop_safety`）**：完整移植 shell 多读法反混淆拦截、终端整行追踪器（`TypedLineTracker`）、跨进程 `acting.lock`、关闭窗口/退出应用（`⌘W`/`⌘Q`/`Ctrl+W`/`Alt+F4`）强制确认，并彻底移除旧版透明 WebView 浮层 `companion.html`。
+- **桌面操控页面重构（Orbit 原生组件 + 品牌 Logo）**：`DesktopCompanionPage` 全面改用 Orbit 共享控件体系（`Card` / `Group` / `Row` / `Toggle` / `Segmented` / `Slider` / `Select` / `Input` / `Notice` / `Disclosure`）、`ModelLogo` / `ProviderMark` 品牌图标与实时 7 态 `OrbitBuddyAvatar`，并按 macOS / Windows 自动适配权限引导与快捷键提示。
+
 ## v1.0.166
 
 - **启动画面改为居中的轨道动画，去掉文案**：Orbit 徽标精确居中，两条倾斜的椭圆轨道各带一颗彗星（蓝 / 粉，取自徽标自己的配色）绕行——彗尾由三段递减的虚线叠成、亮头淡尾；每条环拆成后半画在徽标后面、前半画在徽标前面，卫星绕到远侧被云朵挡住、近侧从云朵上方掠过。整个场景一起轻浮，光晕是徽标自身颜色模糊后的呼吸，几颗小星错相闪烁，终端网格收紧到徽标周围；`prefers-reduced-motion` 下全部静止。
