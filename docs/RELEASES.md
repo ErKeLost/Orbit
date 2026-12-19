@@ -6,6 +6,11 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.166
+
+- **启动画面改为居中的轨道动画，去掉文案**：Orbit 徽标精确居中，两条倾斜的椭圆轨道各带一颗彗星（蓝 / 粉，取自徽标自己的配色）绕行——彗尾由三段递减的虚线叠成、亮头淡尾；每条环拆成后半画在徽标后面、前半画在徽标前面，卫星绕到远侧被云朵挡住、近侧从云朵上方掠过。整个场景一起轻浮，光晕是徽标自身颜色模糊后的呼吸，几颗小星错相闪烁，终端网格收紧到徽标周围；`prefers-reduced-motion` 下全部静止。
+- 远端命令边界补齐：`splash_painted` / `reveal_main_window` 登记为桌面专属，揭示调用改走 `lib/native.ts` 的路由 invoke（桌面行为不变）。
+
 ## v1.0.165
 
 - **启动不再「闪好几下」**：主窗口改为 `visible: false` 启动，由一块同位置同尺寸的启动画面（Orbit 徽标轻浮、卫星绕行、首页同款终端网格，跟随主题亮暗、尊重减少动态效果）盖住整个启动期——CEF 占位页的白、主题换色、窗口几何恢复、启动页切换、首页银河出现这些跳变全部发生在画面底下。启动画面画出来后主窗口显示在它下面继续启动，页面就绪（运行时发现落位、下一帧画完、银河已解码、会话连上或短暂等待）后淡出换成真界面；任意环节卡住都有 3s / 4s / 10s 三层看门狗兜底，第二次启动、点 Dock 图标、⌘R 重载均幂等。
