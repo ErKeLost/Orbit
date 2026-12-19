@@ -11,7 +11,7 @@
 //! keeps capture latency bounded.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -42,11 +42,6 @@ const PIXEL_FORMAT_BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 /// into a diagnosable error.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// One pending frame between the stream callback and the pipeline. Capacity 1
-/// *is* the coalescing policy: `try_send` fails while the previous frame is
-/// unconsumed, and the callback drops the new frame rather than queueing it.
-const FRAME_SLOT_CAPACITY: usize = 1;
-
 /// Shown whenever TCC has not granted screen recording. This prompt is the one
 /// place the feature can silently do nothing, so the message names the exact
 /// path the user has to take.
@@ -69,7 +64,8 @@ fn display_name(index: usize) -> String {
 
 /// State shared between the pipeline thread and the Objective-C stream output.
 struct Shared {
-    sender: SyncSender<Arc<RawFrame>>,
+    latest: Mutex<Option<Arc<RawFrame>>>,
+    wake: std::sync::Condvar,
     stopped: AtomicBool,
     failure: Mutex<Option<String>>,
 }
@@ -108,14 +104,9 @@ define_class!(
             let Some(frame) = (unsafe { retain_frame(sample_buffer) }) else {
                 return;
             };
-            match shared.sender.try_send(Arc::new(frame)) {
-                // A full slot means the pipeline has not consumed the previous
-                // frame yet; the newer frame replaces nothing, so it is simply
-                // dropped here and the next callback wins.
-                Ok(()) | Err(TrySendError::Full(_)) => {}
-                Err(TrySendError::Disconnected(_)) => {
-                    shared.stopped.store(true, Ordering::Release);
-                }
+            if let Ok(mut slot) = shared.latest.lock() {
+                *slot = Some(Arc::new(frame));
+                shared.wake.notify_one();
             }
         }
     }
@@ -251,8 +242,16 @@ fn shareable_content() -> Result<Snapshot, String> {
     for index in 0..array.len() {
         displays.push(describe_display(&array.objectAtIndex(index), index));
     }
-    if let Some(first) = displays.first_mut() {
-        first.primary = first.logical_x == 0.0 && first.logical_y == 0.0;
+    for display in &mut displays {
+        if display.logical_x == 0.0 && display.logical_y == 0.0 {
+            display.primary = true;
+            break;
+        }
+    }
+    if !displays.iter().any(|d| d.primary) {
+        if let Some(first) = displays.first_mut() {
+            first.primary = true;
+        }
     }
     if displays.is_empty() {
         return Err(format!("没有可捕获的显示器。{PERMISSION_HINT}"));
@@ -415,7 +414,6 @@ struct MacCapture {
     /// Kept alive so the sample handler queue outlives the stream.
     #[allow(dead_code)]
     queue: dispatch2::DispatchRetained<DispatchQueue>,
-    receiver: Receiver<Arc<RawFrame>>,
     shared: Arc<Shared>,
 }
 
@@ -467,9 +465,9 @@ impl MacCapture {
         };
         let _ = display;
 
-        let (sender, receiver) = mpsc::sync_channel(FRAME_SLOT_CAPACITY);
         let shared = Arc::new(Shared {
-            sender,
+            latest: Mutex::new(None),
+            wake: std::sync::Condvar::new(),
             stopped: AtomicBool::new(false),
             failure: Mutex::new(None),
         });
@@ -522,7 +520,6 @@ impl MacCapture {
             stream,
             output,
             queue,
-            receiver,
             shared,
         })
     }
@@ -549,14 +546,15 @@ fn start_capture(stream: &SCStream) -> Result<(), String> {
 
 impl Capture for MacCapture {
     fn next_frame(&mut self, timeout: Duration) -> Option<Arc<RawFrame>> {
-        let first = self.receiver.recv_timeout(timeout).ok()?;
-        // Drain to the newest pending frame: anything older is stale by
-        // definition, and delivering it would only add latency.
-        let mut newest = first;
-        while let Ok(newer) = self.receiver.try_recv() {
-            newest = newer;
+        let mut guard = self.shared.latest.lock().ok()?;
+        if let Some(frame) = guard.take() {
+            return Some(frame);
         }
-        Some(newest)
+        if self.shared.stopped.load(Ordering::Acquire) {
+            return None;
+        }
+        let (mut guard, _) = self.shared.wake.wait_timeout(guard, timeout).ok()?;
+        guard.take()
     }
 
     fn failure(&self) -> Option<String> {
@@ -571,10 +569,20 @@ impl Capture for MacCapture {
         if self.shared.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
-        let block = block2::RcBlock::new(|_error: *mut NSError| {});
-        // SAFETY: stopping is idempotent and the completion handler only
-        // signals completion.
-        unsafe { self.stream.stopCaptureWithCompletionHandler(Some(&block)) };
+        self.shared.wake.notify_all();
+        let (tx, rx) = mpsc::sync_channel::<()>(1);
+        let block = block2::RcBlock::new(move |_error: *mut NSError| {
+            let _ = tx.try_send(());
+        });
+        unsafe {
+            let _ = self.stream.removeStreamOutput_type_error(
+                ProtocolObject::from_ref(&*self.output),
+                SCStreamOutputType::Screen,
+            );
+            self.stream.stopCaptureWithCompletionHandler(Some(&block));
+        }
+        // Wait for ScreenCaptureKit to stop before dropping `output` (unowned by SCStream).
+        let _ = rx.recv_timeout(Duration::from_secs(2));
     }
 }
 

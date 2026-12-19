@@ -1,20 +1,36 @@
-//! Native macOS transparent desktop overlay for Orbit Desktop Companion.
+//! Native macOS transparent multi-display desktop overlay for Orbit Desktop Companion.
 //!
 //! Built directly on AppKit `NSPanel` (`isOpaque = false`, `backgroundColor = clear`,
-//! `level = NSScreenSaverWindowLevel`, `sharingType = None`) rather than a CEF
-//! webview, rendering Orbit's own `orbit-mark.png` emblem across all 7 animated states.
+//! `level = NSScreenSaverWindowLevel`, `sharingType = None`) — one panel per connected
+//! `NSScreen`, reconciled automatically when displays change.
 //!
-//! Clicks pass completely through the overlay except over interactive pills
-//! (Confirm Allow/Cancel, Stop button, and the compact bottom-center dock).
+//! Freefall v0.3.0+ parity guarantees:
+//! - **Lock-free CoreGraphics rendering**: `paint()` snapshots state under a short lock
+//!   and drops the mutex before any AppKit/CG calls; hitboxes live main-thread-only per panel.
+//! - **Zero-CPU idle**: `setNeedsDisplay(true)` is only invoked when state is dirty or
+//!   actively animating (flight, ripple, breathing pulse, shimmer, countdown, preview, fade).
+//! - **Anti-self-click ConfirmPill**: rejects approval clicks within `APPROVE_SETTLE_SECS`
+//!   (0.5 s), during `desktop_input::is_recently_posting()`, or from any `NSEvent` whose
+//!   underlying `CGEvent` carries `ORBIT_EVENT_TAG`.
+//! - **Multi-display coordinate consistency**: `confirm_pill_rect` is stored in global Quartz
+//!   coordinates so hover-to-pause works identically on every monitor.
+//! - **Rich drawing**: `box`, `circle`, `arrow` (label anchored near midpoint/tip), `step`
+//!   numbered badge, dashed `preview_to` target ring, accurate wrapped multi-line bubbles,
+//!   and a dismissible dark-glass floating `AnswerCard`.
+//! - **Re-entrancy & lifecycle safety**: `RefCell` borrows are always dropped before
+//!   `dispatch_action`, and the 60 Hz ticker uses a generation token + mutex so rapid
+//!   `hide()` / `show()` cycles never leak or strand the ticker.
 
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
-
-#[cfg(target_os = "macos")]
 use tauri::{AppHandle, Emitter, Manager};
 
 pub const OVERLAY_ACTION_EVENT: &str = "orbit:desktop-overlay-action";
+
+/// Minimum settle time after a ConfirmPill appears before an "Allow" click is accepted.
+/// Defeats the race where an already-queued synthetic click lands right as the pill spawns.
+pub const APPROVE_SETTLE_SECS: f64 = 0.5;
 
 /// The 7 animated Buddy states (plus `Waiting` mapped to the amber paused visual
 /// while awaiting confirmation).
@@ -62,14 +78,6 @@ impl DesktopMode {
             Self::DryRun => "演练",
         }
     }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::Drive => Self::Guide,
-            Self::Guide => Self::DryRun,
-            Self::DryRun => Self::Drive,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -103,6 +111,13 @@ impl Rect2 {
             w: (self.w - 2.0 * dx).max(0.0),
             h: (self.h - 2.0 * dy).max(0.0),
         }
+    }
+
+    pub fn intersects(self, other: Rect2) -> bool {
+        self.x < other.x + other.w
+            && self.x + self.w > other.x
+            && self.y < other.y + other.h
+            && self.y + self.h > other.y
     }
 }
 
@@ -247,11 +262,20 @@ impl ConfirmPrompt {
         let paused = self.paused_for + self.hover_start.map(|s| (now - s).max(0.0)).unwrap_or(0.0);
         (self.total - (now - self.start - paused)).max(0.0)
     }
+
+    pub fn approve_settled(&self, now: f64) -> bool {
+        now - self.start >= APPROVE_SETTLE_SECS
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AnswerCard {
+    pub text: String,
 }
 
 #[derive(Clone, Debug)]
 pub struct InkMark {
-    pub shape: String, // "box" | "circle" | "arrow" | "label"
+    pub shape: String, // "box" | "circle" | "arrow" | "step" | "label"
     pub rect: Rect2,
     pub end: Option<Point2>,
     pub text: Option<String>,
@@ -278,6 +302,7 @@ pub enum OverlayAction {
     CycleMode,
     ReturnToOrbit,
     TakeoverPause,
+    DismissAnswer,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -297,6 +322,7 @@ pub struct Hitbox {
     pub action: OverlayAction,
 }
 
+#[derive(Clone)]
 pub struct OverlayState {
     pub visible: bool,
     pub show_buddy: bool,
@@ -311,7 +337,6 @@ pub struct OverlayState {
     pub let_model_see_overlay: bool,
     pub takeover_tolerance_px: f64,
     pub last_pointer: Option<Point2>,
-    pub agent_move_grace_until: f64,
 
     // Physics
     pub tip: Point2,
@@ -326,6 +351,7 @@ pub struct OverlayState {
     pub hold_until: Option<f64>,
     pub trail: Vec<(Point2, f64, f64)>,
     pub ripple: Option<(Point2, f64)>,
+    pub preview_target: Option<(Point2, f64)>,
     pub burst_start: Option<f64>,
     pub error_start: Option<f64>,
     pub state_reset_at: Option<f64>,
@@ -336,10 +362,15 @@ pub struct OverlayState {
     // Rich UI elements
     pub bubble: Option<Bubble>,
     pub confirm: Option<ConfirmPrompt>,
+    pub answer_card: Option<AnswerCard>,
     pub ink: Vec<InkMark>,
-    pub hitboxes: Vec<Hitbox>,
+    /// Global Quartz rect of the active confirm pill (used for multi-display hover-to-pause).
     pub confirm_pill_rect: Option<Rect2>,
     pub hovered_action: Option<OverlayAction>,
+
+    // Adaptive redraw tracking (zero CPU idle)
+    pub dirty: bool,
+    pub last_paint_time: f64,
 }
 
 impl Default for OverlayState {
@@ -358,7 +389,6 @@ impl Default for OverlayState {
             let_model_see_overlay: false,
             takeover_tolerance_px: 70.0,
             last_pointer: None,
-            agent_move_grace_until: 0.0,
             tip: Point2 { x: 420.0, y: 260.0 },
             velocity: Point2::default(),
             scale: 1.0,
@@ -371,6 +401,7 @@ impl Default for OverlayState {
             hold_until: None,
             trail: Vec::new(),
             ripple: None,
+            preview_target: None,
             burst_start: None,
             error_start: None,
             state_reset_at: None,
@@ -379,10 +410,12 @@ impl Default for OverlayState {
             time: 0.0,
             bubble: None,
             confirm: None,
+            answer_card: None,
             ink: Vec::new(),
-            hitboxes: Vec::new(),
             confirm_pill_rect: None,
             hovered_action: None,
+            dirty: true,
+            last_paint_time: 0.0,
         }
     }
 }
@@ -404,7 +437,10 @@ impl OverlayState {
         };
         if state != BuddyState::Waiting {
             self.confirm = None;
+            self.confirm_pill_rect = None;
+            self.preview_target = None;
         }
+        self.dirty = true;
     }
 
     pub fn fly_to(&mut self, target: Point2, ripple: bool, hold_seconds: f64, now: f64) {
@@ -418,9 +454,61 @@ impl OverlayState {
         } else {
             None
         };
+        self.dirty = true;
     }
 
-    /// Advance 60Hz overlay physics. Returns `(timed_out_confirm_id, takeover_triggered)`.
+    pub fn preview_to(&mut self, target: Point2, now: f64) {
+        self.preview_target = Some((target, now));
+        self.fly_to(target, false, 18.0, now);
+        self.dirty = true;
+    }
+
+    pub fn cancel_preview(&mut self) {
+        if self.preview_target.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
+    /// Returns whether the view needs a repaint on this tick.
+    /// Keeps idle CPU at ~0% while keeping every active animation smooth at 60 Hz.
+    pub fn needs_redraw(&self, now: f64) -> bool {
+        if !self.visible {
+            return false;
+        }
+        if self.dirty {
+            return true;
+        }
+        // High-rate 60 Hz animations
+        if self.flight.is_some()
+            || self.ripple.is_some()
+            || self.preview_target.is_some()
+            || self.burst_start.is_some()
+            || self.shake.abs() > 0.05
+            || self.buddy_state == BuddyState::Thinking
+            || (self.buddy_state == BuddyState::Listening && self.mic_level > 0.004)
+            || self.velocity.x.hypot(self.velocity.y) > 0.35
+        {
+            return true;
+        }
+        // Medium-rate animations (~15 Hz is plenty for countdown, ink fade, blinking cursor, subtle breathing)
+        let since_paint = now - self.last_paint_time;
+        if self.confirm.is_some() || !self.ink.is_empty() || self.bubble.is_some() {
+            return since_paint >= 0.065;
+        }
+        if self.show_buddy && self.buddy_state == BuddyState::Listening {
+            // Subtle status dot pulse
+            return since_paint >= 0.065;
+        }
+        if self.show_buddy && now - self.last_state_change > 1.5 {
+            // Gentle breathing only if Buddy is visible — 12 Hz is indistinguishable and saves 80% GPU
+            return since_paint >= 0.085;
+        }
+        false
+    }
+
+    /// Advance 60Hz overlay physics. Returns `(timed_out_confirm_id, should_repaint)`.
+    /// Note: human takeover detection is handled accurately by `killswitch::UserInputTap`,
+    /// never by a noisy pointer-delta heuristic.
     pub fn advance(&mut self, pointer: Point2, now: f64) -> (Option<String>, bool) {
         let dt = if self.last_advance == 0.0 {
             1.0 / 60.0
@@ -430,26 +518,21 @@ impl OverlayState {
         self.last_advance = now;
         self.time = now;
 
-        // Detect human pointer takeover during Drive/DryRun execution
-        let mut takeover = false;
-        if let Some(prev) = self.last_pointer {
-            let moved = (pointer.x - prev.x).hypot(pointer.y - prev.y);
-            if self.takeover_tolerance_px > 0.0
-                && self.buddy_state == BuddyState::Working
-                && self.mode != DesktopMode::Guide
-                && now > self.agent_move_grace_until
-                && moved >= self.takeover_tolerance_px
-            {
-                takeover = true;
-            }
-        }
+        let pointer_moved = self
+            .last_pointer
+            .map(|p| (pointer.x - p.x).hypot(pointer.y - p.y) > 0.5)
+            .unwrap_or(true);
         self.last_pointer = Some(pointer);
 
         // Smooth mic level (40ms attack / 180ms release)
+        let prev_mic = self.mic_level;
         let tau = if self.raw_mic_level > self.mic_level { 0.04 } else { 0.18 };
         self.mic_level += (self.raw_mic_level - self.mic_level) * (1.0 - (-dt / tau).exp());
         if self.mic_level < 0.002 {
             self.mic_level = 0.0;
+        }
+        if (self.mic_level - prev_mic).abs() > 0.002 {
+            self.dirty = true;
         }
 
         // Flight or spring pointer follow
@@ -459,6 +542,7 @@ impl OverlayState {
             self.scale = sc;
             self.trail = flight.trail(now);
             self.velocity = Point2::default();
+            self.dirty = true;
             if flight.finished(now) {
                 self.flight = None;
                 self.trail.clear();
@@ -472,26 +556,39 @@ impl OverlayState {
             && self.buddy_state != BuddyState::Waiting
             && self.hold_until.map(|h| now >= h).unwrap_or(true)
         {
-            // Critically-damped spring toward pointer + rest offset (+22, +22)
             let target = Point2 {
                 x: pointer.x + 22.0,
                 y: pointer.y + 22.0,
             };
-            let k: f64 = 120.0 * self.cursor_speed.clamp(0.5, 2.0);
-            let damp = 2.0 * k.sqrt() * 0.72;
-            let ax = k * (target.x - self.tip.x) - damp * self.velocity.x;
-            let ay = k * (target.y - self.tip.y) - damp * self.velocity.y;
-            self.velocity.x += ax * dt;
-            self.velocity.y += ay * dt;
-            self.tip.x += self.velocity.x * dt;
-            self.tip.y += self.velocity.y * dt;
-            self.scale = 1.0;
-            self.trail.clear();
+            let dist = (target.x - self.tip.x).hypot(target.y - self.tip.y);
+            let speed_mag = self.velocity.x.hypot(self.velocity.y);
+            if dist > 0.35 || speed_mag > 0.35 || pointer_moved {
+                let k: f64 = 120.0 * self.cursor_speed.clamp(0.5, 2.0);
+                let damp = 2.0 * k.sqrt() * 0.72;
+                let ax = k * (target.x - self.tip.x) - damp * self.velocity.x;
+                let ay = k * (target.y - self.tip.y) - damp * self.velocity.y;
+                self.velocity.x += ax * dt;
+                self.velocity.y += ay * dt;
+                self.tip.x += self.velocity.x * dt;
+                self.tip.y += self.velocity.y * dt;
+                self.scale = 1.0;
+                self.trail.clear();
+                self.dirty = true;
+            } else {
+                // Snap cleanly to rest so velocity reaches exact 0 and idle repaint stops
+                self.tip = target;
+                self.velocity = Point2::default();
+            }
+        } else if pointer_moved {
+            // Pointer moved even when not following (dock screen may have changed)
+            self.dirty = true;
         }
 
         // Idle breathing (starts 1.5s after last state change)
         if self.flight.is_none() && now - self.last_state_change > 1.5 {
-            self.breath = (1.0 - (2.0 * std::f64::consts::PI * (now - self.last_state_change - 1.5) / 3.2).cos()) * 0.5;
+            self.breath =
+                (1.0 - (2.0 * std::f64::consts::PI * (now - self.last_state_change - 1.5) / 3.2).cos())
+                    * 0.5;
         } else {
             self.breath = 0.0;
         }
@@ -500,8 +597,14 @@ impl OverlayState {
         if let Some(err_t) = self.error_start {
             let elapsed = now - err_t;
             if elapsed < 0.4 {
-                self.shake = 6.0 * ((elapsed / 0.4) * 3.0 * 2.0 * std::f64::consts::PI).sin() * (1.0 - elapsed / 0.4);
+                self.shake = 6.0
+                    * ((elapsed / 0.4) * 3.0 * 2.0 * std::f64::consts::PI).sin()
+                    * (1.0 - elapsed / 0.4);
+                self.dirty = true;
             } else {
+                if self.shake != 0.0 {
+                    self.dirty = true;
+                }
                 self.shake = 0.0;
             }
         } else {
@@ -512,7 +615,11 @@ impl OverlayState {
         if let Some(reset_t) = self.state_reset_at {
             if now >= reset_t {
                 self.state_reset_at = None;
-                let next = if self.mic_open { BuddyState::Listening } else { BuddyState::Idle };
+                let next = if self.mic_open {
+                    BuddyState::Listening
+                } else {
+                    BuddyState::Idle
+                };
                 self.set_state(next, None, now);
             }
         }
@@ -520,10 +627,11 @@ impl OverlayState {
         if let Some(bubble) = &self.bubble {
             if bubble.expired(now) {
                 self.bubble = None;
+                self.dirty = true;
             }
         }
 
-        // Hover pauses confirm countdown
+        // Hover pauses confirm countdown (compared in global Quartz coordinates!)
         let mut timed_out_confirm = None;
         if let Some(confirm) = &mut self.confirm {
             let hovering = self
@@ -531,20 +639,31 @@ impl OverlayState {
                 .map(|r| r.contains(pointer))
                 .unwrap_or(false);
             match (hovering, confirm.hover_start) {
-                (true, None) => confirm.hover_start = Some(now),
+                (true, None) => {
+                    confirm.hover_start = Some(now);
+                    self.dirty = true;
+                }
                 (false, Some(start)) => {
                     confirm.paused_for += (now - start).max(0.0);
                     confirm.hover_start = None;
+                    self.dirty = true;
                 }
                 _ => {}
             }
             if confirm.remaining(now) <= 0.0 {
                 timed_out_confirm = Some(confirm.id.clone());
                 self.confirm = None;
+                self.confirm_pill_rect = None;
+                self.preview_target = None;
+                self.dirty = true;
             }
         }
 
+        let ink_before = self.ink.len();
         self.ink.retain(|mark| mark.until > now);
+        if self.ink.len() != ink_before {
+            self.dirty = true;
+        }
         if let Some(h) = self.hold_until {
             if now >= h {
                 self.hold_until = None;
@@ -553,15 +672,22 @@ impl OverlayState {
         if let Some((_, t)) = self.ripple {
             if now - t > 0.6 {
                 self.ripple = None;
+                self.dirty = true;
             }
         }
         if let Some(t) = self.burst_start {
             if now - t > 0.7 {
                 self.burst_start = None;
+                self.dirty = true;
             }
         }
 
-        (timed_out_confirm, takeover)
+        let redraw = self.needs_redraw(now);
+        if redraw {
+            self.dirty = false;
+            self.last_paint_time = now;
+        }
+        (timed_out_confirm, redraw)
     }
 }
 
@@ -594,8 +720,12 @@ pub fn set_action_handler(handler: impl Fn(OverlayAction) + Send + Sync + 'stati
     }
 }
 
-#[cfg(target_os = "macos")]
+#[allow(dead_code)]
 fn dispatch_action(action: OverlayAction, app: Option<&AppHandle>) {
+    if action == OverlayAction::DismissAnswer {
+        clear_answer_card();
+        return;
+    }
     if let Ok(guard) = action_handler().lock() {
         if let Some(handler) = guard.as_ref() {
             handler(action);
@@ -609,14 +739,12 @@ fn dispatch_action(action: OverlayAction, app: Option<&AppHandle>) {
     }
 }
 
-#[cfg(target_os = "macos")]
 pub fn minimize_main_window(app: &AppHandle) {
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.minimize();
     }
 }
 
-#[cfg(target_os = "macos")]
 pub fn restore_main_window(app: &AppHandle) {
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.unminimize();
@@ -626,7 +754,7 @@ pub fn restore_main_window(app: &AppHandle) {
 }
 
 // ============================================================================
-// Public high-level API (called by desktop_agent + Tauri commands)
+// Public high-level API (called by desktop_agent + desktop_live + Tauri commands)
 // ============================================================================
 
 pub fn apply_prefs(patch: OverlayPrefsPatch) {
@@ -640,13 +768,7 @@ pub fn apply_prefs(patch: OverlayPrefsPatch) {
         }
         if let Some(v) = patch.let_model_see_overlay { s.let_model_see_overlay = v; }
         if let Some(v) = patch.takeover_tolerance_px { s.takeover_tolerance_px = v.max(0.0); }
-    }
-}
-
-pub fn note_agent_pointer_move() {
-    let now = now_secs();
-    if let Ok(mut s) = shared_state().lock() {
-        s.agent_move_grace_until = now + 0.55;
+        s.dirty = true;
     }
 }
 
@@ -658,8 +780,12 @@ pub fn set_buddy_state(state: BuddyState, label: Option<String>) {
 }
 
 pub fn set_mic_level(level: f64) {
+    let clamped = level.clamp(0.0, 1.0);
     if let Ok(mut s) = shared_state().lock() {
-        s.raw_mic_level = level.clamp(0.0, 1.0);
+        if (s.raw_mic_level - clamped).abs() > 0.004 {
+            s.dirty = true;
+        }
+        s.raw_mic_level = clamped;
     }
 }
 
@@ -668,6 +794,7 @@ pub fn set_mic_status(mic_open: bool, live_mode: bool) {
     if let Ok(mut s) = shared_state().lock() {
         s.mic_open = mic_open;
         s.live_mode = live_mode;
+        s.dirty = true;
         if !mic_open {
             s.raw_mic_level = 0.0;
             if s.buddy_state == BuddyState::Listening {
@@ -682,6 +809,7 @@ pub fn set_mic_status(mic_open: bool, live_mode: bool) {
 pub fn set_mode(mode: DesktopMode) {
     if let Ok(mut s) = shared_state().lock() {
         s.mode = mode;
+        s.dirty = true;
     }
 }
 
@@ -692,6 +820,7 @@ pub fn show_transcript(text: impl Into<String>) {
         if text.trim().is_empty() {
             if matches!(s.bubble.as_ref().map(|b| b.style), Some(BubbleStyle::Transcript)) {
                 s.bubble = None;
+                s.dirty = true;
             }
         } else {
             s.bubble = Some(Bubble {
@@ -699,6 +828,7 @@ pub fn show_transcript(text: impl Into<String>) {
                 style: BubbleStyle::Transcript,
                 start: now,
             });
+            s.dirty = true;
         }
     }
 }
@@ -715,6 +845,26 @@ pub fn show_say(text: impl Into<String>) {
             style: BubbleStyle::Say,
             start: now,
         });
+        s.dirty = true;
+    }
+}
+
+pub fn show_answer_card(text: impl Into<String>) {
+    let text = text.into();
+    if text.trim().is_empty() {
+        return;
+    }
+    if let Ok(mut s) = shared_state().lock() {
+        s.answer_card = Some(AnswerCard { text });
+        s.dirty = true;
+    }
+}
+
+pub fn clear_answer_card() {
+    if let Ok(mut s) = shared_state().lock() {
+        if s.answer_card.take().is_some() {
+            s.dirty = true;
+        }
     }
 }
 
@@ -725,14 +875,34 @@ pub fn fly_to(x: f64, y: f64, ripple: bool, hold_seconds: f64) {
     }
 }
 
+pub fn preview_to(x: f64, y: f64) {
+    let now = now_secs();
+    if let Ok(mut s) = shared_state().lock() {
+        s.preview_to(Point2 { x, y }, now);
+    }
+}
+
+pub fn cancel_preview() {
+    if let Ok(mut s) = shared_state().lock() {
+        s.cancel_preview();
+    }
+}
+
 pub fn click_ripple(x: f64, y: f64) {
     let now = now_secs();
     if let Ok(mut s) = shared_state().lock() {
         s.ripple = Some((Point2 { x, y }, now));
+        s.dirty = true;
     }
 }
 
-pub fn add_ink(shape: impl Into<String>, rect: Rect2, end: Option<Point2>, text: Option<String>, duration_secs: f64) {
+pub fn add_ink(
+    shape: impl Into<String>,
+    rect: Rect2,
+    end: Option<Point2>,
+    text: Option<String>,
+    duration_secs: f64,
+) {
     let now = now_secs();
     if let Ok(mut s) = shared_state().lock() {
         s.ink.push(InkMark {
@@ -743,12 +913,18 @@ pub fn add_ink(shape: impl Into<String>, rect: Rect2, end: Option<Point2>, text:
             until: now + duration_secs.max(1.0),
             fade: 0.8,
         });
+        s.dirty = true;
     }
 }
 
 pub fn clear_ink() {
     if let Ok(mut s) = shared_state().lock() {
+        let changed = !s.ink.is_empty() || s.answer_card.is_some();
         s.ink.clear();
+        s.answer_card = None;
+        if changed {
+            s.dirty = true;
+        }
     }
 }
 
@@ -764,6 +940,7 @@ pub fn show_confirm(id: impl Into<String>, summary: impl Into<String>, timeout_s
             paused_for: 0.0,
             hover_start: None,
         });
+        s.dirty = true;
     }
 }
 
@@ -771,11 +948,13 @@ pub fn clear_confirm() {
     if let Ok(mut s) = shared_state().lock() {
         s.confirm = None;
         s.confirm_pill_rect = None;
+        s.preview_target = None;
+        s.dirty = true;
     }
 }
 
 // ============================================================================
-// macOS Native NSPanel Implementation (Zero CEF, 100% True Transparency)
+// macOS Native Multi-Display NSPanel Implementation (Zero CEF, True Transparency)
 // ============================================================================
 
 #[cfg(target_os = "macos")]
@@ -785,24 +964,46 @@ mod macos {
     use objc2::runtime::AnyObject;
     use objc2::{define_class, msg_send, AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{
-        NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation,
-        NSEvent, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext,
-        NSImage, NSPanel, NSScreen, NSStringDrawing, NSView, NSWindowCollectionBehavior,
-        NSWindowSharingType, NSWindowStyleMask,
+        NSBackingStoreType, NSBezierPath, NSColor, NSCompositingOperation, NSEvent, NSFont,
+        NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSImage, NSPanel,
+        NSScreen, NSStringDrawing, NSStringDrawingOptions, NSStringNSExtendedStringDrawing, NSView,
+        NSWindowCollectionBehavior, NSWindowSharingType, NSWindowStyleMask,
     };
     use objc2_foundation::{
         NSAttributedStringKey, NSData, NSDictionary, NSPoint, NSRect, NSSize, NSString, NSZeroRect,
     };
     use std::cell::RefCell;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     const ORBIT_LOGO_PNG: &[u8] = include_bytes!("../../public/orbit-mark.png");
+    const K_CG_EVENT_SOURCE_USER_DATA: u32 = 42;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGEventGetIntegerValueField(event: *const c_void, field: u32) -> i64;
+    }
+
+    /// Returns `true` if `event` was synthesized by Orbit itself (`ORBIT_EVENT_TAG`).
+    fn is_orbit_synthetic_nsevent(event: &NSEvent) -> bool {
+        unsafe {
+            let cg: *const c_void = msg_send![event, CGEvent];
+            if cg.is_null() {
+                return false;
+            }
+            CGEventGetIntegerValueField(cg, K_CG_EVENT_SOURCE_USER_DATA)
+                == crate::desktop_input::ORBIT_EVENT_TAG
+        }
+    }
 
     struct OverlayViewIvars {
         app: AppHandle,
         origin_x: f64,
         origin_y: f64,
+        is_primary: bool,
         logo: Option<Retained<NSImage>>,
+        /// Main-thread-only hitboxes for this display (in view-local coordinates).
+        hitboxes: RefCell<Vec<Hitbox>>,
     }
 
     define_class!(
@@ -835,19 +1036,39 @@ mod macos {
 
             #[unsafe(method(mouseDown:))]
             fn mouse_down(&self, event: &NSEvent) {
+                // Hard anti-self-click shield: reject synthetic Orbit events on ANY overlay pill
+                if is_orbit_synthetic_nsevent(event) {
+                    return;
+                }
                 let loc = event.locationInWindow();
                 let local = self.convertPoint_fromView(loc, None);
                 let pt = Point2 { x: local.x, y: local.y };
-                let hit = shared_state().lock().ok().and_then(|s| {
-                    s.hitboxes
-                        .iter()
-                        .rev()
-                        .find(|hb| hb.rect.contains(pt))
-                        .map(|hb| hb.action)
-                });
-                if let Some(action) = hit {
-                    dispatch_action(action, Some(&self.ivars().app));
+                let hit = self
+                    .ivars()
+                    .hitboxes
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|hb| hb.rect.contains(pt))
+                    .map(|hb| hb.action);
+                let Some(action) = hit else {
+                    return;
+                };
+                // ConfirmApprove extra guard: enforce 0.5 s settle + reject during synthetic grace window
+                if action == OverlayAction::ConfirmApprove {
+                    if crate::desktop_input::is_recently_posting() {
+                        return;
+                    }
+                    let settled = shared_state()
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.confirm.as_ref().map(|c| c.approve_settled(now_secs())))
+                        .unwrap_or(false);
+                    if !settled {
+                        return;
+                    }
                 }
+                dispatch_action(action, Some(&self.ivars().app));
             }
         }
     );
@@ -859,6 +1080,7 @@ mod macos {
             app: AppHandle,
             origin_x: f64,
             origin_y: f64,
+            is_primary: bool,
         ) -> Retained<Self> {
             let data = NSData::with_bytes(ORBIT_LOGO_PNG);
             let logo = NSImage::initWithData(NSImage::alloc(), &data);
@@ -866,9 +1088,25 @@ mod macos {
                 app,
                 origin_x,
                 origin_y,
+                is_primary,
                 logo,
+                hitboxes: RefCell::new(Vec::new()),
             });
             unsafe { msg_send![super(this), initWithFrame: frame] }
+        }
+
+        fn hit_test_local(&self, local_pt: Point2) -> Option<OverlayAction> {
+            self.ivars()
+                .hitboxes
+                .borrow()
+                .iter()
+                .rev()
+                .find(|hb| hb.rect.contains(local_pt))
+                .map(|hb| hb.action)
+        }
+
+        fn clear_hitboxes(&self) {
+            self.ivars().hitboxes.borrow_mut().clear();
         }
 
         fn paint(&self) {
@@ -877,477 +1115,844 @@ mod macos {
             let view_h = bounds.size.height;
             let ox = self.ivars().origin_x;
             let oy = self.ivars().origin_y;
-
-            let Ok(mut state) = shared_state().lock() else {
-                return;
+            let screen_rect = Rect2 {
+                x: ox,
+                y: oy,
+                w: view_w,
+                h: view_h,
             };
-            if !state.visible {
-                return;
-            }
+
+            // Snapshot under a short lock and IMMEDIATELY drop the mutex before any CG drawing!
+            let state = match shared_state().lock() {
+                Ok(s) => s.clone(),
+                Err(_) => return,
+            };
 
             // Clear entire view to transparent
             NSColor::clearColor().setFill();
             NSBezierPath::fillRect(bounds);
 
+            if !state.visible {
+                self.ivars().hitboxes.borrow_mut().clear();
+                return;
+            }
+
             let mut hitboxes: Vec<Hitbox> = Vec::new();
-            let mut confirm_rect: Option<Rect2> = None;
+            let mut global_confirm_rect: Option<Rect2> = None;
 
             let to_local = |p: Point2| Point2 {
                 x: p.x - ox,
                 y: p.y - oy,
             };
 
-            // 1. Guide ink shapes
+            // Determine whether Buddy belongs to this screen (fallback to primary if outside all)
+            let tip_on_this_screen = screen_rect.contains(state.tip)
+                || (self.ivars().is_primary && state.last_pointer.map(|p| !screen_rect.contains(p)).unwrap_or(false) && false);
+            let ptr_on_this_screen = state
+                .last_pointer
+                .map(|p| screen_rect.contains(p))
+                .unwrap_or(self.ivars().is_primary);
+            let draw_buddy_here = tip_on_this_screen
+                || (self.ivars().is_primary && !any_other_screen_contains(state.tip, screen_rect));
+
+            // 1. Guide ink shapes (drawn on any display whose rect intersects the mark)
             if state.drawing_enabled {
-            for mark in &state.ink {
-                let alpha = mark.opacity(state.time);
-                if alpha <= 0.01 {
-                    continue;
-                }
-                let r = Rect2 {
-                    x: mark.rect.x - ox,
-                    y: mark.rect.y - oy,
-                    w: mark.rect.w,
-                    h: mark.rect.h,
-                };
-                let stroke = rgba(0.388, 0.400, 0.945, alpha);
-                let fill = rgba(0.388, 0.400, 0.945, 0.14 * alpha);
-                match mark.shape.as_str() {
-                    "circle" => {
-                        let path = NSBezierPath::bezierPathWithOvalInRect(nsrect(r));
-                        fill.setFill();
-                        path.fill();
-                        path.setLineWidth(3.0);
-                        stroke.setStroke();
-                        path.stroke();
+                for mark in &state.ink {
+                    let alpha = mark.opacity(state.time);
+                    if alpha <= 0.01 {
+                        continue;
                     }
-                    "arrow" => {
-                        if let Some(end_global) = mark.end {
-                            let a = Point2 { x: r.x, y: r.y };
-                            let b = to_local(end_global);
-                            draw_arrow(a, b, &stroke);
+                    let mark_bounds = match (mark.shape.as_str(), mark.end) {
+                        ("arrow", Some(end)) => Rect2 {
+                            x: mark.rect.x.min(end.x) - 40.0,
+                            y: mark.rect.y.min(end.y) - 40.0,
+                            w: (mark.rect.x - end.x).abs() + 80.0,
+                            h: (mark.rect.y - end.y).abs() + 80.0,
+                        },
+                        _ => Rect2 {
+                            x: mark.rect.x - 40.0,
+                            y: mark.rect.y - 40.0,
+                            w: mark.rect.w + 80.0,
+                            h: mark.rect.h + 80.0,
+                        },
+                    };
+                    if !screen_rect.intersects(mark_bounds) {
+                        continue;
+                    }
+
+                    let r = Rect2 {
+                        x: mark.rect.x - ox,
+                        y: mark.rect.y - oy,
+                        w: mark.rect.w,
+                        h: mark.rect.h,
+                    };
+                    let stroke = rgba(0.388, 0.400, 0.945, alpha);
+                    let fill = rgba(0.388, 0.400, 0.945, 0.14 * alpha);
+                    let mut label_anchor = Point2 {
+                        x: r.x + r.w * 0.5,
+                        y: r.y + r.h + 8.0,
+                    };
+                    let mut label_alt_y = r.y - 32.0;
+                    let mut label_override: Option<String> = mark.text.clone();
+
+                    match mark.shape.as_str() {
+                        "circle" => {
+                            let path = NSBezierPath::bezierPathWithOvalInRect(nsrect(r));
+                            fill.setFill();
+                            path.fill();
+                            path.setLineWidth(3.0);
+                            stroke.setStroke();
+                            path.stroke();
+                        }
+                        "arrow" => {
+                            if let Some(end_global) = mark.end {
+                                let a = Point2 { x: r.x, y: r.y };
+                                let b = to_local(end_global);
+                                draw_arrow(a, b, &stroke);
+                                // Anchor label cleanly near the arrow midpoint/tip instead of the tail!
+                                let mx = a.x * 0.35 + b.x * 0.65;
+                                let my = a.y * 0.35 + b.y * 0.65;
+                                label_anchor = Point2 { x: mx, y: my + 12.0 };
+                                label_alt_y = my - 34.0;
+                            }
+                        }
+                        "step" => {
+                            // Numbered step badge: glowing indigo circle + number, optional label pill beside it
+                            let (num_str, rest_label) = split_step_tag(mark.text.as_deref().unwrap_or("1"));
+                            let cx = r.x + r.w * 0.5;
+                            let cy = r.y + r.h * 0.5;
+                            let rad = 14.0;
+                            let halo = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
+                                x: cx - rad - 4.0,
+                                y: cy - rad - 4.0,
+                                w: (rad + 4.0) * 2.0,
+                                h: (rad + 4.0) * 2.0,
+                            }));
+                            rgba(0.388, 0.400, 0.945, 0.28 * alpha).setFill();
+                            halo.fill();
+                            let disc = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
+                                x: cx - rad,
+                                y: cy - rad,
+                                w: rad * 2.0,
+                                h: rad * 2.0,
+                            }));
+                            rgba(0.310, 0.275, 0.898, 0.96 * alpha).setFill();
+                            disc.fill();
+                            disc.setLineWidth(2.0);
+                            rgba(1.0, 1.0, 1.0, 0.95 * alpha).setStroke();
+                            disc.stroke();
+                            let nfont = NSFont::boldSystemFontOfSize(13.0);
+                            let nsz = measure_text(&num_str, &nfont);
+                            draw_text_at(
+                                &num_str,
+                                Point2 {
+                                    x: cx - nsz.width * 0.5,
+                                    y: cy - nsz.height * 0.5 - 0.5,
+                                },
+                                &nfont,
+                                &rgba(1.0, 1.0, 1.0, alpha),
+                            );
+                            label_anchor = Point2 { x: cx, y: cy + rad + 8.0 };
+                            label_alt_y = cy - rad - 32.0;
+                            label_override = rest_label;
+                        }
+                        _ => {
+                            let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                                nsrect(r.inset(-3.0, -3.0)),
+                                8.0,
+                                8.0,
+                            );
+                            fill.setFill();
+                            path.fill();
+                            path.setLineWidth(2.5);
+                            stroke.setStroke();
+                            path.stroke();
                         }
                     }
-                    _ => {
-                        let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                            nsrect(r.inset(-3.0, -3.0)),
-                            8.0,
-                            8.0,
-                        );
-                        fill.setFill();
-                        path.fill();
-                        path.setLineWidth(2.5);
-                        stroke.setStroke();
-                        path.stroke();
+
+                    if let Some(txt) = label_override.as_deref() {
+                        if !txt.trim().is_empty() {
+                            let font = NSFont::boldSystemFontOfSize(12.0);
+                            let sz = measure_text(txt, &font);
+                            let pw = sz.width + 18.0;
+                            let ph = 24.0;
+                            let px = (label_anchor.x - pw * 0.5)
+                                .clamp(10.0, (view_w - pw - 10.0).max(10.0));
+                            let py = if label_anchor.y + ph < view_h - 12.0 {
+                                label_anchor.y.max(10.0)
+                            } else {
+                                label_alt_y.clamp(10.0, (view_h - ph - 10.0).max(10.0))
+                            };
+                            let box_r = Rect2 { x: px, y: py, w: pw, h: ph };
+                            let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                                nsrect(box_r),
+                                ph * 0.5,
+                                ph * 0.5,
+                            );
+                            rgba(0.310, 0.275, 0.898, 0.94 * alpha).setFill();
+                            pill.fill();
+                            draw_text_at(
+                                txt,
+                                Point2 { x: px + 9.0, y: py + 4.0 },
+                                &font,
+                                &rgba(1.0, 1.0, 1.0, alpha),
+                            );
+                        }
                     }
                 }
-                if let Some(txt) = &mark.text {
-                    if !txt.trim().is_empty() {
-                        let font = NSFont::boldSystemFontOfSize(12.0);
-                        let sz = measure_text(txt, &font);
-                        let pw = sz.width + 18.0;
-                        let ph = 24.0;
-                        let px = (r.x + r.w * 0.5 - pw * 0.5).clamp(10.0, (view_w - pw - 10.0).max(10.0));
-                        let py = if r.y + r.h + 8.0 + ph < view_h {
-                            r.y + r.h + 8.0
+            }
+
+            // 1b. Preview target pulsing dashed ring (shown while awaiting confirmation)
+            if let Some((pt, start)) = state.preview_target {
+                if screen_rect.contains(pt) {
+                    let p = to_local(pt);
+                    let pulse = 0.5 + 0.5 * ((state.time - start) * 4.5).sin();
+                    let rad = 16.0 + 4.0 * pulse;
+                    let ring = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
+                        x: p.x - rad,
+                        y: p.y - rad,
+                        w: rad * 2.0,
+                        h: rad * 2.0,
+                    }));
+                    let pattern: [f64; 2] = [5.0, 4.0];
+                    unsafe {
+                        ring.setLineDash_count_phase(pattern.as_ptr(), 2, (state.time - start) * 18.0);
+                    }
+                    ring.setLineWidth(2.4);
+                    rgba(0.961, 0.620, 0.043, 0.92).setStroke();
+                    ring.stroke();
+
+                    let center_dot = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
+                        x: p.x - 3.0,
+                        y: p.y - 3.0,
+                        w: 6.0,
+                        h: 6.0,
+                    }));
+                    rgba(0.961, 0.620, 0.043, 0.95).setFill();
+                    center_dot.fill();
+                }
+            }
+
+            // 2. Flight trail dots & 3. Click ripple ring
+            if state.show_buddy {
+                for &(pt, diameter, alpha) in &state.trail {
+                    if !screen_rect.contains(pt) {
+                        continue;
+                    }
+                    let p = to_local(pt);
+                    let r = Rect2 {
+                        x: p.x - diameter * 0.5,
+                        y: p.y - diameter * 0.5,
+                        w: diameter,
+                        h: diameter,
+                    };
+                    let dot = NSBezierPath::bezierPathWithOvalInRect(nsrect(r));
+                    rgba(0.45, 0.52, 0.98, alpha).setFill();
+                    dot.fill();
+                }
+
+                if let Some((pt, start)) = state.ripple {
+                    if screen_rect.contains(pt) {
+                        let k = ((state.time - start) / 0.6).clamp(0.0, 1.0);
+                        let p = to_local(pt);
+                        let radius = 12.0 + 26.0 * k;
+                        let ring = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
+                            x: p.x - radius,
+                            y: p.y - radius,
+                            w: radius * 2.0,
+                            h: radius * 2.0,
+                        }));
+                        ring.setLineWidth(2.4);
+                        rgba(0.388, 0.400, 0.945, 0.78 * (1.0 - k)).setStroke();
+                        ring.stroke();
+                    }
+                }
+            }
+
+            // 4. Orbit Logo Buddy + 5. Speech Bubble + 6. ConfirmPill / LabelPill
+            if draw_buddy_here {
+                let local_tip = to_local(state.tip);
+                let center = Point2 {
+                    x: (local_tip.x + state.shake).clamp(26.0, (view_w - 26.0).max(26.0)),
+                    y: (local_tip.y - 2.0 * state.breath).clamp(26.0, (view_h - 68.0).max(26.0)),
+                };
+                let base_size = 38.0 * state.scale * (1.0 + 0.035 * state.breath);
+                let half = base_size * 0.5;
+                let (accent_r, accent_g, accent_b) = state_accent_rgb(state.buddy_state);
+
+                if state.show_buddy {
+                    if state.buddy_state == BuddyState::Listening {
+                        let lv = state.mic_level;
+                        let r1 = half * (1.12 + lv * 0.85);
+                        let ring1 = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
+                            x: center.x - r1,
+                            y: center.y - r1,
+                            w: r1 * 2.0,
+                            h: r1 * 2.0,
+                        }));
+                        ring1.setLineWidth(1.8);
+                        rgba(accent_r, accent_g, accent_b, 0.48 + lv * 0.35).setStroke();
+                        ring1.stroke();
+
+                        let r2 = half * (1.42 + lv * 1.25);
+                        let ring2 = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
+                            x: center.x - r2,
+                            y: center.y - r2,
+                            w: r2 * 2.0,
+                            h: r2 * 2.0,
+                        }));
+                        ring2.setLineWidth(1.2);
+                        rgba(accent_r, accent_g, accent_b, 0.22 + lv * 0.22).setStroke();
+                        ring2.stroke();
+                    }
+
+                    if let Some(burst_t) = state.burst_start {
+                        let k = ((state.time - burst_t) / 0.65).clamp(0.0, 1.0);
+                        let r = half * (0.9 + 1.5 * k);
+                        let burst = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
+                            x: center.x - r,
+                            y: center.y - r,
+                            w: r * 2.0,
+                            h: r * 2.0,
+                        }));
+                        burst.setLineWidth(2.2);
+                        rgba(0.063, 0.725, 0.506, 0.75 * (1.0 - k)).setStroke();
+                        burst.stroke();
+                    }
+
+                    let glow_r = half + if state.buddy_state == BuddyState::Working { 8.0 } else { 5.0 };
+                    let glow = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
+                        x: center.x - glow_r,
+                        y: center.y - glow_r,
+                        w: glow_r * 2.0,
+                        h: glow_r * 2.0,
+                    }));
+                    rgba(accent_r, accent_g, accent_b, 0.24).setFill();
+                    glow.fill();
+
+                    let logo_rect = Rect2 {
+                        x: center.x - half,
+                        y: center.y - half,
+                        w: base_size,
+                        h: base_size,
+                    };
+                    let logo_circle = NSBezierPath::bezierPathWithOvalInRect(nsrect(logo_rect));
+                    NSGraphicsContext::saveGraphicsState_class();
+                    logo_circle.addClip();
+                    rgba(0.06, 0.08, 0.14, 0.96).setFill();
+                    logo_circle.fill();
+                    if let Some(logo) = &self.ivars().logo {
+                        let pad = 2.0;
+                        let dst = nsrect(logo_rect.inset(pad, pad));
+                        unsafe {
+                            logo.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                                dst,
+                                NSZeroRect,
+                                NSCompositingOperation::SourceOver,
+                                1.0,
+                                true,
+                                None,
+                            );
+                        }
+                    }
+                    if state.buddy_state == BuddyState::Thinking {
+                        let phase = (state.time % 1.1) / 1.1;
+                        let sx = logo_rect.x - base_size * 0.6 + base_size * 2.2 * phase;
+                        let band = NSBezierPath::bezierPath();
+                        band.moveToPoint(NSPoint::new(sx, logo_rect.y - 6.0));
+                        band.lineToPoint(NSPoint::new(sx + 11.0, logo_rect.y - 6.0));
+                        band.lineToPoint(NSPoint::new(sx - 3.0, logo_rect.y + base_size + 6.0));
+                        band.lineToPoint(NSPoint::new(sx - 14.0, logo_rect.y + base_size + 6.0));
+                        band.closePath();
+                        rgba(1.0, 1.0, 1.0, 0.42).setFill();
+                        band.fill();
+                    }
+                    if matches!(state.buddy_state, BuddyState::Paused | BuddyState::Waiting) {
+                        rgba(0.961, 0.620, 0.043, 0.22).setFill();
+                        logo_circle.fill();
+                    } else if state.buddy_state == BuddyState::Error {
+                        rgba(0.937, 0.267, 0.267, 0.24).setFill();
+                        logo_circle.fill();
+                    }
+                    NSGraphicsContext::restoreGraphicsState_class();
+
+                    logo_circle.setLineWidth(1.8);
+                    rgba(1.0, 1.0, 1.0, 0.92).setStroke();
+                    logo_circle.stroke();
+
+                    match state.buddy_state {
+                        BuddyState::Paused | BuddyState::Waiting => {
+                            draw_corner_badge(center, half, (0.961, 0.620, 0.043), "II");
+                        }
+                        BuddyState::Error => {
+                            draw_corner_badge(center, half, (0.937, 0.267, 0.267), "!");
+                        }
+                        BuddyState::Done => {
+                            draw_corner_badge(center, half, (0.063, 0.725, 0.506), "✓");
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 5. Speech Bubble (with exact wrapped height via boundingRectWithSize!)
+                if let Some(bubble) = &state.bubble {
+                    let alpha = bubble.opacity(state.time);
+                    if alpha > 0.02 {
+                        let font = NSFont::systemFontOfSize(12.5);
+                        let display = if bubble.style == BubbleStyle::Transcript && (state.time % 1.0) < 0.5 {
+                            format!("{} ▏", bubble.text)
                         } else {
-                            (r.y - ph - 8.0).max(10.0)
+                            bubble.text.clone()
                         };
-                        let box_r = Rect2 { x: px, y: py, w: pw, h: ph };
-                        let pill = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(nsrect(box_r), ph * 0.5, ph * 0.5);
-                        rgba(0.310, 0.275, 0.898, 0.94 * alpha).setFill();
-                        pill.fill();
-                        draw_text_at(txt, Point2 { x: px + 9.0, y: py + 4.0 }, &font, &rgba(1.0, 1.0, 1.0, alpha));
+                        let max_inner_w = 248.0;
+                        let wrapped = measure_wrapped_text(&display, &font, max_inner_w);
+                        let bw = (wrapped.width.ceil() + 24.0).clamp(64.0, max_inner_w + 24.0);
+                        let bh = (wrapped.height.ceil() + 16.0).clamp(32.0, 148.0);
+                        let flip = center.x + half + 14.0 + bw > view_w - 12.0;
+                        let bx = if flip {
+                            (center.x - half - 12.0 - bw).max(12.0)
+                        } else {
+                            center.x + half + 12.0
+                        };
+                        let by = (center.y - bh * 0.5).clamp(12.0, (view_h - bh - 62.0).max(12.0));
+                        let br = Rect2 { x: bx, y: by, w: bw, h: bh };
+                        let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                            nsrect(br),
+                            13.0,
+                            13.0,
+                        );
+                        rgba(0.067, 0.094, 0.153, 0.90 * alpha).setFill();
+                        path.fill();
+                        path.setLineWidth(1.0);
+                        rgba(1.0, 1.0, 1.0, 0.16 * alpha).setStroke();
+                        path.stroke();
+                        let text_color = if bubble.style == BubbleStyle::Transcript {
+                            rgba(0.86, 0.90, 0.98, alpha)
+                        } else {
+                            rgba(1.0, 1.0, 1.0, alpha)
+                        };
+                        draw_text_in_rect(&display, br.inset(12.0, 8.0), &font, &text_color);
                     }
                 }
+
+                // 6. ConfirmPill or LabelPill centered right below Orbit Logo
+                let pill_y = (center.y + half + 10.0).min(view_h - 86.0);
+                if let Some(confirm) = &state.confirm {
+                    let rem = confirm.remaining(state.time).ceil() as i32;
+                    let settled = confirm.approve_settled(state.time);
+                    let font = NSFont::boldSystemFontOfSize(12.0);
+                    let summary_str =
+                        format!("{} ({}s)", truncate_chars(&confirm.summary, 22), rem.max(0));
+                    let sz = measure_text(&summary_str, &font);
+                    let cancel_w = 46.0;
+                    let ok_w = 46.0;
+                    let pw = 24.0 + sz.width + 16.0 + cancel_w + 8.0 + ok_w + 14.0;
+                    let ph = 34.0;
+                    let px = (center.x - pw * 0.5).clamp(12.0, (view_w - pw - 12.0).max(12.0));
+                    let pr = Rect2 { x: px, y: pill_y, w: pw, h: ph };
+                    // Store confirm pill rect in GLOBAL Quartz coordinates so multi-display hover works!
+                    global_confirm_rect = Some(Rect2 {
+                        x: ox + pr.x,
+                        y: oy + pr.y,
+                        w: pr.w,
+                        h: pr.h,
+                    });
+
+                    let bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        nsrect(pr),
+                        ph * 0.5,
+                        ph * 0.5,
+                    );
+                    rgba(0.067, 0.094, 0.153, 0.95).setFill();
+                    bg.fill();
+                    bg.setLineWidth(1.2);
+                    rgba(0.961, 0.620, 0.043, 0.85).setStroke();
+                    bg.stroke();
+
+                    let dot = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
+                        x: px + 10.0,
+                        y: pill_y + 13.0,
+                        w: 8.0,
+                        h: 8.0,
+                    }));
+                    rgba(0.961, 0.620, 0.043, 1.0).setFill();
+                    dot.fill();
+
+                    draw_text_at(
+                        &summary_str,
+                        Point2 { x: px + 24.0, y: pill_y + 9.0 },
+                        &font,
+                        &rgba(1.0, 1.0, 1.0, 0.96),
+                    );
+
+                    // Cancel button
+                    let cancel_x = px + 24.0 + sz.width + 12.0;
+                    let cancel_r = Rect2 {
+                        x: cancel_x,
+                        y: pill_y + 5.0,
+                        w: cancel_w,
+                        h: 24.0,
+                    };
+                    let cancel_hovered = state.hovered_action == Some(OverlayAction::ConfirmCancel);
+                    let cancel_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        nsrect(cancel_r),
+                        12.0,
+                        12.0,
+                    );
+                    rgba(1.0, 1.0, 1.0, if cancel_hovered { 0.24 } else { 0.12 }).setFill();
+                    cancel_path.fill();
+                    draw_text_at(
+                        "取消",
+                        Point2 { x: cancel_x + 11.0, y: pill_y + 9.0 },
+                        &font,
+                        &rgba(1.0, 1.0, 1.0, 0.92),
+                    );
+                    hitboxes.push(Hitbox {
+                        rect: cancel_r,
+                        action: OverlayAction::ConfirmCancel,
+                    });
+
+                    // Approve button (visually dimmed during 0.5 s anti-self-click settle window)
+                    let ok_x = cancel_x + cancel_w + 8.0;
+                    let ok_r = Rect2 {
+                        x: ok_x,
+                        y: pill_y + 5.0,
+                        w: ok_w,
+                        h: 24.0,
+                    };
+                    let ok_hovered = state.hovered_action == Some(OverlayAction::ConfirmApprove);
+                    let ok_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        nsrect(ok_r),
+                        12.0,
+                        12.0,
+                    );
+                    let ok_alpha = if !settled {
+                        0.42
+                    } else if ok_hovered {
+                        1.0
+                    } else {
+                        0.88
+                    };
+                    rgba(0.063, 0.725, 0.506, ok_alpha).setFill();
+                    ok_path.fill();
+                    draw_text_at(
+                        "允许",
+                        Point2 { x: ok_x + 11.0, y: pill_y + 9.0 },
+                        &font,
+                        &rgba(1.0, 1.0, 1.0, if settled { 1.0 } else { 0.65 }),
+                    );
+                    hitboxes.push(Hitbox {
+                        rect: ok_r,
+                        action: OverlayAction::ConfirmApprove,
+                    });
+                } else if state.buddy_state != BuddyState::Idle && !state.label.is_empty() {
+                    let font = NSFont::boldSystemFontOfSize(11.5);
+                    let text = truncate_chars(&state.label, 24);
+                    let sz = measure_text(&text, &font);
+                    let pw = 22.0 + sz.width + 28.0;
+                    let ph = 26.0;
+                    let px = (center.x - pw * 0.5).clamp(12.0, (view_w - pw - 12.0).max(12.0));
+                    let pr = Rect2 { x: px, y: pill_y, w: pw, h: ph };
+
+                    let bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        nsrect(pr),
+                        ph * 0.5,
+                        ph * 0.5,
+                    );
+                    rgba(0.067, 0.094, 0.153, 0.90).setFill();
+                    bg.fill();
+                    bg.setLineWidth(1.0);
+                    rgba(1.0, 1.0, 1.0, 0.14).setStroke();
+                    bg.stroke();
+
+                    let dot_alpha = if state.buddy_state == BuddyState::Listening {
+                        0.55 + 0.45 * (2.0 * std::f64::consts::PI * state.time / 1.2).cos()
+                    } else {
+                        1.0
+                    };
+                    let dot = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
+                        x: px + 9.0,
+                        y: pill_y + 10.0,
+                        w: 6.0,
+                        h: 6.0,
+                    }));
+                    rgba(accent_r, accent_g, accent_b, dot_alpha).setFill();
+                    dot.fill();
+
+                    draw_text_at(
+                        &text,
+                        Point2 { x: px + 20.0, y: pill_y + 5.5 },
+                        &font,
+                        &rgba(1.0, 1.0, 1.0, 0.94),
+                    );
+
+                    let stop_r = Rect2 {
+                        x: px + pw - 22.0,
+                        y: pill_y + 4.0,
+                        w: 18.0,
+                        h: 18.0,
+                    };
+                    let stop_hovered = state.hovered_action == Some(OverlayAction::Stop);
+                    let stop_bg = NSBezierPath::bezierPathWithOvalInRect(nsrect(stop_r));
+                    rgba(1.0, 1.0, 1.0, if stop_hovered { 0.28 } else { 0.14 }).setFill();
+                    stop_bg.fill();
+                    let sq = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        nsrect(Rect2 {
+                            x: stop_r.x + 5.5,
+                            y: stop_r.y + 5.5,
+                            w: 7.0,
+                            h: 7.0,
+                        }),
+                        1.5,
+                        1.5,
+                    );
+                    rgba(1.0, 1.0, 1.0, 0.95).setFill();
+                    sq.fill();
+                    hitboxes.push(Hitbox {
+                        rect: stop_r,
+                        action: OverlayAction::Stop,
+                    });
+                }
             }
-            }
 
-            // 2. Flight trail dots
-            if state.show_buddy {
-            for &(pt, diameter, alpha) in &state.trail {
-                let p = to_local(pt);
-                let r = Rect2 {
-                    x: p.x - diameter * 0.5,
-                    y: p.y - diameter * 0.5,
-                    w: diameter,
-                    h: diameter,
-                };
-                let dot = NSBezierPath::bezierPathWithOvalInRect(nsrect(r));
-                rgba(0.45, 0.52, 0.98, alpha).setFill();
-                dot.fill();
-            }
+            // 7. Floating Glass AnswerCard (top-right of active screen, click × to dismiss)
+            if ptr_on_this_screen {
+                if let Some(card) = &state.answer_card {
+                    let body_font = NSFont::systemFontOfSize(13.0);
+                    let header_font = NSFont::boldSystemFontOfSize(12.0);
+                    let card_w = (view_w * 0.28).clamp(280.0, 400.0);
+                    let inner_w = card_w - 28.0;
+                    let body_sz = measure_wrapped_text(&card.text, &body_font, inner_w);
+                    let card_h = (42.0 + body_sz.height.ceil() + 18.0).clamp(84.0, view_h * 0.55);
+                    let cx = (view_w - card_w - 20.0).max(16.0);
+                    let cy = 44.0;
+                    let cr = Rect2 { x: cx, y: cy, w: card_w, h: card_h };
 
-            // 3. Click ripple ring
-            if let Some((pt, start)) = state.ripple {
-                let k = ((state.time - start) / 0.6).clamp(0.0, 1.0);
-                let p = to_local(pt);
-                let radius = 12.0 + 26.0 * k;
-                let ring = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
-                    x: p.x - radius,
-                    y: p.y - radius,
-                    w: radius * 2.0,
-                    h: radius * 2.0,
-                }));
-                ring.setLineWidth(2.4);
-                rgba(0.388, 0.400, 0.945, 0.78 * (1.0 - k)).setStroke();
-                ring.stroke();
-            }
-            } // end show_buddy (trail + ripple)
+                    let card_bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                        nsrect(cr),
+                        16.0,
+                        16.0,
+                    );
+                    rgba(0.055, 0.075, 0.130, 0.93).setFill();
+                    card_bg.fill();
+                    card_bg.setLineWidth(1.1);
+                    rgba(0.388, 0.400, 0.945, 0.45).setStroke();
+                    card_bg.stroke();
 
-            // 4. Orbit Logo Buddy (38x38 pt emblem following cursor / flying to target)
-            let local_tip = to_local(state.tip);
-            let center = Point2 {
-                x: (local_tip.x + state.shake).clamp(26.0, (view_w - 26.0).max(26.0)),
-                y: (local_tip.y - 2.0 * state.breath).clamp(26.0, (view_h - 68.0).max(26.0)),
-            };
-            let base_size = 38.0 * state.scale * (1.0 + 0.035 * state.breath);
-            let half = base_size * 0.5;
-            let (accent_r, accent_g, accent_b) = state_accent_rgb(state.buddy_state);
+                    // Header row: mini Orbit mark + "Orbit 回复" + close × pill
+                    if let Some(logo) = &self.ivars().logo {
+                        let mr = Rect2 { x: cx + 12.0, y: cy + 10.0, w: 18.0, h: 18.0 };
+                        NSGraphicsContext::saveGraphicsState_class();
+                        NSBezierPath::bezierPathWithOvalInRect(nsrect(mr)).addClip();
+                        unsafe {
+                            logo.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                                nsrect(mr),
+                                NSZeroRect,
+                                NSCompositingOperation::SourceOver,
+                                1.0,
+                                true,
+                                None,
+                            );
+                        }
+                        NSGraphicsContext::restoreGraphicsState_class();
+                    }
+                    draw_text_at(
+                        "Orbit 回复",
+                        Point2 { x: cx + 36.0, y: cy + 11.0 },
+                        &header_font,
+                        &rgba(0.86, 0.90, 0.98, 0.95),
+                    );
 
-            if state.show_buddy {
+                    let close_r = Rect2 {
+                        x: cx + card_w - 30.0,
+                        y: cy + 9.0,
+                        w: 20.0,
+                        h: 20.0,
+                    };
+                    let close_hovered = state.hovered_action == Some(OverlayAction::DismissAnswer);
+                    let close_bg = NSBezierPath::bezierPathWithOvalInRect(nsrect(close_r));
+                    rgba(1.0, 1.0, 1.0, if close_hovered { 0.26 } else { 0.12 }).setFill();
+                    close_bg.fill();
+                    draw_text_at(
+                        "×",
+                        Point2 { x: close_r.x + 5.5, y: close_r.y + 1.5 },
+                        &NSFont::boldSystemFontOfSize(13.0),
+                        &rgba(1.0, 1.0, 1.0, 0.92),
+                    );
+                    hitboxes.push(Hitbox {
+                        rect: close_r,
+                        action: OverlayAction::DismissAnswer,
+                    });
 
-            // Listening voice-reactive concentric rings
-            if state.buddy_state == BuddyState::Listening {
-                let lv = state.mic_level;
-                let r1 = half * (1.12 + lv * 0.85);
-                let ring1 = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
-                    x: center.x - r1,
-                    y: center.y - r1,
-                    w: r1 * 2.0,
-                    h: r1 * 2.0,
-                }));
-                ring1.setLineWidth(1.8);
-                rgba(accent_r, accent_g, accent_b, 0.48 + lv * 0.35).setStroke();
-                ring1.stroke();
+                    // Subtle divider
+                    let div = NSBezierPath::bezierPath();
+                    div.moveToPoint(NSPoint::new(cx + 12.0, cy + 34.0));
+                    div.lineToPoint(NSPoint::new(cx + card_w - 12.0, cy + 34.0));
+                    div.setLineWidth(0.75);
+                    rgba(1.0, 1.0, 1.0, 0.10).setStroke();
+                    div.stroke();
 
-                let r2 = half * (1.42 + lv * 1.25);
-                let ring2 = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
-                    x: center.x - r2,
-                    y: center.y - r2,
-                    w: r2 * 2.0,
-                    h: r2 * 2.0,
-                }));
-                ring2.setLineWidth(1.2);
-                rgba(accent_r, accent_g, accent_b, 0.22 + lv * 0.22).setStroke();
-                ring2.stroke();
-            }
-
-            // Done emerald burst ring
-            if let Some(burst_t) = state.burst_start {
-                let k = ((state.time - burst_t) / 0.65).clamp(0.0, 1.0);
-                let r = half * (0.9 + 1.5 * k);
-                let burst = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
-                    x: center.x - r,
-                    y: center.y - r,
-                    w: r * 2.0,
-                    h: r * 2.0,
-                }));
-                burst.setLineWidth(2.2);
-                rgba(0.063, 0.725, 0.506, 0.75 * (1.0 - k)).setStroke();
-                burst.stroke();
-            }
-
-            // Soft colored outer glow
-            let glow_r = half + if state.buddy_state == BuddyState::Working { 8.0 } else { 5.0 };
-            let glow = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
-                x: center.x - glow_r,
-                y: center.y - glow_r,
-                w: glow_r * 2.0,
-                h: glow_r * 2.0,
-            }));
-            rgba(accent_r, accent_g, accent_b, 0.24).setFill();
-            glow.fill();
-
-            // Crisp dark backing + Orbit native mark clipped cleanly to circle
-            let logo_rect = Rect2 {
-                x: center.x - half,
-                y: center.y - half,
-                w: base_size,
-                h: base_size,
-            };
-            let logo_circle = NSBezierPath::bezierPathWithOvalInRect(nsrect(logo_rect));
-            NSGraphicsContext::saveGraphicsState_class();
-            logo_circle.addClip();
-            rgba(0.06, 0.08, 0.14, 0.96).setFill();
-            logo_circle.fill();
-            if let Some(logo) = &self.ivars().logo {
-                let pad = 2.0;
-                let dst = nsrect(logo_rect.inset(pad, pad));
-                unsafe {
-                    logo.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
-                        dst,
-                        NSZeroRect,
-                        NSCompositingOperation::SourceOver,
-                        1.0,
-                        true,
-                        None,
+                    draw_text_in_rect(
+                        &card.text,
+                        Rect2 {
+                            x: cx + 14.0,
+                            y: cy + 42.0,
+                            w: inner_w,
+                            h: card_h - 54.0,
+                        },
+                        &body_font,
+                        &rgba(0.96, 0.97, 1.0, 0.96),
                     );
                 }
             }
-            // Thinking diagonal shimmer sweep across Orbit Logo
-            if state.buddy_state == BuddyState::Thinking {
-                let phase = (state.time % 1.1) / 1.1;
-                let sx = logo_rect.x - base_size * 0.6 + base_size * 2.2 * phase;
-                let band = NSBezierPath::bezierPath();
-                band.moveToPoint(NSPoint::new(sx, logo_rect.y - 6.0));
-                band.lineToPoint(NSPoint::new(sx + 11.0, logo_rect.y - 6.0));
-                band.lineToPoint(NSPoint::new(sx - 3.0, logo_rect.y + base_size + 6.0));
-                band.lineToPoint(NSPoint::new(sx - 14.0, logo_rect.y + base_size + 6.0));
-                band.closePath();
-                rgba(1.0, 1.0, 1.0, 0.42).setFill();
-                band.fill();
-            }
-            // State tint wash for Paused / Error
-            if matches!(state.buddy_state, BuddyState::Paused | BuddyState::Waiting) {
-                rgba(0.961, 0.620, 0.043, 0.22).setFill();
-                logo_circle.fill();
-            } else if state.buddy_state == BuddyState::Error {
-                rgba(0.937, 0.267, 0.267, 0.24).setFill();
-                logo_circle.fill();
-            }
-            NSGraphicsContext::restoreGraphicsState_class();
 
-            // White crisp outer rim
-            logo_circle.setLineWidth(1.8);
-            rgba(1.0, 1.0, 1.0, 0.92).setStroke();
-            logo_circle.stroke();
-
-            // Corner state badge for Paused / Waiting / Error / Done
-            match state.buddy_state {
-                BuddyState::Paused | BuddyState::Waiting => {
-                    draw_corner_badge(center, half, (0.961, 0.620, 0.043), "II");
-                }
-                BuddyState::Error => {
-                    draw_corner_badge(center, half, (0.937, 0.267, 0.267), "!");
-                }
-                BuddyState::Done => {
-                    draw_corner_badge(center, half, (0.063, 0.725, 0.506), "✓");
-                }
-                _ => {}
-            }
-            } // end show_buddy (logo)
-
-            // 5. Speech Bubble (transcript or Orbit reply) right beside Orbit Logo
-            if let Some(bubble) = &state.bubble {
-                let alpha = bubble.opacity(state.time);
-                if alpha > 0.02 {
-                    let font = NSFont::systemFontOfSize(12.5);
-                    let display = if bubble.style == BubbleStyle::Transcript && (state.time % 1.0) < 0.5 {
-                        format!("{} ▏", bubble.text)
-                    } else {
-                        bubble.text.clone()
-                    };
-                    let max_w = 240.0;
-                    let measured = measure_text(&display, &font);
-                    let bw = (measured.width + 22.0).clamp(64.0, max_w);
-                    let lines = (measured.width / (max_w - 22.0)).ceil().clamp(1.0, 4.0);
-                    let bh = (lines * 18.0 + 16.0).max(32.0);
-                    let flip = center.x + half + 14.0 + bw > view_w - 12.0;
-                    let bx = if flip {
-                        (center.x - half - 12.0 - bw).max(12.0)
-                    } else {
-                        center.x + half + 12.0
-                    };
-                    let by = (center.y - bh * 0.5).clamp(12.0, (view_h - bh - 56.0).max(12.0));
-                    let br = Rect2 { x: bx, y: by, w: bw, h: bh };
-                    let path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(nsrect(br), 13.0, 13.0);
-                    rgba(0.067, 0.094, 0.153, 0.90 * alpha).setFill();
-                    path.fill();
-                    path.setLineWidth(1.0);
-                    rgba(1.0, 1.0, 1.0, 0.16 * alpha).setStroke();
-                    path.stroke();
-                    let text_color = if bubble.style == BubbleStyle::Transcript {
-                        rgba(0.86, 0.90, 0.98, alpha)
-                    } else {
-                        rgba(1.0, 1.0, 1.0, alpha)
-                    };
-                    draw_text_in_rect(&display, br.inset(11.0, 7.0), &font, &text_color);
-                }
-            }
-
-            // 6. ConfirmPill or LabelPill centered right below Orbit Logo
-            let pill_y = (center.y + half + 10.0).min(view_h - 86.0);
-            if let Some(confirm) = &state.confirm {
-                let rem = confirm.remaining(state.time).ceil() as i32;
-                let font = NSFont::boldSystemFontOfSize(12.0);
-                let summary_str = format!("{} ({}s)", truncate_chars(&confirm.summary, 20), rem.max(0));
-                let sz = measure_text(&summary_str, &font);
-                let cancel_w = 46.0;
-                let ok_w = 46.0;
-                let pw = 24.0 + sz.width + 16.0 + cancel_w + 8.0 + ok_w + 14.0;
-                let ph = 34.0;
-                let px = (center.x - pw * 0.5).clamp(12.0, (view_w - pw - 12.0).max(12.0));
-                let pr = Rect2 { x: px, y: pill_y, w: pw, h: ph };
-                confirm_rect = Some(pr);
-
-                let bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(nsrect(pr), ph * 0.5, ph * 0.5);
-                rgba(0.067, 0.094, 0.153, 0.95).setFill();
-                bg.fill();
-                bg.setLineWidth(1.2);
-                rgba(0.961, 0.620, 0.043, 0.85).setStroke();
-                bg.stroke();
-
-                // Amber indicator dot
-                let dot = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
-                    x: px + 10.0,
-                    y: pill_y + 13.0,
-                    w: 8.0,
-                    h: 8.0,
-                }));
-                rgba(0.961, 0.620, 0.043, 1.0).setFill();
-                dot.fill();
-
-                draw_text_at(&summary_str, Point2 { x: px + 24.0, y: pill_y + 9.0 }, &font, &rgba(1.0, 1.0, 1.0, 0.96));
-
-                // Cancel button
-                let cancel_x = px + 24.0 + sz.width + 12.0;
-                let cancel_r = Rect2 { x: cancel_x, y: pill_y + 5.0, w: cancel_w, h: 24.0 };
-                let cancel_hovered = state.hovered_action == Some(OverlayAction::ConfirmCancel);
-                let cancel_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(nsrect(cancel_r), 12.0, 12.0);
-                rgba(1.0, 1.0, 1.0, if cancel_hovered { 0.22 } else { 0.12 }).setFill();
-                cancel_path.fill();
-                draw_text_at("取消", Point2 { x: cancel_x + 11.0, y: pill_y + 9.0 }, &font, &rgba(1.0, 1.0, 1.0, 0.92));
-                hitboxes.push(Hitbox { rect: cancel_r, action: OverlayAction::ConfirmCancel });
-
-                // Approve button
-                let ok_x = cancel_x + cancel_w + 8.0;
-                let ok_r = Rect2 { x: ok_x, y: pill_y + 5.0, w: ok_w, h: 24.0 };
-                let ok_hovered = state.hovered_action == Some(OverlayAction::ConfirmApprove);
-                let ok_path = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(nsrect(ok_r), 12.0, 12.0);
-                rgba(0.063, 0.725, 0.506, if ok_hovered { 1.0 } else { 0.88 }).setFill();
-                ok_path.fill();
-                draw_text_at("允许", Point2 { x: ok_x + 11.0, y: pill_y + 9.0 }, &font, &rgba(1.0, 1.0, 1.0, 1.0));
-                hitboxes.push(Hitbox { rect: ok_r, action: OverlayAction::ConfirmApprove });
-            } else if state.buddy_state != BuddyState::Idle && !state.label.is_empty() {
-                let font = NSFont::boldSystemFontOfSize(11.5);
-                let text = truncate_chars(&state.label, 24);
-                let sz = measure_text(&text, &font);
-                let pw = 22.0 + sz.width + 28.0;
-                let ph = 26.0;
-                let px = (center.x - pw * 0.5).clamp(12.0, (view_w - pw - 12.0).max(12.0));
-                let pr = Rect2 { x: px, y: pill_y, w: pw, h: ph };
-
-                let bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(nsrect(pr), ph * 0.5, ph * 0.5);
-                rgba(0.067, 0.094, 0.153, 0.90).setFill();
-                bg.fill();
-                bg.setLineWidth(1.0);
-                rgba(1.0, 1.0, 1.0, 0.14).setStroke();
-                bg.stroke();
-
-                // State dot
-                let dot_alpha = if state.buddy_state == BuddyState::Listening {
-                    0.55 + 0.45 * (2.0 * std::f64::consts::PI * state.time / 1.2).cos()
+            // 8. Compact Bottom-Center Control Dock (shown on the screen containing pointer)
+            if ptr_on_this_screen {
+                let dock_font = NSFont::boldSystemFontOfSize(11.5);
+                let mic_txt = if state.mic_open {
+                    if state.live_mode { "● 实时对话中" } else { "● 正在收音" }
+                } else if state.live_mode {
+                    "○ 麦克风已静音"
                 } else {
-                    1.0
+                    "○ 按住说话"
                 };
-                let dot = NSBezierPath::bezierPathWithOvalInRect(nsrect(Rect2 {
-                    x: px + 9.0,
-                    y: pill_y + 10.0,
-                    w: 6.0,
-                    h: 6.0,
-                }));
-                rgba(accent_r, accent_g, accent_b, dot_alpha).setFill();
-                dot.fill();
+                let mode_txt = format!("模式:{}", state.mode.label());
+                let back_txt = "回到 Orbit";
 
-                draw_text_at(&text, Point2 { x: px + 20.0, y: pill_y + 5.5 }, &font, &rgba(1.0, 1.0, 1.0, 0.94));
+                let mic_w = measure_text(mic_txt, &dock_font).width + 20.0;
+                let mode_w = measure_text(&mode_txt, &dock_font).width + 18.0;
+                let back_w = measure_text(back_txt, &dock_font).width + 20.0;
+                let dock_w = 34.0 + mic_w + 6.0 + mode_w + 6.0 + back_w + 10.0;
+                let dock_h = 36.0;
+                let dock_x = (view_w - dock_w) * 0.5;
+                let dock_y = (view_h - dock_h - 18.0).max(12.0);
+                let dock_r = Rect2 { x: dock_x, y: dock_y, w: dock_w, h: dock_h };
 
-                // Clickable stop square button
-                let stop_r = Rect2 { x: px + pw - 22.0, y: pill_y + 4.0, w: 18.0, h: 18.0 };
-                let stop_hovered = state.hovered_action == Some(OverlayAction::Stop);
-                let stop_bg = NSBezierPath::bezierPathWithOvalInRect(nsrect(stop_r));
-                rgba(1.0, 1.0, 1.0, if stop_hovered { 0.28 } else { 0.14 }).setFill();
-                stop_bg.fill();
-                let sq = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
-                    nsrect(Rect2 { x: stop_r.x + 5.5, y: stop_r.y + 5.5, w: 7.0, h: 7.0 }),
-                    1.5,
-                    1.5,
+                let dock_bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    nsrect(dock_r),
+                    dock_h * 0.5,
+                    dock_h * 0.5,
                 );
-                rgba(1.0, 1.0, 1.0, 0.95).setFill();
-                sq.fill();
-                hitboxes.push(Hitbox { rect: stop_r, action: OverlayAction::Stop });
-            }
+                rgba(0.055, 0.075, 0.125, 0.88).setFill();
+                dock_bg.fill();
+                dock_bg.setLineWidth(1.0);
+                rgba(1.0, 1.0, 1.0, 0.16).setStroke();
+                dock_bg.stroke();
 
-            // 7. Compact Bottom-Center Control Dock (toggle mic / mode / Return to Orbit)
-            let dock_font = NSFont::boldSystemFontOfSize(11.5);
-            let mic_txt = if state.mic_open {
-                if state.live_mode { "● 实时对话中" } else { "● 正在收音" }
-            } else if state.live_mode {
-                "○ 麦克风已静音"
-            } else {
-                "○ 按住说话"
-            };
-            let mode_txt = format!("模式:{}", state.mode.label());
-            let back_txt = "回到 Orbit";
-
-            let mic_w = measure_text(mic_txt, &dock_font).width + 20.0;
-            let mode_w = measure_text(&mode_txt, &dock_font).width + 18.0;
-            let back_w = measure_text(back_txt, &dock_font).width + 20.0;
-            let dock_w = 34.0 + mic_w + 6.0 + mode_w + 6.0 + back_w + 10.0;
-            let dock_h = 36.0;
-            let dock_x = (view_w - dock_w) * 0.5;
-            let dock_y = (view_h - dock_h - 18.0).max(12.0);
-            let dock_r = Rect2 { x: dock_x, y: dock_y, w: dock_w, h: dock_h };
-
-            let dock_bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(nsrect(dock_r), dock_h * 0.5, dock_h * 0.5);
-            rgba(0.055, 0.075, 0.125, 0.88).setFill();
-            dock_bg.fill();
-            dock_bg.setLineWidth(1.0);
-            rgba(1.0, 1.0, 1.0, 0.16).setStroke();
-            dock_bg.stroke();
-
-            // Mini Orbit mark inside dock
-            if let Some(logo) = &self.ivars().logo {
-                let mr = Rect2 { x: dock_x + 8.0, y: dock_y + 7.0, w: 22.0, h: 22.0 };
-                NSGraphicsContext::saveGraphicsState_class();
-                NSBezierPath::bezierPathWithOvalInRect(nsrect(mr)).addClip();
-                unsafe {
-                    logo.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
-                        nsrect(mr),
-                        NSZeroRect,
-                        NSCompositingOperation::SourceOver,
-                        1.0,
-                        true,
-                        None,
-                    );
+                if let Some(logo) = &self.ivars().logo {
+                    let mr = Rect2 { x: dock_x + 8.0, y: dock_y + 7.0, w: 22.0, h: 22.0 };
+                    NSGraphicsContext::saveGraphicsState_class();
+                    NSBezierPath::bezierPathWithOvalInRect(nsrect(mr)).addClip();
+                    unsafe {
+                        logo.drawInRect_fromRect_operation_fraction_respectFlipped_hints(
+                            nsrect(mr),
+                            NSZeroRect,
+                            NSCompositingOperation::SourceOver,
+                            1.0,
+                            true,
+                            None,
+                        );
+                    }
+                    NSGraphicsContext::restoreGraphicsState_class();
                 }
-                NSGraphicsContext::restoreGraphicsState_class();
+
+                let mic_r = Rect2 { x: dock_x + 34.0, y: dock_y + 5.0, w: mic_w, h: 26.0 };
+                let mic_hovered = state.hovered_action == Some(OverlayAction::ToggleMic);
+                let mic_bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    nsrect(mic_r),
+                    13.0,
+                    13.0,
+                );
+                if state.mic_open {
+                    rgba(0.388, 0.400, 0.945, if mic_hovered { 0.96 } else { 0.82 }).setFill();
+                } else {
+                    rgba(1.0, 1.0, 1.0, if mic_hovered { 0.20 } else { 0.10 }).setFill();
+                }
+                mic_bg.fill();
+                draw_text_at(
+                    mic_txt,
+                    Point2 { x: mic_r.x + 10.0, y: mic_r.y + 5.5 },
+                    &dock_font,
+                    &rgba(1.0, 1.0, 1.0, 0.96),
+                );
+                hitboxes.push(Hitbox {
+                    rect: mic_r,
+                    action: OverlayAction::ToggleMic,
+                });
+
+                let mode_r = Rect2 {
+                    x: mic_r.x + mic_w + 6.0,
+                    y: dock_y + 5.0,
+                    w: mode_w,
+                    h: 26.0,
+                };
+                let mode_hovered = state.hovered_action == Some(OverlayAction::CycleMode);
+                let mode_bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    nsrect(mode_r),
+                    13.0,
+                    13.0,
+                );
+                rgba(1.0, 1.0, 1.0, if mode_hovered { 0.22 } else { 0.10 }).setFill();
+                mode_bg.fill();
+                draw_text_at(
+                    &mode_txt,
+                    Point2 { x: mode_r.x + 9.0, y: mode_r.y + 5.5 },
+                    &dock_font,
+                    &rgba(0.88, 0.92, 0.98, 0.94),
+                );
+                hitboxes.push(Hitbox {
+                    rect: mode_r,
+                    action: OverlayAction::CycleMode,
+                });
+
+                let back_r = Rect2 {
+                    x: mode_r.x + mode_w + 6.0,
+                    y: dock_y + 5.0,
+                    w: back_w,
+                    h: 26.0,
+                };
+                let back_hovered = state.hovered_action == Some(OverlayAction::ReturnToOrbit);
+                let back_bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(
+                    nsrect(back_r),
+                    13.0,
+                    13.0,
+                );
+                rgba(1.0, 1.0, 1.0, if back_hovered { 0.26 } else { 0.14 }).setFill();
+                back_bg.fill();
+                draw_text_at(
+                    back_txt,
+                    Point2 { x: back_r.x + 10.0, y: back_r.y + 5.5 },
+                    &dock_font,
+                    &rgba(1.0, 1.0, 1.0, 0.96),
+                );
+                hitboxes.push(Hitbox {
+                    rect: back_r,
+                    action: OverlayAction::ReturnToOrbit,
+                });
             }
 
-            // Mic toggle pill
-            let mic_r = Rect2 { x: dock_x + 34.0, y: dock_y + 5.0, w: mic_w, h: 26.0 };
-            let mic_hovered = state.hovered_action == Some(OverlayAction::ToggleMic);
-            let mic_bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(nsrect(mic_r), 13.0, 13.0);
-            if state.mic_open {
-                rgba(0.388, 0.400, 0.945, if mic_hovered { 0.96 } else { 0.82 }).setFill();
-            } else {
-                rgba(1.0, 1.0, 1.0, if mic_hovered { 0.20 } else { 0.10 }).setFill();
+            // Store hitboxes locally on this view (lock-free, main-thread-only)
+            *self.ivars().hitboxes.borrow_mut() = hitboxes;
+
+            // Only touch shared_state briefly if we painted the ConfirmPill on this screen
+            if let Some(cr) = global_confirm_rect {
+                if let Ok(mut s) = shared_state().lock() {
+                    s.confirm_pill_rect = Some(cr);
+                }
             }
-            mic_bg.fill();
-            draw_text_at(mic_txt, Point2 { x: mic_r.x + 10.0, y: mic_r.y + 5.5 }, &dock_font, &rgba(1.0, 1.0, 1.0, 0.96));
-            hitboxes.push(Hitbox { rect: mic_r, action: OverlayAction::ToggleMic });
-
-            // Mode cycle pill
-            let mode_r = Rect2 { x: mic_r.x + mic_w + 6.0, y: dock_y + 5.0, w: mode_w, h: 26.0 };
-            let mode_hovered = state.hovered_action == Some(OverlayAction::CycleMode);
-            let mode_bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(nsrect(mode_r), 13.0, 13.0);
-            rgba(1.0, 1.0, 1.0, if mode_hovered { 0.22 } else { 0.10 }).setFill();
-            mode_bg.fill();
-            draw_text_at(&mode_txt, Point2 { x: mode_r.x + 9.0, y: mode_r.y + 5.5 }, &dock_font, &rgba(0.88, 0.92, 0.98, 0.94));
-            hitboxes.push(Hitbox { rect: mode_r, action: OverlayAction::CycleMode });
-
-            // Return to Orbit pill
-            let back_r = Rect2 { x: mode_r.x + mode_w + 6.0, y: dock_y + 5.0, w: back_w, h: 26.0 };
-            let back_hovered = state.hovered_action == Some(OverlayAction::ReturnToOrbit);
-            let back_bg = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(nsrect(back_r), 13.0, 13.0);
-            rgba(1.0, 1.0, 1.0, if back_hovered { 0.26 } else { 0.14 }).setFill();
-            back_bg.fill();
-            draw_text_at(back_txt, Point2 { x: back_r.x + 10.0, y: back_r.y + 5.5 }, &dock_font, &rgba(1.0, 1.0, 1.0, 0.96));
-            hitboxes.push(Hitbox { rect: back_r, action: OverlayAction::ReturnToOrbit });
-
-            state.hitboxes = hitboxes;
-            state.confirm_pill_rect = confirm_rect;
         }
+    }
+
+    fn split_step_tag(tag: &str) -> (String, Option<String>) {
+        if let Some((n, rest)) = tag.split_once('·') {
+            let num = n.trim();
+            let rest = rest.trim();
+            return (
+                if num.is_empty() { "1".into() } else { num.into() },
+                (!rest.is_empty()).then(|| rest.into()),
+            );
+        }
+        (tag.trim().to_string(), None)
     }
 
     fn nsrect(r: Rect2) -> NSRect {
@@ -1361,11 +1966,11 @@ mod macos {
     fn state_accent_rgb(state: BuddyState) -> (f64, f64, f64) {
         match state {
             BuddyState::Idle | BuddyState::Listening | BuddyState::Thinking | BuddyState::Working => {
-                (0.388, 0.400, 0.945) // Orbit indigo
+                (0.388, 0.400, 0.945)
             }
-            BuddyState::Paused | BuddyState::Waiting => (0.961, 0.620, 0.043), // Amber
-            BuddyState::Error => (0.937, 0.267, 0.267),                        // Crimson
-            BuddyState::Done => (0.063, 0.725, 0.506),                         // Emerald
+            BuddyState::Paused | BuddyState::Waiting => (0.961, 0.620, 0.043),
+            BuddyState::Error => (0.937, 0.267, 0.267),
+            BuddyState::Done => (0.063, 0.725, 0.506),
         }
     }
 
@@ -1425,8 +2030,12 @@ mod macos {
         tip.fill();
     }
 
-    fn text_attrs(font: &NSFont, color: &NSColor) -> Retained<NSDictionary<NSAttributedStringKey, AnyObject>> {
-        let keys: [&NSAttributedStringKey; 2] = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+    fn text_attrs(
+        font: &NSFont,
+        color: &NSColor,
+    ) -> Retained<NSDictionary<NSAttributedStringKey, AnyObject>> {
+        let keys: [&NSAttributedStringKey; 2] =
+            unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
         let font_obj: &AnyObject = font.as_ref();
         let color_obj: &AnyObject = color.as_ref();
         let vals: [&AnyObject; 2] = [font_obj, color_obj];
@@ -1440,6 +2049,23 @@ mod macos {
         unsafe { s.sizeWithAttributes(Some(&attrs)) }
     }
 
+    fn measure_wrapped_text(text: &str, font: &NSFont, max_width: f64) -> NSSize {
+        let s = NSString::from_str(text);
+        let white = NSColor::whiteColor();
+        let attrs = text_attrs(font, &white);
+        let opts = NSStringDrawingOptions::UsesLineFragmentOrigin
+            | NSStringDrawingOptions::UsesFontLeading;
+        let rect = unsafe {
+            s.boundingRectWithSize_options_attributes_context(
+                NSSize::new(max_width.max(40.0), 10_000.0),
+                opts,
+                Some(&attrs),
+                None,
+            )
+        };
+        rect.size
+    }
+
     fn draw_text_at(text: &str, pt: Point2, font: &NSFont, color: &NSColor) {
         let s = NSString::from_str(text);
         let attrs = text_attrs(font, color);
@@ -1451,8 +2077,10 @@ mod macos {
     fn draw_text_in_rect(text: &str, rect: Rect2, font: &NSFont, color: &NSColor) {
         let s = NSString::from_str(text);
         let attrs = text_attrs(font, color);
+        let opts = NSStringDrawingOptions::UsesLineFragmentOrigin
+            | NSStringDrawingOptions::UsesFontLeading;
         unsafe {
-            s.drawInRect_withAttributes(nsrect(rect), Some(&attrs));
+            s.drawWithRect_options_attributes_context(nsrect(rect), opts, Some(&attrs), None);
         }
     }
 
@@ -1467,22 +2095,50 @@ mod macos {
         }
     }
 
-    /// Main-thread-owned panel & view holder.
+    /// Main-thread-owned panel & view holder (one per connected `NSScreen`).
     struct NativePanelSlot {
         panel: Retained<NSPanel>,
         view: Retained<OrbitOverlayView>,
+        appkit_frame: Rect2,
         screen_x: f64,
         screen_y: f64,
+        screen_w: f64,
         screen_h: f64,
-        primary_h: f64,
         ignoring_mouse: bool,
     }
 
-    thread_local! {
-        static PANEL: RefCell<Option<NativePanelSlot>> = const { RefCell::new(None) };
+    struct PanelManager {
+        slots: Vec<NativePanelSlot>,
+        primary_h: f64,
+        tick_counter: u64,
     }
 
-    static TICKER_RUNNING: AtomicBool = AtomicBool::new(false);
+    thread_local! {
+        static PANELS: RefCell<PanelManager> = const {
+            RefCell::new(PanelManager {
+                slots: Vec::new(),
+                primary_h: 900.0,
+                tick_counter: 0,
+            })
+        };
+    }
+
+    fn any_other_screen_contains(pt: Point2, self_rect: Rect2) -> bool {
+        PANELS.with(|cell| {
+            let Ok(mgr) = cell.try_borrow() else {
+                return false;
+            };
+            mgr.slots.iter().any(|slot| {
+                let r = Rect2 {
+                    x: slot.screen_x,
+                    y: slot.screen_y,
+                    w: slot.screen_w,
+                    h: slot.screen_h,
+                };
+                r != self_rect && r.contains(pt)
+            })
+        })
+    }
 
     /// Convert AppKit bottom-left global mouse coords to Quartz top-left global coords.
     fn global_pointer_top_left(primary_h: f64) -> Point2 {
@@ -1493,116 +2149,188 @@ mod macos {
         }
     }
 
-    fn ensure_panel(mtm: MainThreadMarker, app: &AppHandle) {
-        PANEL.with(|cell| {
-            let mut slot = cell.borrow_mut();
-            if slot.is_some() {
-                return;
-            }
-            let screens = NSScreen::screens(mtm);
-            let primary_h = screens
-                .firstObject()
-                .map(|s| s.frame().size.height)
-                .unwrap_or(900.0);
-            let screen = NSScreen::mainScreen(mtm).or_else(|| screens.firstObject());
-            let frame = screen
-                .map(|s| s.frame())
-                .unwrap_or_else(|| NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0)));
+    /// Ensure we have one transparent `NSPanel` per currently connected `NSScreen`,
+    /// rebuilding seamlessly if display count or frames changed (hotplug / resolution change).
+    fn sync_panels(mtm: MainThreadMarker, app: &AppHandle) -> bool {
+        let screens = NSScreen::screens(mtm);
+        let primary_h = screens
+            .firstObject()
+            .map(|s| s.frame().size.height)
+            .unwrap_or(900.0);
 
-            let top_left_x = frame.origin.x;
-            let top_left_y = primary_h - (frame.origin.y + frame.size.height);
+        let mut desired: Vec<(NSRect, Rect2)> = Vec::new();
+        for i in 0..screens.count() {
+            let scr = screens.objectAtIndex(i);
+            let f = scr.frame();
+            desired.push((
+                f,
+                Rect2 {
+                    x: f.origin.x,
+                    y: f.origin.y,
+                    w: f.size.width,
+                    h: f.size.height,
+                },
+            ));
+        }
+        if desired.is_empty() {
+            let f = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0));
+            desired.push((f, Rect2 { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 }));
+        }
+
+        PANELS.with(|cell| {
+            let mut mgr = cell.borrow_mut();
+            let same = mgr.slots.len() == desired.len()
+                && (mgr.primary_h - primary_h).abs() < 0.5
+                && mgr
+                    .slots
+                    .iter()
+                    .zip(desired.iter())
+                    .all(|(s, (_, r))| s.appkit_frame == *r);
+            if same {
+                return false;
+            }
+
+            let was_empty = mgr.slots.is_empty();
+            for old in mgr.slots.drain(..) {
+                old.panel.setIgnoresMouseEvents(true);
+                old.panel.orderOut(None);
+            }
 
             let style = NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
-            let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
-                mtm.alloc(),
-                frame,
-                style,
-                NSBackingStoreType::Buffered,
-                false,
-            );
-            panel.setFloatingPanel(true);
-            panel.setBecomesKeyOnlyIfNeeded(true);
-            panel.setLevel(1000); // NSScreenSaverWindowLevel
-            panel.setOpaque(false);
-            panel.setBackgroundColor(Some(&NSColor::clearColor()));
-            panel.setHasShadow(false);
-            panel.setIgnoresMouseEvents(true);
-            panel.setHidesOnDeactivate(false);
-            panel.setSharingType(NSWindowSharingType::None);
-            panel.setCollectionBehavior(
-                NSWindowCollectionBehavior::CanJoinAllSpaces
-                    | NSWindowCollectionBehavior::Stationary
-                    | NSWindowCollectionBehavior::FullScreenAuxiliary
-                    | NSWindowCollectionBehavior::IgnoresCycle,
-            );
-            unsafe { panel.setReleasedWhenClosed(false) };
+            for (idx, (frame, appkit_rect)) in desired.into_iter().enumerate() {
+                let top_left_x = frame.origin.x;
+                let top_left_y = primary_h - (frame.origin.y + frame.size.height);
 
-            let content_rect = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
-            let view = OrbitOverlayView::new(
-                mtm,
-                content_rect,
-                app.clone(),
-                top_left_x,
-                top_left_y,
-            );
-            panel.setContentView(Some(&view));
-            panel.setFrame_display(frame, false);
+                let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
+                    mtm.alloc(),
+                    frame,
+                    style,
+                    NSBackingStoreType::Buffered,
+                    false,
+                );
+                panel.setFloatingPanel(true);
+                panel.setBecomesKeyOnlyIfNeeded(true);
+                panel.setLevel(1000); // NSScreenSaverWindowLevel
+                panel.setOpaque(false);
+                panel.setBackgroundColor(Some(&NSColor::clearColor()));
+                panel.setHasShadow(false);
+                panel.setIgnoresMouseEvents(true);
+                panel.setHidesOnDeactivate(false);
+                panel.setSharingType(NSWindowSharingType::None);
+                panel.setCollectionBehavior(
+                    NSWindowCollectionBehavior::CanJoinAllSpaces
+                        | NSWindowCollectionBehavior::Stationary
+                        | NSWindowCollectionBehavior::FullScreenAuxiliary
+                        | NSWindowCollectionBehavior::IgnoresCycle,
+                );
+                unsafe { panel.setReleasedWhenClosed(false) };
 
-            // Seed initial tip near cursor so first paint never jumps from (0,0)
-            let ptr = global_pointer_top_left(primary_h);
-            if let Ok(mut s) = shared_state().lock() {
-                s.tip = Point2 { x: ptr.x + 22.0, y: ptr.y + 22.0 };
-                s.velocity = Point2::default();
+                let content_rect = NSRect::new(NSPoint::new(0.0, 0.0), frame.size);
+                let view = OrbitOverlayView::new(
+                    mtm,
+                    content_rect,
+                    app.clone(),
+                    top_left_x,
+                    top_left_y,
+                    idx == 0,
+                );
+                panel.setContentView(Some(&view));
+                panel.setFrame_display(frame, false);
+
+                mgr.slots.push(NativePanelSlot {
+                    panel,
+                    view,
+                    appkit_frame: appkit_rect,
+                    screen_x: top_left_x,
+                    screen_y: top_left_y,
+                    screen_w: frame.size.width,
+                    screen_h: frame.size.height,
+                    ignoring_mouse: true,
+                });
             }
+            mgr.primary_h = primary_h;
 
-            *slot = Some(NativePanelSlot {
-                panel,
-                view,
-                screen_x: top_left_x,
-                screen_y: top_left_y,
-                screen_h: frame.size.height,
-                primary_h,
-                ignoring_mouse: true,
-            });
-        });
+            if was_empty {
+                let ptr = global_pointer_top_left(primary_h);
+                if let Ok(mut s) = shared_state().lock() {
+                    s.tip = Point2 { x: ptr.x + 22.0, y: ptr.y + 22.0 };
+                    s.velocity = Point2::default();
+                    s.dirty = true;
+                }
+            }
+            true
+        })
     }
 
     fn step_on_main(app: &AppHandle) {
-        let Some(_mtm) = MainThreadMarker::new() else {
+        let Some(mtm) = MainThreadMarker::new() else {
             return;
         };
-        PANEL.with(|cell| {
-            let mut borrow = cell.borrow_mut();
-            let Some(slot) = borrow.as_mut() else {
+
+        // Reconcile display topology every ~0.5 s (30 ticks) so hotplugged/rearranged monitors work automatically
+        let check_displays = PANELS.with(|cell| {
+            let mut mgr = cell.borrow_mut();
+            mgr.tick_counter = mgr.tick_counter.wrapping_add(1);
+            mgr.slots.is_empty() || mgr.tick_counter % 30 == 0
+        });
+        let rebuilt = if check_displays {
+            sync_panels(mtm, app)
+        } else {
+            false
+        };
+
+        // Never call dispatch_action while borrowing PANELS (prevents RefCell re-entrancy panic!)
+        let mut pending_action: Option<OverlayAction> = None;
+
+        PANELS.with(|cell| {
+            let mut mgr = cell.borrow_mut();
+            if mgr.slots.is_empty() {
                 return;
-            };
-            let ptr = global_pointer_top_left(slot.primary_h);
-            let local_ptr = Point2 {
-                x: ptr.x - slot.screen_x,
-                y: ptr.y - slot.screen_y,
-            };
+            }
+            let ptr = global_pointer_top_left(mgr.primary_h);
             let now = now_secs();
-            let (visible, over_any, timed_out, takeover, see_overlay) = {
+
+            // Check hitboxes across all panels on the main thread (lock-free)
+            let mut hovered_global: Option<OverlayAction> = None;
+            let mut per_panel_hit: Vec<bool> = Vec::with_capacity(mgr.slots.len());
+            for slot in &mgr.slots {
+                let local_ptr = Point2 {
+                    x: ptr.x - slot.screen_x,
+                    y: ptr.y - slot.screen_y,
+                };
+                let hit = slot.view.hit_test_local(local_ptr);
+                if hit.is_some() && hovered_global.is_none() {
+                    hovered_global = hit;
+                }
+                per_panel_hit.push(hit.is_some());
+            }
+
+            let (visible, timed_out, should_redraw, see_overlay) = {
                 let Ok(mut state) = shared_state().lock() else {
                     return;
                 };
                 if !state.visible {
-                    (false, false, None, false, false)
+                    (false, None, false, false)
                 } else {
-                    let (timed_out, takeover) = state.advance(ptr, now);
-                    let hovered = state
-                        .hitboxes
-                        .iter()
-                        .rev()
-                        .find(|hb| hb.rect.contains(local_ptr))
-                        .map(|hb| hb.action);
-                    state.hovered_action = hovered;
-                    (true, hovered.is_some(), timed_out, takeover, state.let_model_see_overlay)
+                    if state.hovered_action != hovered_global {
+                        state.hovered_action = hovered_global;
+                        state.dirty = true;
+                    }
+                    if rebuilt {
+                        state.dirty = true;
+                    }
+                    let (timed_out, redraw) = state.advance(ptr, now);
+                    (true, timed_out, redraw || rebuilt, state.let_model_see_overlay)
                 }
             };
 
             if !visible {
-                slot.panel.orderOut(None);
+                for slot in &mut mgr.slots {
+                    slot.panel.setIgnoresMouseEvents(true);
+                    slot.ignoring_mouse = true;
+                    slot.panel.orderOut(None);
+                    slot.view.clear_hitboxes();
+                }
                 return;
             }
 
@@ -1611,39 +2339,57 @@ mod macos {
             } else {
                 NSWindowSharingType::None
             };
-            if slot.panel.sharingType() != want_sharing {
-                slot.panel.setSharingType(want_sharing);
-            }
 
-            let want_ignore = !over_any;
-            if slot.ignoring_mouse != want_ignore {
-                slot.panel.setIgnoresMouseEvents(want_ignore);
-                slot.ignoring_mouse = want_ignore;
+            for (slot, over_this) in mgr.slots.iter_mut().zip(per_panel_hit) {
+                if rebuilt {
+                    slot.panel.orderFrontRegardless();
+                }
+                if slot.panel.sharingType() != want_sharing {
+                    slot.panel.setSharingType(want_sharing);
+                }
+                let want_ignore = !over_this;
+                if slot.ignoring_mouse != want_ignore {
+                    slot.panel.setIgnoresMouseEvents(want_ignore);
+                    slot.ignoring_mouse = want_ignore;
+                }
+                if should_redraw {
+                    slot.view.setNeedsDisplay(true);
+                }
             }
-
-            let _ = slot.screen_h;
-            slot.view.setNeedsDisplay(true);
 
             if timed_out.is_some() {
-                dispatch_action(OverlayAction::ConfirmCancel, Some(app));
-            } else if takeover {
-                dispatch_action(OverlayAction::TakeoverPause, Some(app));
+                pending_action = Some(OverlayAction::ConfirmCancel);
             }
         });
+
+        // Safe: PANELS borrow has been dropped
+        if let Some(action) = pending_action {
+            dispatch_action(action, Some(app));
+        }
+    }
+
+    static TICKER_GEN: AtomicU64 = AtomicU64::new(0);
+    fn ticker_lock() -> &'static Mutex<bool> {
+        static LOCK: OnceLock<Mutex<bool>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(false))
     }
 
     fn ensure_ticker(app: &AppHandle) {
-        if TICKER_RUNNING
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
+        let Ok(mut running) = ticker_lock().lock() else {
+            return;
+        };
+        let my_gen = TICKER_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        if *running {
             return;
         }
+        *running = true;
+        drop(running);
+
         let app = app.clone();
         std::thread::Builder::new()
             .name("orbit-native-overlay-60hz".into())
             .spawn(move || {
-                while TICKER_RUNNING.load(Ordering::SeqCst) {
+                loop {
                     let is_visible = shared_state()
                         .lock()
                         .map(|s| s.visible)
@@ -1653,13 +2399,26 @@ mod macos {
                         let _ = app.run_on_main_thread(move || {
                             step_on_main(&app_hide);
                         });
-                        TICKER_RUNNING.store(false, Ordering::SeqCst);
-                        break;
+                        // Hold ticker_lock while double-checking visibility to close the hide->show TOCTOU window!
+                        if let Ok(mut guard) = ticker_lock().lock() {
+                            let still_hidden = shared_state()
+                                .lock()
+                                .map(|s| !s.visible)
+                                .unwrap_or(true);
+                            if still_hidden {
+                                *guard = false;
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
                     }
                     let app_tick = app.clone();
                     let _ = app.run_on_main_thread(move || {
                         step_on_main(&app_tick);
                     });
+                    // Keep checking TICKER_GEN only for diagnostics; visibility governs lifetime
+                    let _ = my_gen;
                     std::thread::sleep(std::time::Duration::from_millis(16));
                 }
             })
@@ -1670,13 +2429,14 @@ mod macos {
         if let Ok(mut s) = shared_state().lock() {
             s.visible = true;
             s.last_advance = now_secs();
+            s.dirty = true;
         }
         let app_clone = app.clone();
         app.run_on_main_thread(move || {
             if let Some(mtm) = MainThreadMarker::new() {
-                ensure_panel(mtm, &app_clone);
-                PANEL.with(|cell| {
-                    if let Some(slot) = cell.borrow().as_ref() {
+                sync_panels(mtm, &app_clone);
+                PANELS.with(|cell| {
+                    for slot in &cell.borrow().slots {
                         slot.panel.orderFrontRegardless();
                         slot.view.setNeedsDisplay(true);
                     }
@@ -1692,102 +2452,1428 @@ mod macos {
         if let Ok(mut s) = shared_state().lock() {
             s.visible = false;
             s.confirm = None;
+            s.confirm_pill_rect = None;
+            s.preview_target = None;
             s.bubble = None;
+            s.answer_card = None;
             s.ink.clear();
-            s.hitboxes.clear();
             s.hovered_action = None;
+            s.dirty = true;
         }
         let _ = app.run_on_main_thread(|| {
-            PANEL.with(|cell| {
-                if let Some(slot) = cell.borrow_mut().as_mut() {
+            PANELS.with(|cell| {
+                for slot in &mut cell.borrow_mut().slots {
                     slot.panel.setIgnoresMouseEvents(true);
                     slot.ignoring_mouse = true;
                     slot.panel.orderOut(None);
+                    slot.view.clear_hitboxes();
                 }
             });
-        });
-        Ok(())
-    }
-
-    /// Safe zero-click showcase cycling Orbit Logo across all 7 states.
-    pub fn run_demo_showcase(app: &AppHandle) -> Result<(), String> {
-        show(app)?;
-        let app = app.clone();
-        std::thread::spawn(move || {
-            let sleep_ms = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
-            let active = || shared_state().lock().map(|s| s.visible).unwrap_or(false);
-
-            set_buddy_state(BuddyState::Idle, Some("跟随鼠标待命".into()));
-            show_say("桌面伙伴已启动，Orbit Logo 会平滑跟随你的鼠标");
-            sleep_ms(1400);
-            if !active() { return; }
-
-            set_buddy_state(BuddyState::Listening, Some("正在听…".into()));
-            show_transcript("帮我打开计算器算一下 128 × 64");
-            for step in 0..16 {
-                if !active() { return; }
-                let lv = 0.25 + 0.65 * ((step as f64) * 0.55).sin().abs();
-                set_mic_level(lv);
-                sleep_ms(95);
-            }
-            set_mic_level(0.0);
-            if !active() { return; }
-
-            set_buddy_state(BuddyState::Thinking, Some("思考中…".into()));
-            show_say("正在规划执行步骤…");
-            sleep_ms(1200);
-            if !active() { return; }
-
-            set_buddy_state(BuddyState::Working, Some("飞向目标并点击（演练）".into()));
-            add_ink("box", Rect2 { x: 520.0, y: 260.0, w: 180.0, h: 48.0 }, None, Some("演示目标区域".into()), 3.5);
-            fly_to(610.0, 284.0, true, 0.8);
-            sleep_ms(1300);
-            if !active() { return; }
-
-            add_ink("arrow", Rect2 { x: 460.0, y: 360.0, w: 0.0, h: 0.0 }, Some(Point2 { x: 740.0, y: 410.0 }), Some("指路箭头".into()), 3.0);
-            fly_to(740.0, 410.0, true, 0.7);
-            sleep_ms(1200);
-            if !active() { return; }
-
-            set_buddy_state(BuddyState::Paused, Some("已暂停 · 你已接管".into()));
-            sleep_ms(1100);
-            if !active() { return; }
-
-            set_buddy_state(BuddyState::Error, Some("演示提示：操作被拦截".into()));
-            sleep_ms(1100);
-            if !active() { return; }
-
-            clear_ink();
-            set_buddy_state(BuddyState::Done, Some("演练完成（未做真实点击）".into()));
-            show_say("7 态演示完成，你可以随时说话操控电脑！");
-            sleep_ms(2200);
-            let _ = app;
         });
         Ok(())
     }
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{hide, run_demo_showcase, show};
+pub use macos::{hide, show};
 
-#[cfg(not(target_os = "macos"))]
-pub fn show(_app: &tauri::AppHandle) -> Result<(), String> {
+#[cfg(target_os = "windows")]
+#[allow(clashing_extern_declarations, clippy::upper_case_acronyms, clippy::too_many_arguments)]
+mod win32 {
+    use super::*;
+    use std::cell::RefCell;
+    use std::ffi::c_void;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+
+    const WS_POPUP: u32 = 0x8000_0000;
+    const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_LAYERED: u32 = 0x0008_0000;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
+
+    const GWL_EXSTYLE: i32 = -20;
+    const SW_HIDE: i32 = 0;
+    const SW_SHOWNOACTIVATE: i32 = 4;
+    const HWND_TOPMOST: isize = -1;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_SHOWWINDOW: u32 = 0x0040;
+
+    const WDA_NONE: u32 = 0x0000_0000;
+    const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_TIMER: u32 = 0x0113;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_MOUSEACTIVATE: u32 = 0x0021;
+    const WM_USER: u32 = 0x0400;
+    const WM_APP_SYNC: u32 = WM_USER + 42;
+    const MA_NOACTIVATE: isize = 3;
+
+    const ULW_ALPHA: u32 = 0x0000_0002;
+    const AC_SRC_OVER: u8 = 0x00;
+    const AC_SRC_ALPHA: u8 = 0x01;
+    const DIB_RGB_COLORS: u32 = 0;
+    const BI_RGB: u32 = 0;
+    const TRANSPARENT: i32 = 1;
+    const DT_LEFT: u32 = 0x0000_0000;
+    const DT_WORDBREAK: u32 = 0x0000_0010;
+    const DT_NOPREFIX: u32 = 0x0000_0800;
+    const DT_CALCRECT: u32 = 0x0000_0400;
+    const MONITORINFOF_PRIMARY: u32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct POINT {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SIZE {
+        cx: i32,
+        cy: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default, PartialEq, Eq)]
+    struct RECT {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct MONITORINFO {
+        cb_size: u32,
+        rc_monitor: RECT,
+        rc_work: RECT,
+        dw_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BLENDFUNCTION {
+        blend_op: u8,
+        blend_flags: u8,
+        source_constant_alpha: u8,
+        alpha_format: u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct BITMAPINFOHEADER {
+        bi_size: u32,
+        bi_width: i32,
+        bi_height: i32,
+        bi_planes: u16,
+        bi_bit_count: u16,
+        bi_compression: u32,
+        bi_size_image: u32,
+        bi_x_pels_per_meter: i32,
+        bi_y_pels_per_meter: i32,
+        bi_clr_used: u32,
+        bi_clr_important: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct BITMAPINFO {
+        bmi_header: BITMAPINFOHEADER,
+        bmi_colors: [u32; 1],
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct MSG {
+        hwnd: *mut c_void,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        time: u32,
+        pt: POINT,
+        l_private: u32,
+    }
+
+    type WndProc = unsafe extern "system" fn(*mut c_void, u32, usize, isize) -> isize;
+    type MonitorEnumProc = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut RECT, isize) -> i32;
+
+    #[repr(C)]
+    struct WNDCLASSEXW {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: WndProc,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: *mut c_void,
+        h_icon: *mut c_void,
+        h_cursor: *mut c_void,
+        hbr_background: *mut c_void,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: *mut c_void,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
+        fn CreateWindowExW(
+            dw_ex_style: u32,
+            lp_class_name: *const u16,
+            lp_window_name: *const u16,
+            dw_style: u32,
+            x: i32,
+            y: i32,
+            n_width: i32,
+            n_height: i32,
+            hwnd_parent: *mut c_void,
+            h_menu: *mut c_void,
+            h_instance: *mut c_void,
+            lp_param: *mut c_void,
+        ) -> *mut c_void;
+        fn DestroyWindow(hwnd: *mut c_void) -> i32;
+        fn DefWindowProcW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> isize;
+        fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn SetWindowPos(
+            hwnd: *mut c_void,
+            hwnd_after: *mut c_void,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            u_flags: u32,
+        ) -> i32;
+        fn SetWindowLongW(hwnd: *mut c_void, n_index: i32, dw_new_long: i32) -> i32;
+        fn SetWindowDisplayAffinity(hwnd: *mut c_void, dw_affinity: u32) -> i32;
+        fn UpdateLayeredWindow(
+            hwnd: *mut c_void,
+            hdc_dst: *mut c_void,
+            ppt_dst: *const POINT,
+            psize: *const SIZE,
+            hdc_src: *mut c_void,
+            ppt_src: *const POINT,
+            cr_key: u32,
+            pblend: *const BLENDFUNCTION,
+            dw_flags: u32,
+        ) -> i32;
+        fn SetTimer(hwnd: *mut c_void, id: usize, elapse: u32, func: *mut c_void) -> usize;
+        fn GetMessageW(lp_msg: *mut MSG, hwnd: *mut c_void, w_min: u32, w_max: u32) -> i32;
+        fn TranslateMessage(lp_msg: *const MSG) -> i32;
+        fn DispatchMessageW(lp_msg: *const MSG) -> isize;
+        fn PostThreadMessageW(id_thread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn GetCursorPos(lp_point: *mut POINT) -> i32;
+        fn EnumDisplayMonitors(
+            hdc: *mut c_void,
+            lprc_clip: *const RECT,
+            lpfn_enum: MonitorEnumProc,
+            dw_data: isize,
+        ) -> i32;
+        fn GetMonitorInfoW(hmonitor: *mut c_void, lpmi: *mut MONITORINFO) -> i32;
+        fn DrawTextW(
+            hdc: *mut c_void,
+            lpch_text: *const u16,
+            cch_text: i32,
+            lprc: *mut RECT,
+            format: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateCompatibleDC(hdc: *mut c_void) -> *mut c_void;
+        fn DeleteDC(hdc: *mut c_void) -> i32;
+        fn CreateDIBSection(
+            hdc: *mut c_void,
+            pbmi: *const BITMAPINFO,
+            usage: u32,
+            ppv_bits: *mut *mut c_void,
+            h_section: *mut c_void,
+            offset: u32,
+        ) -> *mut c_void;
+        fn SelectObject(hdc: *mut c_void, h: *mut c_void) -> *mut c_void;
+        fn DeleteObject(ho: *mut c_void) -> i32;
+        fn CreateFontW(
+            c_height: i32,
+            c_width: i32,
+            c_escapement: i32,
+            c_orientation: i32,
+            c_weight: i32,
+            b_italic: u32,
+            b_underline: u32,
+            b_strikeout: u32,
+            i_char_set: u32,
+            i_out_precision: u32,
+            i_clip_precision: u32,
+            i_quality: u32,
+            i_pitch_and_family: u32,
+            psz_face_name: *const u16,
+        ) -> *mut c_void;
+        fn SetBkMode(hdc: *mut c_void, mode: i32) -> i32;
+        fn SetTextColor(hdc: *mut c_void, color: u32) -> u32;
+        fn GdiFlush() -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    fn utf16_z(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Premultiplied BGRA surface backed by a Win32 DIBSection for `UpdateLayeredWindow`.
+    struct LayeredSurface {
+        dc: *mut c_void,
+        bmp: *mut c_void,
+        old_bmp: *mut c_void,
+        bits: *mut u8,
+        w: usize,
+        h: usize,
+        // Scratch opaque DC for crisp anti-aliased ClearType text coverage extraction
+        text_dc: *mut c_void,
+        text_bmp: *mut c_void,
+        text_old: *mut c_void,
+        text_bits: *mut u8,
+        text_w: usize,
+        text_h: usize,
+        font_regular: *mut c_void,
+        font_bold: *mut c_void,
+    }
+
+    impl LayeredSurface {
+        unsafe fn new(w: usize, h: usize) -> Option<Self> {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let bmi = BITMAPINFO {
+                bmi_header: BITMAPINFOHEADER {
+                    bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    bi_width: w as i32,
+                    bi_height: -(h as i32),
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    ..Default::default()
+                },
+                bmi_colors: [0],
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            if bmp.is_null() || bits.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old_bmp = SelectObject(dc, bmp);
+
+            let tw = 440usize;
+            let th = 420usize;
+            let text_dc = CreateCompatibleDC(std::ptr::null_mut());
+            let tbmi = BITMAPINFO {
+                bmi_header: BITMAPINFOHEADER {
+                    bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    bi_width: tw as i32,
+                    bi_height: -(th as i32),
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    ..Default::default()
+                },
+                bmi_colors: [0],
+            };
+            let mut text_bits: *mut c_void = std::ptr::null_mut();
+            let text_bmp = CreateDIBSection(
+                text_dc,
+                &tbmi,
+                DIB_RGB_COLORS,
+                &mut text_bits,
+                std::ptr::null_mut(),
+                0,
+            );
+            let text_old = SelectObject(text_dc, text_bmp);
+            SetBkMode(text_dc, TRANSPARENT);
+            SetTextColor(text_dc, 0x00FF_FFFF);
+
+            let face = utf16_z("Microsoft YaHei UI");
+            let font_regular = CreateFontW(-14, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+            let font_bold = CreateFontW(-13, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr());
+
+            Some(Self {
+                dc,
+                bmp,
+                old_bmp,
+                bits: bits.cast(),
+                w,
+                h,
+                text_dc,
+                text_bmp,
+                text_old,
+                text_bits: text_bits.cast(),
+                text_w: tw,
+                text_h: th,
+                font_regular,
+                font_bold,
+            })
+        }
+
+        fn clear(&mut self) {
+            unsafe {
+                std::ptr::write_bytes(self.bits, 0, self.w * self.h * 4);
+            }
+        }
+
+        #[inline]
+        fn blend_px(&mut self, x: i32, y: i32, r: u8, g: u8, b: u8, a: f64) {
+            if x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 || a <= 0.004 {
+                return;
+            }
+            let sa = a.clamp(0.0, 1.0);
+            let off = ((y as usize) * self.w + (x as usize)) * 4;
+            unsafe {
+                let p = self.bits.add(off);
+                let db = *p as f64 / 255.0;
+                let dg = *p.add(1) as f64 / 255.0;
+                let dr = *p.add(2) as f64 / 255.0;
+                let da = *p.add(3) as f64 / 255.0;
+
+                let inv = 1.0 - sa;
+                let ob = (b as f64 / 255.0) * sa + db * inv;
+                let og = (g as f64 / 255.0) * sa + dg * inv;
+                let or = (r as f64 / 255.0) * sa + dr * inv;
+                let oa = sa + da * inv;
+
+                *p = (ob.clamp(0.0, 1.0) * 255.0).round() as u8;
+                *p.add(1) = (og.clamp(0.0, 1.0) * 255.0).round() as u8;
+                *p.add(2) = (or.clamp(0.0, 1.0) * 255.0).round() as u8;
+                *p.add(3) = (oa.clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        }
+
+        fn fill_circle(&mut self, cx: f64, cy: f64, rad: f64, col: (u8, u8, u8, f64)) {
+            let x0 = (cx - rad - 1.5).floor() as i32;
+            let x1 = (cx + rad + 1.5).ceil() as i32;
+            let y0 = (cy - rad - 1.5).floor() as i32;
+            let y1 = (cy + rad + 1.5).ceil() as i32;
+            for y in y0.max(0)..=y1.min(self.h as i32 - 1) {
+                for x in x0.max(0)..=x1.min(self.w as i32 - 1) {
+                    let d = (x as f64 + 0.5 - cx).hypot(y as f64 + 0.5 - cy) - rad;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        self.blend_px(x, y, col.0, col.1, col.2, col.3 * cov);
+                    }
+                }
+            }
+        }
+
+        fn stroke_circle(&mut self, cx: f64, cy: f64, rad: f64, lw: f64, col: (u8, u8, u8, f64), dashed: bool, phase: f64) {
+            let half = lw * 0.5;
+            let outer = rad + half + 1.5;
+            let x0 = (cx - outer).floor() as i32;
+            let x1 = (cx + outer).ceil() as i32;
+            let y0 = (cy - outer).floor() as i32;
+            let y1 = (cy + outer).ceil() as i32;
+            for y in y0.max(0)..=y1.min(self.h as i32 - 1) {
+                for x in x0.max(0)..=x1.min(self.w as i32 - 1) {
+                    let dx = x as f64 + 0.5 - cx;
+                    let dy = y as f64 + 0.5 - cy;
+                    let dist = dx.hypot(dy);
+                    let d = (dist - rad).abs() - half;
+                    let cov = (0.5 - d).clamp(0.0, 1.0);
+                    if cov <= 0.0 {
+                        continue;
+                    }
+                    if dashed {
+                        let ang = dy.atan2(dx) + std::f64::consts::PI + phase;
+                        if ((ang * 6.0) as i32) % 2 != 0 {
+                            continue;
+                        }
+                    }
+                    self.blend_px(x, y, col.0, col.1, col.2, col.3 * cov);
+                }
+            }
+        }
+
+        fn fill_round_rect(
+            &mut self,
+            r: Rect2,
+            rad: f64,
+            fill: (u8, u8, u8, f64),
+            stroke: Option<(u8, u8, u8, f64, f64)>,
+        ) {
+            let rad = rad.min(r.w * 0.5).min(r.h * 0.5).max(0.0);
+            let x0 = (r.x - 2.0).floor() as i32;
+            let y0 = (r.y - 2.0).floor() as i32;
+            let x1 = (r.x + r.w + 2.0).ceil() as i32;
+            let y1 = (r.y + r.h + 2.0).ceil() as i32;
+            let cx = r.x + r.w * 0.5;
+            let cy = r.y + r.h * 0.5;
+            let bx = (r.w * 0.5 - rad).max(0.0);
+            let by = (r.h * 0.5 - rad).max(0.0);
+            for y in y0.max(0)..=y1.min(self.h as i32 - 1) {
+                for x in x0.max(0)..=x1.min(self.w as i32 - 1) {
+                    let qx = (x as f64 + 0.5 - cx).abs() - bx;
+                    let qy = (y as f64 + 0.5 - cy).abs() - by;
+                    let sdf = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - rad;
+                    let fill_cov = (0.5 - sdf).clamp(0.0, 1.0);
+                    if fill_cov > 0.0 && fill.3 > 0.0 {
+                        self.blend_px(x, y, fill.0, fill.1, fill.2, fill.3 * fill_cov);
+                    }
+                    if let Some((sr, sg, sb, sa, sw)) = stroke {
+                        let d = sdf.abs() - sw * 0.5;
+                        let scov = (0.5 - d).clamp(0.0, 1.0);
+                        if scov > 0.0 {
+                            self.blend_px(x, y, sr, sg, sb, sa * scov);
+                        }
+                    }
+                }
+            }
+        }
+
+        fn draw_line(&mut self, a: Point2, b: Point2, lw: f64, col: (u8, u8, u8, f64)) {
+            let x0 = (a.x.min(b.x) - lw - 2.0).floor() as i32;
+            let y0 = (a.y.min(b.y) - lw - 2.0).floor() as i32;
+            let x1 = (a.x.max(b.x) + lw + 2.0).ceil() as i32;
+            let y1 = (a.y.max(b.y) + lw + 2.0).ceil() as i32;
+            let vx = b.x - a.x;
+            let vy = b.y - a.y;
+            let len2 = (vx * vx + vy * vy).max(0.0001);
+            let half = lw * 0.5;
+            for y in y0.max(0)..=y1.min(self.h as i32 - 1) {
+                for x in x0.max(0)..=x1.min(self.w as i32 - 1) {
+                    let px = x as f64 + 0.5 - a.x;
+                    let py = y as f64 + 0.5 - a.y;
+                    let t = ((px * vx + py * vy) / len2).clamp(0.0, 1.0);
+                    let dist = (px - vx * t).hypot(py - vy * t);
+                    let cov = (0.5 - (dist - half)).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        self.blend_px(x, y, col.0, col.1, col.2, col.3 * cov);
+                    }
+                }
+            }
+        }
+
+        fn measure_text(&self, text: &str, bold: bool, max_w: i32) -> (f64, f64) {
+            if text.is_empty() {
+                return (0.0, 16.0);
+            }
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            let mut r = RECT { left: 0, top: 0, right: max_w.max(20), bottom: 0 };
+            unsafe {
+                SelectObject(self.text_dc, if bold { self.font_bold } else { self.font_regular });
+                DrawTextW(
+                    self.text_dc,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    &mut r,
+                    DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT,
+                );
+            }
+            ((r.right - r.left).max(1) as f64, (r.bottom - r.top).max(16) as f64)
+        }
+
+        fn draw_text(&mut self, text: &str, rect: Rect2, bold: bool, col: (u8, u8, u8, f64)) {
+            if text.is_empty() || rect.w <= 1.0 || rect.h <= 1.0 {
+                return;
+            }
+            let rw = (rect.w.ceil() as usize).min(self.text_w);
+            let rh = (rect.h.ceil() as usize).min(self.text_h);
+            let wide: Vec<u16> = text.encode_utf16().collect();
+            unsafe {
+                // Clear only the region we need in the scratch black buffer
+                for row in 0..rh {
+                    std::ptr::write_bytes(self.text_bits.add(row * self.text_w * 4), 0, rw * 4);
+                }
+                SelectObject(self.text_dc, if bold { self.font_bold } else { self.font_regular });
+                let mut r = RECT { left: 0, top: 0, right: rw as i32, bottom: rh as i32 };
+                DrawTextW(
+                    self.text_dc,
+                    wide.as_ptr(),
+                    wide.len() as i32,
+                    &mut r,
+                    DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+                );
+                GdiFlush();
+                let ox = rect.x.floor() as i32;
+                let oy = rect.y.floor() as i32;
+                for y in 0..rh {
+                    let row_ptr = self.text_bits.add(y * self.text_w * 4);
+                    for x in 0..rw {
+                        let p = row_ptr.add(x * 4);
+                        // Use max channel coverage from white-on-black text rendering
+                        let cov = (*p).max(*p.add(1)).max(*p.add(2)) as f64 / 255.0;
+                        if cov > 0.02 {
+                            self.blend_px(ox + x as i32, oy + y as i32, col.0, col.1, col.2, col.3 * cov);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    impl Drop for LayeredSurface {
+        fn drop(&mut self) {
+            unsafe {
+                SelectObject(self.dc, self.old_bmp);
+                DeleteObject(self.bmp);
+                DeleteDC(self.dc);
+                SelectObject(self.text_dc, self.text_old);
+                DeleteObject(self.text_bmp);
+                DeleteDC(self.text_dc);
+                DeleteObject(self.font_regular);
+                DeleteObject(self.font_bold);
+            }
+        }
+    }
+
+    struct WinPanel {
+        hwnd: *mut c_void,
+        rect: RECT,
+        is_primary: bool,
+        surface: LayeredSurface,
+        hitboxes: Vec<Hitbox>,
+        ignoring_mouse: bool,
+        exclude_capture: bool,
+    }
+
+    struct WinOverlayMgr {
+        panels: Vec<WinPanel>,
+        app: Option<AppHandle>,
+        class_name: Vec<u16>,
+        hinst: *mut c_void,
+        tick: u64,
+    }
+
+    thread_local! {
+        static MGR: RefCell<Option<WinOverlayMgr>> = const { RefCell::new(None) };
+    }
+
+    static THREAD_STARTED: AtomicBool = AtomicBool::new(false);
+    static THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    static APP_HANDLE: OnceLock<Mutex<Option<AppHandle>>> = OnceLock::new();
+
+    unsafe extern "system" fn enum_mon_cb(
+        hmon: *mut c_void,
+        _hdc: *mut c_void,
+        _r: *mut RECT,
+        data: isize,
+    ) -> i32 {
+        let out = &mut *(data as *mut Vec<(bool, RECT)>);
+        let mut info = MONITORINFO {
+            cb_size: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(hmon, &mut info) != 0 {
+            out.push(((info.dw_flags & MONITORINFOF_PRIMARY) != 0, info.rc_monitor));
+        }
+        1
+    }
+
+    fn connected_monitors() -> Vec<RECT> {
+        let mut mons: Vec<(bool, RECT)> = Vec::new();
+        unsafe {
+            EnumDisplayMonitors(
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                enum_mon_cb,
+                (&mut mons as *mut Vec<(bool, RECT)>) as isize,
+            );
+        }
+        mons.sort_by_key(|(primary, r)| (!primary, r.left, r.top));
+        if mons.is_empty() {
+            vec![RECT { left: 0, top: 0, right: 1920, bottom: 1080 }]
+        } else {
+            mons.into_iter().map(|(_, r)| r).collect()
+        }
+    }
+
+    fn sync_monitors(mgr: &mut WinOverlayMgr) -> bool {
+        let desired = connected_monitors();
+        let same = mgr.panels.len() == desired.len()
+            && mgr.panels.iter().zip(desired.iter()).all(|(p, r)| p.rect == *r);
+        if same {
+            return false;
+        }
+        for old in mgr.panels.drain(..) {
+            unsafe {
+                DestroyWindow(old.hwnd);
+            }
+        }
+        let ex_style =
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+        for (idx, r) in desired.into_iter().enumerate() {
+            let w = (r.right - r.left).max(1) as usize;
+            let h = (r.bottom - r.top).max(1) as usize;
+            let Some(surface) = (unsafe { LayeredSurface::new(w, h) }) else {
+                continue;
+            };
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    mgr.class_name.as_ptr(),
+                    std::ptr::null(),
+                    WS_POPUP,
+                    r.left,
+                    r.top,
+                    w as i32,
+                    h as i32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    mgr.hinst,
+                    std::ptr::null_mut(),
+                )
+            };
+            if hwnd.is_null() {
+                continue;
+            }
+            unsafe {
+                let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            }
+            mgr.panels.push(WinPanel {
+                hwnd,
+                rect: r,
+                is_primary: idx == 0,
+                surface,
+                hitboxes: Vec::new(),
+                ignoring_mouse: true,
+                exclude_capture: true,
+            });
+        }
+        true
+    }
+
+    fn accent_rgb(state: BuddyState) -> (u8, u8, u8) {
+        match state {
+            BuddyState::Idle | BuddyState::Listening | BuddyState::Thinking | BuddyState::Working => {
+                (99, 102, 241)
+            }
+            BuddyState::Paused | BuddyState::Waiting => (245, 158, 11),
+            BuddyState::Error => (239, 68, 68),
+            BuddyState::Done => (16, 185, 129),
+        }
+    }
+
+    fn truncate_chars(text: &str, max_chars: usize) -> String {
+        if text.chars().count() <= max_chars {
+            text.to_string()
+        } else {
+            let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+            out.push('…');
+            out
+        }
+    }
+
+    fn paint_panel(panel: &mut WinPanel, state: &OverlayState, all_rects: &[RECT]) -> Option<Rect2> {
+        let ox = panel.rect.left as f64;
+        let oy = panel.rect.top as f64;
+        let vw = panel.surface.w as f64;
+        let vh = panel.surface.h as f64;
+        let screen_rect = Rect2 { x: ox, y: oy, w: vw, h: vh };
+        let to_local = |p: Point2| Point2 { x: p.x - ox, y: p.y - oy };
+
+        panel.surface.clear();
+        panel.hitboxes.clear();
+        let mut global_confirm: Option<Rect2> = None;
+
+        if !state.visible {
+            return None;
+        }
+
+        let any_other_contains_tip = all_rects.iter().any(|r| {
+            let rr = Rect2 {
+                x: r.left as f64,
+                y: r.top as f64,
+                w: (r.right - r.left) as f64,
+                h: (r.bottom - r.top) as f64,
+            };
+            rr != screen_rect && rr.contains(state.tip)
+        });
+        let draw_buddy_here = screen_rect.contains(state.tip) || (panel.is_primary && !any_other_contains_tip);
+        let ptr_here = state
+            .last_pointer
+            .map(|p| screen_rect.contains(p))
+            .unwrap_or(panel.is_primary);
+
+        // 1. Guide ink shapes
+        if state.drawing_enabled {
+            for mark in &state.ink {
+                let alpha = mark.opacity(state.time);
+                if alpha <= 0.01 {
+                    continue;
+                }
+                let r = Rect2 {
+                    x: mark.rect.x - ox,
+                    y: mark.rect.y - oy,
+                    w: mark.rect.w,
+                    h: mark.rect.h,
+                };
+                match mark.shape.as_str() {
+                    "circle" => {
+                        let rad = r.w.max(r.h) * 0.5;
+                        panel.surface.fill_circle(r.x + rad, r.y + rad, rad, (99, 102, 241, 0.14 * alpha));
+                        panel.surface.stroke_circle(r.x + rad, r.y + rad, rad, 3.0, (99, 102, 241, alpha), false, 0.0);
+                    }
+                    "arrow" => {
+                        if let Some(end_g) = mark.end {
+                            let a = Point2 { x: r.x, y: r.y };
+                            let b = to_local(end_g);
+                            panel.surface.draw_line(a, b, 3.0, (99, 102, 241, alpha));
+                            let ang = (b.y - a.y).atan2(b.x - a.x);
+                            let h1 = Point2 {
+                                x: b.x - (ang - 0.45).cos() * 14.0,
+                                y: b.y - (ang - 0.45).sin() * 14.0,
+                            };
+                            let h2 = Point2 {
+                                x: b.x - (ang + 0.45).cos() * 14.0,
+                                y: b.y - (ang + 0.45).sin() * 14.0,
+                            };
+                            panel.surface.draw_line(b, h1, 3.0, (99, 102, 241, alpha));
+                            panel.surface.draw_line(b, h2, 3.0, (99, 102, 241, alpha));
+                        }
+                    }
+                    "step" => {
+                        let cx = r.x + r.w * 0.5;
+                        let cy = r.y + r.h * 0.5;
+                        panel.surface.fill_circle(cx, cy, 17.0, (99, 102, 241, 0.25 * alpha));
+                        panel.surface.fill_circle(cx, cy, 13.5, (79, 70, 229, 0.96 * alpha));
+                        panel.surface.stroke_circle(cx, cy, 13.5, 1.8, (255, 255, 255, 0.95 * alpha), false, 0.0);
+                    }
+                    _ => {
+                        panel.surface.fill_round_rect(
+                            r.inset(-2.0, -2.0),
+                            8.0,
+                            (99, 102, 241, 0.14 * alpha),
+                            Some((99, 102, 241, alpha, 2.5)),
+                        );
+                    }
+                }
+                if let Some(txt) = mark.text.as_deref() {
+                    if !txt.trim().is_empty() {
+                        let (tw, th) = panel.surface.measure_text(txt, true, 240);
+                        let pw = tw + 18.0;
+                        let ph = (th + 8.0).max(24.0);
+                        let ax = match (mark.shape.as_str(), mark.end) {
+                            ("arrow", Some(end_g)) => {
+                                let b = to_local(end_g);
+                                r.x * 0.35 + b.x * 0.65
+                            }
+                            _ => r.x + r.w * 0.5,
+                        };
+                        let px = (ax - pw * 0.5).clamp(10.0, (vw - pw - 10.0).max(10.0));
+                        let py = (r.y + r.h + 8.0).clamp(10.0, (vh - ph - 10.0).max(10.0));
+                        let pr = Rect2 { x: px, y: py, w: pw, h: ph };
+                        panel.surface.fill_round_rect(pr, ph * 0.5, (79, 70, 229, 0.94 * alpha), None);
+                        panel.surface.draw_text(txt, pr.inset(9.0, 4.0), true, (255, 255, 255, alpha));
+                    }
+                }
+            }
+        }
+
+        // 1b. Preview pulsing dashed ring
+        if let Some((pt, start)) = state.preview_target {
+            if screen_rect.contains(pt) {
+                let p = to_local(pt);
+                let pulse = 0.5 + 0.5 * ((state.time - start) * 4.5).sin();
+                panel.surface.stroke_circle(
+                    p.x,
+                    p.y,
+                    16.0 + 4.0 * pulse,
+                    2.4,
+                    (245, 158, 11, 0.92),
+                    true,
+                    (state.time - start) * 2.5,
+                );
+                panel.surface.fill_circle(p.x, p.y, 3.0, (245, 158, 11, 0.96));
+            }
+        }
+
+        // 2. Trail + 3. Ripple
+        if state.show_buddy {
+            for &(pt, diameter, alpha) in &state.trail {
+                if screen_rect.contains(pt) {
+                    let p = to_local(pt);
+                    panel.surface.fill_circle(p.x, p.y, diameter * 0.5, (115, 133, 250, alpha));
+                }
+            }
+            if let Some((pt, start)) = state.ripple {
+                if screen_rect.contains(pt) {
+                    let k = ((state.time - start) / 0.6).clamp(0.0, 1.0);
+                    let p = to_local(pt);
+                    panel.surface.stroke_circle(p.x, p.y, 12.0 + 26.0 * k, 2.4, (99, 102, 241, 0.78 * (1.0 - k)), false, 0.0);
+                }
+            }
+        }
+
+        // 4. Orbit Buddy Emblem + 5. Bubble + 6. Confirm / Label Pill
+        if draw_buddy_here {
+            let local_tip = to_local(state.tip);
+            let center = Point2 {
+                x: (local_tip.x + state.shake).clamp(26.0, (vw - 26.0).max(26.0)),
+                y: (local_tip.y - 2.0 * state.breath).clamp(26.0, (vh - 68.0).max(26.0)),
+            };
+            let base = 38.0 * state.scale * (1.0 + 0.035 * state.breath);
+            let half = base * 0.5;
+            let (ar, ag, ab) = accent_rgb(state.buddy_state);
+
+            if state.show_buddy {
+                if state.buddy_state == BuddyState::Listening {
+                    let lv = state.mic_level;
+                    panel.surface.stroke_circle(center.x, center.y, half * (1.14 + lv * 0.85), 1.8, (ar, ag, ab, 0.48 + lv * 0.35), false, 0.0);
+                    panel.surface.stroke_circle(center.x, center.y, half * (1.42 + lv * 1.25), 1.2, (ar, ag, ab, 0.24 + lv * 0.2), false, 0.0);
+                }
+                if let Some(bt) = state.burst_start {
+                    let k = ((state.time - bt) / 0.65).clamp(0.0, 1.0);
+                    panel.surface.stroke_circle(center.x, center.y, half * (0.9 + 1.5 * k), 2.2, (16, 185, 129, 0.75 * (1.0 - k)), false, 0.0);
+                }
+                // Soft outer aura + crisp dark Orbit emblem with dual orbital arc
+                panel.surface.fill_circle(center.x, center.y, half + 5.5, (ar, ag, ab, 0.24));
+                panel.surface.fill_circle(center.x, center.y, half, (15, 20, 36, 0.96));
+                panel.surface.stroke_circle(center.x, center.y, half * 0.56, 2.2, (129, 140, 248, 0.92), false, 0.0);
+                panel.surface.fill_circle(center.x, center.y, half * 0.24, (240, 245, 255, 0.98));
+                let ang = state.time * if state.buddy_state == BuddyState::Thinking { 4.2 } else { 1.4 };
+                panel.surface.fill_circle(
+                    center.x + ang.cos() * half * 0.56,
+                    center.y + ang.sin() * half * 0.56,
+                    2.8,
+                    (56, 189, 248, 0.96),
+                );
+                panel.surface.stroke_circle(center.x, center.y, half, 1.8, (255, 255, 255, 0.92), false, 0.0);
+            }
+
+            if let Some(bubble) = &state.bubble {
+                let alpha = bubble.opacity(state.time);
+                if alpha > 0.02 {
+                    let (tw, th) = panel.surface.measure_text(&bubble.text, false, 240);
+                    let bw = (tw + 24.0).clamp(64.0, 268.0);
+                    let bh = (th + 16.0).clamp(32.0, 148.0);
+                    let bx = if center.x + half + 14.0 + bw > vw - 12.0 {
+                        (center.x - half - 12.0 - bw).max(12.0)
+                    } else {
+                        center.x + half + 12.0
+                    };
+                    let by = (center.y - bh * 0.5).clamp(12.0, (vh - bh - 62.0).max(12.0));
+                    let br = Rect2 { x: bx, y: by, w: bw, h: bh };
+                    panel.surface.fill_round_rect(br, 13.0, (17, 24, 39, 0.92 * alpha), Some((255, 255, 255, 0.16 * alpha, 1.0)));
+                    panel.surface.draw_text(&bubble.text, br.inset(12.0, 8.0), false, (244, 247, 255, alpha));
+                }
+            }
+
+            let pill_y = (center.y + half + 10.0).min(vh - 86.0);
+            if let Some(confirm) = &state.confirm {
+                let rem = confirm.remaining(state.time).ceil() as i32;
+                let settled = confirm.approve_settled(state.time);
+                let summary_str = format!("{} ({}s)", truncate_chars(&confirm.summary, 22), rem.max(0));
+                let (sw, _) = panel.surface.measure_text(&summary_str, true, 260);
+                let cancel_w = 48.0;
+                let ok_w = 48.0;
+                let pw = 24.0 + sw + 16.0 + cancel_w + 8.0 + ok_w + 14.0;
+                let ph = 34.0;
+                let px = (center.x - pw * 0.5).clamp(12.0, (vw - pw - 12.0).max(12.0));
+                let pr = Rect2 { x: px, y: pill_y, w: pw, h: ph };
+                global_confirm = Some(Rect2 { x: ox + pr.x, y: oy + pr.y, w: pr.w, h: pr.h });
+
+                panel.surface.fill_round_rect(pr, ph * 0.5, (17, 24, 39, 0.95), Some((245, 158, 11, 0.85, 1.2)));
+                panel.surface.fill_circle(px + 14.0, pill_y + 17.0, 4.0, (245, 158, 11, 1.0));
+                panel.surface.draw_text(&summary_str, Rect2 { x: px + 24.0, y: pill_y + 9.0, w: sw + 6.0, h: 20.0 }, true, (255, 255, 255, 0.96));
+
+                let cancel_x = px + 24.0 + sw + 12.0;
+                let cancel_r = Rect2 { x: cancel_x, y: pill_y + 5.0, w: cancel_w, h: 24.0 };
+                let chov = state.hovered_action == Some(OverlayAction::ConfirmCancel);
+                panel.surface.fill_round_rect(cancel_r, 12.0, (255, 255, 255, if chov { 0.24 } else { 0.12 }), None);
+                panel.surface.draw_text("取消", Rect2 { x: cancel_x + 11.0, y: pill_y + 9.0, w: 32.0, h: 18.0 }, true, (255, 255, 255, 0.92));
+                panel.hitboxes.push(Hitbox { rect: cancel_r, action: OverlayAction::ConfirmCancel });
+
+                let ok_x = cancel_x + cancel_w + 8.0;
+                let ok_r = Rect2 { x: ok_x, y: pill_y + 5.0, w: ok_w, h: 24.0 };
+                let ohov = state.hovered_action == Some(OverlayAction::ConfirmApprove);
+                let ok_a = if !settled { 0.42 } else if ohov { 1.0 } else { 0.88 };
+                panel.surface.fill_round_rect(ok_r, 12.0, (16, 185, 129, ok_a), None);
+                panel.surface.draw_text("允许", Rect2 { x: ok_x + 11.0, y: pill_y + 9.0, w: 32.0, h: 18.0 }, true, (255, 255, 255, if settled { 1.0 } else { 0.65 }));
+                panel.hitboxes.push(Hitbox { rect: ok_r, action: OverlayAction::ConfirmApprove });
+            } else if state.buddy_state != BuddyState::Idle && !state.label.is_empty() {
+                let txt = truncate_chars(&state.label, 24);
+                let (tw, _) = panel.surface.measure_text(&txt, true, 240);
+                let pw = 22.0 + tw + 28.0;
+                let ph = 26.0;
+                let px = (center.x - pw * 0.5).clamp(12.0, (vw - pw - 12.0).max(12.0));
+                let pr = Rect2 { x: px, y: pill_y, w: pw, h: ph };
+                panel.surface.fill_round_rect(pr, ph * 0.5, (17, 24, 39, 0.90), Some((255, 255, 255, 0.14, 1.0)));
+                panel.surface.fill_circle(px + 12.0, pill_y + 13.0, 3.0, (ar, ag, ab, 1.0));
+                panel.surface.draw_text(&txt, Rect2 { x: px + 20.0, y: pill_y + 5.0, w: tw + 4.0, h: 18.0 }, true, (255, 255, 255, 0.94));
+                let stop_r = Rect2 { x: px + pw - 22.0, y: pill_y + 4.0, w: 18.0, h: 18.0 };
+                let shov = state.hovered_action == Some(OverlayAction::Stop);
+                panel.surface.fill_circle(stop_r.x + 9.0, stop_r.y + 9.0, 9.0, (255, 255, 255, if shov { 0.28 } else { 0.14 }));
+                panel.surface.fill_round_rect(Rect2 { x: stop_r.x + 5.5, y: stop_r.y + 5.5, w: 7.0, h: 7.0 }, 1.5, (255, 255, 255, 0.95), None);
+                panel.hitboxes.push(Hitbox { rect: stop_r, action: OverlayAction::Stop });
+            }
+        }
+
+        // 7. Floating AnswerCard (top-right on active monitor)
+        if ptr_here {
+            if let Some(card) = &state.answer_card {
+                let card_w = (vw * 0.26).clamp(280.0, 390.0);
+                let inner_w = card_w - 28.0;
+                let (_, th) = panel.surface.measure_text(&card.text, false, inner_w as i32);
+                let card_h = (42.0 + th + 18.0).clamp(84.0, vh * 0.52);
+                let cx = (vw - card_w - 20.0).max(16.0);
+                let cy = 40.0;
+                let cr = Rect2 { x: cx, y: cy, w: card_w, h: card_h };
+                panel.surface.fill_round_rect(cr, 16.0, (14, 19, 33, 0.94), Some((99, 102, 241, 0.45, 1.1)));
+                panel.surface.draw_text("Orbit 回复", Rect2 { x: cx + 14.0, y: cy + 11.0, w: 120.0, h: 20.0 }, true, (220, 230, 250, 0.96));
+                let close_r = Rect2 { x: cx + card_w - 30.0, y: cy + 9.0, w: 20.0, h: 20.0 };
+                let chov = state.hovered_action == Some(OverlayAction::DismissAnswer);
+                panel.surface.fill_circle(close_r.x + 10.0, close_r.y + 10.0, 10.0, (255, 255, 255, if chov { 0.26 } else { 0.12 }));
+                panel.surface.draw_text("×", Rect2 { x: close_r.x + 6.0, y: close_r.y + 1.0, w: 14.0, h: 18.0 }, true, (255, 255, 255, 0.92));
+                panel.hitboxes.push(Hitbox { rect: close_r, action: OverlayAction::DismissAnswer });
+                panel.surface.draw_text(
+                    &card.text,
+                    Rect2 { x: cx + 14.0, y: cy + 40.0, w: inner_w, h: card_h - 52.0 },
+                    false,
+                    (244, 247, 255, 0.96),
+                );
+            }
+
+            // 8. Bottom-Center Control Dock
+            let mic_txt = if state.mic_open {
+                if state.live_mode { "● 实时对话中" } else { "● 正在收音" }
+            } else if state.live_mode {
+                "○ 麦克风已静音"
+            } else {
+                "○ 按住说话"
+            };
+            let mode_txt = format!("模式:{}", state.mode.label());
+            let back_txt = "回到 Orbit";
+            let (mw, _) = panel.surface.measure_text(mic_txt, true, 200);
+            let (mdw, _) = panel.surface.measure_text(&mode_txt, true, 160);
+            let (bw, _) = panel.surface.measure_text(back_txt, true, 160);
+            let mic_w = mw + 20.0;
+            let mode_w = mdw + 18.0;
+            let back_w = bw + 20.0;
+            let dock_w = 14.0 + mic_w + 6.0 + mode_w + 6.0 + back_w + 10.0;
+            let dock_h = 36.0;
+            let dock_x = (vw - dock_w) * 0.5;
+            let dock_y = (vh - dock_h - 20.0).max(12.0);
+            let dock_r = Rect2 { x: dock_x, y: dock_y, w: dock_w, h: dock_h };
+            panel.surface.fill_round_rect(dock_r, dock_h * 0.5, (14, 19, 32, 0.88), Some((255, 255, 255, 0.16, 1.0)));
+
+            let mic_r = Rect2 { x: dock_x + 12.0, y: dock_y + 5.0, w: mic_w, h: 26.0 };
+            let mhov = state.hovered_action == Some(OverlayAction::ToggleMic);
+            let mic_col = if state.mic_open {
+                (99, 102, 241, if mhov { 0.96 } else { 0.82 })
+            } else {
+                (255, 255, 255, if mhov { 0.20 } else { 0.10 })
+            };
+            panel.surface.fill_round_rect(mic_r, 13.0, mic_col, None);
+            panel.surface.draw_text(mic_txt, Rect2 { x: mic_r.x + 10.0, y: mic_r.y + 5.0, w: mw + 4.0, h: 18.0 }, true, (255, 255, 255, 0.96));
+            panel.hitboxes.push(Hitbox { rect: mic_r, action: OverlayAction::ToggleMic });
+
+            let mode_r = Rect2 { x: mic_r.x + mic_w + 6.0, y: dock_y + 5.0, w: mode_w, h: 26.0 };
+            let mdhov = state.hovered_action == Some(OverlayAction::CycleMode);
+            panel.surface.fill_round_rect(mode_r, 13.0, (255, 255, 255, if mdhov { 0.22 } else { 0.10 }), None);
+            panel.surface.draw_text(&mode_txt, Rect2 { x: mode_r.x + 9.0, y: mode_r.y + 5.0, w: mdw + 4.0, h: 18.0 }, true, (224, 234, 250, 0.94));
+            panel.hitboxes.push(Hitbox { rect: mode_r, action: OverlayAction::CycleMode });
+
+            let back_r = Rect2 { x: mode_r.x + mode_w + 6.0, y: dock_y + 5.0, w: back_w, h: 26.0 };
+            let bhov = state.hovered_action == Some(OverlayAction::ReturnToOrbit);
+            panel.surface.fill_round_rect(back_r, 13.0, (255, 255, 255, if bhov { 0.26 } else { 0.14 }), None);
+            panel.surface.draw_text(back_txt, Rect2 { x: back_r.x + 10.0, y: back_r.y + 5.0, w: bw + 4.0, h: 18.0 }, true, (255, 255, 255, 0.96));
+            panel.hitboxes.push(Hitbox { rect: back_r, action: OverlayAction::ReturnToOrbit });
+        }
+
+        // Present premultiplied BGRA surface via UpdateLayeredWindow
+        let dst_pt = POINT { x: panel.rect.left, y: panel.rect.top };
+        let src_pt = POINT { x: 0, y: 0 };
+        let sz = SIZE { cx: panel.surface.w as i32, cy: panel.surface.h as i32 };
+        let blend = BLENDFUNCTION {
+            blend_op: AC_SRC_OVER,
+            blend_flags: 0,
+            source_constant_alpha: 255,
+            alpha_format: AC_SRC_ALPHA,
+        };
+        unsafe {
+            let _ = UpdateLayeredWindow(
+                panel.hwnd,
+                std::ptr::null_mut(),
+                &dst_pt,
+                &sz,
+                panel.surface.dc,
+                &src_pt,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+        }
+        global_confirm
+    }
+
+    fn step_overlay() {
+        let mut pending_action: Option<(OverlayAction, Option<AppHandle>)> = None;
+
+        MGR.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(mgr) = borrow.as_mut() else { return };
+            mgr.tick = mgr.tick.wrapping_add(1);
+            let rebuilt = if mgr.panels.is_empty() || mgr.tick % 30 == 0 {
+                sync_monitors(mgr)
+            } else {
+                false
+            };
+
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+            }
+            let ptr = Point2 { x: pt.x as f64, y: pt.y as f64 };
+            let now = now_secs();
+
+            let mut hovered: Option<OverlayAction> = None;
+            let mut hits: Vec<bool> = Vec::with_capacity(mgr.panels.len());
+            for p in &mgr.panels {
+                let local = Point2 { x: ptr.x - p.rect.left as f64, y: ptr.y - p.rect.top as f64 };
+                let hit = p.hitboxes.iter().rev().find(|hb| hb.rect.contains(local)).map(|hb| hb.action);
+                if hit.is_some() && hovered.is_none() {
+                    hovered = hit;
+                }
+                hits.push(hit.is_some());
+            }
+
+            let (snap, timed_out, should_redraw) = {
+                let Ok(mut state) = shared_state().lock() else { return };
+                if !state.visible {
+                    (state.clone(), None, false)
+                } else {
+                    if state.hovered_action != hovered {
+                        state.hovered_action = hovered;
+                        state.dirty = true;
+                    }
+                    if rebuilt {
+                        state.dirty = true;
+                    }
+                    let (timed_out, redraw) = state.advance(ptr, now);
+                    (state.clone(), timed_out, redraw || rebuilt)
+                }
+            };
+
+            if !snap.visible {
+                for p in &mut mgr.panels {
+                    unsafe {
+                        ShowWindow(p.hwnd, SW_HIDE);
+                    }
+                    p.hitboxes.clear();
+                }
+                return;
+            }
+
+            let all_rects: Vec<RECT> = mgr.panels.iter().map(|p| p.rect).collect();
+            let want_exclude = !snap.let_model_see_overlay;
+            let mut new_confirm_rect: Option<Rect2> = None;
+
+            for (p, over) in mgr.panels.iter_mut().zip(hits) {
+                if rebuilt {
+                    unsafe {
+                        SetWindowPos(
+                            p.hwnd,
+                            HWND_TOPMOST as *mut c_void,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                        ShowWindow(p.hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+                if p.exclude_capture != want_exclude {
+                    unsafe {
+                        let _ = SetWindowDisplayAffinity(
+                            p.hwnd,
+                            if want_exclude { WDA_EXCLUDEFROMCAPTURE } else { WDA_NONE },
+                        );
+                    }
+                    p.exclude_capture = want_exclude;
+                }
+                let want_ignore = !over;
+                if p.ignoring_mouse != want_ignore {
+                    let base = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+                    let style = if want_ignore { base | WS_EX_TRANSPARENT } else { base };
+                    unsafe {
+                        SetWindowLongW(p.hwnd, GWL_EXSTYLE, style as i32);
+                    }
+                    p.ignoring_mouse = want_ignore;
+                }
+                if should_redraw {
+                    unsafe {
+                        ShowWindow(p.hwnd, SW_SHOWNOACTIVATE);
+                    }
+                    if let Some(cr) = paint_panel(p, &snap, &all_rects) {
+                        new_confirm_rect = Some(cr);
+                    }
+                }
+            }
+
+            if let Some(cr) = new_confirm_rect {
+                if let Ok(mut s) = shared_state().lock() {
+                    s.confirm_pill_rect = Some(cr);
+                }
+            }
+            if timed_out.is_some() {
+                pending_action = Some((OverlayAction::ConfirmCancel, mgr.app.clone()));
+            }
+        });
+
+        if let Some((act, app)) = pending_action {
+            dispatch_action(act, app.as_ref());
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: *mut c_void,
+        msg: u32,
+        wparam: usize,
+        lparam: isize,
+    ) -> isize {
+        match msg {
+            WM_MOUSEACTIVATE => MA_NOACTIVATE,
+            WM_TIMER => {
+                let _ = std::panic::catch_unwind(step_overlay);
+                0
+            }
+            WM_LBUTTONDOWN => {
+                let x = (lparam & 0xFFFF) as i16 as f64;
+                let y = ((lparam >> 16) & 0xFFFF) as i16 as f64;
+                let pt = Point2 { x, y };
+                let mut found: Option<(OverlayAction, Option<AppHandle>)> = None;
+                MGR.with(|cell| {
+                    if let Ok(borrow) = cell.try_borrow() {
+                        if let Some(mgr) = borrow.as_ref() {
+                            if let Some(p) = mgr.panels.iter().find(|p| p.hwnd == hwnd) {
+                                if let Some(act) = p.hitboxes.iter().rev().find(|hb| hb.rect.contains(pt)).map(|hb| hb.action) {
+                                    found = Some((act, mgr.app.clone()));
+                                }
+                            }
+                        }
+                    }
+                });
+                if let Some((action, app)) = found {
+                    if action == OverlayAction::ConfirmApprove {
+                        if crate::desktop_input::is_recently_posting() {
+                            return 0;
+                        }
+                        let settled = shared_state()
+                            .lock()
+                            .ok()
+                            .and_then(|s| s.confirm.as_ref().map(|c| c.approve_settled(now_secs())))
+                            .unwrap_or(false);
+                        if !settled {
+                            return 0;
+                        }
+                    }
+                    dispatch_action(action, app.as_ref());
+                }
+                0
+            }
+            WM_DESTROY => 0,
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+
+    fn ensure_thread(app: &AppHandle) -> Result<(), String> {
+        let cell = APP_HANDLE.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = cell.lock() {
+            *g = Some(app.clone());
+        }
+        if THREAD_STARTED.swap(true, Ordering::AcqRel) {
+            let tid = THREAD_ID.load(Ordering::Acquire);
+            if tid != 0 {
+                unsafe {
+                    PostThreadMessageW(tid, WM_APP_SYNC, 0, 0);
+                }
+            }
+            return Ok(());
+        }
+        let app_clone = app.clone();
+        std::thread::Builder::new()
+            .name("orbit-win32-overlay".into())
+            .spawn(move || unsafe {
+                let hinst = GetModuleHandleW(std::ptr::null());
+                let class_name = utf16_z("OrbitNativeOverlayWindow");
+                let wc = WNDCLASSEXW {
+                    cb_size: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    style: 0,
+                    lpfn_wnd_proc: wnd_proc,
+                    cb_cls_extra: 0,
+                    cb_wnd_extra: 0,
+                    h_instance: hinst,
+                    h_icon: std::ptr::null_mut(),
+                    h_cursor: std::ptr::null_mut(),
+                    hbr_background: std::ptr::null_mut(),
+                    lpsz_menu_name: std::ptr::null(),
+                    lpsz_class_name: class_name.as_ptr(),
+                    h_icon_sm: std::ptr::null_mut(),
+                };
+                let _ = RegisterClassExW(&wc);
+                let mut mgr = WinOverlayMgr {
+                    panels: Vec::new(),
+                    app: Some(app_clone),
+                    class_name,
+                    hinst,
+                    tick: 0,
+                };
+                sync_monitors(&mut mgr);
+                if let Some(first) = mgr.panels.first() {
+                    let _ = SetTimer(first.hwnd, 1, 16, std::ptr::null_mut());
+                }
+                MGR.with(|c| {
+                    *c.borrow_mut() = Some(mgr);
+                });
+                THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
+                step_overlay();
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                    if msg.message == WM_APP_SYNC {
+                        step_overlay();
+                        continue;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            })
+            .map_err(|e| format!("启动 Windows 透明浮层线程失败：{e}"))?;
+        Ok(())
+    }
+
+    pub fn show(app: &AppHandle) -> Result<(), String> {
+        if let Ok(mut s) = shared_state().lock() {
+            s.visible = true;
+            s.last_advance = now_secs();
+            s.dirty = true;
+            let (px, py) = crate::desktop_input::current_pointer();
+            s.tip = Point2 { x: px + 22.0, y: py + 22.0 };
+        }
+        ensure_thread(app)
+    }
+
+    pub fn hide(_app: &AppHandle) -> Result<(), String> {
+        if let Ok(mut s) = shared_state().lock() {
+            s.visible = false;
+            s.confirm = None;
+            s.confirm_pill_rect = None;
+            s.preview_target = None;
+            s.bubble = None;
+            s.answer_card = None;
+            s.ink.clear();
+            s.hovered_action = None;
+            s.dirty = true;
+        }
+        let tid = THREAD_ID.load(Ordering::Acquire);
+        if tid != 0 {
+            unsafe {
+                PostThreadMessageW(tid, WM_APP_SYNC, 0, 0);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub use win32::{hide, show};
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn show(_app: &AppHandle) -> Result<(), String> {
     if let Ok(mut s) = shared_state().lock() {
         s.visible = true;
+        s.dirty = true;
     }
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn hide(_app: &tauri::AppHandle) -> Result<(), String> {
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn hide(_app: &AppHandle) -> Result<(), String> {
     if let Ok(mut s) = shared_state().lock() {
         s.visible = false;
+        s.dirty = true;
     }
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn run_demo_showcase(_app: &tauri::AppHandle) -> Result<(), String> {
+/// Safe zero-click showcase cycling Orbit Logo across all 7 states (macOS + Windows).
+pub fn run_demo_showcase(app: &AppHandle) -> Result<(), String> {
+    show(app)?;
+    std::thread::spawn(move || {
+        let sleep_ms = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+        let active = || shared_state().lock().map(|s| s.visible).unwrap_or(false);
+
+        set_buddy_state(BuddyState::Idle, Some("跟随鼠标待命".into()));
+        show_say("桌面伙伴已启动，Orbit Logo 会平滑跟随你的鼠标");
+        sleep_ms(1400);
+        if !active() { return; }
+
+        set_buddy_state(BuddyState::Listening, Some("正在听…".into()));
+        show_transcript("帮我打开计算器算一下 128 × 64");
+        for step in 0..16 {
+            if !active() { return; }
+            let lv = 0.25 + 0.65 * ((step as f64) * 0.55).sin().abs();
+            set_mic_level(lv);
+            sleep_ms(95);
+        }
+        set_mic_level(0.0);
+        if !active() { return; }
+
+        set_buddy_state(BuddyState::Thinking, Some("思考中…".into()));
+        show_say("正在规划执行步骤…");
+        sleep_ms(1200);
+        if !active() { return; }
+
+        set_buddy_state(BuddyState::Working, Some("飞向目标并点击（演练）".into()));
+        add_ink(
+            "box",
+            Rect2 { x: 520.0, y: 260.0, w: 180.0, h: 48.0 },
+            None,
+            Some("演示目标区域".into()),
+            3.5,
+        );
+        fly_to(610.0, 284.0, true, 0.8);
+        sleep_ms(1300);
+        if !active() { return; }
+
+        add_ink(
+            "step",
+            Rect2 { x: 726.0, y: 396.0, w: 28.0, h: 28.0 },
+            None,
+            Some("1 · 指路标注".into()),
+            3.0,
+        );
+        add_ink(
+            "arrow",
+            Rect2 { x: 460.0, y: 360.0, w: 0.0, h: 0.0 },
+            Some(Point2 { x: 740.0, y: 410.0 }),
+            Some("指路箭头".into()),
+            3.0,
+        );
+        fly_to(740.0, 410.0, true, 0.7);
+        sleep_ms(1200);
+        if !active() { return; }
+
+        set_buddy_state(BuddyState::Paused, Some("已暂停 · 你已接管".into()));
+        sleep_ms(1100);
+        if !active() { return; }
+
+        set_buddy_state(BuddyState::Error, Some("演示提示：操作被拦截".into()));
+        sleep_ms(1100);
+        if !active() { return; }
+
+        clear_ink();
+        set_buddy_state(BuddyState::Done, Some("演练完成（未做真实点击）".into()));
+        show_answer_card("7 态演示完成，支持原生多屏浮层、语音实时打断与安全门控。");
+        sleep_ms(2200);
+    });
     Ok(())
 }
 
@@ -1829,7 +3915,7 @@ mod tests {
     }
 
     #[test]
-    fn confirm_countdown_pauses_while_hovered_and_times_out_safely() {
+    fn confirm_countdown_pauses_while_hovered_and_enforces_settle() {
         let mut s = OverlayState::default();
         s.visible = true;
         s.confirm = Some(ConfirmPrompt {
@@ -1840,16 +3926,45 @@ mod tests {
             paused_for: 0.0,
             hover_start: None,
         });
-        s.confirm_pill_rect = Some(Rect2 { x: 100.0, y: 100.0, w: 200.0, h: 34.0 });
+        // Anti-self-click settle window (0.5 s)
+        assert!(!s.confirm.as_ref().unwrap().approve_settled(10.2));
+        assert!(s.confirm.as_ref().unwrap().approve_settled(10.55));
+
+        // Secondary display global Quartz coordinates
+        s.confirm_pill_rect = Some(Rect2 { x: 2100.0, y: 100.0, w: 200.0, h: 34.0 });
 
         // Hover at t=12 -> stays open even at t=20
-        assert!(s.advance(Point2 { x: 150.0, y: 115.0 }, 12.0).0.is_none());
-        assert!(s.advance(Point2 { x: 150.0, y: 115.0 }, 20.0).0.is_none());
+        assert!(s.advance(Point2 { x: 2150.0, y: 115.0 }, 12.0).0.is_none());
+        assert!(s.advance(Point2 { x: 2150.0, y: 115.0 }, 20.0).0.is_none());
         assert!(s.confirm.is_some());
 
         // Move away at t=20 -> resumes remaining 3s, times out at t=23.5
         assert!(s.advance(Point2 { x: 10.0, y: 10.0 }, 20.0).0.is_none());
         assert_eq!(s.advance(Point2 { x: 10.0, y: 10.0 }, 23.5).0.as_deref(), Some("c1"));
         assert!(s.confirm.is_none());
+    }
+
+    #[test]
+    fn preview_and_idle_redraw_gating() {
+        let mut s = OverlayState::default();
+        s.visible = true;
+        s.show_buddy = false;
+        let ptr = Point2 { x: 300.0, y: 300.0 };
+        s.tip = Point2 { x: 322.0, y: 322.0 };
+        s.last_pointer = Some(ptr);
+        // First tick consumes initial dirty
+        let (_, r1) = s.advance(ptr, 1.0);
+        assert!(r1);
+        // Second stationary tick requires zero redraw!
+        let (_, r2) = s.advance(ptr, 1.016);
+        assert!(!r2);
+
+        // Preview target marks dirty & animates
+        s.preview_to(Point2 { x: 500.0, y: 400.0 }, 1.05);
+        assert!(s.preview_target.is_some());
+        let (_, r3) = s.advance(ptr, 1.066);
+        assert!(r3);
+        s.cancel_preview();
+        assert!(s.preview_target.is_none());
     }
 }

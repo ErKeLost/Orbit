@@ -4,8 +4,7 @@
   "description": "enables the default permissions",
   "windows": [
     "main",
-    "quick-composer",
-    "companion"
+    "quick-composer"
   ],
   "permissions": [
     "core:default",

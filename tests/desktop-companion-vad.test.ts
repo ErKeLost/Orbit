@@ -53,6 +53,20 @@ describe("EnergyVad", () => {
     expect(vad.isSpeaking).toBe(false);
   });
 
+  test("escapes steady fan hum without emitting a fake speech utterance", () => {
+    const vad = new EnergyVad({ rate: 16_000, startMs: 80, noiseEscapeMs: 300, hangoverMs: 500 });
+    for (let i = 0; i < 5; i += 1) vad.feed(frameOf(20));
+    // Feed 600ms of steady moderate fan hum (constant amplitude)
+    let emittedEnd = false;
+    for (let i = 0; i < 30; i += 1) {
+      const ev = vad.feed(frameOf(1_200));
+      if (ev.some((e) => e.kind === "end")) emittedEnd = true;
+    }
+    expect(emittedEnd).toBe(false);
+    expect(vad.isSpeaking).toBe(false);
+    expect(vad.noiseDb).toBeGreaterThan(-45);
+  });
+
   test("encodes valid 16kHz mono RIFF WAV and raw PCM base64", () => {
     const floats = new Float32Array(320);
     for (let i = 0; i < floats.length; i += 1) floats[i] = 0.25 * Math.sin(i * 0.2);

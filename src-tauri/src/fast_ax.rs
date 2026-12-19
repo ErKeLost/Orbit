@@ -340,9 +340,10 @@ fn read(walk: &Walk, element: &Owned, path: Vec<usize>, depth: usize, window: Op
         read(walk, child, child_path, depth + 1, Some(window_ctx), next_clip)
     };
     let items: Vec<(usize, &Owned)> = children.iter().enumerate().take(granted).collect();
-    let results: Vec<Option<Value>> = if items.len() > 1 {
+    let results: Vec<Option<Value>> = if depth <= 1 && items.len() > 1 {
         std::thread::scope(|scope| {
-            // Bounded fan-out: each level spawns at most a few workers.
+            // Bounded fan-out: only parallelize top two levels (max 8 workers total)
+            // so deep AX trees never spawn 8^depth OS threads.
             let chunk = items.len().div_ceil(8);
             let handles: Vec<_> = items
                 .chunks(chunk)

@@ -1,7 +1,8 @@
 /**
  * Energy VAD with adaptive noise floor, hangover, and steady-noise escape.
  *
- * Operates on 16 kHz mono Int16 PCM frames from `orbit-capture` AudioWorklet.
+ * Mirrors Freefall `audio/vad.py` (`EnergyVad` + fan/AC steady-noise escape
+ * that resets on silence and drops pure-noise clips instead of sending them to STT).
  */
 
 interface VadConfig {
@@ -212,7 +213,13 @@ export class EnergyVad {
       this.noiseEscapeMs > 0 &&
       this.steadySamples * 1000 >= this.noiseEscapeMs * this.rate;
     if (escaped) {
+      const hadRealSpeechPeak = this.peakDb > this.steadyHi + this.noiseEscapeDb;
       this.noiseDb = Math.max(this.noiseDb, this.steadyHi);
+      if (!hadRealSpeechPeak) {
+        // Pure steady fan/AC hum: raise noise floor and drop instead of sending noise to STT!
+        this.reset();
+        return out;
+      }
     }
 
     const hitEnd =
@@ -249,8 +256,11 @@ export class EnergyVad {
   }
 
   private trackSteady(db: number, voiced: boolean, samples: number) {
-    if (!voiced) return;
-    if (db > this.peakDb - this.noiseEscapeDb) {
+    if (!voiced) {
+      this.steadySamples = 0;
+      return;
+    }
+    if (db > this.peakDb - this.noiseEscapeDb && this.peakDb > this.steadyHi + this.noiseEscapeDb) {
       this.steadySamples = 0;
       return;
     }
@@ -274,7 +284,7 @@ export class EnergyVad {
   }
 }
 
-export function concatInt16(chunks: Int16Array[], totalLength?: number): Int16Array {
+function concatInt16(chunks: Int16Array[], totalLength?: number): Int16Array {
   const len = totalLength ?? chunks.reduce((acc, c) => acc + c.length, 0);
   const out = new Int16Array(len);
   let offset = 0;

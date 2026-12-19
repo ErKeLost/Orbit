@@ -1,22 +1,54 @@
 /**
  * 独立模块：桌面操控（Orbit Desktop Companion）。
  *
- * 与「语音（项目 Pi 会话）」完全解耦：
- * - 一键开启 → 主窗口自动收起 → macOS 原生透明 NSPanel 浮出 Orbit Logo
- * - 极速原生闭环：后台预热截屏 + 原生控件树 #N + SSE 边输出边执行 + 火山 Seed-ASR 2.0 / Ark Audio
- * - 六栏 macOS 原生质感配置工作台：常规 / 语音 / 模型 / 安全 / 快捷键 / 隐私与权限
+ * 复用 Orbit 自身设计语言与组件词汇（`@/shared/ui/controls`、`ProviderMark`、
+ * `ModelLogo`、`@/shared/ui/icons` 与 `OrbitBuddyAvatar`），无自造控件、无多余装饰。
  */
 
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
 import { invoke } from "@/lib/native";
 import { toast } from "@/shared/ui/toast";
-import { Input, PrimaryButton, SecondaryButton } from "@/shared/ui/controls";
+import {
+  Card,
+  Disclosure,
+  Group,
+  Input,
+  Notice,
+  PrimaryButton,
+  Row,
+  SecondaryButton,
+  Segmented,
+  Select,
+  Slider,
+  Toggle,
+} from "@/shared/ui/controls";
+import {
+  AppWindow,
+  Bot,
+  Check,
+  CursorMagicSelection,
+  Keyboard,
+  Lock,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Shield,
+  SlidersHorizontal,
+  Sparkles,
+  Square,
+  Trash,
+  Voice,
+  type IconComponent,
+} from "@/shared/ui/icons";
+import { ProviderMark } from "@/components/ProviderLogo";
+import { ModelLogo } from "@/components/ModelMeta";
+import "@/styles/provider-page.css";
 import {
   BUDDY_STATE_META,
   ORBIT_BUDDY_KEYFRAMES,
   OrbitBuddyAvatar,
   type BuddyVisualState,
-} from "../companion/OrbitBuddyAvatar";
+} from "./OrbitBuddyAvatar";
 import {
   desktopCompanion,
   type ActionSpeedPreset,
@@ -25,168 +57,169 @@ import {
   type SttLanguage,
   type TakeoverPreset,
   type TtsMode,
+  type VoiceEngineMode,
 } from "./controller";
-import {
-  Cpu,
-  Keyboard,
-  Lock,
-  Mic,
-  MicOff,
-  Play,
-  RefreshCw,
-  RotateCcw,
-  Send,
-  Settings,
-  Shield,
-  Sparkles,
-  Square,
-  Trash2,
-  Volume2,
-} from "lucide-react";
+import { Mic, MicOff, Radio, Send, Volume2 } from "lucide-react";
 
 type SettingsTab = "general" | "voice" | "models" | "safety" | "shortcuts" | "privacy";
 
-const TABS: Array<{
-  id: SettingsTab;
-  label: string;
-  icon: typeof Settings;
-  badgeClass: string;
-}> = [
-  { id: "general", label: "常规", icon: Settings, badgeClass: "bg-zinc-500/20 text-zinc-300" },
-  { id: "voice", label: "语音", icon: Mic, badgeClass: "bg-orange-500/20 text-orange-400" },
-  { id: "models", label: "模型", icon: Cpu, badgeClass: "bg-sky-500/20 text-sky-400" },
-  { id: "safety", label: "安全", icon: Shield, badgeClass: "bg-amber-500/20 text-amber-400" },
-  { id: "shortcuts", label: "快捷键", icon: Keyboard, badgeClass: "bg-indigo-500/20 text-indigo-400" },
-  { id: "privacy", label: "隐私与权限", icon: Lock, badgeClass: "bg-emerald-500/20 text-emerald-400" },
+const NAV_TABS: Array<{ id: SettingsTab; label: string; icon: IconComponent }> = [
+  { id: "general", label: "常规", icon: SlidersHorizontal },
+  { id: "voice", label: "语音与 Live", icon: Voice },
+  { id: "models", label: "模型", icon: Bot },
+  { id: "safety", label: "安全", icon: Shield },
+  { id: "shortcuts", label: "快捷键", icon: Keyboard },
+  { id: "privacy", label: "隐私与权限", icon: Lock },
 ];
 
 const MODE_OPTIONS: Array<{ id: DesktopMode; label: string; desc: string }> = [
   { id: "drive", label: "操控", desc: "真实控制鼠标与键盘" },
-  { id: "guide", label: "指路", desc: "仅画框与箭头，绝不点击" },
-  { id: "dry-run", label: "演练", desc: "Orbit 飞去预览，不触发点击" },
+  { id: "guide", label: "指路", desc: "仅标注方框、步骤编号与箭头，不点击" },
+  { id: "dry-run", label: "演练", desc: "Orbit 飞往落点预览，不触发键鼠" },
 ];
 
-function ToggleSwitch({
-  checked,
-  onChange,
-  disabled = false,
-}: {
-  checked: boolean;
-  onChange: (next: boolean) => void;
-  disabled?: boolean;
-}) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      disabled={disabled}
-      onClick={() => onChange(!checked)}
-      className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
-        checked ? "border-accent bg-accent" : "border-stroke bg-fill-strong"
-      }`}
-    >
-      <span
-        className={`inline-block size-3.5 rounded-full bg-white shadow-sm transition-transform ${
-          checked ? "translate-x-[18px]" : "translate-x-[2px]"
-        }`}
-      />
-    </button>
-  );
-}
+const VOICE_ENGINE_OPTIONS: Array<{ value: VoiceEngineMode; label: string }> = [
+  { value: "ptt", label: "按住说话" },
+  { value: "live-vad", label: "自动收音" },
+  { value: "realtime-live", label: "实时 Live" },
+];
 
-function SectionCard({
-  title,
-  right,
-  children,
-}: {
-  title: string;
-  right?: ReactNode;
-  children: ReactNode;
-}) {
-  return (
-    <section className="flex flex-col gap-2">
-      <div className="flex items-center justify-between px-1">
-        <h2 className="text-xs font-medium text-ink-2">{title}</h2>
-        {right}
-      </div>
-      <div className="divide-y divide-stroke/70 overflow-hidden rounded-xl border border-stroke bg-surface/65">
-        {children}
-      </div>
-    </section>
-  );
-}
+const CURSOR_SPEED_OPTIONS: Array<{ value: CursorSpeedPreset; label: string }> = [
+  { value: "slow", label: "舒缓" },
+  { value: "normal", label: "标准" },
+  { value: "fast", label: "极速" },
+];
 
-function SettingRow({
-  title,
-  description,
-  control,
-}: {
-  title: string;
-  description?: string;
-  control: ReactNode;
-}) {
-  return (
-    <div className="flex items-center justify-between gap-4 px-4 py-3">
-      <div className="min-w-0 flex-1">
-        <div className="text-xs font-medium text-ink-1">{title}</div>
-        {description ? <div className="mt-0.5 text-2xs leading-relaxed text-ink-3">{description}</div> : null}
-      </div>
-      <div className="shrink-0">{control}</div>
-    </div>
-  );
-}
+const ACTION_SPEED_OPTIONS: Array<{ value: ActionSpeedPreset; label: string }> = [
+  { value: "careful", label: "谨慎" },
+  { value: "normal", label: "标准" },
+  { value: "fast", label: "极速" },
+];
 
-function Segmented<T extends string>({
-  value,
-  options,
-  onChange,
-}: {
-  value: T;
-  options: Array<{ id: T; label: string; disabled?: boolean }>;
-  onChange: (next: T) => void;
-}) {
-  return (
-    <div className="inline-flex rounded-lg border border-stroke bg-fill/70 p-0.5">
-      {options.map((opt) => {
-        const active = value === opt.id;
-        return (
-          <button
-            key={opt.id}
-            type="button"
-            disabled={opt.disabled}
-            onClick={() => onChange(opt.id)}
-            className={`rounded-md px-2.5 py-1 text-2xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-              active
-                ? "bg-surface text-ink-1 shadow-xs"
-                : "text-ink-3 hover:text-ink-1"
-            }`}
-          >
-            {opt.label}
-          </button>
-        );
-      })}
-    </div>
-  );
-}
+const TAKEOVER_OPTIONS: Array<{ value: TakeoverPreset; label: string }> = [
+  { value: "off", label: "关闭" },
+  { value: "standard", label: "标准" },
+  { value: "sensitive", label: "灵敏" },
+];
 
+const STT_LANGUAGE_OPTIONS: Array<{ value: SttLanguage; label: string }> = [
+  { value: "auto", label: "自动中英" },
+  { value: "zh", label: "中文" },
+  { value: "en", label: "English" },
+];
+
+const TTS_MODE_OPTIONS: Array<{ value: TtsMode; label: string }> = [
+  { value: "system", label: "系统原生" },
+  { value: "volcengine", label: "火山 Seed-TTS" },
+  { value: "off", label: "静音" },
+];
+
+const CODE_KEY_MAP: Record<string, string> = {
+  Space: "Space",
+  Escape: "Escape",
+  Enter: "Enter",
+  Tab: "Tab",
+  Backspace: "Backspace",
+  Delete: "Delete",
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Backslash: "\\",
+  Semicolon: ";",
+  Quote: "'",
+  Backquote: "`",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+  ArrowUp: "Up",
+  ArrowDown: "Down",
+  ArrowLeft: "Left",
+  ArrowRight: "Right",
+};
+
+/**
+ * Formats a DOM KeyboardEvent using physical `e.code` rather than `e.key`
+ * so macOS Option/Alt combos record `Alt+S` / `Alt+Space` instead of composed glyphs.
+ */
 function formatKeyEventToShortcut(e: KeyboardEvent): string | null {
   const mods: string[] = [];
   if (e.ctrlKey) mods.push("Ctrl");
   if (e.altKey) mods.push("Alt");
   if (e.shiftKey) mods.push("Shift");
   if (e.metaKey) mods.push("Super");
-  const key = e.key;
-  if (["Control", "Shift", "Alt", "Meta"].includes(key)) return null;
   if (mods.length === 0) return null;
-  let mainKey = key;
-  if (key === " ") mainKey = "Space";
-  else if (key.length === 1) mainKey = key.toUpperCase();
-  else if (key === "Escape") mainKey = "Escape";
+
+  const code = e.code || "";
+  if (
+    code.startsWith("Control") ||
+    code.startsWith("Shift") ||
+    code.startsWith("Alt") ||
+    code.startsWith("Meta") ||
+    ["Control", "Shift", "Alt", "Meta"].includes(e.key)
+  ) {
+    return null;
+  }
+
+  let mainKey: string | null = null;
+  if (/^Key[A-Z]$/.test(code)) mainKey = code.slice(3);
+  else if (/^Digit[0-9]$/.test(code)) mainKey = code.slice(5);
+  else if (/^F([1-9]|1[0-2])$/.test(code)) mainKey = code;
+  else if (code in CODE_KEY_MAP) mainKey = CODE_KEY_MAP[code];
+  else if (e.key === " ") mainKey = "Space";
+  else if (e.key.length === 1 && /^[a-zA-Z0-9]$/.test(e.key)) mainKey = e.key.toUpperCase();
+  if (!mainKey) return null;
   return [...mods, mainKey].join("+");
 }
 
-function PermRow({
+/** Map a Live provider spec (`gemini-live:...`, `openai-realtime:...`, `qwen-realtime:...`) to its Orbit brand logo. */
+function liveBrandMeta(id: string): { providerId: string; providerName: string; modelHint: string } {
+  const lower = id.toLowerCase();
+  if (lower.startsWith("gemini")) {
+    return { providerId: "google", providerName: "Google", modelHint: "gemini-2.5-flash" };
+  }
+  if (lower.startsWith("openai")) {
+    return { providerId: "openai", providerName: "OpenAI", modelHint: "gpt-4o" };
+  }
+  if (lower.startsWith("qwen")) {
+    return { providerId: "qwen", providerName: "Qwen", modelHint: "qwen3-omni" };
+  }
+  return { providerId: "google", providerName: "Live", modelHint: id };
+}
+
+/** Map an STT engine id to its Orbit brand mark. */
+function SttBrandMark({ id }: { id: string }) {
+  if (id === "volcengine-speech") return <ProviderMark id="doubao" name="Doubao" />;
+  if (id === "ark-audio") return <ProviderMark id="volcengine" name="Volcengine" />;
+  if (id === "qwen-omni") return <ProviderMark id="qwen" name="Qwen" />;
+  if (id === "gemini-audio") return <ProviderMark id="google" name="Google" />;
+  return (
+    <span className="grid size-[18px] shrink-0 place-items-center text-ink-2" aria-hidden="true">
+      <Bot className="size-4" strokeWidth={1.75} />
+    </span>
+  );
+}
+
+/** Uniform physical keycap used across Shortcuts and Safety rows. */
+function Keycap({ children }: { children: ReactNode }) {
+  return (
+    <kbd className="inline-flex h-6 items-center rounded-md border border-line bg-fill px-2 font-mono text-2xs font-medium text-ink-1">
+      {children}
+    </kbd>
+  );
+}
+
+/** Quiet semantic readiness label without noisy glowing pills. */
+function StatusMeta({ ok, okText = "已就绪", offText = "未配置" }: { ok: boolean; okText?: string; offText?: string }) {
+  return (
+    <span className="inline-flex shrink-0 items-center gap-1.5 text-2xs font-medium text-ink-2">
+      <span className={`size-1.5 rounded-full ${ok ? "bg-positive" : "bg-ink-3/50"}`} />
+      <span className={ok ? "text-ink-2" : "text-ink-3"}>{ok ? okText : offText}</span>
+    </span>
+  );
+}
+
+function PermissionRow({
   label,
   detail,
   ok,
@@ -198,24 +231,24 @@ function PermRow({
   onFix: () => void;
 }) {
   return (
-    <div className="flex items-center justify-between gap-4 px-4 py-3">
-      <div className="flex min-w-0 items-start gap-2.5">
-        <span
-          className={`mt-1.5 size-2 shrink-0 rounded-full ${ok ? "bg-emerald-500" : "bg-amber-500"}`}
-        />
-        <div className="min-w-0">
-          <div className="text-xs font-medium text-ink-1">{label}</div>
-          <div className="mt-0.5 text-2xs text-ink-3">{detail}</div>
-        </div>
-      </div>
+    <Row
+      label={
+        <span className="inline-flex items-center gap-2">
+          <span className={`size-1.5 shrink-0 rounded-full ${ok ? "bg-positive" : "bg-warning"}`} />
+          <span>{label}</span>
+        </span>
+      }
+      description={detail}
+    >
       {ok ? (
-        <span className="shrink-0 rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-2xs font-medium text-emerald-400">
+        <span className="inline-flex items-center gap-1 text-xs font-medium text-positive">
+          <Check className="size-3.5" strokeWidth={2} />
           已授权
         </span>
       ) : (
         <SecondaryButton onClick={onFix}>打开系统设置</SecondaryButton>
       )}
-    </div>
+    </Row>
   );
 }
 
@@ -237,7 +270,6 @@ export function DesktopCompanionPage() {
   useEffect(() => {
     void desktopCompanion.refreshCapabilities();
     void desktopCompanion.refreshPermissions();
-    void desktopCompanion.refreshMicrophones();
   }, []);
 
   useEffect(() => {
@@ -254,9 +286,9 @@ export function DesktopCompanionPage() {
       setRecordingShortcut(false);
       void desktopCompanion.setTalkShortcut(formatted).then((res) => {
         if (res.ok) {
-          toast.success("语音快捷键已更新", { description: formatted });
+          toast.success("语音快捷键已更新", { description: formatted, showTimestamp: false });
         } else {
-          toast.error("快捷键设置失败", { description: res.error });
+          toast.error("快捷键设置失败", { description: res.error, showTimestamp: false });
         }
       });
     };
@@ -265,11 +297,75 @@ export function DesktopCompanionPage() {
   }, [recordingShortcut]);
 
   const currentMeta = BUDDY_STATE_META.find((m) => m.state === previewState) ?? BUDDY_STATE_META[0];
-  const visionModels = snap.capabilities?.visionModels ?? [];
-  const readyVisionModels = visionModels.filter((m) => m.hasKey);
+  const visionModels = useMemo(() => snap.capabilities?.visionModels ?? [], [snap.capabilities]);
+  const readyVisionModels = useMemo(() => visionModels.filter((m) => m.hasKey), [visionModels]);
   const sttOptions = snap.capabilities?.sttOptions ?? [];
+  const liveOptions = snap.capabilities?.liveOptions ?? [];
+  const readyLiveCount = liveOptions.filter((l) => l.ready).length;
+
+  const visionSelectOptions = useMemo(() => {
+    const source = readyVisionModels.length > 0 ? readyVisionModels : visionModels;
+    if (source.length === 0) {
+      return [
+        {
+          value: `${snap.provider}::${snap.model}`,
+          label: snap.model,
+          description: snap.provider,
+          icon: <ModelLogo modelId={snap.model} size={15} />,
+        },
+      ];
+    }
+    return source.map((m) => ({
+      value: `${m.provider}::${m.model}`,
+      label: m.label,
+      description: `${m.provider}${m.recommended ? " · 推荐" : ""}${m.hasKey ? "" : " · 未配置 Key"}`,
+      icon: <ModelLogo modelId={m.model} size={15} />,
+      disabled: !m.hasKey,
+    }));
+  }, [readyVisionModels, visionModels, snap.provider, snap.model]);
+
+  // Reflect live runtime status directly on the Command Stage Orbit Buddy emblem
+  const liveBuddyState: BuddyVisualState = snap.error
+    ? "error"
+    : snap.running
+      ? "working"
+      : snap.liveConnected || snap.micOpen
+        ? "listening"
+        : "idle";
+
+  const isWindows =
+    snap.permissions?.platform === "windows" ||
+    (snap.permissions == null &&
+      typeof navigator !== "undefined" &&
+      /win/i.test(navigator.platform || navigator.userAgent));
+  const osLabel = isWindows ? "Windows" : "macOS";
+
+  const missingPermCount = snap.permissions
+    ? [
+        snap.permissions.accessibility,
+        snap.permissions.screenRecording,
+        snap.permissions.inputMonitoring,
+        snap.permissions.microphone,
+      ].filter((ok) => !ok).length
+    : 0;
+
+  const modeLabel = MODE_OPTIONS.find((m) => m.id === snap.mode)?.label ?? "操控";
+  const activeLiveBrand = snap.liveActiveProvider ? liveBrandMeta(snap.liveActiveProvider) : null;
+
+  const statusText = !snap.active
+    ? "待机"
+    : snap.running
+      ? "执行中"
+      : snap.liveConnected
+        ? snap.liveFullDuplex
+          ? "Live 全双工已连接"
+          : "Live 实时已连接"
+        : snap.micOpen
+          ? "原生收音中"
+          : "悬浮伙伴已就绪";
 
   const handleSendText = () => {
+    if (snap.running) return;
     const t = draft.trim();
     if (!t) return;
     setDraft("");
@@ -283,11 +379,13 @@ export function DesktopCompanionPage() {
     setTestingStt(false);
     if (res.ok) {
       toast.success("语音识别连通正常", {
-        description: `通道：${res.transport ?? snap.sttMode} · 延迟 ${res.latencyMs ?? 0}ms`,
+        description: `${res.transport ?? snap.sttMode} · ${res.latencyMs ?? 0}ms`,
+        showTimestamp: false,
       });
     } else {
       toast.error("语音识别测试失败", {
-        description: res.error ?? "请检查模型 Key 或切换其他已就绪的语音通道",
+        description: res.error ?? "请检查 API Key 或切换其他已就绪通道",
+        showTimestamp: false,
       });
     }
   };
@@ -298,7 +396,7 @@ export function DesktopCompanionPage() {
     const res = await desktopCompanion.testSpeak();
     setTestingTts(false);
     if (!res.ok) {
-      toast.error("语音试听失败", { description: res.error });
+      toast.error("语音试听失败", { description: res.error, showTimestamp: false });
     }
   };
 
@@ -318,80 +416,83 @@ export function DesktopCompanionPage() {
       setVolcKeyDraft("");
       await desktopCompanion.refreshCapabilities();
       desktopCompanion.setSttMode("volcengine-speech");
-      toast.success("已启用火山豆包 Seed-ASR 2.0 实时流式识别");
+      toast.success("已启用火山豆包 Seed-ASR 2.0", { showTimestamp: false });
     } catch (cause) {
       toast.error("保存失败", {
         description: cause instanceof Error ? cause.message : String(cause),
+        showTimestamp: false,
       });
     } finally {
       setSavingKey(false);
     }
   };
 
-  const modeLabel = MODE_OPTIONS.find((m) => m.id === snap.mode)?.label ?? "操控";
-
   return (
-    <div className="mx-auto flex h-full w-full max-w-5xl flex-col gap-4 px-6 py-5">
+    <div className="mx-auto flex h-full w-full max-w-[1120px] flex-col gap-5 px-6 py-5">
       <style>{ORBIT_BUDDY_KEYFRAMES}</style>
 
-      {/* Top Launch Header + Quick Ask */}
-      <div className="flex flex-col gap-3 rounded-2xl border border-stroke bg-surface/75 p-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-3">
-            <img
-              src="/orbit-mark.png"
-              alt="Orbit"
-              className="size-9 rounded-xl border border-stroke bg-black/85 p-1 object-contain"
+      {/* ==================== TOP COMMAND STAGE ==================== */}
+      <Card className="shrink-0">
+        <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
+          <div className="flex min-w-0 items-center gap-3.5">
+            <OrbitBuddyAvatar
+              state={liveBuddyState}
+              size={44}
+              micLevel={liveBuddyState === "listening" ? 0.55 : 0}
             />
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-sm font-semibold text-ink-1">桌面操控</h1>
-                <span
-                  className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-2xs font-medium ${
-                    snap.active
-                      ? "bg-emerald-500/15 text-emerald-400"
-                      : "bg-fill text-ink-3"
-                  }`}
-                >
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-base font-semibold leading-tight text-ink-1">桌面操控</h1>
+                <span className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-2">
                   <span
                     className={`size-1.5 rounded-full ${
-                      snap.active ? "bg-emerald-400" : "bg-ink-3/60"
+                      snap.error
+                        ? "bg-negative"
+                        : snap.active
+                          ? "bg-positive"
+                          : "bg-ink-3/50"
                     }`}
                   />
-                  {snap.active
-                    ? snap.running
-                      ? "执行任务中"
-                      : snap.micOpen
-                        ? "悬浮已开 · 正在听"
-                        : "悬浮已开"
-                    : "待机"}
+                  <span>{statusText}</span>
                 </span>
-                <span className="rounded-full border border-stroke bg-fill/60 px-2 py-0.5 text-2xs text-ink-2">
-                  {modeLabel}模式
-                </span>
+                <span className="text-xs text-ink-3">·</span>
+                <span className="text-xs text-ink-2">{modeLabel}模式</span>
+                <span className="text-xs text-ink-3">·</span>
+                <button
+                  type="button"
+                  onClick={() => setTab(snap.voiceEngine === "realtime-live" ? "voice" : "models")}
+                  className="inline-flex max-w-[240px] items-center gap-1.5 rounded-md border border-line bg-fill px-2 py-0.5 text-2xs text-ink-2 transition-colors hover:border-line-strong hover:text-ink-1"
+                  title="切换当前模型或 Live 引擎"
+                >
+                  {activeLiveBrand ? (
+                    <>
+                      <ProviderMark id={activeLiveBrand.providerId} name={activeLiveBrand.providerName} />
+                      <span className="truncate font-mono">{snap.liveActiveProvider}</span>
+                    </>
+                  ) : (
+                    <>
+                      <ModelLogo modelId={snap.model} size={14} />
+                      <span className="truncate font-mono">{snap.model}</span>
+                    </>
+                  )}
+                </button>
               </div>
-              <p className="mt-0.5 text-2xs text-ink-3">
-                {snap.liveMode
-                  ? "免按住实时对话（自动静音过滤）· 动作后自动截屏验真 · Esc ×2 急停"
-                  : `按住 ${snap.talkShortcut} 说话（零误触发 · 推荐）· 动作后自动截屏验真 · Esc ×2 急停`}
+              <p className="mt-1 truncate text-xs text-ink-3">
+                {snap.voiceEngine === "realtime-live"
+                  ? "CoreAudio 与 ScreenCaptureKit 持久多模态 WebSocket，边看边听并支持随时打断"
+                  : snap.voiceEngine === "live-vad"
+                    ? "原生 CoreAudio 24kHz 自动收音，320ms 预卷与 250ms 提前转写"
+                    : `按住 ${snap.talkShortcut} 原生说话，松手即执行，双击 Esc 随时急停`}
               </p>
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <Segmented<"ptt" | "live">
-              value={snap.liveMode ? "live" : "ptt"}
-              options={[
-                { id: "ptt", label: "按住说话（推荐）" },
-                { id: "live", label: "免按住实时" },
-              ]}
-              onChange={(v) => desktopCompanion.setLiveMode(v === "live")}
-            />
+          <div className="flex shrink-0 items-center gap-2">
             {snap.active ? (
               <>
                 {snap.running ? (
-                  <SecondaryButton onClick={() => void desktopCompanion.stopTask()}>
-                    <Square className="mr-1.5 size-3.5" />
+                  <SecondaryButton danger onClick={() => void desktopCompanion.stopTask()}>
+                    <Square className="size-3.5" strokeWidth={1.75} />
                     停止任务
                   </SecondaryButton>
                 ) : null}
@@ -402,11 +503,11 @@ export function DesktopCompanionPage() {
             ) : (
               <>
                 <SecondaryButton onClick={() => void desktopCompanion.demo()}>
-                  <Sparkles className="mr-1.5 size-3.5" />
+                  <Sparkles className="size-3.5" strokeWidth={1.75} />
                   试飞演示
                 </SecondaryButton>
                 <PrimaryButton onClick={() => void desktopCompanion.start()}>
-                  <Play className="mr-1.5 size-3.5" />
+                  <Play className="size-3.5" strokeWidth={1.75} />
                   开启桌面操控
                 </PrimaryButton>
               </>
@@ -414,29 +515,43 @@ export function DesktopCompanionPage() {
           </div>
         </div>
 
-        {/* Quick Ask Bar */}
-        <div className="flex items-center gap-2">
+        {/* Integrated Quick-Command Bar + Voice Engine Segmented */}
+        <div className="flex flex-wrap items-center gap-2.5 border-t border-line px-5 py-3">
           <button
             type="button"
             onClick={() =>
               void (snap.active
                 ? desktopCompanion.toggleMic()
-                : desktopCompanion.start({ minimizeMain: false }))
+                : desktopCompanion.start({ minimizeMain: false, openMic: true }))
             }
-            title={snap.micOpen ? "关闭麦克风" : "开启麦克风并浮出 Orbit 伙伴"}
-            className={`relative grid size-9 shrink-0 place-items-center rounded-full border transition-colors ${
+            title={
+              snap.micOpen
+                ? snap.voiceEngine === "ptt"
+                  ? "点击结束说话并立即执行"
+                  : "关闭原生麦克风"
+                : "开启原生麦克风并浮出 Orbit 伙伴"
+            }
+            aria-label={snap.micOpen ? "关闭麦克风" : "开启麦克风"}
+            className={`grid size-7 shrink-0 place-items-center rounded-md border transition-colors ${
               snap.micOpen
                 ? "border-accent bg-accent text-white"
-                : "border-stroke bg-surface text-ink-2 hover:bg-fill-strong hover:text-ink-1"
+                : "border-line bg-fill text-ink-2 hover:border-line-strong hover:text-ink-1"
             }`}
           >
-            {snap.micOpen ? <Mic className="size-4" /> : <MicOff className="size-4" />}
+            {snap.liveConnected ? (
+              <Radio className="size-3.5" strokeWidth={1.75} />
+            ) : snap.micOpen ? (
+              <Mic className="size-3.5" strokeWidth={1.75} />
+            ) : (
+              <MicOff className="size-3.5" strokeWidth={1.75} />
+            )}
           </button>
+
           <Input
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.shiftKey) {
+              if (e.key === "Enter" && !e.shiftKey && !snap.running) {
                 e.preventDefault();
                 handleSendText();
               }
@@ -444,95 +559,149 @@ export function DesktopCompanionPage() {
             placeholder={
               snap.livePartial
                 ? `正在识别：${snap.livePartial}`
-                : "直接输入指令测试，如：打开计算器 / 往下滚 / 帮我在浏览器搜索今日科技新闻"
+                : snap.lastTranscript
+                  ? `上一条：${snap.lastTranscript}`
+                  : "输入桌面指令，如：打开计算器、往下滚、在浏览器搜索今日新闻"
             }
             className="flex-1"
           />
+
           <PrimaryButton onClick={handleSendText} disabled={!draft.trim() || snap.running}>
-            <Send className="mr-1 size-3.5" />
+            <Send className="size-3.5" strokeWidth={1.75} />
             执行
           </PrimaryButton>
+
+          <div className="hidden h-4 w-px bg-line sm:block" />
+
+          <Segmented<VoiceEngineMode>
+            label="语音交互方式"
+            value={snap.voiceEngine}
+            options={VOICE_ENGINE_OPTIONS}
+            onChange={(v) => void desktopCompanion.setVoiceEngine(v)}
+          />
         </div>
 
         {snap.error ? (
-          <div className="rounded-lg border border-negative/30 bg-negative/10 px-3 py-2 text-2xs text-negative">
+          <div className="border-t border-negative/25 bg-negative/8 px-5 py-2.5 text-xs text-negative">
             {snap.error}
           </div>
         ) : null}
-      </div>
+      </Card>
 
-      {/* macOS Settings-Style Two-Column Workspace */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 md:grid-cols-[204px_1fr]">
-        {/* Left Navigation Rail */}
-        <nav className="flex flex-row gap-1 overflow-x-auto rounded-2xl border border-stroke bg-surface/55 p-2 md:flex-col md:overflow-visible">
-          {TABS.map((item) => {
-            const Icon = item.icon;
-            const selected = tab === item.id;
-            const permIssue =
-              item.id === "privacy" &&
-              snap.permissions &&
-              (!snap.permissions.accessibility ||
-                !snap.permissions.screenRecording ||
-                !snap.permissions.inputMonitoring);
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setTab(item.id)}
-                className={`flex shrink-0 items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs font-medium transition-colors ${
-                  selected
-                    ? "bg-accent text-white shadow-xs"
-                    : "text-ink-2 hover:bg-fill hover:text-ink-1"
-                }`}
-              >
-                <span className="flex items-center gap-2.5">
-                  <span
-                    className={`grid size-6 place-items-center rounded-md ${
-                      selected ? "bg-white/20 text-white" : item.badgeClass
-                    }`}
-                  >
-                    <Icon className="size-3.5" />
-                  </span>
-                  <span>{item.label}</span>
-                </span>
-                {permIssue ? (
-                  <span
-                    className={`size-2 rounded-full ${selected ? "bg-white" : "bg-amber-400"}`}
-                    title="存在未授权的系统权限"
-                  />
-                ) : null}
-              </button>
-            );
-          })}
-        </nav>
+      {/* ==================== TWO-COLUMN WORKSPACE ==================== */}
+      <div className="grid min-h-0 flex-1 grid-cols-1 gap-6 md:grid-cols-[200px_minmax(0,1fr)]">
+        {/* Left Navigation Rail (Orbit SettingsNav rhythm) */}
+        <aside className="flex flex-col justify-between gap-4">
+          <nav aria-label="桌面操控设置" className="flex flex-row gap-1 overflow-x-auto md:flex-col md:overflow-visible">
+            {NAV_TABS.map((item) => {
+              const NavIcon = item.icon;
+              const selected = tab === item.id;
+              const showBadge = item.id === "privacy" && missingPermCount > 0;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-current={selected ? "page" : undefined}
+                  onClick={() => setTab(item.id)}
+                  className={`flex shrink-0 items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
+                    selected
+                      ? "bg-selection text-ink-1"
+                      : "text-ink-3 hover:bg-fill hover:text-ink-1"
+                  }`}
+                >
+                  <NavIcon className="size-4 shrink-0 opacity-75" strokeWidth={1.75} />
+                  <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                  {showBadge ? (
+                    <span
+                      className="size-1.5 shrink-0 rounded-full bg-warning"
+                      title={`${missingPermCount} 项系统权限待授权`}
+                    />
+                  ) : null}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Quiet Hardware & Engine Status Footer on Desktop */}
+          <Card className="hidden flex-col divide-y divide-line md:flex">
+            <button
+              type="button"
+              onClick={() => setTab("models")}
+              className="flex items-center gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-fill"
+            >
+              <ProviderMark id={snap.provider} name={snap.provider} />
+              <div className="min-w-0 flex-1">
+                <div className="text-2xs text-ink-3">视觉规划</div>
+                <div className="truncate font-mono text-2xs font-medium text-ink-1">{snap.model}</div>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("voice")}
+              className="flex items-center gap-2.5 px-3 py-2.5 text-left transition-colors hover:bg-fill"
+            >
+              <SttBrandMark id={snap.sttMode} />
+              <div className="min-w-0 flex-1">
+                <div className="text-2xs text-ink-3">语音通道</div>
+                <div className="truncate font-mono text-2xs font-medium text-ink-1">
+                  {snap.voiceEngine === "realtime-live"
+                    ? snap.liveProvider || "未选择 Live"
+                    : snap.sttMode}
+                </div>
+              </div>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab("privacy")}
+              className="flex items-center justify-between gap-2 px-3 py-2 text-left transition-colors hover:bg-fill"
+            >
+              <span className="text-2xs text-ink-3">{osLabel} 权限</span>
+              <span className="inline-flex items-center gap-1.5 font-mono text-2xs tabular-nums text-ink-2">
+                <span
+                  className={`size-1.5 rounded-full ${
+                    missingPermCount === 0 && snap.permissions ? "bg-positive" : "bg-warning"
+                  }`}
+                />
+                {snap.permissions ? `${4 - missingPermCount}/4` : "…"}
+              </span>
+            </button>
+          </Card>
+        </aside>
 
         {/* Right Detail Panel */}
-        <div className="flex min-h-0 flex-col gap-5 overflow-y-auto pr-1 pb-6">
+        <div className="min-h-0 overflow-y-auto pr-1 pb-8">
           {/* ================= TAB: GENERAL ================= */}
           {tab === "general" ? (
-            <>
-              <SectionCard
-                title="Orbit 悬浮伙伴 7 种状态预览"
-                right={<span className="text-2xs text-ink-3">原生透明 NSPanel · 点击穿透</span>}
+            <div>
+              <Group
+                title="悬浮伙伴 7 态预览"
+                description={
+                  isWindows
+                    ? "基于原生多显示器顶层分层窗口（UpdateLayeredWindow + WDA_EXCLUDEFROMCAPTURE）渲染，空闲零重绘，点击穿透全屏。"
+                    : "基于原生多显示器透明 NSPanel 渲染，空闲时自动停止重绘，点击穿透整个屏幕。"
+                }
               >
-                <div className="grid grid-cols-1 gap-4 p-4 sm:grid-cols-[190px_1fr]">
-                  <div className="flex flex-col items-center justify-center gap-2.5 rounded-xl border border-stroke/60 bg-fill/40 px-3 py-5">
+                <div className="grid grid-cols-1 divide-y divide-line sm:grid-cols-[200px_1fr] sm:divide-x sm:divide-y-0">
+                  <div className="flex flex-col items-center justify-center gap-3 px-4 py-6">
                     <OrbitBuddyAvatar
                       state={previewState}
-                      size={58}
-                      micLevel={previewState === "listening" ? 0.68 : 0}
+                      size={60}
+                      showShadow
+                      micLevel={previewState === "listening" ? 0.65 : 0}
                     />
-                    <div className="flex items-center gap-1.5 rounded-full border border-stroke bg-surface/95 px-2.5 py-0.5 text-2xs font-medium text-ink-1">
-                      <span
-                        className="size-1.5 rounded-full"
-                        style={{ backgroundColor: currentMeta.dotColor }}
-                      />
-                      <span>{currentMeta.title}</span>
+                    <div className="text-center">
+                      <div className="inline-flex items-center gap-1.5 text-xs font-medium text-ink-1">
+                        <span
+                          className="size-1.5 rounded-full"
+                          style={{ backgroundColor: currentMeta.dotColor }}
+                        />
+                        <span>{currentMeta.title}</span>
+                      </div>
+                      <p className="mt-1 text-2xs leading-relaxed text-ink-3">{currentMeta.subtitle}</p>
                     </div>
-                    <span className="text-center text-2xs text-ink-3">{currentMeta.subtitle}</span>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-1.5 self-center sm:grid-cols-3">
+                  <div className="grid grid-cols-2 gap-1.5 p-3 sm:grid-cols-3">
                     {BUDDY_STATE_META.map((meta) => {
                       const selected = previewState === meta.state;
                       return (
@@ -542,8 +711,8 @@ export function DesktopCompanionPage() {
                           onClick={() => setPreviewState(meta.state)}
                           className={`flex items-center gap-2 rounded-lg border px-2.5 py-2 text-left transition-colors ${
                             selected
-                              ? "border-accent/60 bg-accent/12 text-ink-1"
-                              : "border-stroke/60 bg-surface/40 text-ink-2 hover:bg-fill"
+                              ? "border-line-strong bg-selection text-ink-1"
+                              : "border-transparent bg-transparent text-ink-2 hover:bg-fill hover:text-ink-1"
                           }`}
                         >
                           <OrbitBuddyAvatar
@@ -551,117 +720,108 @@ export function DesktopCompanionPage() {
                             size={20}
                             micLevel={meta.state === "listening" ? 0.55 : 0}
                           />
-                          <span className="truncate text-xs font-medium">{meta.title}</span>
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-xs font-medium">{meta.title}</div>
+                            <div className="truncate font-mono text-[10px] text-ink-3">{meta.en}</div>
+                          </div>
                         </button>
                       );
                     })}
                   </div>
                 </div>
-              </SectionCard>
+              </Group>
 
-              <SectionCard title="悬浮层与执行手感">
-                <SettingRow
-                  title="开启桌面操控时自动收起 Orbit 主窗口"
-                  description="主窗口最小化到程序坞，仅留悬浮 Orbit Logo 陪你直接操作桌面。"
-                  control={
-                    <ToggleSwitch
-                      checked={snap.minimizeOnStart}
-                      onChange={(v) => desktopCompanion.setMinimizeOnStart(v)}
-                    />
-                  }
-                />
-                <SettingRow
-                  title="显示悬浮 Orbit 伙伴"
-                  description="关闭后隐藏悬浮徽标与气泡，仍保留底部控制栏与快捷键操控。"
-                  control={
-                    <ToggleSwitch
-                      checked={snap.showBuddy}
-                      onChange={(v) => desktopCompanion.setShowBuddy(v)}
-                    />
-                  }
-                />
-                <SettingRow
-                  title="空闲时轻柔跟随鼠标"
-                  description="不执行任务时 Orbit Logo 像小助手一样停驻在指针右下方。"
-                  control={
-                    <ToggleSwitch
-                      checked={snap.followPointer}
-                      onChange={(v) => desktopCompanion.setFollowPointer(v)}
-                    />
-                  }
-                />
-                <SettingRow
-                  title="允许屏幕高亮标注"
-                  description="在「指路」或讲解时画出方框、圆圈与指示箭头，数秒后自动淡出。"
-                  control={
-                    <ToggleSwitch
-                      checked={snap.drawingEnabled}
-                      onChange={(v) => desktopCompanion.setDrawingEnabled(v)}
-                    />
-                  }
-                />
-                <SettingRow
-                  title="伙伴飞行与跟随速度"
-                  description="控制 Orbit Logo 飞向点击目标与跟随鼠标的动画敏捷度。"
-                  control={
-                    <Segmented<CursorSpeedPreset>
-                      value={snap.cursorSpeed}
-                      options={[
-                        { id: "slow", label: "舒缓" },
-                        { id: "normal", label: "标准" },
-                        { id: "fast", label: "极速" },
-                      ]}
-                      onChange={(v) => desktopCompanion.setCursorSpeed(v)}
-                    />
-                  }
-                />
-                <SettingRow
-                  title="动作执行节奏"
-                  description="缩短每步点击后的等待间隔；「极速」适合熟练用户快速批处理。"
-                  control={
-                    <Segmented<ActionSpeedPreset>
-                      value={snap.actionSpeed}
-                      options={[
-                        { id: "careful", label: "谨慎" },
-                        { id: "normal", label: "标准" },
-                        { id: "fast", label: "极速" },
-                      ]}
-                      onChange={(v) => desktopCompanion.setActionSpeed(v)}
-                    />
-                  }
-                />
-              </SectionCard>
+              <Group title="悬浮层与执行手感">
+                <Row
+                  label="开启桌面操控时自动收起主窗口"
+                  description="主窗口最小化到程序坞，仅留原生悬浮 Orbit 徽标陪你操作桌面。"
+                >
+                  <Toggle
+                    label="开启桌面操控时自动收起主窗口"
+                    on={snap.minimizeOnStart}
+                    onChange={(v) => desktopCompanion.setMinimizeOnStart(v)}
+                  />
+                </Row>
+                <Row
+                  label="显示悬浮 Orbit 伙伴"
+                  description="关闭后隐藏徽标与气泡，仍保留底部控制栏和快捷键。"
+                >
+                  <Toggle
+                    label="显示悬浮 Orbit 伙伴"
+                    on={snap.showBuddy}
+                    onChange={(v) => desktopCompanion.setShowBuddy(v)}
+                  />
+                </Row>
+                <Row
+                  label="空闲时跟随指针"
+                  description="不执行任务时徽标停驻在指针右下方，指针静止后零重绘省电。"
+                >
+                  <Toggle
+                    label="空闲时跟随指针"
+                    on={snap.followPointer}
+                    onChange={(v) => desktopCompanion.setFollowPointer(v)}
+                  />
+                </Row>
+                <Row
+                  label="屏幕标注与答案卡片"
+                  description="在指路或讲解时画出方框、编号步骤、箭头与可关闭答案卡片。"
+                >
+                  <Toggle
+                    label="屏幕标注与答案卡片"
+                    on={snap.drawingEnabled}
+                    onChange={(v) => desktopCompanion.setDrawingEnabled(v)}
+                  />
+                </Row>
+                <Row
+                  label="飞行与跟随速度"
+                  description="控制 Orbit 飞向目标和弹簧跟随鼠标的敏捷度。"
+                >
+                  <Segmented<CursorSpeedPreset>
+                    label="飞行与跟随速度"
+                    value={snap.cursorSpeed}
+                    options={CURSOR_SPEED_OPTIONS}
+                    onChange={(v) => desktopCompanion.setCursorSpeed(v)}
+                  />
+                </Row>
+                <Row
+                  label="动作执行节奏"
+                  description="结合 ScreenCaptureKit 像素变化确认，无需死等固定延时。"
+                >
+                  <Segmented<ActionSpeedPreset>
+                    label="动作执行节奏"
+                    value={snap.actionSpeed}
+                    options={ACTION_SPEED_OPTIONS}
+                    onChange={(v) => desktopCompanion.setActionSpeed(v)}
+                  />
+                </Row>
+              </Group>
 
               {snap.steps.length > 0 ? (
-                <SectionCard
-                  title="最近桌面执行轨迹与耗时"
-                  right={
-                    <button
-                      type="button"
-                      onClick={() => desktopCompanion.clearSteps()}
-                      className="flex items-center gap-1 rounded-md px-2 py-0.5 text-2xs text-ink-3 hover:bg-fill hover:text-ink-1"
-                    >
-                      <Trash2 className="size-3" />
+                <Group
+                  title="最近执行轨迹"
+                  action={
+                    <SecondaryButton onClick={() => desktopCompanion.clearSteps()}>
+                      <Trash className="size-3.5" strokeWidth={1.75} />
                       清空
-                    </button>
+                    </SecondaryButton>
                   }
                 >
-                  <div className="flex max-h-56 flex-col divide-y divide-stroke/50 overflow-y-auto">
+                  <div className="max-h-60 divide-y divide-line overflow-y-auto">
                     {snap.steps.map((step) => (
                       <div
                         key={step.id}
-                        className="flex items-center justify-between gap-3 px-4 py-2 text-xs"
+                        className="flex items-center justify-between gap-3 px-4 py-2.5 text-xs"
                       >
-                        <div className="flex min-w-0 items-center gap-2">
+                        <div className="flex min-w-0 items-center gap-2.5">
                           <span
                             className={`size-1.5 shrink-0 rounded-full ${
                               step.kind === "done"
-                                ? "bg-emerald-500"
+                                ? "bg-positive"
                                 : step.kind === "error"
-                                  ? "bg-red-500"
+                                  ? "bg-negative"
                                   : step.kind === "confirm"
-                                    ? "bg-amber-500"
-                                    : "bg-sky-400"
+                                    ? "bg-warning"
+                                    : "bg-accent"
                             }`}
                           />
                           <span className="truncate text-ink-1">{step.text}</span>
@@ -675,95 +835,161 @@ export function DesktopCompanionPage() {
                       </div>
                     ))}
                   </div>
-                </SectionCard>
+                </Group>
               ) : null}
-            </>
+            </div>
           ) : null}
 
-          {/* ================= TAB: VOICE ================= */}
+          {/* ================= TAB: VOICE & LIVE ================= */}
           {tab === "voice" ? (
-            <>
-              <SectionCard title="语音交互方式">
-                <SettingRow
-                  title="触发模式"
-                  description={
-                    snap.liveMode
-                      ? "智能静音检测自动断句，开口即识别并操作电脑。"
-                      : `按住 ${snap.talkShortcut} 说话，松手立刻执行。`
-                  }
-                  control={
-                    <Segmented<"live" | "ptt">
-                      value={snap.liveMode ? "live" : "ptt"}
-                      options={[
-                        { id: "live", label: "免按住直接对话" },
-                        { id: "ptt", label: "按住快捷键" },
-                      ]}
-                      onChange={(v) => desktopCompanion.setLiveMode(v === "live")}
-                    />
-                  }
-                />
-                <SettingRow
-                  title="提前转写预热（低延迟）"
-                  description="说话短暂停顿 240ms 即提前发出识别请求，说完直接复用结果，再省 200–350ms。"
-                  control={
-                    <ToggleSwitch
-                      checked={snap.earlyTranscribe}
-                      onChange={(v) => desktopCompanion.setEarlyTranscribe(v)}
-                    />
-                  }
-                />
-              </SectionCard>
-
-              <SectionCard
-                title="语音识别引擎（STT）"
-                right={
-                  <button
-                    type="button"
-                    onClick={() => void handleTestStt()}
-                    disabled={testingStt}
-                    className="rounded-md bg-fill px-2.5 py-1 text-2xs font-medium text-ink-1 hover:bg-fill-strong disabled:opacity-50"
-                  >
-                    {testingStt ? "测速中…" : "测试连通与延迟"}
-                  </button>
+            <div>
+              <Group
+                title={isWindows ? "原生 WinMM 音频采集与触发" : "原生 CoreAudio 采集与触发"}
+                description={
+                  isWindows
+                    ? "全部音频收发运行在 Windows waveIn/waveOut 24kHz 管线，最小化主窗口仍可稳定收音与实时打断，并与 Orbit 语音通话互斥。"
+                    : "全部音频收发运行在 macOS AudioQueue 24kHz 管线，免疫窗口最小化与 App Nap，并与 Orbit 语音通话互斥。"
                 }
               >
-                <div className="flex flex-col divide-y divide-stroke/60">
+                <Row
+                  label="交互模式"
+                  description={
+                    snap.voiceEngine === "realtime-live"
+                      ? "持久多模态 WebSocket，声音与画面实时并发流给模型。"
+                      : snap.voiceEngine === "live-vad"
+                        ? "320ms 预卷防吞字，自动过滤稳态风扇与空调底噪。"
+                        : `按住 ${snap.talkShortcut} 说话，松手立刻转写执行。`
+                  }
+                >
+                  <Segmented<VoiceEngineMode>
+                    label="交互模式"
+                    value={snap.voiceEngine}
+                    options={VOICE_ENGINE_OPTIONS}
+                    onChange={(v) => void desktopCompanion.setVoiceEngine(v)}
+                  />
+                </Row>
+                <Row
+                  label="250ms 提前转写预热"
+                  description="自动收音停顿 250ms 时并发启动识别，说完直接复用结果。"
+                >
+                  <Toggle
+                    label="250ms 提前转写预热"
+                    on={snap.earlyTranscribe}
+                    disabled={snap.voiceEngine === "realtime-live"}
+                    onChange={(v) => desktopCompanion.setEarlyTranscribe(v)}
+                  />
+                </Row>
+                <Row
+                  label="原生麦克风通道"
+                  description={
+                    snap.micOpen
+                      ? "AudioQueue 24kHz 正在收音，电平直接驱动原生悬浮层 60Hz 动画。"
+                      : "点击即可快速验证本机原生 CoreAudio 麦克风采集。"
+                  }
+                >
+                  <SecondaryButton onClick={() => void desktopCompanion.toggleMic()}>
+                    {snap.micOpen ? (
+                      <MicOff className="size-3.5" strokeWidth={1.75} />
+                    ) : (
+                      <Mic className="size-3.5" strokeWidth={1.75} />
+                    )}
+                    {snap.micOpen ? "停止收音" : "测试原生收音"}
+                  </SecondaryButton>
+                </Row>
+              </Group>
+
+              <Group
+                title="实时多模态 Live 引擎"
+                description="复用 Orbit 已配置的 Google、OpenAI 或通义千问 API Key，支持语义点击、视觉核验与后台长任务委托。"
+                action={
+                  <span className="font-mono text-2xs tabular-nums text-ink-3">
+                    {readyLiveCount}/{liveOptions.length} 已就绪
+                  </span>
+                }
+              >
+                <div className="divide-y divide-line">
+                  {liveOptions.map((opt) => {
+                    const selected = snap.liveProvider === opt.id;
+                    const brand = liveBrandMeta(opt.id);
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => desktopCompanion.setLiveProvider(opt.id)}
+                        className={`flex w-full items-center gap-3 px-4 py-3 text-left transition-colors ${
+                          selected ? "bg-selection" : "hover:bg-fill"
+                        }`}
+                      >
+                        <ProviderMark id={brand.providerId} name={brand.providerName} />
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-ui font-medium text-ink-1">{opt.label}</span>
+                            {opt.fullDuplex ? (
+                              <span className="rounded border border-line bg-fill px-1.5 py-px font-mono text-[10px] text-ink-2">
+                                全双工
+                              </span>
+                            ) : null}
+                          </div>
+                          <div className="mt-0.5 truncate text-xs text-ink-3">{opt.detail}</div>
+                        </div>
+                        <StatusMeta ok={opt.ready} />
+                        <span className="grid size-4 shrink-0 place-items-center text-ink-1">
+                          {selected ? <Check className="size-3.5" strokeWidth={2.25} /> : null}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <Row
+                  label="Live 模式语音朗读回复"
+                  description="默认关闭，仅通过屏幕气泡与答案卡片静默回复；开启后通过 CoreAudio 流式发声并支持开口打断。"
+                >
+                  <Toggle
+                    label="Live 模式语音朗读回复"
+                    on={snap.liveSpeak}
+                    onChange={(v) => desktopCompanion.setLiveSpeak(v)}
+                  />
+                </Row>
+              </Group>
+
+              <Group
+                title="语音识别引擎（STT）"
+                description="用于按住说话与自动收音模式，自动过滤静音与背景噪音幻觉词。"
+                action={
+                  <SecondaryButton onClick={() => void handleTestStt()} disabled={testingStt}>
+                    <RefreshCw className={`size-3.5 ${testingStt ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                    {testingStt ? "测速中…" : "测试连通"}
+                  </SecondaryButton>
+                }
+              >
+                <div className="divide-y divide-line">
                   {sttOptions.map((opt) => {
                     const selected = snap.sttMode === opt.id;
                     return (
-                      <div key={opt.id} className="flex flex-col gap-2 px-4 py-3">
-                        <div className="flex items-start justify-between gap-3">
-                          <label className="flex cursor-pointer items-start gap-2.5">
-                            <input
-                              type="radio"
-                              name="desktop-stt-mode"
-                              checked={selected}
-                              onChange={() => desktopCompanion.setSttMode(opt.id)}
-                              className="mt-0.5 accent-accent"
-                            />
-                            <div>
-                              <div className="text-xs font-medium text-ink-1">{opt.label}</div>
-                              <div className="mt-0.5 text-2xs text-ink-3">{opt.detail}</div>
-                            </div>
-                          </label>
-                          <span
-                            className={`shrink-0 rounded-full px-2 py-0.5 text-2xs font-medium ${
-                              opt.ready
-                                ? "bg-emerald-500/12 text-emerald-400"
-                                : "bg-fill text-ink-3"
-                            }`}
-                          >
-                            {opt.ready ? "已就绪" : "未配置"}
+                      <div key={opt.id} className={selected ? "bg-selection/70" : ""}>
+                        <button
+                          type="button"
+                          onClick={() => desktopCompanion.setSttMode(opt.id)}
+                          className="flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-fill"
+                        >
+                          <SttBrandMark id={opt.id} />
+                          <div className="min-w-0 flex-1">
+                            <div className="truncate text-ui font-medium text-ink-1">{opt.label}</div>
+                            <div className="mt-0.5 truncate text-xs text-ink-3">{opt.detail}</div>
+                          </div>
+                          <StatusMeta ok={opt.ready} />
+                          <span className="grid size-4 shrink-0 place-items-center text-ink-1">
+                            {selected ? <Check className="size-3.5" strokeWidth={2.25} /> : null}
                           </span>
-                        </div>
+                        </button>
 
                         {opt.id === "volcengine-speech" && selected && !opt.ready ? (
-                          <div className="ml-6 flex items-center gap-2 pt-1">
+                          <div className="flex items-center gap-2 border-t border-line px-4 py-2.5 pl-11">
                             <Input
                               type="password"
                               value={volcKeyDraft}
                               onChange={(e) => setVolcKeyDraft(e.target.value)}
-                              placeholder="粘贴火山豆包语音控制台 X-Api-Key（开通后享 200ms 实时字幕）"
+                              placeholder="粘贴火山豆包语音控制台 X-Api-Key"
                               className="flex-1"
                             />
                             <SecondaryButton
@@ -778,208 +1004,183 @@ export function DesktopCompanionPage() {
                     );
                   })}
                 </div>
-                <SettingRow
-                  title="识别语言偏好"
-                  description="默认自动识别中英文混说；纯中文场景固定为「中文」可进一步减少误判。"
-                  control={
-                    <Segmented<SttLanguage>
-                      value={snap.sttLanguage}
-                      options={[
-                        { id: "auto", label: "自动中英" },
-                        { id: "zh", label: "中文" },
-                        { id: "en", label: "English" },
-                      ]}
-                      onChange={(v) => desktopCompanion.setSttLanguage(v)}
-                    />
-                  }
-                />
-              </SectionCard>
+                <Row
+                  label="识别语言偏好"
+                  description="纯中文场景固定为中文可进一步减少中英混判。"
+                >
+                  <Segmented<SttLanguage>
+                    label="识别语言偏好"
+                    value={snap.sttLanguage}
+                    options={STT_LANGUAGE_OPTIONS}
+                    onChange={(v) => desktopCompanion.setSttLanguage(v)}
+                  />
+                </Row>
+              </Group>
 
-              <SectionCard
-                title="麦克风输入"
-                right={
-                  <button
-                    type="button"
-                    onClick={() => void desktopCompanion.refreshMicrophones()}
-                    className="flex items-center gap-1 rounded-md px-2 py-0.5 text-2xs text-ink-3 hover:bg-fill hover:text-ink-1"
-                  >
-                    <RefreshCw className="size-3" />
-                    刷新设备
-                  </button>
-                }
-              >
-                <div className="flex flex-col gap-3 px-4 py-3">
-                  <div className="flex items-center gap-2">
-                    <select
-                      value={snap.microphoneId}
-                      onChange={(e) => void desktopCompanion.setMicrophoneId(e.target.value)}
-                      className="h-8 flex-1 rounded-lg border border-stroke bg-surface px-2.5 text-xs text-ink-1 outline-none focus:border-accent"
-                    >
-                      <option value="">跟随 macOS 系统默认输入</option>
-                      {snap.microphones.map((m) => (
-                        <option key={m.deviceId} value={m.deviceId}>
-                          {m.label}
-                        </option>
-                      ))}
-                    </select>
-                    <SecondaryButton onClick={() => void desktopCompanion.toggleMic()}>
-                      {snap.micOpen ? "停止试麦" : "打开试麦"}
-                    </SecondaryButton>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    <span className="w-14 shrink-0 text-2xs text-ink-3">实时电平</span>
-                    <div className="h-2 flex-1 overflow-hidden rounded-full bg-fill">
-                      <div
-                        className="h-full rounded-full bg-emerald-400 transition-[width] duration-75"
-                        style={{ width: `${Math.round(snap.micLevel * 100)}%` }}
-                      />
-                    </div>
-                    <span className="w-9 text-right font-mono text-2xs tabular-nums text-ink-3">
-                      {Math.round(snap.micLevel * 100)}%
+              <Group title="语音播报（TTS）">
+                <Row
+                  label="播报引擎"
+                  description={
+                    <span className="inline-flex items-center gap-1.5">
+                      {snap.ttsMode === "volcengine" ? (
+                        <ProviderMark id="volcengine" name="Volcengine" />
+                      ) : snap.ttsMode === "system" ? (
+                        <AppWindow className="size-3.5 text-ink-2" strokeWidth={1.75} />
+                      ) : null}
+                      <span>
+                        {snap.ttsMode === "volcengine"
+                          ? `火山 Seed-TTS 通过原生 ${isWindows ? "WinMM" : "CoreAudio"} 24kHz 流式直出，可毫秒级打断。`
+                          : snap.ttsMode === "system"
+                            ? `使用 ${osLabel} 本地系统语音合成，零网络延迟。`
+                            : "仅在屏幕浮层气泡中展示文字回复。"}
+                      </span>
                     </span>
-                  </div>
-                </div>
-              </SectionCard>
-
-              <SectionCard title="语音播报（TTS）">
-                <SettingRow
-                  title="播报方式"
-                  description="任务完成后在 Orbit Logo 旁展示气泡，同时用自然语音简短回复你。"
-                  control={
-                    <Segmented<TtsMode>
-                      value={snap.ttsMode}
-                      options={[
-                        { id: "system", label: "macOS 系统" },
-                        { id: "volcengine", label: "火山 Seed-TTS" },
-                        { id: "off", label: "静音" },
-                      ]}
-                      onChange={(v) => desktopCompanion.setTtsMode(v)}
-                    />
                   }
-                />
-                <SettingRow
-                  title="播报语速"
-                  description={`当前倍率：${snap.ttsRate.toFixed(2)}×（推荐 1.05×–1.20× 更利落）`}
-                  control={
-                    <div className="flex items-center gap-3">
-                      <input
-                        type="range"
-                        min={0.6}
-                        max={1.6}
-                        step={0.05}
-                        value={snap.ttsRate}
-                        onChange={(e) => desktopCompanion.setTtsRate(Number(e.target.value))}
-                        className="w-28 accent-accent"
-                      />
-                      <SecondaryButton onClick={() => void handleTestSpeak()} disabled={testingTts}>
-                        <Volume2 className="mr-1 size-3.5" />
-                        {testingTts ? "播报中…" : "试听"}
-                      </SecondaryButton>
-                    </div>
-                  }
-                />
-              </SectionCard>
-            </>
+                >
+                  <Segmented<TtsMode>
+                    label="播报引擎"
+                    value={snap.ttsMode}
+                    options={TTS_MODE_OPTIONS}
+                    onChange={(v) => desktopCompanion.setTtsMode(v)}
+                  />
+                </Row>
+                <Row
+                  label="播报语速"
+                  description="推荐 1.05× 到 1.20×，节奏更利落。"
+                >
+                  <Slider
+                    label="播报语速"
+                    value={snap.ttsRate}
+                    display={`${snap.ttsRate.toFixed(2)}×`}
+                    min={0.6}
+                    max={1.6}
+                    step={0.05}
+                    onChange={(v) => desktopCompanion.setTtsRate(v)}
+                  />
+                  <SecondaryButton onClick={() => void handleTestSpeak()} disabled={testingTts}>
+                    <Volume2 className="size-3.5" strokeWidth={1.75} />
+                    {testingTts ? "播报中…" : "试听"}
+                  </SecondaryButton>
+                </Row>
+              </Group>
+            </div>
           ) : null}
 
           {/* ================= TAB: MODELS ================= */}
           {tab === "models" ? (
-            <>
-              <SectionCard
-                title="视觉决策模型（自动复用 Orbit 已有配置）"
-                right={
-                  <button
-                    type="button"
-                    onClick={() => void desktopCompanion.refreshCapabilities()}
-                    className="flex items-center gap-1 rounded-md px-2 py-0.5 text-2xs text-ink-3 hover:bg-fill hover:text-ink-1"
-                  >
-                    <RefreshCw className="size-3" />
+            <div>
+              <Group
+                title="视觉决策模型"
+                description="自动复用 Orbit 已配置的 Provider 与 API Key；实时 Live 委托的长任务也会调用该规划器。"
+                action={
+                  <SecondaryButton onClick={() => void desktopCompanion.refreshCapabilities()}>
+                    <RefreshCw className="size-3.5" strokeWidth={1.75} />
                     刷新模型
-                  </button>
+                  </SecondaryButton>
                 }
               >
-                <div className="flex flex-col gap-2.5 px-4 py-3.5">
-                  <div className="flex items-center justify-between">
-                    <span className="text-xs font-medium text-ink-1">当前使用的视觉规划模型</span>
-                    <span className="text-2xs text-emerald-400">
-                      已检测到 {readyVisionModels.length} 个已配 Key 的模型
+                <Row
+                  label={
+                    <span className="inline-flex items-center gap-2">
+                      <ProviderMark id={snap.provider} name={snap.provider} />
+                      <span>当前规划模型</span>
                     </span>
-                  </div>
-                  <select
+                  }
+                  description={`已检测到 ${readyVisionModels.length} 个可用视觉模型，支持火山豆包、OpenAI、Anthropic 与 Google Gemini 全协议流式规划。`}
+                >
+                  <Select
+                    label="视觉规划模型"
                     value={`${snap.provider}::${snap.model}`}
-                    onChange={(e) => {
-                      const [provider, model] = e.target.value.split("::");
+                    options={visionSelectOptions}
+                    width={340}
+                    className="w-64 max-w-full"
+                    onChange={(val) => {
+                      const [provider, model] = val.split("::");
                       if (provider && model) desktopCompanion.setVisionModel(provider, model);
                     }}
-                    className="h-9 w-full rounded-lg border border-stroke bg-surface px-3 text-xs text-ink-1 outline-none focus:border-accent"
-                  >
-                    {readyVisionModels.length > 0 ? (
-                      readyVisionModels.map((m) => (
-                        <option key={`${m.provider}::${m.model}`} value={`${m.provider}::${m.model}`}>
-                          {m.recommended ? "★ " : ""}{m.label}
-                        </option>
-                      ))
-                    ) : (
-                      <option value={`${snap.provider}::${snap.model}`}>
-                        {snap.provider} / {snap.model}
-                      </option>
-                    )}
-                  </select>
-                  <p className="text-2xs leading-relaxed text-ink-3">
-                    默认优先选择实测最快的火山引擎 <code className="text-ink-2">doubao-seed-2-0-mini</code>（首字 ~0.7–1.0s）与 <code className="text-ink-2">doubao-seed-2-1-lite</code>（~1.2s），支持非思考极速模式与 SSE 流式指令输出。
-                  </p>
-                </div>
-              </SectionCard>
+                  />
+                </Row>
 
-              <SectionCard title="极速响应优化引擎">
-                <SettingRow
-                  title="SSE 边规划边执行（首行即动）"
-                  description="无需等待视觉模型输出完整回复，第一条指令到达的瞬间 Orbit Logo 立刻起飞执行，首动体感提速 40%–60%。"
-                  control={
-                    <ToggleSwitch
-                      checked={snap.streamPlanner}
-                      onChange={(v) => desktopCompanion.setStreamPlanner(v)}
-                    />
-                  }
-                />
-                <SettingRow
-                  title="注入 macOS 原生控件树（#N 精准点击）"
-                  description="通过辅助功能同步提取前台窗口按钮与输入框编号（#1、#2…），点击更准、不再盲猜像素坐标。"
-                  control={
-                    <ToggleSwitch
-                      checked={snap.useAxElements}
-                      onChange={(v) => desktopCompanion.setUseAxElements(v)}
-                    />
-                  }
-                />
-                <SettingRow
-                  title="关闭视觉模型慢思考（火山方舟极速档）"
-                  description="为豆包视觉模型传入 thinking: disabled，直接输出动作指令，避免内部长推理拖慢响应。"
-                  control={
-                    <ToggleSwitch
-                      checked={snap.fastThinkingOff}
-                      onChange={(v) => desktopCompanion.setFastThinkingOff(v)}
-                    />
-                  }
-                />
-                <SettingRow
-                  title="后台预热截屏缓存"
-                  description="开启桌面操控期间以 1.5fps 在后台低负载预热屏幕与控件树，开口发出指令时首轮截屏耗时接近 0ms。"
-                  control={
-                    <span className="rounded-full bg-emerald-500/12 px-2.5 py-0.5 text-2xs font-medium text-emerald-400">
-                      自动启用
-                    </span>
-                  }
-                />
-              </SectionCard>
-            </>
+                {readyVisionModels.length > 0 ? (
+                  <div className="border-t border-line px-4 py-3">
+                    <div className="mb-2 text-2xs font-medium text-ink-3">已就绪视觉模型快选</div>
+                    <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                      {readyVisionModels.slice(0, 6).map((m) => {
+                        const selected = m.provider === snap.provider && m.model === snap.model;
+                        return (
+                          <button
+                            key={`${m.provider}::${m.model}`}
+                            type="button"
+                            onClick={() => desktopCompanion.setVisionModel(m.provider, m.model)}
+                            className={`flex items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                              selected
+                                ? "border-line-strong bg-selection text-ink-1"
+                                : "border-line bg-transparent text-ink-2 hover:bg-fill hover:text-ink-1"
+                            }`}
+                          >
+                            <ModelLogo modelId={m.model} size={18} />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate text-xs font-medium text-ink-1">{m.label}</div>
+                              <div className="truncate font-mono text-[10px] text-ink-3">
+                                {m.provider}
+                                {m.recommended ? " · 推荐" : ""}
+                              </div>
+                            </div>
+                            {selected ? <Check className="size-3.5 shrink-0 text-ink-1" strokeWidth={2.25} /> : null}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
+              </Group>
+
+              <Group title="视觉与执行加速">
+                <Row
+                  label="SSE 边规划边执行"
+                  description="第一条完整指令流式到达即刻起飞执行，并自动丢弃截断尾行。"
+                >
+                  <Toggle
+                    label="SSE 边规划边执行"
+                    on={snap.streamPlanner}
+                    onChange={(v) => desktopCompanion.setStreamPlanner(v)}
+                  />
+                </Row>
+                <Row
+                  label="原生控件树注入（150 控件 · 浮层优先）"
+                  description="优先索引打开的菜单、弹窗与按钮，支持语义定位与精准点击。"
+                >
+                  <Toggle
+                    label="原生控件树注入"
+                    on={snap.useAxElements}
+                    onChange={(v) => desktopCompanion.setUseAxElements(v)}
+                  />
+                </Row>
+                <Row
+                  label="关闭慢思考（极速档）"
+                  description="为豆包、Gemini 与通义模型关闭内部长推理，直接输出动作指令。"
+                >
+                  <Toggle
+                    label="关闭慢思考"
+                    on={snap.fastThinkingOff}
+                    onChange={(v) => desktopCompanion.setFastThinkingOff(v)}
+                  />
+                </Row>
+                <Row
+                  label="ScreenCaptureKit 持续帧环与硬件 JPEG"
+                  description="GPU 硬件缩放至 1280px + ImageIO 编码（~6ms）+ 像素变化门控。"
+                >
+                  <StatusMeta ok okText="原生启用" />
+                </Row>
+              </Group>
+            </div>
           ) : null}
 
           {/* ================= TAB: SAFETY ================= */}
           {tab === "safety" ? (
-            <>
-              <SectionCard title="操控模式与权限边界">
-                <div className="grid grid-cols-3 gap-2 p-4">
+            <div>
+              <Group title="操控模式与权限边界">
+                <div className="grid grid-cols-1 gap-2 border-b border-line p-4 sm:grid-cols-3">
                   {MODE_OPTIONS.map((opt) => {
                     const locked = !snap.driveAllowed && opt.id === "drive";
                     const selected = snap.mode === opt.id;
@@ -989,215 +1190,258 @@ export function DesktopCompanionPage() {
                         type="button"
                         disabled={locked}
                         onClick={() => desktopCompanion.setMode(opt.id)}
-                        className={`flex flex-col gap-0.5 rounded-xl border px-3 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                        className={`flex flex-col gap-1 rounded-lg border px-3 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                           selected
-                            ? "border-accent/60 bg-accent/12 text-ink-1"
-                            : "border-stroke bg-surface/40 text-ink-2 hover:bg-fill"
+                            ? "border-line-strong bg-selection text-ink-1"
+                            : "border-line bg-transparent text-ink-2 hover:bg-fill hover:text-ink-1"
                         }`}
                       >
-                        <span className="text-xs font-semibold">{opt.label}</span>
-                        <span className="text-2xs text-ink-3">{opt.desc}</span>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-semibold text-ink-1">{opt.label}</span>
+                          {selected ? <Check className="size-3.5 text-ink-1" strokeWidth={2.25} /> : null}
+                        </div>
+                        <span className="text-2xs leading-relaxed text-ink-3">{opt.desc}</span>
                       </button>
                     );
                   })}
                 </div>
-                <SettingRow
-                  title="允许真实控制鼠标与键盘"
-                  description="关闭后锁定为安全观察模式（仅支持「指路」画框与「演练」动画），任何情况下都不触发键鼠。"
-                  control={
-                    <ToggleSwitch
-                      checked={snap.driveAllowed}
-                      onChange={(v) => desktopCompanion.setDriveAllowed(v)}
-                    />
-                  }
-                />
-              </SectionCard>
+                <Row
+                  label="允许真实控制鼠标与键盘"
+                  description="关闭后锁定为安全观察模式，任何情况下都不发送键鼠事件。"
+                >
+                  <Toggle
+                    label="允许真实控制鼠标与键盘"
+                    on={snap.driveAllowed}
+                    onChange={(v) => desktopCompanion.setDriveAllowed(v)}
+                  />
+                </Row>
+              </Group>
 
-              <SectionCard title="接管与高风险确认">
-                <SettingRow
-                  title="抢回鼠标自动暂停（接管检测）"
-                  description="当 Orbit 正在操作桌面时，只要你手动大幅移动鼠标，立即暂停任务把控制权交还给你。"
-                  control={
-                    <Segmented<TakeoverPreset>
-                      value={snap.takeoverTolerance}
-                      options={[
-                        { id: "off", label: "关闭" },
-                        { id: "standard", label: "标准" },
-                        { id: "sensitive", label: "灵敏" },
-                      ]}
-                      onChange={(v) => desktopCompanion.setTakeoverTolerance(v)}
-                    />
-                  }
-                />
-                <SettingRow
-                  title="高风险操作前弹出确认胶囊"
-                  description="在微信/钉钉按回车发消息、删除文件或执行敏感终端命令前，屏幕浮出确认胶囊等你批准（也可口头说「可以」）。"
-                  control={
-                    <ToggleSwitch
-                      checked={snap.confirmRisky}
-                      onChange={(v) => desktopCompanion.setConfirmRisky(v)}
-                    />
-                  }
-                />
-                <SettingRow
-                  title="确认胶囊自动取消倒计时"
-                  description={`超时未确认则自动取消操作（鼠标悬停在胶囊上会自动暂停倒计时）：${snap.confirmTimeoutSecs} 秒`}
-                  control={
-                    <input
-                      type="range"
-                      min={3}
-                      max={30}
-                      step={1}
-                      value={snap.confirmTimeoutSecs}
-                      disabled={!snap.confirmRisky}
-                      onChange={(e) => desktopCompanion.setConfirmTimeoutSecs(Number(e.target.value))}
-                      className="w-32 accent-accent disabled:opacity-40"
-                    />
-                  }
-                />
-              </SectionCard>
+              <Group title="接管与高风险确认">
+                <Row
+                  label="硬件级真人接管检测"
+                  description="通过 CGEventTap 精准区分真人硬件输入与 Orbit 合成事件，一动即暂停。"
+                >
+                  <Segmented<TakeoverPreset>
+                    label="硬件级真人接管检测"
+                    value={snap.takeoverTolerance}
+                    options={TAKEOVER_OPTIONS}
+                    onChange={(v) => desktopCompanion.setTakeoverTolerance(v)}
+                  />
+                </Row>
+                <Row
+                  label="高风险操作前弹出确认胶囊"
+                  description="发消息、提交、删除或关闭窗口前虚线预览目标，并附带 0.5s 防自点击稳定期。"
+                >
+                  <Toggle
+                    label="高风险操作前弹出确认胶囊"
+                    on={snap.confirmRisky}
+                    onChange={(v) => desktopCompanion.setConfirmRisky(v)}
+                  />
+                </Row>
+                <Row
+                  label="确认胶囊超时自动取消"
+                  description="鼠标悬停在胶囊上自动暂停倒计时，超时安全取消操作。"
+                >
+                  <Slider
+                    label="确认胶囊超时"
+                    value={snap.confirmTimeoutSecs}
+                    display={`${snap.confirmTimeoutSecs}s`}
+                    min={3}
+                    max={30}
+                    step={1}
+                    disabled={!snap.confirmRisky}
+                    onChange={(v) => desktopCompanion.setConfirmTimeoutSecs(v)}
+                  />
+                </Row>
+              </Group>
 
-              <SectionCard title="始终生效的硬性护栏">
-                <div className="px-4 py-3 text-2xs leading-relaxed text-ink-3">
-                  • 永远拦截系统级危险快捷键（锁屏 <code className="text-ink-2">⌃⌘Q</code>、强制退出 <code className="text-ink-2">⌥⌘Esc</code>、注销与关机组合）。<br />
-                  • 屏幕上的文字始终被标记为不可信数据，防止网页或聊天内容注入恶意操作。<br />
-                  • 任何时刻连按两次 <code className="text-ink-2">Esc</code> 均会毫秒级中断任务并停止播报。
+              <Group title="始终生效的硬性护栏">
+                <Row
+                  label="系统级危险快捷键拦截"
+                  description="永久拒绝锁屏、强制退出、注销与关机组合，且支持多读法终端反混淆拦截。"
+                >
+                  {isWindows ? (
+                    <>
+                      <Keycap>Ctrl+Alt+Del</Keycap>
+                      <Keycap>Shift+Del</Keycap>
+                    </>
+                  ) : (
+                    <>
+                      <Keycap>⌃⌘Q</Keycap>
+                      <Keycap>⌥⌘Esc</Keycap>
+                    </>
+                  )}
+                </Row>
+                <Row
+                  label="关闭窗口与退出应用"
+                  description="无论是否关闭普通确认开关，关闭窗口或退出整个应用始终弹窗确认。"
+                >
+                  {isWindows ? (
+                    <>
+                      <Keycap>Ctrl+W</Keycap>
+                      <Keycap>Alt+F4</Keycap>
+                    </>
+                  ) : (
+                    <>
+                      <Keycap>⌘W</Keycap>
+                      <Keycap>⌘Q</Keycap>
+                    </>
+                  )}
+                </Row>
+                <div className="px-4 py-2.5">
+                  <Disclosure title="查看完整安全规则明细">
+                    <ul className="space-y-1.5 pl-4 text-xs leading-relaxed text-ink-3 list-disc">
+                      <li>终端整行追踪器（TypedLineTracker）拦截 `rm -rf`、`curl | sh`、`sudo`、`powershell -enc`、`diskpart` 与环境变量拼接绕过，超长行自动升级确认。</li>
+                      <li>确认胶囊前 0.5s 拒绝点击，并核验底层输入标签（macOS CGEvent / Windows dwExtraInfo），彻底阻断 AI 自点击允许按钮。</li>
+                      <li>跨进程 `acting.lock` 文件锁确保同一时刻最多只有一个代理操作桌面。</li>
+                    </ul>
+                  </Disclosure>
                 </div>
-              </SectionCard>
-            </>
+              </Group>
+            </div>
           ) : null}
 
           {/* ================= TAB: SHORTCUTS ================= */}
           {tab === "shortcuts" ? (
-            <>
-              <SectionCard title="自定义语音触发快捷键">
-                <SettingRow
-                  title="按住说话 / 打断任务快捷键"
+            <div>
+              <Group title="语音触发快捷键">
+                <Row
+                  label="按住说话 / 实时打断"
                   description={
                     recordingShortcut
                       ? "请按下包含修饰键（Ctrl / Option / Shift / Command）的组合键，按 Esc 取消。"
-                      : "在任意应用中按住即可说话；免按住模式下按下可立即打断当前动作并重新聆听。"
+                      : "任意应用中按住说话；实时模式下按下可立即打断当前动作。"
                   }
-                  control={
-                    <div className="flex items-center gap-2">
-                      <kbd className="rounded-lg border border-stroke bg-fill px-2.5 py-1 font-mono text-xs text-ink-1">
-                        {recordingShortcut ? "等待按键…" : snap.talkShortcut}
-                      </kbd>
-                      <SecondaryButton onClick={() => setRecordingShortcut((v) => !v)}>
-                        {recordingShortcut ? "取消" : "录制快捷键"}
-                      </SecondaryButton>
-                    </div>
-                  }
-                />
-              </SectionCard>
+                >
+                  <Keycap>{recordingShortcut ? "等待按键…" : snap.talkShortcut}</Keycap>
+                  <SecondaryButton onClick={() => setRecordingShortcut((v) => !v)}>
+                    {recordingShortcut ? "取消" : "录制快捷键"}
+                  </SecondaryButton>
+                </Row>
+              </Group>
 
-              <SectionCard title="全局安全与导航快捷键">
-                <SettingRow
-                  title="全局毫秒级急停"
-                  description="无论当前焦点在哪个应用，连按两次立即停止操控、释放键鼠并静音。"
-                  control={
-                    <kbd className="rounded-lg border border-stroke bg-fill px-2.5 py-1 font-mono text-xs text-ink-1">
-                      Esc × 2
-                    </kbd>
-                  }
-                />
-                <SettingRow
-                  title="备选急停组合键"
-                  description="当输入监控权限暂未开启时的全局快捷键急停通道。"
-                  control={
-                    <kbd className="rounded-lg border border-stroke bg-fill px-2.5 py-1 font-mono text-xs text-ink-1">
-                      Ctrl+Shift+Escape
-                    </kbd>
-                  }
-                />
-                <SettingRow
-                  title="恢复 Orbit 主窗口"
-                  description="直接对它说「回到 Orbit」，或点击桌面底部悬浮控制栏右侧的「回到 Orbit」。"
-                  control={
-                    <span className="rounded-lg border border-stroke bg-fill/60 px-2.5 py-1 text-2xs text-ink-2">
-                      语音或悬浮底栏
-                    </span>
-                  }
-                />
-              </SectionCard>
-            </>
+              <Group title="全局安全与导航快捷键">
+                <Row
+                  label="毫秒级硬件急停"
+                  description="无论当前焦点在哪个应用，连按两次立即终止操作、释放卡住的键鼠并清空播报。"
+                >
+                  <Keycap>Esc × 2</Keycap>
+                </Row>
+                <Row
+                  label="备选急停组合键"
+                  description="输入监控权限暂未开启时的全局急停通道。"
+                >
+                  <Keycap>Ctrl+Shift+Escape</Keycap>
+                </Row>
+                <Row
+                  label="回到 Orbit 主窗口"
+                  description="口头说「回到 Orbit」，或点击桌面悬浮控制栏右侧的「回到 Orbit」。"
+                >
+                  <span className="inline-flex items-center gap-1.5 text-xs text-ink-3">
+                    <CursorMagicSelection className="size-3.5" strokeWidth={1.75} />
+                    语音或悬浮底栏
+                  </span>
+                </Row>
+              </Group>
+            </div>
           ) : null}
 
           {/* ================= TAB: PRIVACY & PERMISSIONS ================= */}
           {tab === "privacy" ? (
-            <>
-              <SectionCard title="屏幕与数据隐私">
-                <SettingRow
-                  title="让视觉模型看到 Orbit 悬浮层与标注"
-                  description="默认关闭（推荐）：开启 macOS 防截屏保护，发给云端视觉模型的截图完全不包含 Orbit 徽标、气泡与底部控制栏，避免画面自干扰与泄露字幕。"
-                  control={
-                    <ToggleSwitch
-                      checked={snap.letModelSeeOverlay}
-                      onChange={(v) => desktopCompanion.setLetModelSeeOverlay(v)}
-                    />
+            <div>
+              <Group title="画面隐私与密码隔离">
+                <Row
+                  label="让视觉模型看到 Orbit 悬浮层"
+                  description={
+                    isWindows
+                      ? "默认关闭：Win32 悬浮窗口启用 WDA_EXCLUDEFROMCAPTURE 防截屏隔离，避免画面自干扰。"
+                      : "默认关闭：ScreenCaptureKit 窗口级过滤与系统防截屏双重隔离，避免画面自干扰。"
                   }
-                />
-                <div className="px-4 py-3 text-2xs leading-relaxed text-ink-3">
-                  • 桌面操控与 Orbit 代码会话完全隔离，截图与口语指令不会污染你的项目聊天记录。<br />
-                  • 仅在开启桌面操控期间按需捕获屏幕，退出桌面操控后立即清空后台截屏缓存与麦克风会话。
-                </div>
-              </SectionCard>
+                >
+                  <Toggle
+                    label="让视觉模型看到 Orbit 悬浮层"
+                    on={snap.letModelSeeOverlay}
+                    onChange={(v) => desktopCompanion.setLetModelSeeOverlay(v)}
+                  />
+                </Row>
+                <Notice>
+                  {isWindows
+                    ? "检测到焦点位于密码框（ES_PASSWORD）时，会在 JPEG 编码前自动涂黑密码区；若无法读取坐标，直接暂停发送截图（Fail-Closed）。退出桌面操控后立即释放 GDI 截屏流与 WinMM 麦克风。"
+                    : "检测到焦点位于密码框（AXSecureTextField）或系统安全输入时，会在 JPEG 编码前自动涂黑密码区；若无法读取坐标，直接暂停发送截图（Fail-Closed）。退出桌面操控后立即释放截屏流与 CoreAudio 麦克风。"}
+                </Notice>
+              </Group>
 
-              <SectionCard
-                title="macOS 系统权限体检"
-                right={
-                  <button
-                    type="button"
-                    onClick={() => void desktopCompanion.refreshPermissions()}
-                    className="flex items-center gap-1 rounded-md px-2 py-0.5 text-2xs text-ink-3 hover:bg-fill hover:text-ink-1"
-                  >
-                    <RefreshCw className="size-3" />
+              <Group
+                title={`${osLabel} 系统权限`}
+                action={
+                  <SecondaryButton onClick={() => void desktopCompanion.refreshPermissions()}>
+                    <RefreshCw className="size-3.5" strokeWidth={1.75} />
                     重新检测
-                  </button>
+                  </SecondaryButton>
                 }
               >
-                <PermRow
-                  label="辅助功能（Accessibility）"
+                <PermissionRow
+                  label={isWindows ? "原生键鼠与控件访问（SendInput / Win32）" : "辅助功能（Accessibility）"}
                   detail={
-                    snap.permissions?.accessibility
-                      ? "已就绪：可真实点击、输入与读取原生控件树。"
-                      : "未授权时 macOS 会静默拦截所有键鼠！若系统设置里 Orbit 已勾选但仍显示橙灯，请先选中 Orbit 点底部减号（−）删除旧项，再点加号（+）重新添加当前 Orbit。"
+                    isWindows
+                      ? "Windows 下原生 SendInput 与控件遍历开箱即用；操控管理员提权窗口时请以管理员身份运行 Orbit。"
+                      : snap.permissions?.accessibility
+                        ? "已就绪，可发送原生键鼠事件、检测密码框并读取控件树。"
+                        : "未授权时 macOS 会静默拦截键鼠。如已勾选仍未生效，请删除旧项后重新添加当前 Orbit。"
                   }
                   ok={snap.permissions?.accessibility === true}
                   onFix={() => void desktopCompanion.openPermissionSettings("accessibility")}
                 />
-                <PermRow
-                  label="屏幕录制（Screen Recording）"
-                  detail="用于捕获当前屏幕画面交给视觉模型理解桌面状态。"
+                <PermissionRow
+                  label={isWindows ? "桌面画面捕获（Multi-Monitor GDI）" : "屏幕录制（Screen Recording）"}
+                  detail={
+                    isWindows
+                      ? "多显示器 4fps 变化检测截屏流 + 密码框自动涂黑，免系统弹窗即可使用。"
+                      : "用于 ScreenCaptureKit 低延迟捕获桌面画面。"
+                  }
                   ok={snap.permissions?.screenRecording === true}
                   onFix={() => void desktopCompanion.openPermissionSettings("screen-recording")}
                 />
-                <PermRow
-                  label="输入监控（Input Monitoring）"
-                  detail="用于全局监听 Esc ×2 毫秒级急停事件。"
+                <PermissionRow
+                  label={isWindows ? "全局低级钩子（WH_KEYBOARD_LL / WH_MOUSE_LL）" : "输入监控（Input Monitoring）"}
+                  detail={
+                    isWindows
+                      ? "独立 Win32 消息循环线程监听 Esc ×2 毫秒级急停与真人接管，过滤 Orbit 自身事件标签。"
+                      : "用于 UserInputTap 监听 Esc ×2 急停与真人接管。"
+                  }
                   ok={snap.permissions?.inputMonitoring === true}
                   onFix={() => void desktopCompanion.openPermissionSettings("input-monitoring")}
                 />
-              </SectionCard>
-
-              <SectionCard title="重置">
-                <SettingRow
-                  title="恢复桌面操控默认偏好"
-                  description="将速度、模式、安全倒计时与语音选项还原为推荐默认值（不影响 Orbit API Key）。"
-                  control={
-                    <SecondaryButton
-                      onClick={() => {
-                        desktopCompanion.resetDefaults();
-                        toast.success("已恢复桌面操控默认设置");
-                      }}
-                    >
-                      <RotateCcw className="mr-1.5 size-3.5" />
-                      恢复默认
-                    </SecondaryButton>
+                <PermissionRow
+                  label="麦克风（Microphone）"
+                  detail={
+                    isWindows
+                      ? "用于 WinMM 24kHz 原生语音指令与实时多模态 Live；如无声音请检查 Windows 麦克风隐私开关。"
+                      : "用于 CoreAudio 24kHz 原生语音指令与实时多模态 Live。"
                   }
+                  ok={snap.permissions?.microphone === true}
+                  onFix={() => void desktopCompanion.openPermissionSettings("microphone")}
                 />
-              </SectionCard>
-            </>
+              </Group>
+
+              <Group title="重置">
+                <Row
+                  label="恢复桌面操控默认偏好"
+                  description="还原速度、模式、安全倒计时、快捷键与语音偏好，不影响 Orbit API Key。"
+                >
+                  <SecondaryButton
+                    onClick={() => {
+                      desktopCompanion.resetDefaults();
+                      toast.success("已恢复桌面操控默认设置", { showTimestamp: false });
+                    }}
+                  >
+                    <RotateCcw className="size-3.5" strokeWidth={1.75} />
+                    恢复默认
+                  </SecondaryButton>
+                </Row>
+              </Group>
+            </div>
           ) : null}
         </div>
       </div>

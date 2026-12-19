@@ -54,7 +54,27 @@ const DEFAULT_MODEL_NAME: &str = "bigmodel";
 const DEFAULT_OPENAI_MODEL: &str = "step-asr";
 const DEFAULT_ARK_PROVIDER: &str = "volcengine";
 
-const TRANSPORTS: [&str; 3] = ["volcengine-speech", "ark-audio", "openai-compat"];
+const TRANSPORTS: [&str; 6] = [
+    "volcengine-speech",
+    "ark-audio",
+    "openai-compat",
+    "qwen-omni",
+    "gemini-audio",
+    "local-whisper",
+];
+
+fn speech_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(8))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_nodelay(true)
+            .build()
+            .expect("speech reqwest client")
+    })
+}
 const AUTH_MODES: [&str; 2] = ["api-key", "app-token"];
 const TTS_MODES: [&str; 3] = ["off", "system", "volcengine"];
 
@@ -518,13 +538,10 @@ pub async fn transcribe_audio(
         });
     let mime = mime_type.as_deref().unwrap_or("audio/wav");
     let format = audio_format(mime);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| format!("无法创建网络客户端：{e}"))?;
+    let client = speech_http_client();
     match transport {
-        "qwen-omni" => transcribe_qwen_omni(&client, audio_base64, &format).await,
-        "gemini-audio" => transcribe_gemini_audio(&client, audio_base64, mime).await,
+        "qwen-omni" => transcribe_qwen_omni(client, audio_base64, &format).await,
+        "gemini-audio" => transcribe_gemini_audio(client, audio_base64, mime).await,
         "local-whisper" => {
             let mut local_stored = stored.clone();
             if let Some(obj) = local_stored.as_object_mut() {
@@ -533,11 +550,11 @@ pub async fn transcribe_audio(
                 }
                 obj.entry("model").or_insert_with(|| json!("whisper-1"));
             }
-            transcribe_openai_compat(&client, &local_stored, audio_base64, mime, &format).await
+            transcribe_openai_compat(client, &local_stored, audio_base64, mime, &format).await
         }
-        "openai-compat" => transcribe_openai_compat(&client, &stored, audio_base64, mime, &format).await,
-        "ark-audio" => transcribe_ark_audio(&client, &stored, audio_base64, &format).await,
-        _ => transcribe_volcengine_flash(&client, &stored, audio_base64, &format).await,
+        "openai-compat" => transcribe_openai_compat(client, &stored, audio_base64, mime, &format).await,
+        "ark-audio" => transcribe_ark_audio(client, &stored, audio_base64, &format).await,
+        _ => transcribe_volcengine_flash(client, &stored, audio_base64, &format).await,
     }
 }
 
@@ -596,13 +613,12 @@ async fn transcribe_qwen_omni(
         ));
     }
     let parsed: Value = serde_json::from_str(&raw).map_err(|e| format!("解析通义千问语音响应失败：{e}"))?;
-    let text = parsed
+    let raw_text = parsed
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
-    Ok(json!({ "text": text, "transport": "qwen-omni" }))
+        .unwrap_or("");
+    let text = clean_stt_transcript(raw_text);
+    Ok(json!({ "text": text, "noSpeech": text.is_empty(), "transport": "qwen-omni" }))
 }
 
 /// 复用 Orbit 已配置的 Google Key，调用 Gemini 2.5 Flash 原生 inlineData 音频转写。
@@ -616,7 +632,7 @@ async fn transcribe_gemini_audio(
     let base_url = models_provider_base_url("Google")
         .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".into());
     let url = format!(
-        "{}/models/gemini-2.5-flash:generateContent?key={key}",
+        "{}/models/gemini-2.5-flash:generateContent",
         base_url.trim_end_matches('/')
     );
     let body = json!({
@@ -638,6 +654,7 @@ async fn transcribe_gemini_audio(
     });
     let response = client
         .post(&url)
+        .header("x-goog-api-key", &key)
         .json(&body)
         .send()
         .await
@@ -651,7 +668,7 @@ async fn transcribe_gemini_audio(
         ));
     }
     let parsed: Value = serde_json::from_str(&raw).map_err(|e| format!("解析 Gemini 语音响应失败：{e}"))?;
-    let text = parsed
+    let raw_text = parsed
         .pointer("/candidates/0/content/parts")
         .and_then(Value::as_array)
         .map(|parts| {
@@ -661,10 +678,9 @@ async fn transcribe_gemini_audio(
                 .collect::<Vec<_>>()
                 .join("")
         })
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    Ok(json!({ "text": text, "transport": "gemini-audio" }))
+        .unwrap_or_default();
+    let text = clean_stt_transcript(&raw_text);
+    Ok(json!({ "text": text, "noSpeech": text.is_empty(), "transport": "gemini-audio" }))
 }
 
 /// 火山豆包大模型录音文件极速版 V3：单次 POST，同时兼容单 X-Api-Key 与旧版 AppID+Token。
@@ -1189,36 +1205,49 @@ mod stream {
     static LIVE_STREAM: std::sync::LazyLock<tokio::sync::Mutex<Option<LiveStream>>> =
         std::sync::LazyLock::new(|| tokio::sync::Mutex::new(None));
 
-    async fn connect_sauc(auth: &VolcAuth, resource_id: &str) -> Result<Socket, String> {
+    fn cached_ssl_connector() -> Result<&'static openssl::ssl::SslConnector, String> {
         use openssl::ssl::{SslConnector, SslMethod};
+        static CONNECTOR: std::sync::OnceLock<Result<SslConnector, String>> = std::sync::OnceLock::new();
+        CONNECTOR
+            .get_or_init(|| {
+                let mut builder = SslConnector::builder(SslMethod::tls()).map_err(|e| e.to_string())?;
+                if let Some(cert_file) = openssl_probe::probe().cert_file {
+                    if let Ok(pem) = std::fs::read(cert_file) {
+                        for cert in openssl::x509::X509::stack_from_pem(&pem).into_iter().flatten() {
+                            let _ = builder.cert_store_mut().add_cert(cert);
+                        }
+                    }
+                }
+                #[cfg(windows)]
+                {
+                    let _ = crate::windows::load_system_root_certs(builder.cert_store_mut());
+                }
+                Ok(builder.build())
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    async fn connect_sauc(auth: &VolcAuth, resource_id: &str) -> Result<Socket, String> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-        let tcp = tokio::net::TcpStream::connect((OPENSPEECH_STREAM_HOST, 443u16))
-            .await
-            .map_err(|e| format!("连接火山流式语音失败：{e}"))?;
+        let tcp = tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio::net::TcpStream::connect((OPENSPEECH_STREAM_HOST, 443u16)),
+        )
+        .await
+        .map_err(|_| "连接火山流式语音超时".to_string())?
+        .map_err(|e| format!("连接火山流式语音失败：{e}"))?;
         tcp.set_nodelay(true).ok();
-        let mut builder = SslConnector::builder(SslMethod::tls()).map_err(|e| e.to_string())?;
-        if let Some(cert_file) = openssl_probe::probe().cert_file {
-            if let Ok(pem) = std::fs::read(cert_file) {
-                for cert in openssl::x509::X509::stack_from_pem(&pem).into_iter().flatten() {
-                    let _ = builder.cert_store_mut().add_cert(cert);
-                }
-            }
-        }
-        #[cfg(windows)]
-        {
-            let _ = crate::windows::load_system_root_certs(builder.cert_store_mut());
-        }
-        let ssl = builder
-            .build()
+        let ssl = cached_ssl_connector()?
             .configure()
             .map_err(|e| e.to_string())?
             .into_ssl(OPENSPEECH_STREAM_HOST)
             .map_err(|e| e.to_string())?;
         let mut tls = tokio_openssl::SslStream::new(ssl, tcp).map_err(|e| e.to_string())?;
-        Pin::new(&mut tls)
-            .connect()
+        tokio::time::timeout(Duration::from_secs(8), Pin::new(&mut tls).connect())
             .await
+            .map_err(|_| "火山流式语音 TLS 握手超时".to_string())?
             .map_err(|e| format!("火山流式语音 TLS 握手失败：{e}"))?;
 
         let mut request = format!("wss://{OPENSPEECH_STREAM_HOST}{OPENSPEECH_STREAM_PATH}")
@@ -1295,7 +1324,7 @@ mod stream {
             *live = Some(LiveStream { id, tx });
         }
 
-        tauri::async_runtime::spawn(async move {
+        let handle = tauri::async_runtime::spawn(async move {
             let mut socket = match connect_sauc(&auth, &resource_id).await {
                 Ok(s) => s,
                 Err(error) => {
@@ -1350,9 +1379,9 @@ mod stream {
 
             loop {
                 tokio::select! {
-                    cmd = rx.recv(), if !finishing => {
+                    cmd = rx.recv() => {
                         match cmd {
-                            Some(StreamCmd::Audio(pcm)) => {
+                            Some(StreamCmd::Audio(pcm)) if !finishing => {
                                 if let Ok(frame) = encode_sauc_frame(0x02, 0x00, 0x00, &pcm) {
                                     if let Err(error) = socket.send(Message::Binary(frame.into())).await {
                                         let msg = format!("音频发送失败：{error}");
@@ -1361,12 +1390,21 @@ mod stream {
                                     }
                                 }
                             }
-                            Some(StreamCmd::Finish(done)) => {
+                            Some(StreamCmd::Audio(_)) => {}
+                            Some(StreamCmd::Finish(done)) if !finishing => {
                                 finishing = true;
                                 finish_reply = Some(done);
                                 if let Ok(last_frame) = encode_sauc_frame(0x02, 0x02, 0x00, &[]) {
-                                    let _ = socket.send(Message::Binary(last_frame.into())).await;
+                                    if let Err(error) = socket.send(Message::Binary(last_frame.into())).await {
+                                        if let Some(d) = finish_reply.take() {
+                                            let _ = d.send(Err(format!("发送结束帧失败：{error}")));
+                                        }
+                                        break;
+                                    }
                                 }
+                            }
+                            Some(StreamCmd::Finish(done)) => {
+                                let _ = done.send(Ok(latest_text.clone()));
                             }
                             Some(StreamCmd::Cancel) | None => {
                                 let _ = socket.close(None).await;
@@ -1441,6 +1479,7 @@ mod stream {
             Ok(Ok(Ok(()))) => Ok(json!({ "ok": true, "transport": "volcengine-stream" })),
             Ok(Ok(Err(error))) => Err(error),
             _ => {
+                handle.abort();
                 clear_stream(id).await;
                 Err("连接火山流式语音超时".into())
             }
@@ -1475,7 +1514,10 @@ mod stream {
         match tokio::time::timeout(Duration::from_secs(6), done_rx).await {
             Ok(Ok(Ok(text))) => Ok(json!({ "text": text, "noSpeech": text.trim().is_empty() })),
             Ok(Ok(Err(error))) => Err(error),
-            _ => Err("等待最终识别结果超时".into()),
+            _ => {
+                let _ = cancel().await;
+                Err("等待最终识别结果超时".into())
+            }
         }
     }
 
@@ -1515,23 +1557,30 @@ pub async fn speech_stream_cancel() -> Result<(), String> {
 // Optional TTS (macOS native `say` or Volcengine Seed-TTS V3)
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 static SAY_CHILD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+static TTS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn stop_local_tts() -> Result<(), String> {
-    #[cfg(target_os = "macos")]
+    TTS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    #[cfg(desktop)]
+    crate::desktop_audio::flush_player();
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
-        if let Ok(mut guard) = SAY_CHILD.lock() {
-            if let Some(mut child) = guard.take() {
+        let taken = SAY_CHILD.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut child) = taken {
+            // Kill & reap off the mutex/main thread so stop never blocks UI or Tokio workers.
+            std::thread::spawn(move || {
                 let _ = child.kill();
                 let _ = child.wait();
-            }
+            });
         }
     }
     Ok(())
 }
 
-/// Speak via macOS `/usr/bin/say` with speed multiplier `0.6..1.8` (1.0 ≈ 200 wpm).
+/// Speak via native OS TTS (`say` on macOS, `System.Speech` SAPI on Windows) with speed
+/// multiplier `0.6..1.8` (1.0 ≈ normal speed).
 pub fn speak_with_rate(text: &str, rate: f64) {
     let sentence: String = text.trim().chars().take(180).collect();
     if sentence.is_empty() {
@@ -1542,7 +1591,7 @@ pub fn speak_with_rate(text: &str, rate: f64) {
         let _ = stop_local_tts();
         let wpm = (205.0 * rate.clamp(0.6, 1.8)).round() as u32;
         if let Ok(child) = std::process::Command::new("/usr/bin/say")
-            .args(["-r", &wpm.to_string(), &sentence])
+            .args(["-r", &wpm.to_string(), "--", &sentence])
             .spawn()
         {
             if let Ok(mut guard) = SAY_CHILD.lock() {
@@ -1550,6 +1599,164 @@ pub fn speak_with_rate(text: &str, rate: f64) {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = stop_local_tts();
+        // SAPI Rate is -10..=10 (0 = 1.0x). Pass text via env var to prevent script injection.
+        let sapi_rate = ((rate.clamp(0.6, 1.8) - 1.0) * 6.0).round().clamp(-10.0, 10.0) as i32;
+        let ps_script = format!(
+            "Add-Type -AssemblyName System.Speech; \
+             $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
+             $s.Rate = {sapi_rate}; \
+             $s.Speak($env:ORBIT_TTS_TEXT)"
+        );
+        let mut cmd = std::process::Command::new("powershell.exe");
+        cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &ps_script])
+            .env("ORBIT_TTS_TEXT", &sentence);
+        crate::hide_window_console(&mut cmd);
+        if let Ok(child) = cmd.spawn() {
+            if let Ok(mut guard) = SAY_CHILD.lock() {
+                *guard = Some(child);
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = rate;
+    }
+}
+
+/// Speak using the configured or overridden TTS mode (`"off"` | `"system"` | `"volcengine"`).
+/// When `"volcengine"` is active on desktop, streams 24 kHz PCM straight into CoreAudio
+/// (`desktop_audio::play_pcm24k`) with instant barge-in cancellation; falls back to `say` if
+/// Volcengine fails before first audio plays.
+pub fn speak_with_mode_and_rate(text: &str, mode_override: Option<&str>, rate: f64) {
+    let sentence: String = text.trim().chars().take(240).collect();
+    if sentence.is_empty() {
+        return;
+    }
+    let mode = mode_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            read_stored()
+                .get("ttsMode")
+                .and_then(Value::as_str)
+                .unwrap_or("system")
+                .to_owned()
+        });
+    if mode == "off" {
+        return;
+    }
+    if mode == "system" {
+        speak_with_rate(&sentence, rate);
+        return;
+    }
+    #[cfg(desktop)]
+    {
+        let _ = stop_local_tts();
+        let my_gen = TTS_GEN.load(std::sync::atomic::Ordering::Acquire);
+        tauri::async_runtime::spawn(async move {
+            if let Err(err) = stream_volcengine_tts_to_coreaudio(&sentence, rate, my_gen).await {
+                if TTS_GEN.load(std::sync::atomic::Ordering::Acquire) == my_gen {
+                    log::warn!("[speech] Volcengine streaming TTS failed ({err}), falling back to system say");
+                    speak_with_rate(&sentence, rate);
+                }
+            }
+        });
+    }
+    #[cfg(not(desktop))]
+    {
+        speak_with_rate(&sentence, rate);
+    }
+}
+
+#[cfg(desktop)]
+async fn stream_volcengine_tts_to_coreaudio(sentence: &str, rate: f64, my_gen: u64) -> Result<(), String> {
+    let stored = read_stored();
+    let auth = resolve_volcengine_auth(&stored)?;
+    let resource_id = stored
+        .get("ttsResourceId")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_TTS_RESOURCE_ID);
+    let speaker = stored
+        .get("ttsSpeaker")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty())
+        .unwrap_or(DEFAULT_TTS_SPEAKER);
+    // Volcengine V3 speech_rate: -50 (0.5x) .. 0 (1.0x) .. +100 (2.0x)
+    let speech_rate = ((rate.clamp(0.6, 1.8) - 1.0) * 100.0).round() as i32;
+    let body = json!({
+        "user": { "uid": stored.get("uid").and_then(Value::as_str).unwrap_or("orbit") },
+        "req_params": {
+            "text": sentence,
+            "speaker": speaker,
+            "audio_params": {
+                "format": "pcm",
+                "sample_rate": 24000,
+                "speech_rate": speech_rate
+            }
+        }
+    });
+    let mut req = speech_http_client()
+        .post(OPENSPEECH_TTS_V3_URL)
+        .header("X-Api-Resource-Id", resource_id)
+        .header("X-Api-Request-Id", Uuid::new_v4().to_string());
+    req = match &auth {
+        VolcAuth::ApiKey(key) => req.header("X-Api-Key", key),
+        VolcAuth::AppToken { appid, token } => req
+            .header("X-Api-App-Key", appid)
+            .header("X-Api-Access-Key", token),
+    };
+    let mut resp = req
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("火山流式语音合成失败：{e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let raw = resp.text().await.unwrap_or_default();
+        return Err(format!("火山语音合成失败（{status}）：{}", truncate(&raw)));
+    }
+    let mut buf: Vec<u8> = Vec::with_capacity(8192);
+    let mut played_any = false;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if TTS_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk);
+        while let Some(nl) = buf.iter().position(|&b| b == b'\n') {
+            let line_bytes: Vec<u8> = buf.drain(..=nl).collect();
+            let line = String::from_utf8_lossy(&line_bytes);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(obj) = serde_json::from_str::<Value>(trimmed) {
+                if let Some(code) = obj.get("code").and_then(Value::as_i64) {
+                    if code != 0 && code != 20000000 {
+                        let msg = obj.get("message").and_then(Value::as_str).unwrap_or("合成失败");
+                        return Err(format!("火山语音合成错误（{code}）：{msg}"));
+                    }
+                }
+                if let Some(b64) = obj.get("data").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    if let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                        if TTS_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+                            return Ok(());
+                        }
+                        crate::desktop_audio::play_pcm24k(&pcm)?;
+                        played_any = true;
+                    }
+                }
+            }
+        }
+    }
+    if !played_any {
+        return Err("火山流式语音合成未返回 PCM 数据".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1560,7 +1767,7 @@ pub async fn speech_stop_speak() -> Result<(), String> {
 /// Speaks a short Chinese/English summary using the configured TTS mode:
 /// - `"off"` -> `{ mode: "off" }`
 /// - `"system"` -> macOS native `say` (no key, instant interrupt) -> `{ mode: "system" }`
-/// - `"volcengine"` -> Volcengine Seed-TTS V3 HTTP unidirectional -> `{ mode: "audio", audioBase64, mime }`
+/// - `"volcengine"` -> Volcengine Seed-TTS V3 streaming PCM directly into CoreAudio on desktop
 #[tauri::command]
 pub async fn speech_speak(
     text: String,
@@ -1582,97 +1789,25 @@ pub async fn speech_speak(
         return Ok(json!({ "mode": "off" }));
     }
     if mode == "system" {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
-            speech_stop_speak().await?;
-            let wpm = (205.0 * rate.unwrap_or(1.0).clamp(0.6, 1.8)).round() as u32;
-            let child = std::process::Command::new("/usr/bin/say")
-                .args(["-r", &wpm.to_string(), &sentence])
-                .spawn()
-                .map_err(|e| format!("系统语音播报失败：{e}"))?;
-            if let Ok(mut guard) = SAY_CHILD.lock() {
-                *guard = Some(child);
-            }
+            speak_with_rate(&sentence, rate.unwrap_or(1.0));
             return Ok(json!({ "mode": "system" }));
         }
-        #[cfg(not(target_os = "macos"))]
-        return Err("系统原生播报目前仅支持 macOS".into());
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        return Err("系统原生播报目前支持 macOS 与 Windows".into());
     }
-    // Volcengine Seed-TTS V3 unidirectional HTTP stream
-    let auth = resolve_volcengine_auth(&stored)?;
-    let resource_id = stored
-        .get("ttsResourceId")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
-        .unwrap_or(DEFAULT_TTS_RESOURCE_ID);
-    let speaker = stored
-        .get("ttsSpeaker")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty())
-        .unwrap_or(DEFAULT_TTS_SPEAKER);
-    let body = json!({
-        "user": { "uid": stored.get("uid").and_then(Value::as_str).unwrap_or("orbit") },
-        "req_params": {
-            "text": sentence,
-            "speaker": speaker,
-            "audio_params": {
-                "format": "mp3",
-                "sample_rate": 24000
-            }
-        }
-    });
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
-    let mut req = client
-        .post(OPENSPEECH_TTS_V3_URL)
-        .header("X-Api-Resource-Id", resource_id)
-        .header("X-Api-Request-Id", Uuid::new_v4().to_string());
-    req = match &auth {
-        VolcAuth::ApiKey(key) => req.header("X-Api-Key", key),
-        VolcAuth::AppToken { appid, token } => req
-            .header("X-Api-App-Key", appid)
-            .header("X-Api-Access-Key", token),
-    };
-    let response = req
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("火山语音合成请求失败：{e}"))?;
-    let status = response.status();
-    let raw = response.text().await.unwrap_or_default();
-    if !status.is_success() {
-        return Err(format!("火山语音合成失败（{status}）：{}", truncate(&raw)));
+    #[cfg(desktop)]
+    {
+        let _ = stop_local_tts();
+        let my_gen = TTS_GEN.load(std::sync::atomic::Ordering::Acquire);
+        stream_volcengine_tts_to_coreaudio(&sentence, rate.unwrap_or(1.0), my_gen).await?;
+        Ok(json!({ "mode": "streamed" }))
     }
-    let mut audio_bytes: Vec<u8> = Vec::new();
-    for line in raw.lines() {
-        let trimmed_line = line.trim();
-        if trimmed_line.is_empty() {
-            continue;
-        }
-        if let Ok(chunk) = serde_json::from_str::<Value>(trimmed_line) {
-            if let Some(code) = chunk.get("code").and_then(Value::as_i64) {
-                if code != 0 && code != 20000000 {
-                    let msg = chunk.get("message").and_then(Value::as_str).unwrap_or("合成失败");
-                    return Err(format!("火山语音合成错误（{code}）：{msg}"));
-                }
-            }
-            if let Some(b64) = chunk.get("data").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-                if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
-                    audio_bytes.extend_from_slice(&decoded);
-                }
-            }
-        }
+    #[cfg(not(desktop))]
+    {
+        Err("火山流式语音播报目前仅支持桌面端".into())
     }
-    if audio_bytes.is_empty() {
-        return Err("火山语音合成未返回音频数据，请检查 TTS Resource ID 与音色是否已开通".into());
-    }
-    Ok(json!({
-        "mode": "audio",
-        "audioBase64": base64::engine::general_purpose::STANDARD.encode(&audio_bytes),
-        "mime": "audio/mpeg",
-    }))
 }
 
 /// Connectivity test for Settings: sends a tiny 0.3s silent 16kHz WAV through the

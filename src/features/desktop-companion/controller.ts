@@ -1,31 +1,28 @@
 /**
- * Standalone Desktop Companion Controller.
+ * Standalone Desktop Companion Controller (Freefall v0.3.0+ Parity).
  *
- * Completely independent from Orbit's project Pi sessions and the Voice
- * page: drives the native macOS transparent NSPanel Orbit Logo overlay,
- * EnergyVAD hands-free continuous voice + early transcription + Volcengine
- * Seed-ASR 2.0 real-time WebSocket streaming + push-to-talk, and the native
- * Rust desktop-agent SSE vision-action loop.
+ * Completely independent from Orbit's project Pi sessions and the Voice page:
+ * - Zero WKWebView audio capture (no `getUserMedia`, no `AudioContext.resume()`,
+ *   no App Nap throttling, no 22Hz IPC mic-level storm!).
+ * - All microphone capture, 24kHz CoreAudio playback, EnergyVAD + 320ms pre-roll
+ *   + 250ms speculative Early-STT, and persistent multimodal Live WebSocket
+ *   (Gemini Live / Gemini Full-Duplex / OpenAI Realtime / Qwen Omni Realtime)
+ *   run natively in Rust (`desktop_audio`, `desktop_capture`, `desktop_live`).
+ * - Enforces explicit mutual exclusion with Orbit's Pi `voiceCall`.
+ * - Single authoritative owner of `CycleMode`, `TalkShortcut`, and StrictMode-safe
+ *   event listener lifetimes.
  */
 
-import { Channel, isTauri } from "@tauri-apps/api/core";
+import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { register, unregister } from "@tauri-apps/plugin-global-shortcut";
+import { voiceCall } from "@/features/voice/model/call";
 import { readLocalState, writeLocalState } from "@/lib/local-state";
 import { invoke } from "@/lib/native";
 import { persistState } from "@/lib/persistent";
-import {
-  EnergyVad,
-  cleanTranscript,
-  concatInt16,
-  encodeWavBase64,
-  float32ToInt16,
-  hasLoudSpeech,
-  int16ToBase64,
-  normalizedMicLevel,
-} from "./vad";
 
 export type DesktopMode = "drive" | "guide" | "dry-run";
+export type VoiceEngineMode = "ptt" | "live-vad" | "realtime-live";
 export type CursorSpeedPreset = "slow" | "normal" | "fast";
 export type ActionSpeedPreset = "careful" | "normal" | "fast";
 export type TakeoverPreset = "off" | "standard" | "sensitive";
@@ -47,25 +44,31 @@ interface SttProviderOption {
   detail: string;
 }
 
+interface LiveProviderOption {
+  id: string;
+  label: string;
+  ready: boolean;
+  fullDuplex: boolean;
+  detail: string;
+}
+
 interface DesktopAgentCapabilities {
   visionModels: VisionModelOption[];
   defaultProvider: string;
   defaultModel: string;
   sttOptions: SttProviderOption[];
   defaultStt: string;
+  liveOptions: LiveProviderOption[];
+  defaultLive: string;
 }
 
 interface CompanionPermissions {
+  platform?: string;
   accessibility: boolean;
   inputMonitoring: boolean;
-  escapeWatching: boolean;
+  escapeWatchActive?: boolean;
   screenRecording: boolean;
-  cuaDriverReady: boolean;
-}
-
-interface MicrophoneOption {
-  deviceId: string;
-  label: string;
+  microphone: boolean;
 }
 
 interface DesktopStepRecord {
@@ -78,10 +81,23 @@ interface DesktopStepRecord {
   at: number;
 }
 
+interface LiveStatusEventPayload {
+  kind: string;
+  active: boolean;
+  provider?: string;
+  role?: string;
+  text?: string;
+  finalFlag?: boolean;
+  detail?: string;
+}
+
 interface PersistedPrefs {
   prefsVersion?: number;
   mode: DesktopMode;
+  voiceEngine: VoiceEngineMode;
   liveMode: boolean;
+  liveProvider: string;
+  liveSpeak: boolean;
   minimizeOnStart: boolean;
   showBuddy: boolean;
   followPointer: boolean;
@@ -98,7 +114,6 @@ interface PersistedPrefs {
   sttMode: string;
   sttLanguage: SttLanguage;
   earlyTranscribe: boolean;
-  microphoneId: string;
   talkShortcut: string;
   provider: string;
   model: string;
@@ -110,11 +125,11 @@ interface PersistedPrefs {
 interface DesktopCompanionSnapshot extends PersistedPrefs {
   active: boolean;
   running: boolean;
-  transcribing: boolean;
   micOpen: boolean;
-  micLevel: number;
+  liveConnected: boolean;
+  liveActiveProvider: string | null;
+  liveFullDuplex: boolean;
   livePartial: string;
-  microphones: MicrophoneOption[];
   capabilities: DesktopAgentCapabilities | null;
   permissions: CompanionPermissions | null;
   lastTranscript: string;
@@ -123,24 +138,22 @@ interface DesktopCompanionSnapshot extends PersistedPrefs {
   steps: DesktopStepRecord[];
 }
 
-interface StreamEventPayload {
-  kind?: string;
-  text?: string;
-  definite?: boolean;
-  message?: string;
-}
-
-const CAPTURE_WORKLET_URL = new URL("../voice/model/capture.worklet.js", import.meta.url).href;
 const PREFS_KEY = "pi-gui.desktopCompanionPrefs";
 const DEFAULT_TALK_SHORTCUT = "Ctrl+Shift+Space";
 const KILL_SHORTCUT = "Ctrl+Shift+Escape";
 const OVERLAY_ACTION_EVENT = "orbit:desktop-overlay-action";
 const AGENT_EVENT = "orbit:desktop-agent-event";
+const LIVE_EVENT = "orbit:desktop-live-event";
+const COMPANION_KILL_EVENT = "orbit:companion-kill";
+const COMPANION_TAKEOVER_EVENT = "orbit:companion-takeover";
 
 const DEFAULT_PREFS: PersistedPrefs = {
-  prefsVersion: 2,
+  prefsVersion: 3,
   mode: "drive",
+  voiceEngine: "ptt",
   liveMode: false,
+  liveProvider: "",
+  liveSpeak: false,
   minimizeOnStart: true,
   showBuddy: true,
   followPointer: true,
@@ -157,7 +170,6 @@ const DEFAULT_PREFS: PersistedPrefs = {
   sttMode: "ark-audio",
   sttLanguage: "auto",
   earlyTranscribe: true,
-  microphoneId: "",
   talkShortcut: DEFAULT_TALK_SHORTCUT,
   provider: "volcengine",
   model: "doubao-seed-2-0-mini-260428",
@@ -166,8 +178,12 @@ const DEFAULT_PREFS: PersistedPrefs = {
   fastThinkingOff: true,
 };
 
-function isMacDesktop(): boolean {
-  return isTauri() && typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
+function isDesktopCompanionPlatform(): boolean {
+  return (
+    isTauri() &&
+    typeof navigator !== "undefined" &&
+    /mac|win/i.test(navigator.platform || navigator.userAgent)
+  );
 }
 
 function cursorSpeedValue(preset: CursorSpeedPreset): number {
@@ -197,16 +213,24 @@ function loadPersistedPrefs(): PersistedPrefs {
     const rawProvider = pickStr(parsed.provider, DEFAULT_PREFS.provider);
     let rawModel = pickStr(parsed.model, DEFAULT_PREFS.model);
     const savedVer = typeof parsed.prefsVersion === "number" ? parsed.prefsVersion : 1;
-    // Migrate v1 defaults (slow doubao-seed-2-1-turbo & noisy always-on liveMode) once to v2 fast + PTT defaults
     if (rawProvider === "volcengine" && rawModel === "doubao-seed-2-1-turbo-260628") {
       rawModel = DEFAULT_PREFS.model;
     }
-    const resolvedLiveMode = savedVer < 2 ? false : pickBool(parsed.liveMode, DEFAULT_PREFS.liveMode);
+
+    const legacyLive = savedVer < 2 ? false : pickBool(parsed.liveMode, DEFAULT_PREFS.liveMode);
+    const voiceEngine = pickEnum<VoiceEngineMode>(
+      parsed.voiceEngine,
+      ["ptt", "live-vad", "realtime-live"] as const,
+      legacyLive ? "live-vad" : DEFAULT_PREFS.voiceEngine,
+    );
 
     return {
-      prefsVersion: 2,
+      prefsVersion: 3,
       mode: pickEnum(parsed.mode, ["drive", "guide", "dry-run"] as const, DEFAULT_PREFS.mode),
-      liveMode: resolvedLiveMode,
+      voiceEngine,
+      liveMode: voiceEngine !== "ptt",
+      liveProvider: pickStr(parsed.liveProvider, DEFAULT_PREFS.liveProvider),
+      liveSpeak: pickBool(parsed.liveSpeak, DEFAULT_PREFS.liveSpeak),
       minimizeOnStart: pickBool(parsed.minimizeOnStart, DEFAULT_PREFS.minimizeOnStart),
       showBuddy: pickBool(parsed.showBuddy, DEFAULT_PREFS.showBuddy),
       followPointer: pickBool(parsed.followPointer, DEFAULT_PREFS.followPointer),
@@ -227,7 +251,6 @@ function loadPersistedPrefs(): PersistedPrefs {
       sttMode: pickStr(parsed.sttMode, DEFAULT_PREFS.sttMode),
       sttLanguage: pickEnum(parsed.sttLanguage, ["auto", "zh", "en"] as const, DEFAULT_PREFS.sttLanguage),
       earlyTranscribe: pickBool(parsed.earlyTranscribe, DEFAULT_PREFS.earlyTranscribe),
-      microphoneId: pickStr(parsed.microphoneId, DEFAULT_PREFS.microphoneId),
       talkShortcut: pickStr(parsed.talkShortcut, DEFAULT_PREFS.talkShortcut) || DEFAULT_TALK_SHORTCUT,
       provider: rawProvider,
       model: rawModel,
@@ -245,11 +268,11 @@ class DesktopCompanionController {
     ...loadPersistedPrefs(),
     active: false,
     running: false,
-    transcribing: false,
     micOpen: false,
-    micLevel: 0,
+    liveConnected: false,
+    liveActiveProvider: null,
+    liveFullDuplex: false,
     livePartial: "",
-    microphones: [],
     capabilities: null,
     permissions: null,
     lastTranscript: "",
@@ -260,35 +283,12 @@ class DesktopCompanionController {
 
   private listeners = new Set<() => void>();
   private installed = false;
+  private installEpoch = 0;
   private cleanups: Array<() => void> = [];
   private registeredTalkShortcut: string | null = null;
-
-  // Audio capture state
-  private stream: MediaStream | null = null;
-  private ctx: AudioContext | null = null;
-  private worklet: AudioWorkletNode | null = null;
-  private vad = new EnergyVad({ hangoverMs: 420, earlyPauseMs: 240, startMs: 80 });
   private pttHeld = false;
-  private pttChunks: Int16Array[] = [];
-  private pttSamples = 0;
-  private lastLevelPushAt = 0;
-  private muteUntil = 0;
+  private pttEpoch = 0;
   private stepSeq = 0;
-
-  // Volcengine Seed-ASR 2.0 real-time WebSocket stream state
-  private volcStreamActive = false;
-  private volcStreamOpening = false;
-  private volcStreamPending: Int16Array[] = [];
-  private volcStreamSamples = 0;
-  private volcStreamLatest = "";
-
-  // Speculative Early Transcription state (for Ark Audio / Qwen / Gemini / Local Whisper)
-  private earlySeq = 0;
-  private earlyJob: {
-    seq: number;
-    pcmLen: number;
-    promise: Promise<string>;
-  } | null = null;
 
   getSnapshot = (): DesktopCompanionSnapshot => this.snap;
 
@@ -311,11 +311,19 @@ class DesktopCompanionController {
   }
 
   private savePrefs(patch: Partial<PersistedPrefs>, syncOverlay = false) {
-    this.set(patch);
+    const mergedVoice = patch.voiceEngine ?? this.snap.voiceEngine;
+    const normalizedPatch: Partial<PersistedPrefs> = {
+      ...patch,
+      liveMode: mergedVoice !== "ptt",
+    };
+    this.set(normalizedPatch);
     const persisted: PersistedPrefs = {
-      prefsVersion: 2,
+      prefsVersion: 3,
       mode: this.snap.mode,
+      voiceEngine: this.snap.voiceEngine,
       liveMode: this.snap.liveMode,
+      liveProvider: this.snap.liveProvider,
+      liveSpeak: this.snap.liveSpeak,
       minimizeOnStart: this.snap.minimizeOnStart,
       showBuddy: this.snap.showBuddy,
       followPointer: this.snap.followPointer,
@@ -332,7 +340,6 @@ class DesktopCompanionController {
       sttMode: this.snap.sttMode,
       sttLanguage: this.snap.sttLanguage,
       earlyTranscribe: this.snap.earlyTranscribe,
-      microphoneId: this.snap.microphoneId,
       talkShortcut: this.snap.talkShortcut,
       provider: this.snap.provider,
       model: this.snap.model,
@@ -369,13 +376,38 @@ class DesktopCompanionController {
     return this.snap.mode;
   }
 
+  private nativeVoiceConfig(kind: "live-vad" | "ptt") {
+    return {
+      kind,
+      sttMode: this.snap.sttMode,
+      earlyTranscribe: this.snap.earlyTranscribe,
+      provider: this.snap.provider,
+      model: this.snap.model,
+      mode: this.effectiveMode(),
+      speakReplies: this.snap.ttsMode !== "off",
+      ttsMode: this.snap.ttsMode,
+      ttsRate: this.snap.ttsRate,
+      confirmRisky: this.snap.confirmRisky,
+      confirmTimeoutSecs: this.snap.confirmTimeoutSecs,
+      actionSpeed: this.snap.actionSpeed,
+      useAxElements: this.snap.useAxElements,
+      fastThinkingOff: this.snap.fastThinkingOff,
+    };
+  }
+
+  private async ensureVoiceCallReleased() {
+    if (voiceCall.getSnapshot().state !== "off") {
+      await voiceCall.stop().catch(() => undefined);
+    }
+  }
+
   private pushStep(step: Omit<DesktopStepRecord, "id" | "at">) {
     const next: DesktopStepRecord = {
       ...step,
       id: `step-${++this.stepSeq}`,
       at: Date.now(),
     };
-    this.set({ steps: [next, ...this.snap.steps].slice(0, 40) });
+    this.set({ steps: [next, ...this.snap.steps].slice(0, 50) });
   }
 
   // ------------------------------------------------------------------ lifecycle
@@ -383,42 +415,73 @@ class DesktopCompanionController {
   install(): () => void {
     if (!isTauri() || this.installed) return () => undefined;
     this.installed = true;
+    const myEpoch = ++this.installEpoch;
+    let disposed = false;
+
+    const addListen = <T,>(
+      eventName: string,
+      handler: (payload: T) => void,
+    ) => {
+      void listen<T>(eventName, (event) => {
+        if (disposed || myEpoch !== this.installEpoch) return;
+        handler(event.payload);
+      })
+        .then((unlisten) => {
+          if (disposed || myEpoch !== this.installEpoch) {
+            unlisten();
+          } else {
+            this.cleanups.push(unlisten);
+          }
+        })
+        .catch(() => undefined);
+    };
 
     void this.refreshCapabilities();
     void this.refreshPermissions();
-    void this.refreshMicrophones();
     void this.syncOverlayPrefs();
 
-    // Listen to native NSPanel overlay actions (Stop / Mic / Mode / Return / Takeover)
-    void listen<string>(OVERLAY_ACTION_EVENT, (event) => {
-      const action = String(event.payload ?? "");
+    // 1. Native NSPanel overlay actions (Stop / Mic / Mode / Return / Takeover)
+    addListen<string>(OVERLAY_ACTION_EVENT, (raw) => {
+      const action = String(raw ?? "");
       if (action === "toggle-mic") {
         void this.toggleMic();
       } else if (action === "cycle-mode") {
+        // Single authoritative owner of CycleMode (respects driveAllowed & persists prefs)
         const order: DesktopMode[] = this.snap.driveAllowed
           ? ["drive", "guide", "dry-run"]
           : ["guide", "dry-run"];
         const next = order[(order.indexOf(this.effectiveMode()) + 1) % order.length];
         this.savePrefs({ mode: next });
-        void invoke("desktop_agent_overlay_update", { mode: next }).catch(() => undefined);
+        const modeLabel = next === "drive" ? "操控" : next === "guide" ? "指路" : "演练";
+        void invoke("desktop_agent_overlay_update", {
+          mode: next,
+          say: `已切换到${modeLabel}模式`,
+        }).catch(() => undefined);
       } else if (action === "return-to-orbit") {
-        void this.stopMic();
-        this.set({ active: false, running: false, micOpen: false, micLevel: 0, livePartial: "" });
+        void this.stopAllAudio();
+        this.set({
+          active: false,
+          running: false,
+          micOpen: false,
+          liveConnected: false,
+          liveActiveProvider: null,
+          liveFullDuplex: false,
+          livePartial: "",
+        });
       } else if (action === "stop" || action === "takeover-pause") {
         this.set({ running: false });
       }
-    }).then((unlisten) => this.cleanups.push(unlisten)).catch(() => undefined);
+    });
 
-    // Listen to Rust desktop-agent execution progress events
-    void listen<{
+    // 2. Rust desktop-agent execution progress events
+    addListen<{
       kind: string;
       text: string;
       detail?: string;
       mode?: DesktopMode;
       turn?: number;
       elapsedMs: number;
-    }>(AGENT_EVENT, (event) => {
-      const p = event.payload;
+    }>(AGENT_EVENT, (p) => {
       if (!p) return;
       this.pushStep({
         kind: p.kind,
@@ -431,52 +494,149 @@ class DesktopCompanionController {
         this.set({ running: true, error: null });
       } else if (p.kind === "say") {
         this.set({ lastReply: p.text });
-        if (this.snap.ttsMode !== "off") {
-          const factor = 140 / Math.max(0.6, this.snap.ttsRate);
-          this.muteUntil = Date.now() + Math.min(4_500, 800 + p.text.length * factor);
-        }
       } else if (p.kind === "done") {
         this.set({ running: false, lastReply: p.text, error: null });
-        if (this.snap.ttsMode !== "off") {
-          const factor = 140 / Math.max(0.6, this.snap.ttsRate);
-          this.muteUntil = Date.now() + Math.min(4_500, 800 + p.text.length * factor);
-        }
       } else if (p.kind === "error") {
         this.set({ running: false, error: p.text });
       } else if (p.kind === "stopped") {
         this.set({ running: false });
       }
-    }).then((unlisten) => this.cleanups.push(unlisten)).catch(() => undefined);
+    });
+
+    // 3. Native Multimodal Live & CoreAudio voice events
+    addListen<LiveStatusEventPayload>(LIVE_EVENT, (p) => {
+      if (!p) return;
+      if (p.kind === "state") {
+        const provider = p.provider ?? this.snap.liveActiveProvider;
+        const opt = this.snap.capabilities?.liveOptions.find((o) => o.id === provider);
+        this.set({
+          liveConnected: p.active,
+          micOpen: p.active,
+          liveActiveProvider: p.active ? provider ?? null : null,
+          liveFullDuplex: p.active ? Boolean(opt?.fullDuplex) : false,
+        });
+        if (p.detail) {
+          this.pushStep({
+            kind: p.active ? "started" : "stopped",
+            text: p.active ? `Live 已连接 (${provider ?? ""})` : "Live 已断开",
+            detail: p.detail,
+            elapsedMs: 0,
+          });
+        }
+      } else if (p.kind === "transcript" && p.text) {
+        if (p.role === "user") {
+          this.set({
+            lastTranscript: p.text,
+            livePartial: p.finalFlag ? "" : p.text,
+          });
+          if (p.finalFlag) {
+            this.pushStep({
+              kind: "step",
+              text: `你说：${p.text}`,
+              detail: p.provider ?? "语音",
+              elapsedMs: 0,
+            });
+          }
+        } else if (p.role === "agent") {
+          this.set({ lastReply: p.text });
+          if (p.finalFlag) {
+            this.pushStep({
+              kind: "say",
+              text: p.text,
+              detail: p.provider ?? "Live",
+              elapsedMs: 0,
+            });
+          }
+        }
+      } else if (p.kind === "tool" && p.text) {
+        this.pushStep({
+          kind: "step",
+          text: p.text,
+          detail: p.detail ?? "Live 工具",
+          elapsedMs: 0,
+        });
+      } else if (p.kind === "mic_stall" || p.kind === "error") {
+        const msg = p.detail ?? p.text ?? "原生语音通道异常";
+        this.set({ error: msg });
+        this.pushStep({
+          kind: "error",
+          text: msg,
+          detail: p.kind,
+          elapsedMs: 0,
+        });
+      }
+    });
+
+    // 4. Hardware Esc×2 killswitch & human takeover events from killswitch::UserInputTap
+    addListen<unknown>(COMPANION_KILL_EVENT, () => {
+      this.pttHeld = false;
+      this.pttEpoch += 1;
+      void this.stopAllAudio();
+      this.set({
+        running: false,
+        micOpen: false,
+        liveConnected: false,
+        liveActiveProvider: null,
+        liveFullDuplex: false,
+      });
+      this.pushStep({
+        kind: "stopped",
+        text: "Esc ×2 毫秒级急停",
+        detail: "硬件事件拦截",
+        elapsedMs: 0,
+      });
+    });
+
+    addListen<{ reason?: string }>(COMPANION_TAKEOVER_EVENT, (payload) => {
+      this.set({ running: false });
+      this.pushStep({
+        kind: "stopped",
+        text: "你已接管键鼠，Orbit 自动暂停",
+        detail: payload?.reason ?? "接管保护",
+        elapsedMs: 0,
+      });
+    });
 
     // Delay global shortcut registration past initial startup so we never collide
-    // with `installQuickComposerShortcut`'s synchronous `isRegistered` call in
-    // `tauri-plugin-global-shortcut` (which holds `PluginStore` lock).
+    // with `installQuickComposerShortcut`'s synchronous `isRegistered` call.
     const shortcutTimer = window.setTimeout(() => {
-      if (this.installed) void this.installGlobalShortcuts();
+      if (!disposed && this.installed && myEpoch === this.installEpoch) {
+        void this.installGlobalShortcuts(myEpoch);
+      }
     }, 2_000);
     this.cleanups.push(() => window.clearTimeout(shortcutTimer));
 
     return () => {
+      disposed = true;
       this.dispose();
     };
   }
 
-  private async installGlobalShortcuts() {
-    if (!isTauri() || !this.installed) return;
+  private async installGlobalShortcuts(epoch: number) {
+    if (!isTauri() || !this.installed || epoch !== this.installEpoch) return;
+    const talkKey = this.snap.talkShortcut;
     try {
-      await register(this.snap.talkShortcut, (event) => {
+      await register(talkKey, (event) => {
         if (event.state === "Pressed") void this.handleTalkHotkey(true);
         else if (event.state === "Released") void this.handleTalkHotkey(false);
       });
-      this.registeredTalkShortcut = this.snap.talkShortcut;
+      if (!this.installed || epoch !== this.installEpoch) {
+        void unregister(talkKey).catch(() => undefined);
+        return;
+      }
+      this.registeredTalkShortcut = talkKey;
     } catch {
       // Another app or instance already owns this key; overlay buttons still work
     }
-    if (!this.installed) return;
+    if (!this.installed || epoch !== this.installEpoch) return;
     try {
       await register(KILL_SHORTCUT, (event) => {
         if (event.state === "Pressed") void this.stopTask();
       });
+      if (!this.installed || epoch !== this.installEpoch) {
+        void unregister(KILL_SHORTCUT).catch(() => undefined);
+        return;
+      }
       this.cleanups.push(() => {
         void unregister(KILL_SHORTCUT).catch(() => undefined);
       });
@@ -487,7 +647,10 @@ class DesktopCompanionController {
 
   dispose() {
     this.installed = false;
-    void this.stopMic();
+    this.installEpoch += 1;
+    this.pttHeld = false;
+    this.pttEpoch += 1;
+    void this.stopAllAudio();
     if (this.registeredTalkShortcut) {
       const prev = this.registeredTalkShortcut;
       this.registeredTalkShortcut = null;
@@ -512,11 +675,19 @@ class DesktopCompanionController {
         (m) => m.provider === this.snap.provider && m.model === this.snap.model && m.hasKey,
       );
       const currentSttReady = caps.sttOptions.some((s) => s.id === this.snap.sttMode && s.ready);
+      const liveOptions = caps.liveOptions ?? [];
+      const currentLiveReady = liveOptions.some(
+        (l) => l.id === this.snap.liveProvider && l.ready,
+      );
+      const resolvedLive = currentLiveReady
+        ? this.snap.liveProvider
+        : caps.defaultLive || liveOptions.find((l) => l.ready)?.id || liveOptions[0]?.id || "";
       this.set({
         capabilities: caps,
         provider: currentValid ? this.snap.provider : caps.defaultProvider,
         model: currentValid ? this.snap.model : caps.defaultModel,
         sttMode: currentSttReady ? this.snap.sttMode : caps.defaultStt,
+        liveProvider: resolvedLive,
       });
     } catch {
       // ignore on non-desktop
@@ -533,24 +704,9 @@ class DesktopCompanionController {
     }
   }
 
-  async refreshMicrophones() {
-    if (typeof navigator === "undefined" || !navigator.mediaDevices?.enumerateDevices) return;
-    try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      let idx = 1;
-      const mics: MicrophoneOption[] = devices
-        .filter((d) => d.kind === "audioinput")
-        .map((d) => ({
-          deviceId: d.deviceId,
-          label: d.label.trim() || (d.deviceId === "default" ? "系统默认麦克风" : `麦克风 ${idx++}`),
-        }));
-      this.set({ microphones: mics });
-    } catch {
-      // ignore
-    }
-  }
-
-  async openPermissionSettings(kind: "accessibility" | "input-monitoring" | "screen-recording") {
+  async openPermissionSettings(
+    kind: "accessibility" | "input-monitoring" | "screen-recording" | "microphone",
+  ) {
     if (!isTauri()) return;
     await invoke("companion_open_permission_settings", { kind }).catch(() => undefined);
   }
@@ -565,18 +721,35 @@ class DesktopCompanionController {
     }
   }
 
-  setLiveMode(liveMode: boolean) {
-    this.savePrefs({ liveMode });
-    if (this.snap.active) {
-      if (liveMode) {
-        void this.startMic();
-      } else if (!this.pttHeld) {
-        void this.stopMic();
-      }
+  async setVoiceEngine(voiceEngine: VoiceEngineMode) {
+    this.savePrefs({ voiceEngine, liveMode: voiceEngine !== "ptt" });
+    if (!this.snap.active) return;
+    await this.stopAllAudio();
+    if (voiceEngine === "realtime-live") {
+      await this.startRealtimeLive();
+    } else if (voiceEngine === "live-vad") {
+      await this.startNativeLiveVad();
+    } else {
       void invoke("desktop_agent_overlay_update", {
-        micOpen: liveMode ? this.snap.micOpen : false,
-        liveMode,
+        micOpen: false,
+        liveMode: false,
+        state: "idle",
+        label: `按住 ${this.snap.talkShortcut} 说话`,
       }).catch(() => undefined);
+    }
+  }
+
+  setLiveProvider(liveProvider: string) {
+    this.savePrefs({ liveProvider });
+    if (this.snap.active && this.snap.voiceEngine === "realtime-live" && this.snap.liveConnected) {
+      void this.startRealtimeLive();
+    }
+  }
+
+  setLiveSpeak(liveSpeak: boolean) {
+    this.savePrefs({ liveSpeak });
+    if (this.snap.active && this.snap.voiceEngine === "realtime-live" && this.snap.liveConnected) {
+      void this.startRealtimeLive();
     }
   }
 
@@ -655,14 +828,6 @@ class DesktopCompanionController {
     this.savePrefs({ earlyTranscribe });
   }
 
-  async setMicrophoneId(microphoneId: string) {
-    this.savePrefs({ microphoneId });
-    if (this.snap.micOpen) {
-      await this.stopMic();
-      await this.startMic();
-    }
-  }
-
   setUseAxElements(useAxElements: boolean) {
     this.savePrefs({ useAxElements });
   }
@@ -696,7 +861,6 @@ class DesktopCompanionController {
       this.savePrefs({ talkShortcut: clean });
       return { ok: true };
     } catch (cause) {
-      // Restore previous shortcut cleanly if new one conflicted
       if (previous) {
         await register(previous, (event) => {
           if (event.state === "Pressed") void this.handleTalkHotkey(true);
@@ -713,6 +877,7 @@ class DesktopCompanionController {
 
   resetDefaults() {
     this.savePrefs({ ...DEFAULT_PREFS }, true);
+    void this.setTalkShortcut(DEFAULT_PREFS.talkShortcut);
   }
 
   clearSteps() {
@@ -721,22 +886,27 @@ class DesktopCompanionController {
 
   // ------------------------------------------------------------------ session start / exit / demo
 
-  async start(opts?: { minimizeMain?: boolean }) {
+  async start(opts?: { minimizeMain?: boolean; openMic?: boolean }) {
     if (!isTauri()) return;
     this.set({ error: null });
     const minimizeMain = opts?.minimizeMain ?? this.snap.minimizeOnStart;
     const mode = this.effectiveMode();
     try {
+      await this.ensureVoiceCallReleased();
       await this.syncOverlayPrefs();
       void invoke("companion_escape_watch", { enabled: true }).catch(() => undefined);
       await invoke("desktop_agent_start", {
         minimizeMain,
         mode,
-        liveMode: this.snap.liveMode,
+        liveMode: this.snap.voiceEngine !== "ptt",
       });
       this.set({ active: true });
-      if (this.snap.liveMode) {
-        await this.startMic();
+      if (this.snap.voiceEngine === "realtime-live") {
+        await this.startRealtimeLive();
+      } else if (this.snap.voiceEngine === "live-vad") {
+        await this.startNativeLiveVad();
+      } else if (opts?.openMic) {
+        await this.startNativePtt();
       }
     } catch (cause) {
       this.set({
@@ -747,8 +917,16 @@ class DesktopCompanionController {
   }
 
   async exit(restoreMain = true) {
-    await this.stopMic();
-    this.set({ active: false, running: false, micOpen: false, micLevel: 0, livePartial: "" });
+    await this.stopAllAudio();
+    this.set({
+      active: false,
+      running: false,
+      micOpen: false,
+      liveConnected: false,
+      liveActiveProvider: null,
+      liveFullDuplex: false,
+      livePartial: "",
+    });
     if (!isTauri()) return;
     await invoke("desktop_agent_exit", { restoreMain }).catch(() => undefined);
   }
@@ -781,6 +959,7 @@ class DesktopCompanionController {
           model: this.snap.model,
           mode: this.effectiveMode(),
           speakReplies: this.snap.ttsMode !== "off",
+          ttsMode: this.snap.ttsMode,
           ttsRate: this.snap.ttsRate,
           confirmRisky: this.snap.confirmRisky,
           confirmTimeoutSecs: this.snap.confirmTimeoutSecs,
@@ -801,10 +980,9 @@ class DesktopCompanionController {
   async testStt(): Promise<{ ok: boolean; latencyMs?: number; transport?: string; error?: string }> {
     if (!isTauri()) return { ok: false, error: "仅桌面端支持" };
     try {
-      const res = await invoke<{ ok: boolean; latencyMs: number; transport: string }>("speech_test", {
+      return await invoke<{ ok: boolean; latencyMs: number; transport: string }>("speech_test", {
         sttMode: this.snap.sttMode,
       });
-      return res;
     } catch (cause) {
       return { ok: false, error: cause instanceof Error ? cause.message : String(cause) };
     }
@@ -814,11 +992,14 @@ class DesktopCompanionController {
     if (!isTauri()) return { ok: false, error: "仅桌面端支持" };
     const mode = this.snap.ttsMode === "off" ? "system" : this.snap.ttsMode;
     try {
-      const res = await invoke<{ mode?: string; audioBase64?: string; mime?: string }>("speech_speak", {
-        text: "你好，我是 Orbit 桌面助手，随时听候指令。",
-        modeOverride: mode,
-        rate: this.snap.ttsRate,
-      });
+      const res = await invoke<{ mode?: string; audioBase64?: string; mime?: string }>(
+        "speech_speak",
+        {
+          text: "你好，我是 Orbit 桌面助手，随时听候指令。",
+          modeOverride: mode,
+          rate: this.snap.ttsRate,
+        },
+      );
       if (res?.mode === "audio" && res.audioBase64) {
         const audio = new Audio(`data:${res.mime || "audio/mpeg"};base64,${res.audioBase64}`);
         audio.playbackRate = this.snap.ttsRate;
@@ -830,131 +1011,136 @@ class DesktopCompanionController {
     }
   }
 
-  // ------------------------------------------------------------------ Seed-ASR 2.0 WebSocket stream
+  // ------------------------------------------------------------------ Native CoreAudio + Multimodal Live
 
-  private shouldUseVolcStream(): boolean {
-    if (this.snap.sttMode !== "volcengine-speech") return false;
-    const opt = this.snap.capabilities?.sttOptions.find((s) => s.id === "volcengine-speech");
-    return opt?.ready === true;
-  }
-
-  private async beginVolcStream() {
-    if (this.volcStreamActive || this.volcStreamOpening || !isTauri()) return;
-    this.volcStreamOpening = true;
-    this.volcStreamPending = [];
-    this.volcStreamSamples = 0;
-    this.volcStreamLatest = "";
-    const channel = new Channel<StreamEventPayload>();
-    channel.onmessage = (payload) => {
-      const kind = payload?.kind ?? "";
-      const text = (payload?.text ?? "").trim();
-      if ((kind === "partial" || kind === "final") && text) {
-        this.volcStreamLatest = text;
-        this.set({ livePartial: text });
-        void invoke("desktop_agent_overlay_update", {
-          transcript: text,
-          state: "listening",
-          label: "正在听…",
-        }).catch(() => undefined);
-      } else if (kind === "closed" || kind === "error") {
-        this.volcStreamActive = false;
-      }
-    };
+  private async startRealtimeLive() {
+    if (!isTauri()) return;
+    await this.ensureVoiceCallReleased();
+    const spec =
+      this.snap.liveProvider ||
+      this.snap.capabilities?.defaultLive ||
+      this.snap.capabilities?.liveOptions.find((l) => l.ready)?.id ||
+      "";
+    if (!spec) {
+      this.set({
+        error: "未检测到已配置 API Key 的实时 Live 引擎（请先在 Orbit 设置中配置 Google / OpenAI / Qwen Key）",
+      });
+      return;
+    }
+    this.set({ error: null });
     try {
-      await invoke("speech_stream_start", { onEvent: channel });
-      this.volcStreamActive = true;
-      // Flush any audio buffered while WebSocket handshake completed
-      this.flushVolcAudioBuffer(true);
-    } catch {
-      this.volcStreamActive = false;
-      this.volcStreamPending = [];
-      this.volcStreamSamples = 0;
-    } finally {
-      this.volcStreamOpening = false;
+      const res = await invoke<{ ok?: boolean; provider?: string; fullDuplex?: boolean }>(
+        "desktop_live_start",
+        {
+          request: {
+            providerSpec: spec,
+            speak: this.snap.liveSpeak,
+            mode: this.effectiveMode(),
+            confirmRisky: this.snap.confirmRisky,
+            plannerProvider: this.snap.provider,
+            plannerModel: this.snap.model,
+          },
+        },
+      );
+      this.set({
+        active: true,
+        micOpen: true,
+        liveConnected: true,
+        liveActiveProvider: res?.provider ?? spec,
+        liveFullDuplex: Boolean(res?.fullDuplex),
+      });
+    } catch (cause) {
+      const msg = cause instanceof Error ? cause.message : String(cause);
+      this.set({
+        micOpen: false,
+        liveConnected: false,
+        liveActiveProvider: null,
+        liveFullDuplex: false,
+        error: `实时 Live 连接失败：${msg}`,
+      });
     }
   }
 
-  private pushVolcAudioChunk(pcm: Int16Array) {
-    if (!this.volcStreamActive && !this.volcStreamOpening) return;
-    this.volcStreamPending.push(pcm);
-    this.volcStreamSamples += pcm.length;
-    if (this.volcStreamActive && this.volcStreamSamples >= 1_600) {
-      this.flushVolcAudioBuffer(false);
+  private async startNativeLiveVad() {
+    if (!isTauri()) return;
+    await this.ensureVoiceCallReleased();
+    this.set({ error: null });
+    try {
+      await invoke("desktop_native_voice_start", {
+        config: this.nativeVoiceConfig("live-vad"),
+      });
+      this.set({ micOpen: true, liveConnected: false });
+    } catch (cause) {
+      const msg = cause instanceof Error ? cause.message : String(cause);
+      this.set({ micOpen: false, error: `无法打开原生麦克风：${msg}` });
     }
   }
 
-  private flushVolcAudioBuffer(force: boolean) {
-    if (!this.volcStreamActive || this.volcStreamSamples === 0) return;
-    if (!force && this.volcStreamSamples < 1_600) return;
-    const merged = concatInt16(this.volcStreamPending, this.volcStreamSamples);
-    this.volcStreamPending = [];
-    this.volcStreamSamples = 0;
-    void invoke("speech_stream_audio", { audioBase64: int16ToBase64(merged) }).catch(() => {
-      this.volcStreamActive = false;
+  private async startNativePtt() {
+    if (!isTauri()) return;
+    await this.ensureVoiceCallReleased();
+    this.set({ error: null });
+    try {
+      await invoke("desktop_native_voice_start", {
+        config: this.nativeVoiceConfig("ptt"),
+      });
+      this.set({ micOpen: true, liveConnected: false });
+    } catch (cause) {
+      const msg = cause instanceof Error ? cause.message : String(cause);
+      this.set({ micOpen: false, error: `无法打开原生麦克风：${msg}` });
+    }
+  }
+
+  private async finishNativePtt() {
+    if (!isTauri()) return;
+    this.set({ micOpen: false });
+    try {
+      await invoke("desktop_native_ptt_finish");
+    } catch (cause) {
+      this.set({ error: cause instanceof Error ? cause.message : String(cause) });
+    }
+  }
+
+  private async stopAllAudio() {
+    this.pttHeld = false;
+    this.pttEpoch += 1;
+    if (!isTauri()) return;
+    await Promise.all([
+      invoke("desktop_live_stop").catch(() => undefined),
+      invoke("desktop_native_voice_stop").catch(() => undefined),
+    ]);
+    this.set({
+      micOpen: false,
+      liveConnected: false,
+      liveActiveProvider: null,
+      liveFullDuplex: false,
+      livePartial: "",
     });
   }
 
-  private async cancelVolcStream() {
-    const wasOpen = this.volcStreamActive || this.volcStreamOpening;
-    this.volcStreamActive = false;
-    this.volcStreamOpening = false;
-    this.volcStreamPending = [];
-    this.volcStreamSamples = 0;
-    this.volcStreamLatest = "";
-    this.set({ livePartial: "" });
-    if (wasOpen && isTauri()) {
-      await invoke("speech_stream_cancel").catch(() => undefined);
-    }
-  }
-
-  private async finishVolcStreamAndRun(fallbackPcm: Int16Array) {
-    if (this.snap.transcribing) return;
-    this.set({ transcribing: true });
-    this.flushVolcAudioBuffer(true);
-    const wasActive = this.volcStreamActive;
-    this.volcStreamActive = false;
-    this.volcStreamOpening = false;
-    this.volcStreamPending = [];
-    this.volcStreamSamples = 0;
-
-    let text = "";
-    if (wasActive && isTauri()) {
-      try {
-        const res = await invoke<{ text?: string }>("speech_stream_finish");
-        text = (res?.text ?? this.volcStreamLatest ?? "").trim();
-      } catch {
-        text = this.volcStreamLatest.trim();
+  async toggleMic() {
+    if (!isTauri()) return;
+    if (this.snap.voiceEngine === "realtime-live") {
+      if (this.snap.liveConnected || this.snap.micOpen) {
+        await this.stopAllAudio();
+      } else {
+        await this.startRealtimeLive();
       }
-    }
-    const cleaned = cleanTranscript(text);
-    this.volcStreamLatest = "";
-    this.set({ transcribing: false, livePartial: "" });
-
-    if (cleaned) {
-      this.set({ lastTranscript: cleaned });
-      void invoke("desktop_agent_overlay_update", { transcript: cleaned }).catch(() => undefined);
-      await this.runText(cleaned);
       return;
     }
-
-    // Stream unavailable or empty -> clean WAV fallback
-    if (fallbackPcm.length >= 3_200) {
-      await this.transcribeAndRun(fallbackPcm);
-    } else {
-      void invoke("desktop_agent_overlay_update", {
-        state: this.snap.micOpen ? "listening" : "idle",
-        label: this.snap.micOpen ? "正在听 · 直接说话即可" : "",
-      }).catch(() => undefined);
+    if (this.snap.voiceEngine === "live-vad") {
+      if (this.snap.micOpen) {
+        await this.stopAllAudio();
+      } else {
+        await this.startNativeLiveVad();
+      }
+      return;
     }
-  }
-
-  // ------------------------------------------------------------------ microphone + VAD / PTT
-
-  async toggleMic() {
+    // PTT click-to-talk toggle from Quick-Ask button or bottom dock pill
     if (this.snap.micOpen) {
-      await this.stopMic();
+      await this.finishNativePtt();
     } else {
-      await this.startMic();
+      await this.startNativePtt();
     }
   }
 
@@ -962,282 +1148,36 @@ class DesktopCompanionController {
     if (!isTauri()) return;
     if (pressed) {
       void invoke("speech_stop_speak").catch(() => undefined);
-      this.muteUntil = 0;
 
-      if (!this.snap.active) {
-        await this.start({ minimizeMain: false });
-      }
-      if (this.snap.liveMode && this.snap.micOpen) {
+      // In Realtime Live or hands-free VAD mode, pressing the hotkey acts as instant barge-in / stop
+      if (this.snap.active && this.snap.voiceEngine !== "ptt" && this.snap.micOpen) {
         if (this.snap.running) await this.stopTask();
         return;
       }
+
+      const epoch = ++this.pttEpoch;
       this.pttHeld = true;
-      this.pttChunks = [];
-      this.pttSamples = 0;
-      await this.startMic();
-      if (this.shouldUseVolcStream()) {
-        void this.beginVolcStream();
+      await this.ensureVoiceCallReleased();
+      if (epoch !== this.pttEpoch || !this.pttHeld) return;
+
+      if (!this.snap.active) {
+        await this.start({ minimizeMain: false });
+        if (epoch !== this.pttEpoch || !this.pttHeld) return;
       }
-      void invoke("desktop_agent_overlay_update", {
-        state: "listening",
-        label: "正在听… 松手执行",
-        micOpen: true,
-        liveMode: this.snap.liveMode,
-      }).catch(() => undefined);
+
+      if (this.snap.voiceEngine === "ptt") {
+        await this.startNativePtt();
+      } else if (this.snap.voiceEngine === "realtime-live") {
+        await this.startRealtimeLive();
+      } else {
+        await this.startNativeLiveVad();
+      }
     } else if (this.pttHeld) {
       this.pttHeld = false;
-      const pcm = concatInt16(this.pttChunks, this.pttSamples);
-      this.pttChunks = [];
-      this.pttSamples = 0;
-      const useStream = this.volcStreamActive || this.volcStreamOpening;
-      if (!this.snap.liveMode) {
-        await this.stopMic(!useStream);
+      this.pttEpoch += 1;
+      if (this.snap.voiceEngine === "ptt") {
+        await this.finishNativePtt();
       }
-      if (useStream) {
-        void this.finishVolcStreamAndRun(pcm);
-      } else if (pcm.length >= 2_400) {
-        void this.transcribeAndRun(pcm);
-      } else {
-        void invoke("desktop_agent_overlay_update", {
-          state: this.snap.liveMode ? "listening" : "idle",
-          label: "",
-        }).catch(() => undefined);
-      }
-    }
-  }
-
-  async startMic() {
-    if (this.stream) {
-      this.set({ micOpen: true });
-      void invoke("desktop_agent_overlay_update", {
-        micOpen: true,
-        liveMode: this.snap.liveMode,
-        state: this.snap.running ? undefined : "listening",
-        label: this.snap.running ? undefined : (this.snap.liveMode ? "正在听 · 直接说话即可" : "正在听…"),
-      }).catch(() => undefined);
-      return;
-    }
-    try {
-      const audioConstraint: MediaTrackConstraints = {
-        channelCount: 1,
-        sampleRate: 16_000,
-        echoCancellation: true,
-        noiseSuppression: true,
-        autoGainControl: true,
-      };
-      if (this.snap.microphoneId) {
-        audioConstraint.deviceId = { ideal: this.snap.microphoneId };
-      }
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraint });
-      // Refresh device labels now that mic permission is granted
-      void this.refreshMicrophones();
-
-      const ctx = new AudioContext({ sampleRate: 16_000 });
-      await ctx.audioWorklet.addModule(CAPTURE_WORKLET_URL);
-      const source = ctx.createMediaStreamSource(stream);
-      const node = new AudioWorkletNode(ctx, "orbit-capture");
-      this.vad.reset();
-
-      node.port.onmessage = (event: MessageEvent<Float32Array>) => {
-        const floats = event.data;
-        if (!(floats instanceof Float32Array) || floats.length === 0) return;
-        const pcm = float32ToInt16(floats);
-        const level = normalizedMicLevel(pcm);
-
-        const now = Date.now();
-        if (now - this.lastLevelPushAt >= 45) {
-          this.lastLevelPushAt = now;
-          this.set({ micLevel: level });
-          if (this.snap.active) {
-            void invoke("desktop_agent_overlay_update", { micLevel: level }).catch(() => undefined);
-          }
-        }
-
-        if (this.pttHeld) {
-          this.pttChunks.push(pcm);
-          this.pttSamples += pcm.length;
-          if (this.volcStreamActive || this.volcStreamOpening) {
-            this.pushVolcAudioChunk(pcm);
-          }
-          return;
-        }
-
-        // Only run automatic VAD when Desktop Companion overlay is active in Live mode
-        if (!this.snap.active || !this.snap.liveMode || now < this.muteUntil) return;
-
-        const events = this.vad.feed(pcm);
-        if (this.vad.isSpeaking && (this.volcStreamActive || this.volcStreamOpening)) {
-          this.pushVolcAudioChunk(pcm);
-        }
-
-        for (const ev of events) {
-          if (ev.kind === "start") {
-            this.earlySeq += 1;
-            this.earlyJob = null;
-            void invoke("speech_stop_speak").catch(() => undefined);
-            if (this.shouldUseVolcStream()) {
-              void this.beginVolcStream();
-            }
-            void invoke("desktop_agent_overlay_update", {
-              state: "listening",
-              label: "正在听…",
-            }).catch(() => undefined);
-          } else if (
-            ev.kind === "early" &&
-            ev.pcm &&
-            this.snap.earlyTranscribe &&
-            !this.volcStreamActive &&
-            !this.volcStreamOpening &&
-            !this.snap.transcribing
-          ) {
-            this.startEarlyTranscription(ev.pcm);
-          } else if (ev.kind === "end" && ev.pcm && ev.pcm.length >= 3_200) {
-            if (this.volcStreamActive || this.volcStreamOpening) {
-              void this.finishVolcStreamAndRun(ev.pcm);
-            } else {
-              void this.transcribeAndRun(ev.pcm);
-            }
-          }
-        }
-      };
-
-      source.connect(node);
-      const silent = ctx.createGain();
-      silent.gain.value = 0;
-      node.connect(silent);
-      silent.connect(ctx.destination);
-
-      this.stream = stream;
-      this.ctx = ctx;
-      this.worklet = node;
-      this.set({ micOpen: true, error: null });
-      if (this.snap.active) {
-        void invoke("desktop_agent_overlay_update", {
-          micOpen: true,
-          liveMode: this.snap.liveMode,
-          state: "listening",
-          label: this.snap.liveMode ? "正在听 · 直接说话即可" : "正在听…",
-        }).catch(() => undefined);
-      }
-    } catch (cause) {
-      const msg = cause instanceof Error ? cause.message : String(cause);
-      this.set({ micOpen: false, error: `无法打开麦克风：${msg}` });
-      if (this.snap.active) {
-        void invoke("desktop_agent_overlay_update", {
-          state: "error",
-          label: "麦克风不可用",
-          say: `无法打开麦克风：${msg}`,
-          micOpen: false,
-          liveMode: this.snap.liveMode,
-        }).catch(() => undefined);
-      }
-    }
-  }
-
-  async stopMic(cancelStream = true) {
-    this.pttHeld = false;
-    this.pttChunks = [];
-    this.pttSamples = 0;
-    this.earlySeq += 1;
-    this.earlyJob = null;
-    this.vad.reset();
-    if (cancelStream) {
-      await this.cancelVolcStream();
-    }
-    try {
-      this.worklet?.disconnect();
-    } catch { /* ignore */ }
-    this.worklet = null;
-    if (this.stream) {
-      for (const track of this.stream.getTracks()) track.stop();
-      this.stream = null;
-    }
-    if (this.ctx) {
-      await this.ctx.close().catch(() => undefined);
-      this.ctx = null;
-    }
-    this.set({ micOpen: false, micLevel: 0, livePartial: "" });
-    if (this.snap.active && isTauri()) {
-      void invoke("desktop_agent_overlay_update", {
-        micOpen: false,
-        liveMode: this.snap.liveMode,
-        micLevel: 0,
-      }).catch(() => undefined);
-    }
-  }
-
-  private startEarlyTranscription(pcm: Int16Array) {
-    if (!isTauri() || !hasLoudSpeech(pcm)) return;
-    const seq = ++this.earlySeq;
-    const audioBase64 = encodeWavBase64(pcm, 16_000);
-    const sttMode = this.snap.sttMode;
-    const promise = invoke<{ text?: string }>("transcribe_audio", {
-      audioBase64,
-      mimeType: "audio/wav",
-      sttMode,
-    })
-      .then((res) => cleanTranscript(res?.text ?? ""))
-      .catch(() => "");
-    this.earlyJob = { seq, pcmLen: pcm.length, promise };
-  }
-
-  private async transcribeAndRun(pcm: Int16Array) {
-    if (this.snap.transcribing) return;
-    if (!hasLoudSpeech(pcm)) {
-      this.earlyJob = null;
-      void invoke("desktop_agent_overlay_update", {
-        state: this.snap.micOpen ? "listening" : "idle",
-        label: this.snap.micOpen ? (this.snap.liveMode ? "正在听 · 直接说话即可" : "按住快捷键说话") : "",
-      }).catch(() => undefined);
-      return;
-    }
-    this.set({ transcribing: true });
-    void invoke("desktop_agent_overlay_update", {
-      state: "thinking",
-      label: "识别语音中…",
-    }).catch(() => undefined);
-
-    const early = this.earlyJob;
-    this.earlyJob = null;
-
-    try {
-      let text = "";
-      // Reuse speculative Early Transcription if speaker didn't add more speech after the pause
-      if (early && early.seq === this.earlySeq && pcm.length - early.pcmLen <= 6_400) {
-        text = cleanTranscript(await early.promise);
-      }
-      if (!text) {
-        const audioBase64 = encodeWavBase64(pcm, 16_000);
-        const res = await invoke<{ text?: string }>("transcribe_audio", {
-          audioBase64,
-          mimeType: "audio/wav",
-          sttMode: this.snap.sttMode,
-        });
-        text = cleanTranscript(res?.text ?? "");
-      }
-      this.set({ transcribing: false });
-      if (!text) {
-        void invoke("desktop_agent_overlay_update", {
-          state: this.snap.micOpen ? "listening" : "idle",
-          label: this.snap.micOpen ? (this.snap.liveMode ? "正在听 · 直接说话即可" : "按住快捷键说话") : "",
-        }).catch(() => undefined);
-        return;
-      }
-      // Avoid stray room noise restarting an in-progress task; still allow instant stop/confirm words!
-      if (this.snap.running && !/^(停|停止|停下|别动|取消|可以|允许|确认|行|好|回到|stop|cancel|yes|ok)/i.test(text)) {
-        return;
-      }
-      this.set({ lastTranscript: text });
-      void invoke("desktop_agent_overlay_update", { transcript: text }).catch(() => undefined);
-      await this.runText(text);
-    } catch (cause) {
-      const msg = cause instanceof Error ? cause.message : String(cause);
-      this.set({ transcribing: false, error: msg });
-      void invoke("desktop_agent_overlay_update", {
-        state: "error",
-        label: "语音识别失败",
-        say: msg,
-      }).catch(() => undefined);
     }
   }
 }
@@ -1245,6 +1185,6 @@ class DesktopCompanionController {
 export const desktopCompanion = new DesktopCompanionController();
 
 export function installDesktopCompanion(): () => void {
-  if (!isMacDesktop() && !isTauri()) return () => undefined;
+  if (!isDesktopCompanionPlatform()) return () => undefined;
   return desktopCompanion.install();
 }

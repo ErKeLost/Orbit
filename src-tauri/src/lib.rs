@@ -32,6 +32,7 @@ mod computer_use;
 mod companion;
 #[cfg(desktop)]
 mod splash;
+mod desktop_input;
 mod killswitch;
 mod gui_settings;
 mod mcp;
@@ -66,7 +67,15 @@ mod speech;
 #[cfg(desktop)]
 mod native_overlay;
 #[cfg(desktop)]
+mod desktop_capture;
+#[cfg(desktop)]
+mod desktop_audio;
+#[cfg(desktop)]
+mod desktop_safety;
+#[cfg(desktop)]
 mod desktop_agent;
+#[cfg(desktop)]
+mod desktop_live;
 // 语音 Agent 的 STT/TTS 都建立在 tungstenite + openssl 上，那两个 crate 是桌面专属依赖
 // （见 Cargo.toml 的 `cfg(not(any(android, ios)))` 段）。这里跟着一起门控，否则 Android
 // 目标会在 `cargo check --target aarch64-linux-android` 上找不到 crate。
@@ -490,7 +499,6 @@ pub fn run() {
         .manage(power::KeepAwake::new())
         .manage(pty_term::PtyHost::new())
         .manage(screen::ScreenHost::default())
-        .manage(companion::CompanionHost::default())
         .manage(browser_view::BrowserViewHost::default())
         .invoke_handler(tauri::generate_handler![
             #[cfg(target_os = "macos")]
@@ -709,6 +717,16 @@ pub fn run() {
             #[cfg(desktop)]
             desktop_agent::desktop_agent_apply_prefs,
             #[cfg(desktop)]
+            desktop_live::desktop_live_start,
+            #[cfg(desktop)]
+            desktop_live::desktop_live_stop,
+            #[cfg(desktop)]
+            desktop_live::desktop_native_voice_start,
+            #[cfg(desktop)]
+            desktop_live::desktop_native_ptt_finish,
+            #[cfg(desktop)]
+            desktop_live::desktop_native_voice_stop,
+            #[cfg(desktop)]
             voice_gate::voice_classify,
             filelog::log_write,
             #[cfg(desktop)]
@@ -747,12 +765,6 @@ pub fn run() {
             quick_composer::quick_hide,
             quick_composer::quick_send,
             quick_composer::quick_scope,
-            companion::companion_show,
-            companion::companion_hide,
-            companion::companion_geometry,
-            companion::companion_set_pill,
-            companion::companion_set_hotzones,
-            companion::companion_visible,
             companion::companion_permissions_status,
             companion::companion_open_permission_settings,
             killswitch::companion_escape_watch,
@@ -925,6 +937,8 @@ pub fn run() {
                 window.state::<dingtalk::DingtalkHost>().stop();
                 #[cfg(desktop)]
                 window.state::<douyin::DouyinHost>().stop();
+                #[cfg(desktop)]
+                desktop_agent::shutdown_all();
             }
         })
         .build(tauri::generate_context!())

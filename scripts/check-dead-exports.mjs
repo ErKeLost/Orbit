@@ -160,7 +160,7 @@ const reachable = (entries) => {
   while (queue.length) { const f = queue.pop(); if (seen.has(f)) continue; seen.add(f); for (const dep of fileImports.get(f) ?? []) queue.push(dep); }
   return seen;
 };
-const appEntries = [norm(join(SRC, "main.tsx")), norm(join(SRC, "quick-composer/main.tsx")), norm(join(SRC, "companion/main.tsx"))];
+const appEntries = [norm(join(SRC, "main.tsx")), norm(join(SRC, "quick-composer/main.tsx"))];
 const appReachable = reachable(appEntries);
 const testReachable = reachable([...appEntries, ...tsFiles.filter(isTest)]);
 
