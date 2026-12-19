@@ -75,6 +75,8 @@ pub struct LiveStartRequest {
     #[serde(default)]
     pub speak: Option<bool>,
     #[serde(default)]
+    pub voice: Option<String>,
+    #[serde(default)]
     pub mode: Option<DesktopMode>,
     #[serde(default)]
     pub confirm_risky: Option<bool>,
@@ -103,6 +105,8 @@ pub struct NativeVoiceConfig {
     pub speak_replies: Option<bool>,
     #[serde(default)]
     pub tts_mode: Option<String>,
+    #[serde(default)]
+    pub tts_voice: Option<String>,
     #[serde(default)]
     pub tts_rate: Option<f64>,
     #[serde(default)]
@@ -771,7 +775,7 @@ fn live_system_prompt() -> String {
     format!(
         "You are Orbit, a real-time voice and screen assistant on the user's {os_name}. \
 You hear the user live and see their screen as a continuous video stream (about one frame per second, faster right after an action; the newest frame is always the current screen).\n\n\
-Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words in the user's language (usually Chinese) and never read out coordinates.\n\n\
+Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Speak like a sharp, warm, natural friend sitting beside the user — brief, lively, human cadence, matching their language (usually Chinese), NEVER stiff customer-service boilerplate like '请问有什么可以帮您'. Never read out coordinates.\n\n\
 Tools:\n\
 - act(lines): run command lines in order, one per item (at most {ACT_LINE_LIMIT}):\n\
     click @\"target\"    double @\"target\"    move @\"target\"    scroll @\"target\" 0 5\n\
@@ -1196,7 +1200,12 @@ fn resolve_live_endpoint(
 /// Build the initial `BidiGenerateContentSetup` payload matching Freefall `providers/gemini_live.py:94-175`.
 /// CRITICAL: ALWAYS requests `responseModalities: ["AUDIO"]` + `outputAudioTranscription: {}`
 /// because Gemini native-audio models reject or stall on `["TEXT"]`! Local speaker playback is gated by `speak`.
-fn build_gemini_bidi_setup(model: &str, system_prompt: &str, resumption_handle: Option<&str>) -> Value {
+fn build_gemini_bidi_setup(
+    model: &str,
+    system_prompt: &str,
+    voice: Option<&str>,
+    resumption_handle: Option<&str>,
+) -> Value {
     let model_path = if model.starts_with("models/") {
         model.to_string()
     } else {
@@ -1206,13 +1215,21 @@ fn build_gemini_bidi_setup(model: &str, system_prompt: &str, resumption_handle: 
     if let Some(h) = resumption_handle.filter(|s| !s.is_empty()) {
         resumption["handle"] = json!(h);
     }
+    let mut gen_cfg = json!({
+        "responseModalities": ["AUDIO"],
+        "mediaResolution": "MEDIA_RESOLUTION_LOW"
+    });
+    if let Some(v) = voice.map(str::trim).filter(|s| !s.is_empty()) {
+        gen_cfg["speechConfig"] = json!({
+            "voiceConfig": {
+                "prebuiltVoiceConfig": { "voiceName": v }
+            }
+        });
+    }
     json!({
         "setup": {
             "model": model_path,
-            "generationConfig": {
-                "responseModalities": ["AUDIO"],
-                "mediaResolution": "MEDIA_RESOLUTION_LOW"
-            },
+            "generationConfig": gen_cfg,
             "systemInstruction": { "parts": [{ "text": system_prompt }] },
             "tools": [{ "functionDeclarations": live_tools_schema() }],
             "realtimeInputConfig": {
@@ -1227,7 +1244,7 @@ fn build_gemini_bidi_setup(model: &str, system_prompt: &str, resumption_handle: 
     })
 }
 
-fn build_gemini_duplex_create(model: &str, system_prompt: &str) -> Value {
+fn build_gemini_duplex_create(model: &str, system_prompt: &str, voice: Option<&str>) -> Value {
     let mut tools = Vec::new();
     if let Some(arr) = live_tools_schema().as_array() {
         for t in arr {
@@ -1240,20 +1257,29 @@ fn build_gemini_duplex_create(model: &str, system_prompt: &str) -> Value {
         }
     }
     let model_clean = model.strip_prefix("models/").unwrap_or(model);
+    let mut gen_cfg = json!({
+        "audio_config": { "input_stream": "audio/pcm;rate=16000" },
+        "thinking_level": "low"
+    });
+    if let Some(v) = voice.map(str::trim).filter(|s| !s.is_empty()) {
+        gen_cfg["speech_config"] = json!([{ "voice": v }]);
+    }
     json!({
         "event_type": "interaction.create",
         "model": model_clean,
         "store": false,
         "system_instruction": system_prompt,
         "tools": tools,
-        "generation_config": {
-            "audio_config": { "input_stream": "audio/pcm;rate=16000" },
-            "thinking_level": "low"
-        }
+        "generation_config": gen_cfg
     })
 }
 
-fn build_openai_or_qwen_setup(protocol: LiveProtocol, speak: bool, system_prompt: &str) -> Value {
+fn build_openai_or_qwen_setup(
+    protocol: LiveProtocol,
+    speak: bool,
+    system_prompt: &str,
+    voice: Option<&str>,
+) -> Value {
     let mut tools = Vec::new();
     if let Some(arr) = live_tools_schema().as_array() {
         for t in arr {
@@ -1267,24 +1293,30 @@ fn build_openai_or_qwen_setup(protocol: LiveProtocol, speak: bool, system_prompt
     }
     if protocol == LiveProtocol::OpenAIRealtime {
         // Exact Freefall `live/openai.py:89-112` GA Realtime `session.update`
+        let mut audio = json!({
+            "input": {
+                "format": { "type": "audio/pcm", "rate": 24000 },
+                "turn_detection": {
+                    "type": "server_vad",
+                    "silence_duration_ms": 300,
+                    "create_response": true,
+                    "interrupt_response": true
+                },
+                "transcription": { "model": "gpt-4o-mini-transcribe" }
+            }
+        });
+        if speak {
+            if let Some(v) = voice.map(str::trim).filter(|s| !s.is_empty()) {
+                audio["output"] = json!({ "voice": v });
+            }
+        }
         json!({
             "type": "session.update",
             "session": {
                 "type": "realtime",
                 "instructions": system_prompt,
                 "output_modalities": if speak { json!(["audio"]) } else { json!(["text"]) },
-                "audio": {
-                    "input": {
-                        "format": { "type": "audio/pcm", "rate": 24000 },
-                        "turn_detection": {
-                            "type": "server_vad",
-                            "silence_duration_ms": 300,
-                            "create_response": true,
-                            "interrupt_response": true
-                        },
-                        "transcription": { "model": "gpt-4o-mini-transcribe" }
-                    }
-                },
+                "audio": audio,
                 "tools": tools,
                 "tool_choice": "auto"
             }
@@ -1308,7 +1340,7 @@ fn build_openai_or_qwen_setup(protocol: LiveProtocol, speak: bool, system_prompt
     }
 }
 
-fn build_rime_prism_setup(system_prompt: &str) -> Value {
+fn build_rime_prism_setup(system_prompt: &str, voice: Option<&str>) -> Value {
     let mut tools = Vec::new();
     let filler = json!({
         "type": "auto",
@@ -1347,11 +1379,15 @@ You receive periodic [Screen context] messages naming the active app and visible
 and you can call `see(question)` whenever you need to look closely at pixels, text, errors, or layout on screen. \
 Never guess what is on screen — call `see` or `check` if unsure."
     );
+    let chosen_voice = voice
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("marielle"))
+        .unwrap_or("aurora");
     json!({
         "type": "session.update",
         "event_id": "evt_setup",
         "session": {
-            "voice": "aurora",
+            "voice": chosen_voice,
             "instructions": instructions,
             "tools": tools
         }
@@ -1366,10 +1402,12 @@ struct ConnectedLive {
     pending_events: Vec<Value>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_and_handshake(
     protocol: LiveProtocol,
     model: &str,
     speak: bool,
+    voice: Option<&str>,
     system_prompt: &str,
     auth: &Value,
     resumption_handle: Option<&str>,
@@ -1390,7 +1428,7 @@ async fn connect_and_handshake(
             let init_msg = if let Some(id) = reconnect_interaction_id {
                 json!({ "event_type": "interaction.connect", "id": id })
             } else {
-                build_gemini_duplex_create(model, system_prompt)
+                build_gemini_duplex_create(model, system_prompt, voice)
             };
             ws.send(Message::Text(init_msg.to_string().into()))
                 .await
@@ -1470,7 +1508,7 @@ async fn connect_and_handshake(
             }
         }
         LiveProtocol::GeminiBidi => {
-            let setup_msg = build_gemini_bidi_setup(model, system_prompt, resumption_handle);
+            let setup_msg = build_gemini_bidi_setup(model, system_prompt, voice, resumption_handle);
             ws.send(Message::Text(setup_msg.to_string().into()))
                 .await
                 .map_err(|e| format!("发送 Gemini Live 初始化配置失败：{e}"))?;
@@ -1558,7 +1596,7 @@ async fn connect_and_handshake(
         }
         LiveProtocol::RimePrism => {
             // Exact proven Orbit `rime.rs` handshake: wait `session.created` -> send `session.update` -> wait `session.updated`
-            let setup_msg = build_rime_prism_setup(system_prompt);
+            let setup_msg = build_rime_prism_setup(system_prompt, voice);
             let mut sent_setup = false;
             let deadline = Instant::now() + Duration::from_secs(12);
             loop {
@@ -1602,7 +1640,7 @@ async fn connect_and_handshake(
             }
         }
         LiveProtocol::OpenAIRealtime | LiveProtocol::QwenRealtime => {
-            let setup_msg = build_openai_or_qwen_setup(protocol, speak, system_prompt);
+            let setup_msg = build_openai_or_qwen_setup(protocol, speak, system_prompt, voice);
             ws.send(Message::Text(setup_msg.to_string().into()))
                 .await
                 .map_err(|e| format!("发送 Live 初始化配置失败：{e}"))?;
@@ -1809,13 +1847,25 @@ pub async fn desktop_live_start(
 
     // Try chosen spec, then Freefall same-company fallbacks (`live/__init__.py:58-67`)
     let candidates = live_fallback_specs(&request.provider_spec);
+    log::info!(
+        "[desktop-live] connecting spec={} speak={speak} mode={mode:?} candidates={}",
+        request.provider_spec,
+        candidates.len()
+    );
     let mut connected: Option<ConnectedLive> = None;
     let mut last_err = String::new();
+    let voice_pref = request
+        .voice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
     for (cand_proto, cand_model) in candidates {
         match connect_and_handshake(
             cand_proto,
             &cand_model,
             speak,
+            voice_pref.as_deref(),
             &system_prompt,
             &auth,
             None,
@@ -1828,6 +1878,10 @@ pub async fn desktop_live_start(
                 break;
             }
             Err(e) => {
+                log::warn!(
+                    "[desktop-live] handshake failed for {}:{cand_model}: {e}",
+                    cand_proto.vendor_prefix()
+                );
                 last_err = e;
             }
         }
@@ -1846,6 +1900,9 @@ pub async fn desktop_live_start(
     let effective_spec = format!("{}:{}", protocol.vendor_prefix(), effective_model);
     let is_full_duplex = protocol.is_full_duplex(&effective_model);
     let duplex_accepts_text = protocol == LiveProtocol::GeminiDuplex && !is_full_duplex;
+    log::info!(
+        "[desktop-live] connected effective={effective_spec} full_duplex={is_full_duplex} speak={speak} mode={mode:?}"
+    );
 
     let my_gen = LIVE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     LIVE_ACTIVE.store(true, Ordering::Release);
@@ -1873,6 +1930,7 @@ pub async fn desktop_live_start(
     let planner_model = request.planner_model.clone();
     let auth_reconnect = auth.clone();
     let sys_prompt_reconnect = system_prompt.clone();
+    let voice_loop = voice_pref.clone();
 
     let task = tokio::spawn(async move {
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Message>(256);
@@ -1909,12 +1967,25 @@ pub async fn desktop_live_start(
                 tokio::select! {
                     maybe_pcm = audio_rx.recv() => {
                         let Some(pcm) = maybe_pcm else { break };
-                        if desktop_audio::pcm_rms(&pcm) > 0.01 {
+                        // Acoustic echo suppression gate: without hardware AEC, speaker audio
+                        // leaks right back into the mic and makes server VADs self-interrupt after
+                        // two words or loop on Orbit's own voice. While Orbit is speaking (+ 450ms
+                        // room reverb tail), stream digital silence to keep the continuous PCM
+                        // clock alive; Esc / Talk Hotkey / Stop flushes playback in <10 ms.
+                        let echo_muted = speech::is_tts_busy(Duration::from_millis(450));
+                        let silence_buf;
+                        let pcm_out: &[i16] = if echo_muted {
+                            silence_buf = vec![0i16; pcm.len()];
+                            &silence_buf
+                        } else {
+                            &pcm
+                        };
+                        if !echo_muted && desktop_audio::pcm_rms(pcm_out) > 0.01 {
                             lv_audio.store(start_epoch.elapsed().as_millis() as u64, Ordering::Release);
                         }
                         let payload = match protocol {
                             LiveProtocol::GeminiBidi => {
-                                let pcm16k = desktop_audio::resample_pcm16(&pcm, WIRE_SAMPLE_RATE, 16_000);
+                                let pcm16k = desktop_audio::resample_pcm16(pcm_out, WIRE_SAMPLE_RATE, 16_000);
                                 let b64 = base64::engine::general_purpose::STANDARD
                                     .encode(desktop_audio::samples_to_le_bytes(&pcm16k));
                                 json!({
@@ -1924,20 +1995,20 @@ pub async fn desktop_live_start(
                                 })
                             }
                             LiveProtocol::GeminiDuplex => {
-                                let pcm16k = desktop_audio::resample_pcm16(&pcm, WIRE_SAMPLE_RATE, 16_000);
+                                let pcm16k = desktop_audio::resample_pcm16(pcm_out, WIRE_SAMPLE_RATE, 16_000);
                                 let b64 = base64::engine::general_purpose::STANDARD
                                     .encode(desktop_audio::samples_to_le_bytes(&pcm16k));
                                 json!({ "event_type": "input.audio.append", "data": b64 })
                             }
                             LiveProtocol::OpenAIRealtime => {
                                 let b64 = base64::engine::general_purpose::STANDARD
-                                    .encode(desktop_audio::samples_to_le_bytes(&pcm));
+                                    .encode(desktop_audio::samples_to_le_bytes(pcm_out));
                                 json!({ "type": "input_audio_buffer.append", "audio": b64 })
                             }
                             LiveProtocol::ElevenLabsLive => {
                                 // Native 24 kHz PCM16LE straight to ElevenLabs Scribe v2 Realtime (zero resampling!)
                                 let b64 = base64::engine::general_purpose::STANDARD
-                                    .encode(desktop_audio::samples_to_le_bytes(&pcm));
+                                    .encode(desktop_audio::samples_to_le_bytes(pcm_out));
                                 json!({
                                     "message_type": "input_audio_chunk",
                                     "audio_base_64": b64,
@@ -1947,7 +2018,7 @@ pub async fn desktop_live_start(
                             }
                             LiveProtocol::RimePrism | LiveProtocol::QwenRealtime => {
                                 // Both Rime Prism (`prism.api.rime.ai`) and Qwen Omni expect 16 kHz PCM16LE
-                                let pcm16k = desktop_audio::resample_pcm16(&pcm, WIRE_SAMPLE_RATE, 16_000);
+                                let pcm16k = desktop_audio::resample_pcm16(pcm_out, WIRE_SAMPLE_RATE, 16_000);
                                 let b64 = base64::engine::general_purpose::STANDARD
                                     .encode(desktop_audio::samples_to_le_bytes(&pcm16k));
                                 json!({ "type": "input_audio_buffer.append", "audio": b64 })
@@ -2187,6 +2258,7 @@ pub async fn desktop_live_start(
                     &out_tx,
                     &planner_provider,
                     &planner_model,
+                    &voice_loop,
                     start_epoch,
                     &last_act_ms,
                     &last_tool_ms,
@@ -2218,6 +2290,7 @@ pub async fn desktop_live_start(
                             protocol,
                             &effective_model_loop,
                             speak,
+                            voice_loop.as_deref(),
                             &sys_prompt_reconnect,
                             &auth_reconnect,
                             resumption_handle.as_deref(),
@@ -2248,6 +2321,7 @@ pub async fn desktop_live_start(
                     protocol,
                     &effective_model_loop,
                     speak,
+                    voice_loop.as_deref(),
                     &sys_prompt_reconnect,
                     &auth_reconnect,
                     resumption_handle.as_deref(),
@@ -2278,6 +2352,7 @@ pub async fn desktop_live_start(
                             protocol,
                             &effective_model_loop,
                             speak,
+                            voice_loop.as_deref(),
                             &sys_prompt_reconnect,
                             &auth_reconnect,
                             resumption_handle.as_deref(),
@@ -2304,18 +2379,76 @@ pub async fn desktop_live_start(
                             continue;
                         }
                         Some(Ok(Message::Pong(_))) => continue,
-                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
-                            // Unexpected drop: transparently resume if server gave us a handle / interaction_id!
+                        Some(Ok(Message::Close(frame))) => {
+                            log::info!(
+                                "[desktop-live] socket closed spec={provider_label} user_stopped={user_stopped} frame={frame:?}"
+                            );
                             if !user_stopped {
                                 if let Some(new_conn) = try_live_reconnect(
                                     protocol,
                                     &effective_model_loop,
                                     speak,
+                                    voice_loop.as_deref(),
                                     &sys_prompt_reconnect,
                                     &auth_reconnect,
                                     resumption_handle.as_deref(),
                                     interaction_id.as_deref(),
                                 ).await {
+                                    log::info!("[desktop-live] reconnected spec={provider_label}");
+                                    active_ws = new_conn.ws;
+                                    if new_conn.interaction_id.is_some() {
+                                        interaction_id = new_conn.interaction_id;
+                                    }
+                                    go_away_received = false;
+                                    pending_queue.extend(new_conn.pending_events);
+                                    continue;
+                                }
+                            }
+                            break 'session;
+                        }
+                        Some(Err(err)) => {
+                            log::warn!(
+                                "[desktop-live] socket error spec={provider_label} user_stopped={user_stopped} err={err}"
+                            );
+                            if !user_stopped {
+                                if let Some(new_conn) = try_live_reconnect(
+                                    protocol,
+                                    &effective_model_loop,
+                                    speak,
+                                    voice_loop.as_deref(),
+                                    &sys_prompt_reconnect,
+                                    &auth_reconnect,
+                                    resumption_handle.as_deref(),
+                                    interaction_id.as_deref(),
+                                ).await {
+                                    log::info!("[desktop-live] reconnected after error spec={provider_label}");
+                                    active_ws = new_conn.ws;
+                                    if new_conn.interaction_id.is_some() {
+                                        interaction_id = new_conn.interaction_id;
+                                    }
+                                    go_away_received = false;
+                                    pending_queue.extend(new_conn.pending_events);
+                                    continue;
+                                }
+                            }
+                            break 'session;
+                        }
+                        None => {
+                            log::info!(
+                                "[desktop-live] socket EOF spec={provider_label} user_stopped={user_stopped}"
+                            );
+                            if !user_stopped {
+                                if let Some(new_conn) = try_live_reconnect(
+                                    protocol,
+                                    &effective_model_loop,
+                                    speak,
+                                    voice_loop.as_deref(),
+                                    &sys_prompt_reconnect,
+                                    &auth_reconnect,
+                                    resumption_handle.as_deref(),
+                                    interaction_id.as_deref(),
+                                ).await {
+                                    log::info!("[desktop-live] reconnected after EOF spec={provider_label}");
                                     active_ws = new_conn.ws;
                                     if new_conn.interaction_id.is_some() {
                                         interaction_id = new_conn.interaction_id;
@@ -2343,6 +2476,7 @@ pub async fn desktop_live_start(
                         &out_tx,
                         &planner_provider,
                         &planner_model,
+                        &voice_loop,
                         start_epoch,
                         &last_act_ms,
                         &last_tool_ms,
@@ -2374,6 +2508,7 @@ pub async fn desktop_live_start(
                                 protocol,
                                 &effective_model_loop,
                                 speak,
+                                voice_loop.as_deref(),
                                 &sys_prompt_reconnect,
                                 &auth_reconnect,
                                 resumption_handle.as_deref(),
@@ -2452,10 +2587,12 @@ pub async fn desktop_live_start(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_live_reconnect(
     protocol: LiveProtocol,
     model: &str,
     speak: bool,
+    voice: Option<&str>,
     system_prompt: &str,
     auth: &Value,
     resumption_handle: Option<&str>,
@@ -2464,13 +2601,13 @@ async fn try_live_reconnect(
     match protocol {
         LiveProtocol::GeminiBidi => {
             let handle = resumption_handle.filter(|s| !s.is_empty())?;
-            connect_and_handshake(protocol, model, speak, system_prompt, auth, Some(handle), None)
+            connect_and_handshake(protocol, model, speak, voice, system_prompt, auth, Some(handle), None)
                 .await
                 .ok()
         }
         LiveProtocol::GeminiDuplex => {
             let id = interaction_id.filter(|s| !s.is_empty())?;
-            connect_and_handshake(protocol, model, speak, system_prompt, auth, None, Some(id))
+            connect_and_handshake(protocol, model, speak, voice, system_prompt, auth, None, Some(id))
                 .await
                 .ok()
         }
@@ -2563,6 +2700,7 @@ fn handle_inbound_live_json(
     out_tx: &tokio::sync::mpsc::Sender<Message>,
     planner_provider: &Option<String>,
     planner_model: &Option<String>,
+    live_voice: &Option<String>,
     start_epoch: Instant,
     last_act_ms: &Arc<AtomicU64>,
     last_tool_ms: &Arc<AtomicU64>,
@@ -2966,7 +3104,7 @@ fn handle_inbound_live_json(
             "partial_transcript" => {
                 if let Some(t) = val.get("text").and_then(Value::as_str) {
                     let clean = t.trim();
-                    if !clean.is_empty() {
+                    if !clean.is_empty() && !speech::is_tts_busy(Duration::from_millis(450)) {
                         *user_text = clean.to_string();
                         native_overlay::show_transcript(clean);
                         emit_live(
@@ -2979,21 +3117,6 @@ fn handle_inbound_live_json(
                             Some(false),
                             None,
                         );
-                        // Instant <10ms barge-in when user talks over ElevenLabs Flash TTS!
-                        if desktop_audio::is_player_playing(Duration::from_millis(500)) {
-                            let _ = speech::stop_local_tts();
-                            desktop_audio::flush_player();
-                            emit_live(
-                                app_loop,
-                                "activity",
-                                true,
-                                Some(provider_label),
-                                Some("agent"),
-                                None,
-                                None,
-                                Some("interrupted"),
-                            );
-                        }
                     }
                 }
             }
@@ -3004,6 +3127,10 @@ fn handle_inbound_live_json(
                 if clean.is_empty() {
                     return InboundOutcome::Continue;
                 }
+                log::info!(
+                    "[desktop-live] elevenlabs committed={clean:?} running={}",
+                    desktop_agent::is_running()
+                );
                 native_overlay::show_transcript(&clean);
                 emit_live(
                     app_loop,
@@ -3040,10 +3167,11 @@ fn handle_inbound_live_json(
                     desktop_agent::stop_active_run("ElevenLabs 语音急停");
                     return InboundOutcome::Continue;
                 }
-                if !desktop_agent::is_running() {
+                if !desktop_agent::is_running() && !speech::is_tts_busy(Duration::from_millis(350)) {
                     let app_bg = app_loop.clone();
                     let prov_bg = planner_provider.clone();
                     let model_bg = planner_model.clone();
+                    let voice_bg = live_voice.clone();
                     let label_bg = provider_label.to_string();
                     tokio::spawn(async move {
                         let res = desktop_agent::run_task(
@@ -3055,6 +3183,7 @@ fn handle_inbound_live_json(
                                 mode: Some(desktop_agent::current_mode()),
                                 speak_replies: Some(speak),
                                 tts_mode: Some(if speak { "elevenlabs".into() } else { "off".into() }),
+                                tts_voice: voice_bg,
                                 tts_rate: Some(1.05),
                                 confirm_risky: Some(confirm_risky),
                                 confirm_timeout_secs: Some(10.0),
@@ -3911,6 +4040,7 @@ fn dispatch_live_tool(
                                         mode: Some(desktop_agent::current_mode()),
                                         speak_replies: Some(false),
                                         tts_mode: Some("off".into()),
+                                        tts_voice: None,
                                         tts_rate: None,
                                         confirm_risky: Some(confirm_risky),
                                         confirm_timeout_secs: Some(10.0),
@@ -4117,6 +4247,25 @@ fn emit_live(
     final_flag: Option<bool>,
     detail: Option<&str>,
 ) {
+    match kind {
+        "error" | "mic_stall" => {
+            log::warn!(
+                "[desktop-live] {kind} provider={:?} detail={:?} text={:?}",
+                provider,
+                detail,
+                text
+            );
+        }
+        "tool" => {
+            log::info!(
+                "[desktop-live] tool provider={:?} name={:?} text={:?}",
+                provider,
+                detail,
+                text
+            );
+        }
+        _ => {}
+    }
     let _ = app.emit(
         LIVE_EVENT,
         LiveStatusEvent {
@@ -4179,6 +4328,14 @@ pub async fn desktop_native_voice_start(
     desktop_agent::init_overlay_hooks(&app);
 
     let is_live_vad = config.kind == "live-vad";
+    log::info!(
+        "[desktop-live] native voice starting kind={} stt={:?} tts={:?} planner={:?}/{:?}",
+        config.kind,
+        config.stt_mode,
+        config.tts_mode,
+        config.provider,
+        config.model
+    );
     let my_gen = NATIVE_VOICE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let ptt_held = Arc::new(AtomicBool::new(!is_live_vad));
     let ptt_buf: Arc<Mutex<Vec<i16>>> =
@@ -4239,7 +4396,15 @@ pub async fn desktop_native_voice_start(
                     if NATIVE_VOICE_GEN.load(Ordering::Acquire) != my_gen {
                         break;
                     }
-                    if desktop_audio::is_player_playing(Duration::from_millis(250)) {
+                    // Acoustic echo gate: ignore mic while ANY TTS (macOS `/usr/bin/say`, Windows SAPI,
+                    // or CoreAudio/WinMM 24 kHz streaming PCM) is speaking + 550 ms room reverb tail,
+                    // AND reset VAD + cancel speculative early STT so Orbit NEVER cuts off its own
+                    // voice after two words or feeds its own echo back into STT!
+                    if speech::is_tts_busy(Duration::from_millis(550)) {
+                        vad.reset();
+                        if let Some(t) = early_task.take() {
+                            t.abort();
+                        }
                         continue;
                     }
                     for ev in vad.feed(&chunk) {
@@ -4248,8 +4413,13 @@ pub async fn desktop_native_voice_start(
                                 if let Some(t) = early_task.take() {
                                     t.abort();
                                 }
-                                let _ = speech::stop_local_tts();
-                                native_overlay::set_buddy_state(BuddyState::Listening, Some("正在听…".into()));
+                                // Only barge-in / flip buddy pill to "Listening" when no desktop task
+                                // is actively running; during a task, ambient noise must not overwrite
+                                // "思考中…" or kill narration (spoken "停"/"可以" still fires on End).
+                                if !desktop_agent::is_running() {
+                                    let _ = speech::stop_local_tts();
+                                    native_overlay::set_buddy_state(BuddyState::Listening, Some("正在听…".into()));
+                                }
                             }
                             VadEvent::EarlyInvalidated => {
                                 if let Some(t) = early_task.take() {
@@ -4373,6 +4543,10 @@ async fn handle_native_transcript(app: AppHandle, text: String, cfg: Option<Nati
     if trimmed.is_empty() {
         return;
     }
+    log::info!(
+        "[desktop-live] native-stt text={trimmed:?} running={}",
+        desktop_agent::is_running()
+    );
     native_overlay::show_transcript(trimmed);
     emit_live(
         &app,
@@ -4414,6 +4588,7 @@ async fn handle_native_transcript(app: AppHandle, text: String, cfg: Option<Nati
         mode: None,
         speak_replies: None,
         tts_mode: None,
+        tts_voice: None,
         tts_rate: None,
         confirm_risky: None,
         confirm_timeout_secs: None,
@@ -4430,6 +4605,7 @@ async fn handle_native_transcript(app: AppHandle, text: String, cfg: Option<Nati
             mode: c.mode,
             speak_replies: c.speak_replies,
             tts_mode: c.tts_mode,
+            tts_voice: c.tts_voice,
             tts_rate: c.tts_rate,
             confirm_risky: c.confirm_risky,
             confirm_timeout_secs: c.confirm_timeout_secs,
@@ -4505,9 +4681,13 @@ mod tests {
         assert_eq!(chain[1], (LiveProtocol::GeminiBidi, "gemini-live-1".into()));
         assert_eq!(chain[2], (LiveProtocol::GeminiBidi, "gemini-4-live".into()));
 
-        // Gemini Bidi MUST always request AUDIO modality + sessionResumption + outputAudioTranscription
-        let setup = build_gemini_bidi_setup("gemini-live-1", "sys", Some("handle_abc"));
+        // Gemini Bidi MUST always request AUDIO modality + sessionResumption + outputAudioTranscription + voice
+        let setup = build_gemini_bidi_setup("gemini-live-1", "sys", Some("Aoede"), Some("handle_abc"));
         assert_eq!(setup.pointer("/setup/generationConfig/responseModalities/0"), Some(&json!("AUDIO")));
+        assert_eq!(
+            setup.pointer("/setup/generationConfig/speechConfig/voiceConfig/prebuiltVoiceConfig/voiceName"),
+            Some(&json!("Aoede"))
+        );
         assert_eq!(setup.pointer("/setup/sessionResumption/handle"), Some(&json!("handle_abc")));
         assert!(setup.pointer("/setup/outputAudioTranscription").is_some());
     }
@@ -4552,9 +4732,11 @@ mod tests {
             LiveProtocol::parse("rime-prism:prism"),
             (LiveProtocol::RimePrism, "prism".into())
         );
-        let setup = build_rime_prism_setup("base prompt");
+        let setup = build_rime_prism_setup("base prompt", Some("brando"));
         assert_eq!(setup["type"], json!("session.update"));
-        assert_eq!(setup.pointer("/session/voice"), Some(&json!("aurora")));
+        assert_eq!(setup.pointer("/session/voice"), Some(&json!("brando")));
+        let fallback_marielle = build_rime_prism_setup("base prompt", Some("marielle"));
+        assert_eq!(fallback_marielle.pointer("/session/voice"), Some(&json!("aurora")));
         let tools = setup.pointer("/session/tools").and_then(Value::as_array).unwrap();
         assert!(tools.iter().any(|t| t["name"] == json!("see")));
         assert!(tools.iter().any(|t| t["name"] == json!("act")));

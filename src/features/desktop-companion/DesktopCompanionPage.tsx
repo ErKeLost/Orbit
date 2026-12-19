@@ -935,7 +935,16 @@ export function DesktopCompanionPage() {
                       <button
                         key={opt.id}
                         type="button"
-                        onClick={() => desktopCompanion.setLiveProvider(opt.id)}
+                        onClick={() => {
+                          const switchedMode = snap.voiceEngine !== "realtime-live";
+                          void desktopCompanion.setLiveProvider(opt.id);
+                          if (switchedMode) {
+                            toast.success("已自动切换为「实时 Live」模式", {
+                              description: opt.label,
+                              showTimestamp: false,
+                            });
+                          }
+                        }}
                         className={`flex w-full items-center gap-3 px-4 py-3 text-left transition-colors ${
                           selected ? "bg-selection" : "hover:bg-fill"
                         }`}
@@ -960,9 +969,35 @@ export function DesktopCompanionPage() {
                     );
                   })}
                 </div>
+                {snap.liveVoices.length > 0 ? (
+                  <Row
+                    label="Live 角色声线"
+                    description={
+                      snap.liveProvider.startsWith("rime-prism")
+                        ? "Rime Prism 拥有多款超拟人角色（英语体验最佳；纯中文实时对话推荐切到 Gemini Full-Duplex 或 ElevenLabs Live）。"
+                        : snap.liveProvider.startsWith("gemini")
+                          ? "Gemini 原生端到端多角色声线，中英文语气自然、带情绪与停顿。"
+                          : snap.liveProvider.startsWith("elevenlabs")
+                            ? "已自动同步你 ElevenLabs 账号内的全部角色声线（Flash v2.5 ~75ms 中英超拟人）。"
+                            : "选择实时语音对话的角色声线，切换后立即生效。"
+                    }
+                  >
+                    <Select
+                      label="Live 角色声线"
+                      value={snap.liveVoice || snap.liveVoices[0]?.id || ""}
+                      options={snap.liveVoices.map((v) => ({
+                        value: v.id,
+                        label: v.label,
+                        description: v.description,
+                      }))}
+                      onChange={(v) => desktopCompanion.setLiveVoice(v)}
+                      className="w-[260px]"
+                    />
+                  </Row>
+                ) : null}
                 <Row
                   label="Live 模式语音朗读回复"
-                  description="开启后通过原生 24kHz 音频流实时发声，开口即可毫秒级打断；关闭后仅显示屏幕气泡与字幕。"
+                  description="开启后通过原生 24kHz 音频流实时发声，内置回声门控防自打断；按 Esc 或快捷键可毫秒级插话。"
                 >
                   <Toggle
                     label="Live 模式语音朗读回复"
@@ -1059,7 +1094,7 @@ export function DesktopCompanionPage() {
                             : snap.ttsMode === "volcengine"
                               ? `火山 Seed-TTS 通过原生 ${isWindows ? "WinMM" : "CoreAudio"} 24kHz 流式直出，可毫秒级打断。`
                               : snap.ttsMode === "system"
-                                ? `使用 ${osLabel} 本地系统语音合成，零网络延迟。`
+                                ? `使用 ${osLabel} 系统原生机械音（零网络延迟）；想要超拟人角色声线请切换到 ElevenLabs（中英均佳）或 Rime（英语）。`
                                 : "仅在屏幕浮层气泡中展示文字回复。"}
                       </span>
                     </span>
@@ -1072,6 +1107,33 @@ export function DesktopCompanionPage() {
                     onChange={(v) => desktopCompanion.setTtsMode(v)}
                   />
                 </Row>
+                {snap.ttsVoices.length > 0 &&
+                (snap.ttsMode === "elevenlabs" ||
+                  snap.ttsMode === "rime" ||
+                  snap.ttsMode === "volcengine") ? (
+                  <Row
+                    label="播报角色声线"
+                    description={
+                      snap.ttsMode === "rime"
+                        ? "已从 Rime 官方 Coda 角色库同步可选声线（英语超拟人；中文播报推荐 ElevenLabs 或豆包 TTS）。"
+                        : snap.ttsMode === "elevenlabs"
+                          ? "已同步 ElevenLabs 账号内可用角色，Flash v2.5 支持中英文自然拟人发声。"
+                          : "选择豆包 Seed-TTS 2.0 发音角色。"
+                    }
+                  >
+                    <Select
+                      label="播报角色声线"
+                      value={snap.ttsVoice || snap.ttsVoices[0]?.id || ""}
+                      options={snap.ttsVoices.map((v) => ({
+                        value: v.id,
+                        label: v.label,
+                        description: v.description,
+                      }))}
+                      onChange={(v) => desktopCompanion.setTtsVoice(v)}
+                      className="w-[260px]"
+                    />
+                  </Row>
+                ) : null}
                 <Row
                   label="播报语速"
                   description="推荐 1.05× 到 1.20×，节奏更利落。"

@@ -29,6 +29,12 @@ export type TakeoverPreset = "off" | "standard" | "sensitive";
 export type TtsMode = "system" | "volcengine" | "elevenlabs" | "rime" | "off";
 export type SttLanguage = "auto" | "zh" | "en";
 
+interface VoiceOption {
+  id: string;
+  label: string;
+  description?: string;
+}
+
 interface VisionModelOption {
   provider: string;
   model: string;
@@ -97,6 +103,7 @@ interface PersistedPrefs {
   voiceEngine: VoiceEngineMode;
   liveMode: boolean;
   liveProvider: string;
+  liveVoice: string;
   liveSpeak: boolean;
   minimizeOnStart: boolean;
   showBuddy: boolean;
@@ -110,6 +117,7 @@ interface PersistedPrefs {
   confirmRisky: boolean;
   confirmTimeoutSecs: number;
   ttsMode: TtsMode;
+  ttsVoice: string;
   ttsRate: number;
   sttMode: string;
   sttLanguage: SttLanguage;
@@ -130,6 +138,8 @@ interface DesktopCompanionSnapshot extends PersistedPrefs {
   liveActiveProvider: string | null;
   liveFullDuplex: boolean;
   livePartial: string;
+  liveVoices: VoiceOption[];
+  ttsVoices: VoiceOption[];
   capabilities: DesktopAgentCapabilities | null;
   permissions: CompanionPermissions | null;
   lastTranscript: string;
@@ -148,11 +158,12 @@ const COMPANION_KILL_EVENT = "orbit:companion-kill";
 const COMPANION_TAKEOVER_EVENT = "orbit:companion-takeover";
 
 const DEFAULT_PREFS: PersistedPrefs = {
-  prefsVersion: 4,
+  prefsVersion: 5,
   mode: "drive",
   voiceEngine: "ptt",
   liveMode: false,
   liveProvider: "gemini-duplex:gemini-live-duplex-1",
+  liveVoice: "",
   liveSpeak: true,
   minimizeOnStart: true,
   showBuddy: true,
@@ -166,6 +177,7 @@ const DEFAULT_PREFS: PersistedPrefs = {
   confirmRisky: true,
   confirmTimeoutSecs: 10,
   ttsMode: "system",
+  ttsVoice: "",
   ttsRate: 1.05,
   sttMode: "elevenlabs-scribe",
   sttLanguage: "auto",
@@ -177,6 +189,15 @@ const DEFAULT_PREFS: PersistedPrefs = {
   streamPlanner: true,
   fastThinkingOff: true,
 };
+
+function liveVoiceEngineKey(spec: string): string {
+  const low = spec.toLowerCase();
+  if (low.startsWith("gemini")) return "gemini";
+  if (low.startsWith("rime")) return "rime-prism";
+  if (low.startsWith("elevenlabs")) return "elevenlabs";
+  if (low.startsWith("openai")) return "openai";
+  return "";
+}
 
 function isDesktopCompanionPlatform(): boolean {
   return (
@@ -239,11 +260,12 @@ function loadPersistedPrefs(): PersistedPrefs {
     );
 
     return {
-      prefsVersion: 4,
+      prefsVersion: 5,
       mode: pickEnum(parsed.mode, ["drive", "guide", "dry-run"] as const, DEFAULT_PREFS.mode),
       voiceEngine,
       liveMode: voiceEngine !== "ptt",
       liveProvider: rawLiveProvider,
+      liveVoice: pickStr(parsed.liveVoice, DEFAULT_PREFS.liveVoice),
       liveSpeak: savedVer < 4 ? true : pickBool(parsed.liveSpeak, DEFAULT_PREFS.liveSpeak),
       minimizeOnStart: pickBool(parsed.minimizeOnStart, DEFAULT_PREFS.minimizeOnStart),
       showBuddy: pickBool(parsed.showBuddy, DEFAULT_PREFS.showBuddy),
@@ -265,6 +287,7 @@ function loadPersistedPrefs(): PersistedPrefs {
         ["system", "volcengine", "elevenlabs", "rime", "off"] as const,
         DEFAULT_PREFS.ttsMode,
       ),
+      ttsVoice: pickStr(parsed.ttsVoice, DEFAULT_PREFS.ttsVoice),
       ttsRate: pickNum(parsed.ttsRate, 0.6, 1.6, DEFAULT_PREFS.ttsRate),
       sttMode: pickStr(parsed.sttMode, DEFAULT_PREFS.sttMode),
       sttLanguage: pickEnum(parsed.sttLanguage, ["auto", "zh", "en"] as const, DEFAULT_PREFS.sttLanguage),
@@ -291,6 +314,8 @@ class DesktopCompanionController {
     liveActiveProvider: null,
     liveFullDuplex: false,
     livePartial: "",
+    liveVoices: [],
+    ttsVoices: [],
     capabilities: null,
     permissions: null,
     lastTranscript: "",
@@ -336,11 +361,12 @@ class DesktopCompanionController {
     };
     this.set(normalizedPatch);
     const persisted: PersistedPrefs = {
-      prefsVersion: 4,
+      prefsVersion: 5,
       mode: this.snap.mode,
       voiceEngine: this.snap.voiceEngine,
       liveMode: this.snap.liveMode,
       liveProvider: this.snap.liveProvider,
+      liveVoice: this.snap.liveVoice,
       liveSpeak: this.snap.liveSpeak,
       minimizeOnStart: this.snap.minimizeOnStart,
       showBuddy: this.snap.showBuddy,
@@ -354,6 +380,7 @@ class DesktopCompanionController {
       confirmRisky: this.snap.confirmRisky,
       confirmTimeoutSecs: this.snap.confirmTimeoutSecs,
       ttsMode: this.snap.ttsMode,
+      ttsVoice: this.snap.ttsVoice,
       ttsRate: this.snap.ttsRate,
       sttMode: this.snap.sttMode,
       sttLanguage: this.snap.sttLanguage,
@@ -404,6 +431,7 @@ class DesktopCompanionController {
       mode: this.effectiveMode(),
       speakReplies: this.snap.ttsMode !== "off",
       ttsMode: this.snap.ttsMode,
+      ttsVoice: this.snap.ttsVoice || undefined,
       ttsRate: this.snap.ttsRate,
       confirmRisky: this.snap.confirmRisky,
       confirmTimeoutSecs: this.snap.confirmTimeoutSecs,
@@ -707,9 +735,44 @@ class DesktopCompanionController {
         sttMode: currentSttReady ? this.snap.sttMode : caps.defaultStt,
         liveProvider: resolvedLive,
       });
+      void this.refreshVoiceCatalogs(resolvedLive, this.snap.ttsMode);
     } catch {
       // ignore on non-desktop
     }
+  }
+
+  async refreshVoiceCatalogs(liveSpec = this.snap.liveProvider, ttsMode = this.snap.ttsMode) {
+    if (!isTauri()) return;
+    const liveKey = liveVoiceEngineKey(liveSpec);
+    const ttsKey = ttsMode === "elevenlabs" || ttsMode === "rime" || ttsMode === "volcengine" ? ttsMode : "";
+    const [liveRes, ttsRes] = await Promise.all([
+      liveKey
+        ? invoke<{ voices?: VoiceOption[] }>("speech_list_voices", { engine: liveKey }).catch(() => ({
+            voices: [],
+          }))
+        : Promise.resolve({ voices: [] }),
+      ttsKey
+        ? invoke<{ voices?: VoiceOption[] }>("speech_list_voices", { engine: ttsKey }).catch(() => ({
+            voices: [],
+          }))
+        : Promise.resolve({ voices: [] }),
+    ]);
+    const liveVoices = liveRes?.voices ?? [];
+    const ttsVoices = ttsRes?.voices ?? [];
+    const nextLiveVoice =
+      liveVoices.some((v) => v.id === this.snap.liveVoice)
+        ? this.snap.liveVoice
+        : liveVoices[0]?.id ?? "";
+    const nextTtsVoice =
+      ttsVoices.some((v) => v.id === this.snap.ttsVoice)
+        ? this.snap.ttsVoice
+        : ttsVoices[0]?.id ?? "";
+    this.set({
+      liveVoices,
+      ttsVoices,
+      liveVoice: nextLiveVoice,
+      ttsVoice: nextTtsVoice,
+    });
   }
 
   async refreshPermissions() {
@@ -757,8 +820,23 @@ class DesktopCompanionController {
     }
   }
 
-  setLiveProvider(liveProvider: string) {
-    this.savePrefs({ liveProvider });
+  async setLiveProvider(liveProvider: string) {
+    const prevKey = liveVoiceEngineKey(this.snap.liveProvider);
+    const nextKey = liveVoiceEngineKey(liveProvider);
+    const liveVoice = prevKey === nextKey ? this.snap.liveVoice : "";
+    // Selecting a Realtime Live provider must actually switch voiceEngine to `realtime-live`,
+    // otherwise the user thinks they are talking to Rime/Gemini/ElevenLabs Live while Orbit keeps
+    // running `live-vad` + system robotic TTS!
+    this.savePrefs({ liveProvider, liveVoice, voiceEngine: "realtime-live", liveMode: true });
+    await this.refreshVoiceCatalogs(liveProvider, this.snap.ttsMode);
+    if (this.snap.active) {
+      await this.stopAllAudio();
+      await this.startRealtimeLive();
+    }
+  }
+
+  setLiveVoice(liveVoice: string) {
+    this.savePrefs({ liveVoice });
     if (this.snap.active && this.snap.voiceEngine === "realtime-live" && this.snap.liveConnected) {
       void this.startRealtimeLive();
     }
@@ -820,7 +898,13 @@ class DesktopCompanionController {
   }
 
   setTtsMode(ttsMode: TtsMode) {
-    this.savePrefs({ ttsMode });
+    const ttsVoice = ttsMode === this.snap.ttsMode ? this.snap.ttsVoice : "";
+    this.savePrefs({ ttsMode, ttsVoice });
+    void this.refreshVoiceCatalogs(this.snap.liveProvider, ttsMode);
+  }
+
+  setTtsVoice(ttsVoice: string) {
+    this.savePrefs({ ttsVoice });
   }
 
   setTtsRate(ttsRate: number) {
@@ -914,11 +998,13 @@ class DesktopCompanionController {
       {
         voiceEngine: "realtime-live",
         liveProvider,
+        liveVoice: "",
         liveSpeak: true,
         provider,
         model,
         sttMode,
         ttsMode,
+        ttsVoice: "",
         actionSpeed: "fast",
         cursorSpeed: "fast",
         useAxElements: true,
@@ -927,9 +1013,11 @@ class DesktopCompanionController {
       },
       true,
     );
-    if (this.snap.active) {
-      void this.startRealtimeLive();
-    }
+    void this.refreshVoiceCatalogs(liveProvider, ttsMode).then(() => {
+      if (this.snap.active) {
+        void this.startRealtimeLive();
+      }
+    });
   }
 
   clearSteps() {
@@ -1012,6 +1100,7 @@ class DesktopCompanionController {
           mode: this.effectiveMode(),
           speakReplies: this.snap.ttsMode !== "off",
           ttsMode: this.snap.ttsMode,
+          ttsVoice: this.snap.ttsVoice || undefined,
           ttsRate: this.snap.ttsRate,
           confirmRisky: this.snap.confirmRisky,
           confirmTimeoutSecs: this.snap.confirmTimeoutSecs,
@@ -1043,12 +1132,17 @@ class DesktopCompanionController {
   async testSpeak(): Promise<{ ok: boolean; error?: string }> {
     if (!isTauri()) return { ok: false, error: "仅桌面端支持" };
     const mode = this.snap.ttsMode === "off" ? "system" : this.snap.ttsMode;
+    const sampleText =
+      mode === "rime"
+        ? "Hey! I'm Orbit, sitting right beside you. Just tell me what you'd like to do."
+        : "嗨，我是 Orbit，已经在旁边看着屏幕了，想做什么直接说就行。";
     try {
       const res = await invoke<{ mode?: string; audioBase64?: string; mime?: string }>(
         "speech_speak",
         {
-          text: "你好，我是 Orbit 桌面助手，随时听候指令。",
+          text: sampleText,
           modeOverride: mode,
+          voiceOverride: this.snap.ttsVoice || undefined,
           rate: this.snap.ttsRate,
         },
       );
@@ -1087,6 +1181,7 @@ class DesktopCompanionController {
           request: {
             providerSpec: spec,
             speak: this.snap.liveSpeak,
+            voice: this.snap.liveVoice || undefined,
             mode: this.effectiveMode(),
             confirmRisky: this.snap.confirmRisky,
             plannerProvider: this.snap.provider,

@@ -759,7 +759,7 @@ mod macos {
     struct ActivePlayer {
         queue: AudioQueueRef,
         pool_ptr: *const PlayerPool,
-        playing_until: Instant,
+        playing_until: Option<Instant>,
     }
 
     // SAFETY: guarded by `PLAYER_SLOT` mutex.
@@ -807,7 +807,7 @@ mod macos {
             *guard = Some(ActivePlayer {
                 queue,
                 pool_ptr,
-                playing_until: Instant::now(),
+                playing_until: None,
             });
         }
         Ok(guard.as_mut().unwrap())
@@ -845,8 +845,8 @@ mod macos {
         }
         let dur_secs = (pcm_le_bytes.len() as f64) / 2.0 / f64::from(WIRE_SAMPLE_RATE);
         let now = Instant::now();
-        let base = if player.playing_until > now { player.playing_until } else { now };
-        player.playing_until = base + Duration::from_secs_f64(dur_secs);
+        let base = player.playing_until.filter(|&u| u > now).unwrap_or(now);
+        player.playing_until = Some(base + Duration::from_secs_f64(dur_secs));
         Ok(())
     }
 
@@ -858,7 +858,7 @@ mod macos {
                     let _ = AudioQueueReset(player.queue);
                     let _ = AudioQueueStart(player.queue, std::ptr::null());
                 }
-                player.playing_until = Instant::now();
+                player.playing_until = None;
             }
         }
     }
@@ -868,7 +868,11 @@ mod macos {
         player_slot()
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|p| Instant::now() < p.playing_until + slack))
+            .and_then(|g| {
+                g.as_ref()
+                    .and_then(|p| p.playing_until)
+                    .map(|until| Instant::now() < until + slack)
+            })
             .unwrap_or(false)
     }
 

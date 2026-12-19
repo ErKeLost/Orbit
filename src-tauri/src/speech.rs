@@ -1663,7 +1663,87 @@ pub async fn speech_stream_cancel() -> Result<(), String> {
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 static SAY_CHILD: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+static LAST_SAY_ENDED_AT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 static TTS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(desktop)]
+static STREAM_TTS_ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(desktop)]
+struct StreamTtsGuard;
+#[cfg(desktop)]
+impl StreamTtsGuard {
+    fn enter() -> Self {
+        STREAM_TTS_ACTIVE.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+#[cfg(desktop)]
+impl Drop for StreamTtsGuard {
+    fn drop(&mut self) {
+        let _ = STREAM_TTS_ACTIVE.fetch_update(
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+            |v| Some(v.saturating_sub(1)),
+        );
+    }
+}
+
+/// True while OS native TTS (`/usr/bin/say` on macOS, PowerShell SAPI on Windows)
+/// is still running OR within `tail` after it naturally finished (room acoustic reverb tail).
+pub fn is_local_tts_speaking(tail: Duration) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        if let Ok(mut guard) = SAY_CHILD.lock() {
+            if let Some(child) = guard.as_mut() {
+                match child.try_wait() {
+                    Ok(None) => return true,
+                    Ok(Some(_)) | Err(_) => {
+                        *guard = None;
+                        if let Ok(mut ended) = LAST_SAY_ENDED_AT.lock() {
+                            *ended = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(ended) = LAST_SAY_ENDED_AT.lock() {
+            if let Some(t) = *ended {
+                if t.elapsed() < tail {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = tail;
+    }
+    false
+}
+
+/// True while ANY Orbit speech output is active or draining its acoustic tail:
+/// - in-flight streaming cloud TTS (ElevenLabs / Rime / Volcengine)
+/// - active CoreAudio / WinMM 24 kHz PCM playback (+ `tail`)
+/// - active OS native TTS (`/usr/bin/say` / SAPI) (+ `tail`)
+///
+/// Used by `desktop_live` to gate speaker-to-mic acoustic echo so Orbit never
+/// hears its own voice, cuts itself off after 2 words, or enters self-talk loops.
+pub fn is_tts_busy(tail: Duration) -> bool {
+    if is_local_tts_speaking(tail) {
+        return true;
+    }
+    #[cfg(desktop)]
+    {
+        if STREAM_TTS_ACTIVE.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            return true;
+        }
+        if crate::desktop_audio::is_player_playing(tail) {
+            return true;
+        }
+    }
+    false
+}
 
 pub fn stop_local_tts() -> Result<(), String> {
     TTS_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1671,6 +1751,9 @@ pub fn stop_local_tts() -> Result<(), String> {
     crate::desktop_audio::flush_player();
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     {
+        if let Ok(mut ended) = LAST_SAY_ENDED_AT.lock() {
+            *ended = None;
+        }
         let taken = SAY_CHILD.lock().ok().and_then(|mut g| g.take());
         if let Some(mut child) = taken {
             // Kill & reap off the mutex/main thread so stop never blocks UI or Tokio workers.
@@ -1733,7 +1816,12 @@ pub fn speak_with_rate(text: &str, rate: f64) {
 /// Speak using the configured or overridden TTS mode (`"off"` | `"system"` | `"volcengine"` | `"elevenlabs"` | `"rime"`).
 /// When `"volcengine"`, `"elevenlabs"`, or `"rime"` is active on desktop, streams 24 kHz PCM straight into CoreAudio/WinMM
 /// (`desktop_audio::play_pcm24k`) with instant barge-in cancellation; falls back to OS speech if streaming fails before first audio plays.
-pub fn speak_with_mode_and_rate(text: &str, mode_override: Option<&str>, rate: f64) {
+pub fn speak_with_mode_voice_and_rate(
+    text: &str,
+    mode_override: Option<&str>,
+    voice_override: Option<&str>,
+    rate: f64,
+) {
     let sentence: String = text.trim().chars().take(240).collect();
     if sentence.is_empty() {
         return;
@@ -1760,11 +1848,19 @@ pub fn speak_with_mode_and_rate(text: &str, mode_override: Option<&str>, rate: f
     {
         let _ = stop_local_tts();
         let my_gen = TTS_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let guard = StreamTtsGuard::enter();
+        let voice_owned = voice_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
         tauri::async_runtime::spawn(async move {
+            let _guard = guard;
             let res = match mode.as_str() {
-                "elevenlabs" => stream_elevenlabs_tts_to_coreaudio(&sentence, rate, my_gen).await,
-                "rime" => stream_rime_tts_to_coreaudio(&sentence, rate, my_gen).await,
-                _ => stream_volcengine_tts_to_coreaudio(&sentence, rate, my_gen).await,
+                "elevenlabs" => {
+                    stream_elevenlabs_tts_to_coreaudio(&sentence, voice_owned.as_deref(), rate, my_gen).await
+                }
+                "rime" => stream_rime_tts_to_coreaudio(&sentence, voice_owned.as_deref(), rate, my_gen).await,
+                _ => stream_volcengine_tts_to_coreaudio(&sentence, voice_owned.as_deref(), rate, my_gen).await,
             };
             if let Err(err) = res {
                 if TTS_GEN.load(std::sync::atomic::Ordering::Acquire) == my_gen {
@@ -1776,6 +1872,7 @@ pub fn speak_with_mode_and_rate(text: &str, mode_override: Option<&str>, rate: f
     }
     #[cfg(not(desktop))]
     {
+        let _ = voice_override;
         speak_with_rate(&sentence, rate);
     }
 }
@@ -1801,14 +1898,25 @@ fn align_pcm16_chunk(rem: &mut Option<u8>, chunk: &[u8]) -> Vec<u8> {
 /// Stream ElevenLabs Flash v2.5 (`eleven_flash_v2_5`, ~75ms TTFB, full Chinese + English)
 /// raw 24 kHz PCM straight into CoreAudio/WinMM (`desktop_audio::play_pcm24k`).
 #[cfg(desktop)]
-async fn stream_elevenlabs_tts_to_coreaudio(sentence: &str, rate: f64, my_gen: u64) -> Result<(), String> {
+async fn stream_elevenlabs_tts_to_coreaudio(
+    sentence: &str,
+    voice_override: Option<&str>,
+    rate: f64,
+    my_gen: u64,
+) -> Result<(), String> {
     let key = any_provider_key("elevenlabs")
         .ok_or_else(|| "未找到 Orbit 已保存的 ElevenLabs API Key".to_string())?;
     let stored = read_stored();
-    let voice_id = stored
-        .get("ttsSpeaker")
-        .and_then(Value::as_str)
-        .filter(|v| !v.is_empty() && v.len() >= 12 && v.chars().all(|c| c.is_ascii_alphanumeric()))
+    let valid_el_id = |v: &str| v.len() >= 10 && v.chars().all(|c| c.is_ascii_alphanumeric());
+    let voice_id = voice_override
+        .map(str::trim)
+        .filter(|v| valid_el_id(v))
+        .or_else(|| {
+            stored
+                .get("ttsSpeaker")
+                .and_then(Value::as_str)
+                .filter(|v| valid_el_id(v))
+        })
         .unwrap_or(ELEVENLABS_DEFAULT_VOICE_ID);
     // ElevenLabs `voice_settings.speed` accepts 0.7..=1.2 per official docs
     let speed = rate.clamp(0.7, 1.2);
@@ -1857,14 +1965,23 @@ async fn stream_elevenlabs_tts_to_coreaudio(sentence: &str, rate: f64, my_gen: u
 /// Stream Rime Coda (`https://coda.api.rime.ai/`, `Accept: audio/pcm`, `samplingRate: 24000`)
 /// raw 24 kHz PCM straight into CoreAudio/WinMM (`desktop_audio::play_pcm24k`).
 #[cfg(desktop)]
-async fn stream_rime_tts_to_coreaudio(sentence: &str, rate: f64, my_gen: u64) -> Result<(), String> {
+async fn stream_rime_tts_to_coreaudio(
+    sentence: &str,
+    voice_override: Option<&str>,
+    rate: f64,
+    my_gen: u64,
+) -> Result<(), String> {
     let key = any_provider_key("rime")
         .ok_or_else(|| "未找到 Orbit 已保存的 Rime API Key".to_string())?;
+    let speaker = voice_override
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+        .unwrap_or(RIME_DEFAULT_SPEAKER);
     // Rime `speedAlpha`: < 1.0 is faster, > 1.0 is slower
     let speed_alpha = (1.0 / rate.clamp(0.6, 1.8)).clamp(0.5, 1.8);
     let body = json!({
         "modelId": "coda",
-        "speaker": RIME_DEFAULT_SPEAKER,
+        "speaker": speaker,
         "text": sentence,
         "samplingRate": 24000,
         "speedAlpha": speed_alpha
@@ -1901,7 +2018,12 @@ async fn stream_rime_tts_to_coreaudio(sentence: &str, rate: f64, my_gen: u64) ->
 }
 
 #[cfg(desktop)]
-async fn stream_volcengine_tts_to_coreaudio(sentence: &str, rate: f64, my_gen: u64) -> Result<(), String> {
+async fn stream_volcengine_tts_to_coreaudio(
+    sentence: &str,
+    voice_override: Option<&str>,
+    rate: f64,
+    my_gen: u64,
+) -> Result<(), String> {
     let stored = read_stored();
     let auth = resolve_volcengine_auth(&stored)?;
     let resource_id = stored
@@ -1909,10 +2031,10 @@ async fn stream_volcengine_tts_to_coreaudio(sentence: &str, rate: f64, my_gen: u
         .and_then(Value::as_str)
         .filter(|v| !v.is_empty())
         .unwrap_or(DEFAULT_TTS_RESOURCE_ID);
-    let speaker = stored
-        .get("ttsSpeaker")
-        .and_then(Value::as_str)
+    let speaker = voice_override
+        .map(str::trim)
         .filter(|v| !v.is_empty())
+        .or_else(|| stored.get("ttsSpeaker").and_then(Value::as_str).filter(|v| !v.is_empty()))
         .unwrap_or(DEFAULT_TTS_SPEAKER);
     // Volcengine V3 speech_rate: -50 (0.5x) .. 0 (1.0x) .. +100 (2.0x)
     let speech_rate = ((rate.clamp(0.6, 1.8) - 1.0) * 100.0).round() as i32;
@@ -2000,6 +2122,7 @@ pub async fn speech_stop_speak() -> Result<(), String> {
 pub async fn speech_speak(
     text: String,
     mode_override: Option<String>,
+    voice_override: Option<String>,
     rate: Option<f64>,
 ) -> Result<Value, String> {
     let sentence: String = text.trim().chars().take(300).collect();
@@ -2029,24 +2152,244 @@ pub async fn speech_speak(
     {
         let _ = stop_local_tts();
         let my_gen = TTS_GEN.load(std::sync::atomic::Ordering::Acquire);
+        let _guard = StreamTtsGuard::enter();
         match mode {
             "elevenlabs" => {
-                stream_elevenlabs_tts_to_coreaudio(&sentence, rate.unwrap_or(1.0), my_gen).await?;
+                stream_elevenlabs_tts_to_coreaudio(
+                    &sentence,
+                    voice_override.as_deref(),
+                    rate.unwrap_or(1.0),
+                    my_gen,
+                )
+                .await?;
             }
             "rime" => {
-                stream_rime_tts_to_coreaudio(&sentence, rate.unwrap_or(1.0), my_gen).await?;
+                stream_rime_tts_to_coreaudio(
+                    &sentence,
+                    voice_override.as_deref(),
+                    rate.unwrap_or(1.0),
+                    my_gen,
+                )
+                .await?;
             }
             _ => {
-                stream_volcengine_tts_to_coreaudio(&sentence, rate.unwrap_or(1.0), my_gen).await?;
+                stream_volcengine_tts_to_coreaudio(
+                    &sentence,
+                    voice_override.as_deref(),
+                    rate.unwrap_or(1.0),
+                    my_gen,
+                )
+                .await?;
             }
         }
         Ok(json!({ "mode": "streamed", "engine": mode }))
     }
     #[cfg(not(desktop))]
     {
-        let _ = rate;
+        let _ = (rate, voice_override);
         Err("流式语音播报目前仅支持桌面端".into())
     }
+}
+
+/// List selectable character voices / personas for a Live or TTS engine:
+/// - `"gemini"` -> 8 official Gemini Live voices (native Chinese + English)
+/// - `"rime-prism"` -> 4 flagship Prism personas + Rime Coda voices (excluding `marielle` per Rime docs)
+/// - `"rime"` -> curated Rime Coda speakers + live catalog from `users.rime.ai/data/voices/all-v2.json`
+/// - `"elevenlabs"` -> live account voices from `GET /v1/voices` (cached 10 min) with curated premade fallback
+/// - `"openai"` -> 8 official OpenAI Realtime voices
+/// - `"volcengine"` -> Volcengine Seed-TTS 2.0 speakers
+#[tauri::command]
+pub async fn speech_list_voices(engine: String) -> Result<Value, String> {
+    let eng = engine.trim().to_ascii_lowercase();
+    let voices = match eng.as_str() {
+        "gemini" | "gemini-live" | "gemini-duplex" => vec![
+            json!({ "id": "Aoede", "label": "Aoede · 轻快自然女声", "description": "原生中英双语 · 温和松弛、最像真人聊天" }),
+            json!({ "id": "Puck", "label": "Puck · 活泼俏皮男声", "description": "原生中英双语 · 语调轻快有活力" }),
+            json!({ "id": "Kore", "label": "Kore · 沉稳干练女声", "description": "原生中英双语 · 清晰利落、适合办公操控" }),
+            json!({ "id": "Zephyr", "label": "Zephyr · 明亮清透女声", "description": "原生中英双语 · 声线清脆有朝气" }),
+            json!({ "id": "Charon", "label": "Charon · 理性磁性男声", "description": "原生中英双语 · 沉着稳重、讲解清晰" }),
+            json!({ "id": "Fenrir", "label": "Fenrir · 热情表现力男声", "description": "原生中英双语 · 情绪饱满、互动感强" }),
+            json!({ "id": "Leda", "label": "Leda · 温柔知性女声", "description": "原生中英双语 · 柔声细腻、陪伴感强" }),
+            json!({ "id": "Orus", "label": "Orus · 稳重低沉男声", "description": "原生中英双语 · 低音质感、节奏沉稳" }),
+        ],
+        "openai" | "openai-realtime" => vec![
+            json!({ "id": "coral", "label": "Coral · 温暖明快女声", "description": "自然拟人 · OpenAI Realtime 推荐" }),
+            json!({ "id": "ballad", "label": "Ballad · 温柔叙事声线", "description": "柔和有情感 · 聊天陪伴感强" }),
+            json!({ "id": "ash", "label": "Ash · 清爽干练男声", "description": "吐字清晰 · 效率执行感强" }),
+            json!({ "id": "verse", "label": "Verse · 富有表现力声线", "description": "语调自然抑扬 · 适合交互对话" }),
+            json!({ "id": "sage", "label": "Sage · 知性平和女声", "description": "耐心冷静 · 适合讲解与指路" }),
+            json!({ "id": "alloy", "label": "Alloy · 均衡中性声线", "description": "经典平衡音色" }),
+            json!({ "id": "echo", "label": "Echo · 柔和沉稳男声", "description": "低沉平稳" }),
+            json!({ "id": "shimmer", "label": "Shimmer · 清亮柔和女声", "description": "温和明亮" }),
+        ],
+        "volcengine" => vec![
+            json!({ "id": "zh_female_vv_uranus_bigtts", "label": "Vivi · 活泼自然女声", "description": "豆包 Seed-TTS 2.0 · 中英双语自然拟人" }),
+            json!({ "id": "zh_female_xiaohe_uranus_bigtts", "label": "小禾 · 亲切甜美女声", "description": "豆包 Seed-TTS 2.0 · 温柔日常对话" }),
+            json!({ "id": "zh_male_m191_uranus_bigtts", "label": "云舟 · 沉稳质感男声", "description": "豆包 Seed-TTS 2.0 · 清晰干练" }),
+            json!({ "id": "zh_male_taocheng_uranus_bigtts", "label": "陶诚 · 温和阳光男声", "description": "豆包 Seed-TTS 2.0 · 自然亲和" }),
+        ],
+        "rime-prism" | "rime" => {
+            let is_prism = eng == "rime-prism";
+            let mut out = if is_prism {
+                vec![
+                    json!({ "id": "aurora", "label": "Aurora · 活力自然女声（Prism 精选）", "description": "自然气口与情绪 · 英语对话体验极佳" }),
+                    json!({ "id": "astra", "label": "Astra · 温暖清晰女声（Prism 默认）", "description": "亲切清晰 · 响应顺滑" }),
+                    json!({ "id": "brando", "label": "Brando · 沉稳磁感男声（Prism 精选）", "description": "低沉松弛 · 拟人度高" }),
+                    json!({ "id": "wawona", "label": "Wawona · 柔和亲切声线（Prism 精选）", "description": "舒缓柔和 · 聊天感自然" }),
+                    json!({ "id": "celeste", "label": "Celeste · 清新年轻女声（Coda）", "description": "美式自然口语 · 轻快流畅" }),
+                ]
+            } else {
+                vec![
+                    json!({ "id": "celeste", "label": "Celeste · 清新年轻女声（Coda 默认）", "description": "Rime Coda 旗舰模型 · 拟人度极高" }),
+                    json!({ "id": "aurora", "label": "Aurora · 活力自然女声", "description": "Rime Coda · 自然流畅" }),
+                    json!({ "id": "astra", "label": "Astra · 温暖清晰女声", "description": "Rime Coda · 亲切清晰" }),
+                    json!({ "id": "brando", "label": "Brando · 沉稳磁感男声", "description": "Rime Coda · 磁性沉稳" }),
+                    json!({ "id": "wawona", "label": "Wawona · 柔和亲切声线", "description": "Rime Coda · 柔和自然" }),
+                ]
+            };
+            if let Some(extra) = fetch_rime_coda_voices_cached().await {
+                let mut seen: std::collections::HashSet<String> = out
+                    .iter()
+                    .filter_map(|v| v.get("id").and_then(Value::as_str).map(ToOwned::to_owned))
+                    .collect();
+                for name in extra {
+                    if is_prism && name.eq_ignore_ascii_case("marielle") {
+                        continue;
+                    }
+                    if seen.insert(name.clone()) {
+                        let mut chars = name.chars();
+                        let display = match chars.next() {
+                            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                            None => name.clone(),
+                        };
+                        out.push(json!({
+                            "id": name,
+                            "label": format!("{display} · Rime Coda 角色"),
+                            "description": "Rime 官方 Coda 拟人声线（英语极佳）"
+                        }));
+                        if out.len() >= 48 {
+                            break;
+                        }
+                    }
+                }
+            }
+            out
+        }
+        "elevenlabs" | "elevenlabs-live" => fetch_elevenlabs_voices_cached().await,
+        _ => vec![
+            json!({ "id": "default", "label": "系统默认语音", "description": "跟随操作系统默认 TTS 语音" }),
+        ],
+    };
+    Ok(json!({ "engine": eng, "voices": voices }))
+}
+
+async fn fetch_rime_coda_voices_cached() -> Option<Vec<String>> {
+    use std::sync::{Mutex, OnceLock};
+    type VoiceCache = Mutex<Option<(std::time::Instant, Vec<String>)>>;
+    static CACHE: OnceLock<VoiceCache> = OnceLock::new();
+    let slot = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = slot.lock() {
+        if let Some((at, ref list)) = *guard {
+            if at.elapsed() < Duration::from_secs(600) {
+                return Some(list.clone());
+            }
+        }
+    }
+    let resp = speech_http_client()
+        .get("https://users.rime.ai/data/voices/all-v2.json")
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let doc: Value = resp.json().await.ok()?;
+    let list: Vec<String> = doc
+        .pointer("/coda/eng")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(ToOwned::to_owned)
+        .collect();
+    if !list.is_empty() {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = Some((std::time::Instant::now(), list.clone()));
+        }
+    }
+    Some(list)
+}
+
+async fn fetch_elevenlabs_voices_cached() -> Vec<Value> {
+    use std::sync::{Mutex, OnceLock};
+    type VoiceCache = Mutex<Option<(std::time::Instant, Vec<Value>)>>;
+    static CACHE: OnceLock<VoiceCache> = OnceLock::new();
+    let slot = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = slot.lock() {
+        if let Some((at, ref list)) = *guard {
+            if at.elapsed() < Duration::from_secs(600) && !list.is_empty() {
+                return list.clone();
+            }
+        }
+    }
+    if let Some(key) = any_provider_key("elevenlabs") {
+        if let Ok(resp) = speech_http_client()
+            .get("https://api.elevenlabs.io/v1/voices")
+            .header("xi-api-key", &key)
+            .timeout(Duration::from_secs(6))
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(doc) = resp.json::<Value>().await {
+                    if let Some(arr) = doc.get("voices").and_then(Value::as_array) {
+                        let mut list = Vec::new();
+                        for v in arr.iter().take(60) {
+                            let Some(id) = v.get("voice_id").and_then(Value::as_str) else { continue };
+                            let name = v.get("name").and_then(Value::as_str).unwrap_or(id);
+                            let cat = v.get("category").and_then(Value::as_str).unwrap_or("");
+                            let labels = v.get("labels").and_then(Value::as_object);
+                            let mut parts: Vec<String> = Vec::new();
+                            if let Some(l) = labels {
+                                for k in ["gender", "accent", "descriptive", "use_case"] {
+                                    if let Some(val) = l.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                        parts.push(val.to_string());
+                                    }
+                                }
+                            }
+                            if parts.is_empty() && !cat.is_empty() {
+                                parts.push(cat.to_string());
+                            }
+                            let desc = if parts.is_empty() {
+                                "ElevenLabs Flash v2.5 · 中英多语种超拟人".to_string()
+                            } else {
+                                format!("{} · Flash v2.5 中英多语种", parts.join(" · "))
+                            };
+                            list.push(json!({
+                                "id": id,
+                                "label": name,
+                                "description": desc
+                            }));
+                        }
+                        if !list.is_empty() {
+                            if let Ok(mut guard) = slot.lock() {
+                                *guard = Some((std::time::Instant::now(), list.clone()));
+                            }
+                            return list;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    vec![
+        json!({ "id": "JBFqnCBsd6RMkjVDRZzb", "label": "George · 温暖英伦男声", "description": "ElevenLabs Flash v2.5 · 中英多语种自然拟人" }),
+        json!({ "id": "21m00Tcm4TlvDq8ikWAM", "label": "Rachel · 柔和知性女声", "description": "ElevenLabs Flash v2.5 · 经典温暖声线" }),
+        json!({ "id": "EXAVITQu4vr4xnSDxMaL", "label": "Sarah · 亲切自然女声", "description": "ElevenLabs Flash v2.5 · 对话感极强" }),
+        json!({ "id": "IKne3meq5aSn9XLyUdCD", "label": "Charlie · 随性阳光男声", "description": "ElevenLabs Flash v2.5 · 轻松自然" }),
+        json!({ "id": "cgSgspJ2msm6clMCkdW9", "label": "Jessica · 活泼表现力女声", "description": "ElevenLabs Flash v2.5 · 情绪丰富" }),
+        json!({ "id": "TX3LPaxmHKxFdv7VOQHJ", "label": "Liam · 清爽年轻男声", "description": "ElevenLabs Flash v2.5 · 利落清晰" }),
+    ]
 }
 
 /// Connectivity test for Settings: sends a tiny 0.3s silent 16kHz WAV through the

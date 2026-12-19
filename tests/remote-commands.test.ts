@@ -194,6 +194,7 @@ const EXCLUDED: Record<string, string> = {
   companion_open_permission_settings: "opens this desktop's System Settings privacy pane",
   speech_test: "runs a local STT connectivity test from desktop Voice Settings",
   speech_speak: "synthesizes or plays optional Companion TTS replies on this desktop",
+  speech_list_voices: "lists desktop Live/TTS speaker roles from local config and provider catalogs",
   speech_stop_speak: "stops active Companion TTS playback on this desktop",
   speech_stream_start: "opens a desktop-only Volcengine V3 streaming ASR WebSocket for push-to-talk",
   speech_stream_audio: "streams desktop microphone PCM chunks into the active V3 ASR WebSocket",

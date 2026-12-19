@@ -693,6 +693,7 @@ pub fn run() {
             speech::transcribe_audio,
             speech::speech_test,
             speech::speech_speak,
+            speech::speech_list_voices,
             speech::speech_stop_speak,
             #[cfg(desktop)]
             speech::speech_stream_start,
