@@ -110,7 +110,9 @@ const STT_LANGUAGE_OPTIONS: Array<{ value: SttLanguage; label: string }> = [
 
 const TTS_MODE_OPTIONS: Array<{ value: TtsMode; label: string }> = [
   { value: "system", label: "系统原生" },
-  { value: "volcengine", label: "火山 Seed-TTS" },
+  { value: "elevenlabs", label: "ElevenLabs" },
+  { value: "rime", label: "Rime" },
+  { value: "volcengine", label: "豆包 TTS" },
   { value: "off", label: "静音" },
 ];
 
@@ -172,11 +174,17 @@ function formatKeyEventToShortcut(e: KeyboardEvent): string | null {
   return [...mods, mainKey].join("+");
 }
 
-/** Map a Live provider spec (`gemini-live:...`, `openai-realtime:...`, `qwen-realtime:...`) to its Orbit brand logo. */
+/** Map a Live provider spec (`gemini-live:...`, `elevenlabs-live:...`, `rime-prism:...`, `openai-realtime:...`, `qwen-realtime:...`) to its Orbit brand logo. */
 function liveBrandMeta(id: string): { providerId: string; providerName: string; modelHint: string } {
   const lower = id.toLowerCase();
   if (lower.startsWith("gemini")) {
     return { providerId: "google", providerName: "Google", modelHint: "gemini-2.5-flash" };
+  }
+  if (lower.startsWith("elevenlabs")) {
+    return { providerId: "elevenlabs", providerName: "ElevenLabs", modelHint: "scribe-v2" };
+  }
+  if (lower.startsWith("rime")) {
+    return { providerId: "rime", providerName: "Rime", modelHint: "prism" };
   }
   if (lower.startsWith("openai")) {
     return { providerId: "openai", providerName: "OpenAI", modelHint: "gpt-4o" };
@@ -190,6 +198,7 @@ function liveBrandMeta(id: string): { providerId: string; providerName: string; 
 /** Map an STT engine id to its Orbit brand mark. */
 function SttBrandMark({ id }: { id: string }) {
   if (id === "volcengine-speech") return <ProviderMark id="doubao" name="Doubao" />;
+  if (id === "elevenlabs-scribe") return <ProviderMark id="elevenlabs" name="ElevenLabs" />;
   if (id === "ark-audio") return <ProviderMark id="volcengine" name="Volcengine" />;
   if (id === "qwen-omni") return <ProviderMark id="qwen" name="Qwen" />;
   if (id === "gemini-audio") return <ProviderMark id="google" name="Google" />;
@@ -900,11 +909,22 @@ export function DesktopCompanionPage() {
 
               <Group
                 title="实时多模态 Live 引擎"
-                description="复用 Orbit 已配置的 Google、OpenAI 或通义千问 API Key，支持语义点击、视觉核验与后台长任务委托。"
+                description="复用 Orbit 已配置的 Google、ElevenLabs、Rime、OpenAI 或通义千问 Key，支持语义点击、视觉核验、局部缩放与后台长任务委托。"
                 action={
-                  <span className="font-mono text-2xs tabular-nums text-ink-3">
-                    {readyLiveCount}/{liveOptions.length} 已就绪
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <SecondaryButton
+                      onClick={() => {
+                        desktopCompanion.applyRecommendedFastPreset();
+                        toast.success("已切换为极速推荐组合", { showTimestamp: false });
+                      }}
+                    >
+                      <Sparkles className="size-3.5" strokeWidth={1.75} />
+                      一键极速推荐
+                    </SecondaryButton>
+                    <span className="font-mono text-2xs tabular-nums text-ink-3">
+                      {readyLiveCount}/{liveOptions.length} 已就绪
+                    </span>
+                  </div>
                 }
               >
                 <div className="divide-y divide-line">
@@ -942,7 +962,7 @@ export function DesktopCompanionPage() {
                 </div>
                 <Row
                   label="Live 模式语音朗读回复"
-                  description="默认关闭，仅通过屏幕气泡与答案卡片静默回复；开启后通过 CoreAudio 流式发声并支持开口打断。"
+                  description="开启后通过原生 24kHz 音频流实时发声，开口即可毫秒级打断；关闭后仅显示屏幕气泡与字幕。"
                 >
                   <Toggle
                     label="Live 模式语音朗读回复"
@@ -1022,17 +1042,25 @@ export function DesktopCompanionPage() {
                   label="播报引擎"
                   description={
                     <span className="inline-flex items-center gap-1.5">
-                      {snap.ttsMode === "volcengine" ? (
+                      {snap.ttsMode === "elevenlabs" ? (
+                        <ProviderMark id="elevenlabs" name="ElevenLabs" />
+                      ) : snap.ttsMode === "rime" ? (
+                        <ProviderMark id="rime" name="Rime" />
+                      ) : snap.ttsMode === "volcengine" ? (
                         <ProviderMark id="volcengine" name="Volcengine" />
                       ) : snap.ttsMode === "system" ? (
                         <AppWindow className="size-3.5 text-ink-2" strokeWidth={1.75} />
                       ) : null}
                       <span>
-                        {snap.ttsMode === "volcengine"
-                          ? `火山 Seed-TTS 通过原生 ${isWindows ? "WinMM" : "CoreAudio"} 24kHz 流式直出，可毫秒级打断。`
-                          : snap.ttsMode === "system"
-                            ? `使用 ${osLabel} 本地系统语音合成，零网络延迟。`
-                            : "仅在屏幕浮层气泡中展示文字回复。"}
+                        {snap.ttsMode === "elevenlabs"
+                          ? `ElevenLabs Flash v2.5（~75ms 首音 · 中英极佳）通过原生 ${isWindows ? "WinMM" : "CoreAudio"} 24kHz 流式直出。`
+                          : snap.ttsMode === "rime"
+                            ? `Rime Coda 通过原生 ${isWindows ? "WinMM" : "CoreAudio"} 24kHz PCM 流式直出，可毫秒级打断。`
+                            : snap.ttsMode === "volcengine"
+                              ? `火山 Seed-TTS 通过原生 ${isWindows ? "WinMM" : "CoreAudio"} 24kHz 流式直出，可毫秒级打断。`
+                              : snap.ttsMode === "system"
+                                ? `使用 ${osLabel} 本地系统语音合成，零网络延迟。`
+                                : "仅在屏幕浮层气泡中展示文字回复。"}
                       </span>
                     </span>
                   }
@@ -1086,7 +1114,7 @@ export function DesktopCompanionPage() {
                       <span>当前规划模型</span>
                     </span>
                   }
-                  description={`已检测到 ${readyVisionModels.length} 个可用视觉模型，支持火山豆包、OpenAI、Anthropic 与 Google Gemini 全协议流式规划。`}
+                  description={`已检测到 ${readyVisionModels.length} 个可用视觉模型，支持 GitHub Copilot、Google Gemini、火山豆包、OpenAI、Anthropic 全协议流式规划（已自动隔离 dcloud）。`}
                 >
                   <Select
                     label="视觉规划模型"

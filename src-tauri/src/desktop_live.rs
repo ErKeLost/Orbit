@@ -1,42 +1,55 @@
-//! Real-Time Multimodal Live Engine + Native CoreAudio Voice Session Controller
-//! modeled 1:1 on Freefall v0.3.0+ (`live/{agent,gemini,interactions,openai,qwen,resolve}.py`).
+//! Real-Time Multimodal Live Engine + Native CoreAudio/WinMM Voice Session Controller
+//! modeled 1:1 on Freefall (`live/{agent,gemini,interactions,openai,qwen,resolve}.py`
+//! and `providers/gemini_live.py`).
 //!
 //! Two seamlessly unified native voice modes (ZERO WKWebView audio!):
 //! 1. **True Multimodal Live (`desktop_live_start`)**:
-//!    Persistent WebSocket directly to Gemini Live (`gemini-live-1` / fallback),
-//!    Gemini Full-Duplex (`gemini-live-duplex-1`), OpenAI Realtime, or Qwen Omni Realtime:
-//!    - Continuous 24 kHz / 16 kHz PCM audio stream from CoreAudio (`desktop_audio`)
-//!    - Adaptive change-gated screen video stream from ScreenCaptureKit (`desktop_capture`):
-//!      idle 3.0 s / busy 1.0 s / **2.0 s post-action burst up to 2.5 fps** / password-hold safe
-//!    - Real-time tool calling (`act`, `find`, `draw`, `say`, `task(delegate)`) with 3-tier
-//!      semantic `@"target"` `Resolver` (AX fuzzy+ordinal+transient-first -> vision grounder)
-//!    - Server-VAD + Full-Duplex `_barge_in()` + `_spoken_stop()` + `<10 ms` CoreAudio `flush_player()`
-//! 2. **Native CoreAudio PTT / Hands-Free VAD (`desktop_native_voice_*`)**:
-//!    Runs 100% in native Rust CoreAudio + Freefall `EnergyVad` (320 ms pre-roll, 250 ms
-//!    speculative Early-STT, 500 ms hangover, fan noise escape) + `speech.rs` STT, completely
-//!    eliminating WKWebView App Nap, `AudioContext.resume()`, and 22 Hz React re-render storms!
+//!    Persistent WebSocket directly to Gemini Full-Duplex (`gemini-live-duplex-1`),
+//!    Gemini Live (`gemini-live-1` / `gemini-4-live` / `gemini-2.5-flash-native-audio`),
+//!    OpenAI Realtime (`gpt-realtime-2.1`), or Qwen Omni Realtime (experimental):
+//!    - Continuous 24 kHz / 16 kHz PCM audio stream from CoreAudio/WinMM (`desktop_audio`)
+//!    - Freefall `diff_box` luma-grid change-gated screen stream (`FrameGate::diff_grids`):
+//!      immediate Frame-0 on connect, idle 3.0 s / active `max_fps` / **2.0 s post-action burst**,
+//!      OpenAI Realtime changed-region crop + rebase chain (`keep_images = 2`), password-hold safe,
+//!      and 60 s idle keepalive
+//!    - Transparent WebSocket reconnect / session resumption (`sessionResumption` + `goAway` rotation
+//!      for Gemini Bidi, `interaction.connect` for Gemini Full-Duplex) + HTTP CONNECT proxy support
+//!    - Real-time tool calling (`act`, `find`, `check`, `draw`, `say`, `task(delegate|add|status|stop)`)
+//!      with 3-tier semantic `@"target"` `Resolver`:
+//!      1) AX fuzzy + role + ordinal + transient-layer-first with event-driven FrameRing retry (~1 ms)
+//!      2) Text-only Gemini Decisions API `ax+choice` over reading-order numbered AX elements (~120 ms)
+//!      3) Full 4-protocol Vision Grounder on the user's configured planner model
+//!    - Server-VAD + `toolCallCancellation` + Full-Duplex active `_barge_in()` + `_spoken_stop()`
+//!      + `<10 ms` native audio `flush_player()`
+//! 2. **Native CoreAudio/WinMM PTT & Hands-Free VAD (`desktop_native_voice_*`)**:
+//!    Runs 100% in native Rust audio + Freefall `EnergyVad` (320 ms pre-roll, 250 ms
+//!    speculative Early-STT, 500 ms hangover, fan noise escape) + `speech.rs` STT.
 
 use base64::Engine as _;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::desktop_agent::{self, AxElementItem, DesktopAgentRunRequest};
-use crate::desktop_audio::{
-    self, EnergyVad, VadEvent, CHUNK_SAMPLES, WIRE_SAMPLE_RATE,
-};
-use crate::desktop_capture::{self, CapturedDesktopFrame};
+use crate::desktop_audio::{self, EnergyVad, VadEvent, CHUNK_SAMPLES, WIRE_SAMPLE_RATE};
+use crate::desktop_capture::{self, CapturedDesktopFrame, FrameGate};
 use crate::native_overlay::{self, BuddyState, DesktopMode, Rect2};
 use crate::speech;
 
 pub const LIVE_EVENT: &str = "orbit:desktop-live-event";
+const RAW_TOLERANCE_PX: f64 = 16.0;
+const ACT_LINE_LIMIT: usize = 12;
+const BARGED_IN_ERR: &str = "stopped: the user started talking over you";
+const HEARD_STOP_ERR: &str = "refused: the user said stop; nothing runs until they ask again";
+const QUEUED_AFTER_DENY_ERR: &str = "skipped: an earlier action was denied, so this one did not run";
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -132,14 +145,18 @@ fn target_words(s: &str) -> Vec<String> {
                 out.push(w);
                 cur.clear();
             }
-            // CJK characters count individually as tokens
             if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
                 out.push(ch.to_string());
             }
         }
     }
     if !cur.is_empty() {
-        out.push(cur);
+        let w = if cur.len() > 3 && cur.ends_with('s') && !cur.ends_with("ss") {
+            cur[..cur.len() - 1].to_string()
+        } else {
+            cur
+        };
+        out.push(w);
     }
     out
 }
@@ -150,9 +167,10 @@ fn parse_ordinal(target: &str) -> Option<isize> {
         ("first", 1), ("1st", 1), ("第一个", 1), ("第一条", 1), ("第一项", 1),
         ("second", 2), ("2nd", 2), ("第二个", 2), ("第二条", 2), ("第二项", 2),
         ("third", 3), ("3rd", 3), ("第三个", 3), ("第三条", 3), ("第三项", 3),
-        ("fourth", 4), ("4th", 4), ("第四个", 4),
-        ("fifth", 5), ("5th", 5), ("第五个", 5),
-        ("last", -1), ("最后一个", -1), ("最后一条", -1),
+        ("fourth", 4), ("4th", 4), ("第四个", 4), ("第四条", 4),
+        ("fifth", 5), ("5th", 5), ("第五个", 5), ("第五条", 5),
+        ("sixth", 6), ("6th", 6), ("第六个", 6),
+        ("last", -1), ("最后一个", -1), ("最后一条", -1), ("最后一项", -1),
     ] {
         if low.contains(pat) {
             return Some(ord);
@@ -163,19 +181,21 @@ fn parse_ordinal(target: &str) -> Option<isize> {
 
 fn role_hint_matches(target: &str, role: &str) -> Option<bool> {
     let low = target.to_ascii_lowercase();
-    let wants_field = ["field", "input", "box", "search", "输入框", "搜索框", "文本框"]
+    let wants_field = ["field", "input", "box", "textbox", "searchbox", "bar", "search", "输入框", "搜索框", "文本框", "地址栏"]
         .iter()
         .any(|w| low.contains(w));
-    let wants_btn = ["button", "btn", "按钮"].iter().any(|w| low.contains(w));
+    let wants_btn = ["button", "btn", "checkbox", "按钮", "复选框"].iter().any(|w| low.contains(w));
     let wants_tab = ["tab", "标签"].iter().any(|w| low.contains(w));
     let wants_link = ["link", "链接"].iter().any(|w| low.contains(w));
-    if !wants_field && !wants_btn && !wants_tab && !wants_link {
+    let wants_menu = ["menu", "菜单"].iter().any(|w| low.contains(w));
+    if !wants_field && !wants_btn && !wants_tab && !wants_link && !wants_menu {
         return None;
     }
-    let matched = (wants_field && matches!(role, "text_field" | "text_area" | "combo_box"))
-        || (wants_btn && matches!(role, "button" | "menu_item" | "check_box" | "radio_button" | "switch"))
-        || (wants_tab && role == "tab")
-        || (wants_link && role == "link");
+    let matched = (wants_field && matches!(role, "text_field" | "text_area" | "combo_box" | "search_field"))
+        || (wants_btn && matches!(role, "button" | "menu_item" | "menu_button" | "check_box" | "radio_button" | "switch" | "link"))
+        || (wants_tab && matches!(role, "tab" | "radio_button"))
+        || (wants_link && role == "link")
+        || (wants_menu && matches!(role, "menu_item" | "menu_button" | "popup_button" | "menu_bar_item"));
     Some(matched)
 }
 
@@ -185,9 +205,12 @@ pub fn match_ax_target(target: &str, elements: &[AxElementItem]) -> Option<Resol
         return None;
     }
     const STOP: &[&str] = &[
-        "the", "a", "an", "on", "in", "of", "to", "at", "for", "button", "field",
-        "box", "input", "link", "tab", "first", "second", "third", "last", "1st", "2nd", "3rd",
-        "的", "个", "条", "项", "按", "钮", "框", "第", "一", "二", "三",
+        "the", "a", "an", "on", "in", "of", "to", "at", "for", "please", "that", "this", "it",
+        "one", "item", "element", "named", "called", "labeled", "with", "list", "page", "screen",
+        "window", "click", "open", "press", "tap", "button", "field", "box", "input", "textbox",
+        "searchbox", "bar", "link", "checkbox", "tab", "menu", "first", "second", "third", "fourth",
+        "fifth", "sixth", "last", "1st", "2nd", "3rd", "4th", "5th", "6th",
+        "的", "个", "条", "项", "按", "钮", "框", "第", "一", "二", "三", "四", "五", "六",
     ];
     let ordinal = parse_ordinal(target);
     let toks: Vec<String> = target_words(target)
@@ -224,7 +247,10 @@ pub fn match_ax_target(target: &str, elements: &[AxElementItem]) -> Option<Resol
                 s *= 0.5;
             }
         }
-        if s >= 0.45 {
+        if el.role == "static_text" {
+            s *= 0.8;
+        }
+        if s >= 0.48 {
             scored.push((s, el));
         }
     }
@@ -238,6 +264,24 @@ pub fn match_ax_target(target: &str, elements: &[AxElementItem]) -> Option<Resol
             .filter(|(s, _)| *s >= best - 0.15)
             .map(|(_, e)| e)
             .collect();
+        // Freefall `resolve.py:180-187`: keep the most common role in the matched group
+        // so rows of results win over a heading that shares the same words.
+        let mut role_counts: HashMap<&str, usize> = HashMap::new();
+        for e in &group {
+            *role_counts.entry(e.role.as_str()).or_insert(0) += 1;
+        }
+        if let Some((&dominant_role, _)) = role_counts.iter().max_by_key(|(&r, &cnt)| {
+            (cnt, usize::from(r != "static_text"))
+        }) {
+            let filtered: Vec<&AxElementItem> = group
+                .iter()
+                .copied()
+                .filter(|e| e.role == dominant_role)
+                .collect();
+            if !filtered.is_empty() {
+                group = filtered;
+            }
+        }
         group.sort_by(|a, b| {
             let ra = (a.py / 8.0).round() as i32;
             let rb = (b.py / 8.0).round() as i32;
@@ -268,80 +312,94 @@ pub fn match_ax_target(target: &str, elements: &[AxElementItem]) -> Option<Resol
     })
 }
 
-/// Tier-2 Vision Grounder: asks Orbit's fastest configured VLM for `click X Y` on `frame`.
+/// Tier-2 Freefall `ax+choice` Resolver (`live/resolve.py:_choose`):
+/// asks Google's zero-output-token Decisions API to pick from the reading-order AX table (~120 ms).
+async fn resolve_ax_via_choice(target: &str, elements: &[AxElementItem]) -> Option<ResolvedTarget> {
+    let mut usable: Vec<&AxElementItem> = elements
+        .iter()
+        .filter(|e| e.pw > 0.0 && e.ph > 0.0 && !e.name.trim().is_empty())
+        .collect();
+    if usable.is_empty() {
+        return None;
+    }
+    usable.sort_by(|a, b| {
+        let ra = (a.py / 8.0).round() as i32;
+        let rb = (b.py / 8.0).round() as i32;
+        ra.cmp(&rb).then_with(|| a.px.total_cmp(&b.px))
+    });
+    usable.truncate(40);
+    let options: Vec<String> = usable
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            if let Some(layer) = &e.layer {
+                format!("{}. {} '{}' [{}]", i + 1, e.role, e.name, layer)
+            } else {
+                format!("{}. {} '{}'", i + 1, e.role, e.name)
+            }
+        })
+        .collect();
+    let (idx, _prob, via) = desktop_agent::decide_ax_choice(target, &options).await?;
+    let chosen = usable.get(idx)?;
+    Some(ResolvedTarget {
+        x: chosen.px + chosen.pw * 0.5,
+        y: chosen.py + chosen.ph * 0.5,
+        label: chosen.name.clone(),
+        via,
+    })
+}
+
+/// Tier-3 Vision Grounder (`live/resolve.py:ProviderGrounder`):
+/// delegates to `desktop_agent::single_shot_vision` so ALL 4 protocols (including
+/// GitHub Copilot OAuth, Google Gemini 3.x/4, Anthropic, OpenAI Responses/Completions) work seamlessly!
 async fn ground_target_with_vlm(
     target: &str,
     frame: &CapturedDesktopFrame,
+    planner_provider: Option<&str>,
+    planner_model: Option<&str>,
 ) -> Option<ResolvedTarget> {
     let caps = desktop_agent::discover_capabilities();
-    let provider = &caps.default_provider;
-    let model = &caps.default_model;
-    let (base_url, api_kind, api_key) = desktop_agent::provider_config(provider)?;
+    let provider = planner_provider
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !desktop_agent::is_excluded_provider(s))
+        .unwrap_or(&caps.default_provider);
+    let model = planner_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&caps.default_model);
     let coord_space = desktop_agent::CoordSpace::for_model(provider, model);
     let units = match coord_space {
-        desktop_agent::CoordSpace::Norm1000 => "on a 0-1000 grid (0 0 top-left, 1000 1000 bottom-right)".to_string(),
-        desktop_agent::CoordSpace::Pixels => format!("in screenshot pixels ({}x{})", frame.width, frame.height),
+        desktop_agent::CoordSpace::Norm1000 => {
+            "on a 0-1000 grid (0 0 top-left, 1000 1000 bottom-right)".to_string()
+        }
+        desktop_agent::CoordSpace::Pixels => {
+            format!("in screenshot pixels ({}x{})", frame.width, frame.height)
+        }
     };
     let prompt = format!(
-        "Locate the center of: {target}.\nReply with ONE line only: `click X Y` {units}, or `say \"not found\"`."
+        "Click the center of: {target}.\nReply with exactly one line `click X Y` {units}, or `say \"not found\"` if it is not visible."
     );
     let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .build()
-        .ok()?;
-    let reply = if api_kind == "google-generative-ai" || provider.eq_ignore_ascii_case("google") {
-        let url = format!("{base_url}/models/{model}:generateContent");
-        let body = json!({
-            "contents": [{
-                "role": "user",
-                "parts": [
-                    { "text": prompt },
-                    { "inlineData": { "mimeType": "image/jpeg", "data": jpeg_b64 } }
-                ]
-            }],
-            "generationConfig": { "temperature": 0.0, "maxOutputTokens": 60, "thinkingConfig": { "thinkingBudget": 0 } }
-        });
-        let resp = client.post(&url).header("x-goog-api-key", &api_key).json(&body).send().await.ok()?;
-        let val: Value = resp.json().await.ok()?;
-        val.pointer("/candidates/0/content/parts/0/text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    } else {
-        let url = format!("{base_url}/chat/completions");
-        let mut body = json!({
-            "model": model,
-            "temperature": 0.0,
-            "max_tokens": 60,
-            "messages": [
-                { "role": "system", "content": "You are a GUI grounding model. Output one command line only." },
-                {
-                    "role": "user",
-                    "content": [
-                        { "type": "text", "text": prompt },
-                        { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{jpeg_b64}") } }
-                    ]
-                }
-            ]
-        });
-        if provider.eq_ignore_ascii_case("volcengine") {
-            body["thinking"] = json!({ "type": "disabled" });
-        } else if provider.eq_ignore_ascii_case("qwen") {
-            body["enable_thinking"] = json!(false);
-        }
-        let resp = client.post(&url).bearer_auth(&api_key).json(&body).send().await.ok()?;
-        let val: Value = resp.json().await.ok()?;
-        val.pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string()
-    };
+    let reply = tokio::time::timeout(
+        Duration::from_secs(15),
+        desktop_agent::single_shot_vision(
+            provider,
+            model,
+            "You are a GUI grounding model. Output one command line only.",
+            &prompt,
+            &jpeg_b64,
+            120,
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
 
     for line in reply.lines() {
-        if let Some(desktop_agent::Command::Click { x, y, .. }) =
-            desktop_agent::parse_command_line_with_elements(line, &[])
-        {
+        let Some(cmd) = desktop_agent::parse_command_line_with_elements(line, &[]) else {
+            continue;
+        };
+        if let Some((x, y)) = command_first_point(&cmd) {
             let (px, py) = match coord_space {
                 desktop_agent::CoordSpace::Norm1000 => (
                     (x / 1000.0).clamp(0.0, 1.0) * f64::from(frame.width),
@@ -360,99 +418,153 @@ async fn ground_target_with_vlm(
     None
 }
 
-/// Fast visual yes/no verifier powering the Live `check(question)` tool (Freefall `live/agent.py`).
-async fn verify_screen_check(question: &str, frame: &CapturedDesktopFrame) -> Value {
-    let caps = desktop_agent::discover_capabilities();
-    let provider = &caps.default_provider;
-    let model = &caps.default_model;
-    let Some((base_url, api_kind, api_key)) = desktop_agent::provider_config(provider) else {
-        return json!({ "ok": false, "error": "no vision model configured" });
-    };
-    let prompt = format!(
-        "Look at the screenshot and answer this yes/no question concisely.\n\
-         Question: {question}\n\
-         Start your reply with `YES` or `NO`, followed by a very short reason (<= 12 words)."
-    );
-    let jpeg_b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
-    let Ok(client) = reqwest::Client::builder().timeout(Duration::from_secs(10)).build() else {
-        return json!({ "ok": false, "error": "http client unavailable" });
-    };
-    let reply = if api_kind == "google-generative-ai" || provider.eq_ignore_ascii_case("google") {
-        let url = format!("{base_url}/models/{model}:generateContent");
-        let body = json!({
-            "contents": [{
-                "role": "user",
-                "parts": [
-                    { "text": prompt },
-                    { "inlineData": { "mimeType": "image/jpeg", "data": jpeg_b64 } }
-                ]
-            }],
-            "generationConfig": { "temperature": 0.0, "maxOutputTokens": 48, "thinkingConfig": { "thinkingBudget": 0 } }
-        });
-        let Ok(resp) = client.post(&url).header("x-goog-api-key", &api_key).json(&body).send().await else {
-            return json!({ "ok": false, "error": "verifier request failed" });
-        };
-        let Ok(val) = resp.json::<Value>().await else {
-            return json!({ "ok": false, "error": "invalid verifier response" });
-        };
-        val.pointer("/candidates/0/content/parts/0/text")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string()
-    } else {
-        let url = format!("{base_url}/chat/completions");
-        let mut body = json!({
-            "model": model,
-            "temperature": 0.0,
-            "max_tokens": 48,
-            "messages": [
-                { "role": "system", "content": "You are a fast screen verifier. Answer YES or NO first, then a brief reason." },
-                {
-                    "role": "user",
-                    "content": [
-                        { "type": "text", "text": prompt },
-                        { "type": "image_url", "image_url": { "url": format!("data:image/jpeg;base64,{jpeg_b64}") } }
-                    ]
-                }
-            ]
-        });
-        if provider.eq_ignore_ascii_case("volcengine") {
-            body["thinking"] = json!({ "type": "disabled" });
-        } else if provider.eq_ignore_ascii_case("qwen") {
-            body["enable_thinking"] = json!(false);
-        }
-        let Ok(resp) = client.post(&url).bearer_auth(&api_key).json(&body).send().await else {
-            return json!({ "ok": false, "error": "verifier request failed" });
-        };
-        let Ok(val) = resp.json::<Value>().await else {
-            return json!({ "ok": false, "error": "invalid verifier response" });
-        };
-        val.pointer("/choices/0/message/content")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_string()
-    };
-    let low = reply.to_ascii_lowercase();
-    let yes = low.starts_with("yes") || low.starts_with("true") || reply.starts_with('是');
-    json!({
-        "ok": true,
-        "yes": yes,
-        "answer": if yes { "yes" } else { "no" },
-        "detail": reply
-    })
+fn command_first_point(cmd: &desktop_agent::Command) -> Option<(f64, f64)> {
+    use desktop_agent::Command;
+    match cmd {
+        Command::Click { x, y, .. }
+        | Command::Double { x, y }
+        | Command::Focus { x, y }
+        | Command::TypeAt { x, y, .. }
+        | Command::Move { x, y }
+        | Command::Scroll { x, y, .. } => Some((*x, *y)),
+        Command::Drag { x1, y1, .. } => Some((*x1, *y1)),
+        _ => None,
+    }
 }
 
-/// Resolve `@"target"` or `@tN` tokens inside a Live command line into frame pixel coords.
+fn command_pointer_points(cmd: &desktop_agent::Command) -> Vec<(f64, f64)> {
+    use desktop_agent::Command;
+    match cmd {
+        Command::Click { x, y, .. }
+        | Command::Double { x, y }
+        | Command::Focus { x, y }
+        | Command::TypeAt { x, y, .. }
+        | Command::Move { x, y }
+        | Command::Scroll { x, y, .. } => vec![(*x, *y)],
+        Command::Drag { x1, y1, x2, y2 } => vec![(*x1, *y1), (*x2, *y2)],
+        _ => vec![],
+    }
+}
+
+async fn collect_ax_for_frame(frame: &CapturedDesktopFrame) -> Vec<AxElementItem> {
+    let f = frame.clone();
+    tokio::task::spawn_blocking(move || {
+        desktop_agent::frontmost_app_info()
+            .and_then(|(app_n, pid)| pid.map(|p| desktop_agent::collect_ax_elements_for_frame(p, &app_n, &f)))
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Full 3-tier Freefall `Resolver.find(target, wait_s)`:
+/// 1. AX fuzzy + role + ordinal + transient-layer-first with event-driven FrameRing retry (up to `wait_s`).
+/// 2. Text-only Gemini Decisions API `ax+choice` over numbered reading-order AX elements.
+/// 3. Full 4-protocol Vision Grounder on the newest frame.
+async fn resolve_target_3tier(
+    target: &str,
+    wait_s: f64,
+    planner_provider: Option<&str>,
+    planner_model: Option<&str>,
+) -> Option<(ResolvedTarget, Arc<CapturedDesktopFrame>, Vec<AxElementItem>)> {
+    let ring = desktop_capture::shared_ring();
+    let deadline = Instant::now() + Duration::from_secs_f64(wait_s.max(0.0));
+    let (latest_frame, latest_ax) = loop {
+        let (seq_before, _) = ring.stats();
+        let frame = if let Some(f) = ring.newest() {
+            f
+        } else {
+            match tokio::task::spawn_blocking(|| {
+                desktop_capture::grab_fresh_frame(Duration::from_millis(350))
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            {
+                Some(f) => f,
+                None => return None,
+            }
+        };
+        let ax = collect_ax_for_frame(&frame).await;
+        if let Some(hit) = match_ax_target(target, &ax) {
+            return Some((hit, frame, ax));
+        }
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+            break (frame, ax);
+        };
+        let poll = rem.min(Duration::from_millis(250));
+        // Wake early if a changed frame arrives while waiting!
+        let _ = ring.wait_for_seq(seq_before, poll).await;
+    };
+
+    let frame = latest_frame;
+
+    // Tier 2: Freefall `ax+choice` via zero-output-token Decisions API (text-only)
+    if !latest_ax.is_empty() {
+        if let Some(hit) = resolve_ax_via_choice(target, &latest_ax).await {
+            return Some((hit, frame, latest_ax));
+        }
+    }
+
+    // Tier 3: Vision Grounder on newest frame using user's planner model
+    let ground_frame = ring.newest().unwrap_or(frame);
+    let hit = ground_target_with_vlm(target, &ground_frame, planner_provider, planner_model).await?;
+    Some((hit, ground_frame, latest_ax))
+}
+
+/// Fast visual yes/no verifier powering the Live `check(question)` tool (Freefall `live/agent.py:745-760`).
+async fn verify_screen_check(
+    question: &str,
+    frame: &CapturedDesktopFrame,
+    planner_provider: Option<&str>,
+    planner_model: Option<&str>,
+) -> Value {
+    let frontmost = desktop_agent::frontmost_app_info()
+        .map(|(n, _)| n)
+        .unwrap_or_default();
+    let ctx = if frontmost.is_empty() {
+        "Current desktop screen.".to_string()
+    } else {
+        format!("Current desktop screen. Active app: {frontmost}.")
+    };
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        desktop_agent::decide_predicate(question, &ctx, frame, planner_provider, planner_model),
+    )
+    .await
+    {
+        Ok(Some((prob, via, detail))) => {
+            let yes = prob >= 0.5;
+            json!({
+                "ok": true,
+                "yes": yes,
+                "answer": if yes { "yes" } else { "no" },
+                "probability": (prob * 100.0).round() / 100.0,
+                "via": via,
+                "detail": detail,
+                "frontmostApp": frontmost
+            })
+        }
+        Ok(None) => json!({ "ok": false, "error": "no answer", "frontmostApp": frontmost }),
+        Err(_) => json!({ "ok": false, "error": "verifier timed out", "frontmostApp": frontmost }),
+    }
+}
+
+/// Resolve `@"target"` or `@tN` tokens inside a Live command line into frame pixel coords,
+/// and enforce Freefall's `RAW_TOLERANCE_PX = 16` raw-coordinate guard.
 async fn resolve_semantic_line(
     line: &str,
-    frame: &CapturedDesktopFrame,
-    ax_elements: &[AxElementItem],
     refs: &Mutex<HashMap<String, ResolvedTarget>>,
-) -> Result<String, String> {
-    let re = regex::Regex::new(r#"@(?:"([^"]+)"|'([^']+)'|(t\d+)\b)"#).unwrap();
-    let mut out = line.to_string();
+    planner_provider: Option<&str>,
+    planner_model: Option<&str>,
+    is_draw: bool,
+) -> Result<(String, Arc<CapturedDesktopFrame>, Vec<AxElementItem>), String> {
+    static REF_RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = REF_RE.get_or_init(|| {
+        regex::Regex::new(r#"@(?:"([^"]+)"|'([^']+)'|(t\d+)\b)"#).unwrap()
+    });
+
+    let ring = desktop_capture::shared_ring();
     let matches: Vec<(String, Option<String>, Option<String>)> = re
         .captures_iter(line)
         .map(|c| {
@@ -463,16 +575,19 @@ async fn resolve_semantic_line(
         })
         .collect();
 
+    let mut out = line.to_string();
+    let mut frame_used: Option<Arc<CapturedDesktopFrame>> = None;
+    let mut ax_used: Vec<AxElementItem> = Vec::new();
+
     for (full, desc, ref_id) in matches {
         let found = if let Some(d) = desc {
-            let m = match_ax_target(&d, ax_elements);
-            let resolved = match m {
-                Some(hit) => Some(hit),
-                None => ground_target_with_vlm(&d, frame).await,
+            let Some((hit, frame, ax)) =
+                resolve_target_3tier(&d, 1.0, planner_provider, planner_model).await
+            else {
+                return Err(format!("could not find \"{d}\" on screen"));
             };
-            let Some(hit) = resolved else {
-                return Err(format!("屏幕上未找到目标「{d}」"));
-            };
+            frame_used = Some(frame);
+            ax_used = ax;
             if let Ok(mut map) = refs.lock() {
                 let key = format!("t{}", map.len() + 1);
                 map.insert(key, hit.clone());
@@ -481,7 +596,7 @@ async fn resolve_semantic_line(
         } else if let Some(rid) = ref_id {
             let hit = refs.lock().ok().and_then(|m| m.get(&rid).cloned());
             let Some(hit) = hit else {
-                return Err(format!("未知目标引用 {rid}"));
+                return Err(format!("unknown ref {rid}"));
             };
             hit
         } else {
@@ -490,7 +605,46 @@ async fn resolve_semantic_line(
         let coords = format!("{} {}", found.x.round() as i32, found.y.round() as i32);
         out = out.replacen(&full, &coords, 1);
     }
-    Ok(out)
+
+    // Fast-path: for non-ref lines (type, press, wait, open, clear), avoid blocking grab_fresh_frame + AX walk!
+    let frame = match frame_used {
+        Some(f) => f,
+        None => match ring.newest() {
+            Some(f) => f,
+            None => tokio::task::spawn_blocking(|| {
+                desktop_capture::grab_fresh_frame(Duration::from_millis(350))
+            })
+            .await
+            .map_err(|e| e.to_string())??,
+        },
+    };
+
+    // Freefall raw-coordinate guard (`live/agent.py:657-668`): pointer lines in `act` must come
+    // from `@"description"` or a `find` ref (within 16 px), never invented coordinates.
+    if !is_draw {
+        if let Some(cmd) = desktop_agent::parse_command_line_with_elements(&out, &ax_used) {
+            let pts = command_pointer_points(&cmd);
+            if !pts.is_empty() {
+                let known: Vec<(f64, f64)> = refs
+                    .lock()
+                    .ok()
+                    .map(|m| m.values().map(|r| (r.x, r.y)).collect())
+                    .unwrap_or_default();
+                for (px, py) in pts {
+                    let near = known.iter().any(|&(rx, ry)| {
+                        (rx - px).abs() <= RAW_TOLERANCE_PX && (ry - py).abs() <= RAW_TOLERANCE_PX
+                    });
+                    if !near {
+                        return Err(format!(
+                            "\"{line}\": use @\"description\" or a find ref, not raw coordinates"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((out, frame, ax_used))
 }
 
 // ============================================================================
@@ -502,6 +656,8 @@ enum LiveProtocol {
     GeminiBidi,
     GeminiDuplex,
     OpenAIRealtime,
+    ElevenLabsLive,
+    RimePrism,
     QwenRealtime,
 }
 
@@ -516,11 +672,19 @@ impl LiveProtocol {
                 Self::GeminiDuplex,
                 if model.is_empty() { "gemini-live-duplex-1".into() } else { model },
             ),
-            "openai-realtime" | "openai" => (
+            "openai-realtime" | "openai" | "realtime" => (
                 Self::OpenAIRealtime,
-                if model.is_empty() { "gpt-4o-realtime-preview".into() } else { model },
+                if model.is_empty() { "gpt-realtime-2.1".into() } else { model },
             ),
-            "qwen-realtime" | "qwen" => (
+            "elevenlabs-live" | "elevenlabs" | "scribe" => (
+                Self::ElevenLabsLive,
+                if model.is_empty() { "scribe-v2+flash-v2.5".into() } else { model },
+            ),
+            "rime-prism" | "rime" | "prism" => (
+                Self::RimePrism,
+                if model.is_empty() { "prism".into() } else { model },
+            ),
+            "qwen-realtime" | "qwen" | "qwen-omni" | "dashscope" => (
                 Self::QwenRealtime,
                 if model.is_empty() { "qwen3.8-omni-flash-realtime".into() } else { model },
             ),
@@ -534,6 +698,7 @@ impl LiveProtocol {
     fn max_fps(self) -> f64 {
         match self {
             Self::OpenAIRealtime => 0.5,
+            Self::RimePrism => 0.4,
             _ => 1.0,
         }
     }
@@ -541,43 +706,110 @@ impl LiveProtocol {
     fn burst_fps(self) -> f64 {
         match self {
             Self::OpenAIRealtime => 2.5,
+            Self::RimePrism => 0.8,
             _ => 1.0,
         }
     }
 
-    fn is_full_duplex(self) -> bool {
-        self == Self::GeminiDuplex
+    fn is_full_duplex(self, model: &str) -> bool {
+        self == Self::GeminiDuplex && !model.starts_with("gemini-live-1")
+    }
+
+    fn vendor_prefix(self) -> &'static str {
+        match self {
+            Self::GeminiBidi => "gemini-live",
+            Self::GeminiDuplex => "gemini-duplex",
+            Self::OpenAIRealtime => "openai-realtime",
+            Self::ElevenLabsLive => "elevenlabs-live",
+            Self::RimePrism => "rime-prism",
+            Self::QwenRealtime => "qwen-realtime",
+        }
     }
 }
 
-const LIVE_SYSTEM_PROMPT: &str = "\
-You are Orbit, a real-time voice and screen assistant on macOS (powered by Freefall's Live protocol). \
-You hear the user continuously and watch their screen live (about 1 frame/sec, faster right after an action). \
-Act with tools as soon as the request is clear; harmless steps need no permission. Keep spoken replies brief and natural in the user's language (usually Chinese) and never read out coordinates.\n\
+/// Exact Freefall fallback chain (`live/__init__.py:58-67`): same company only!
+fn live_fallback_specs(spec: &str) -> Vec<(LiveProtocol, String)> {
+    let (proto, model) = LiveProtocol::parse(spec);
+    let mut out = vec![(proto, model.clone())];
+    match (proto, model.as_str()) {
+        (LiveProtocol::GeminiDuplex, "gemini-live-duplex-1") => {
+            out.push((LiveProtocol::GeminiBidi, "gemini-live-1".into()));
+            out.push((LiveProtocol::GeminiBidi, "gemini-4-live".into()));
+            out.push((
+                LiveProtocol::GeminiBidi,
+                "gemini-2.5-flash-native-audio-preview-09-2025".into(),
+            ));
+        }
+        (LiveProtocol::GeminiBidi, "gemini-live-1") => {
+            out.push((LiveProtocol::GeminiBidi, "gemini-4-live".into()));
+            out.push((
+                LiveProtocol::GeminiBidi,
+                "gemini-2.5-flash-native-audio-preview-09-2025".into(),
+            ));
+        }
+        (LiveProtocol::GeminiBidi, _) => {
+            for fb in [
+                "gemini-4-live",
+                "gemini-2.5-flash-native-audio-preview-09-2025",
+            ] {
+                if !out.iter().any(|(_, m)| m == fb) {
+                    out.push((LiveProtocol::GeminiBidi, fb.into()));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn live_system_prompt() -> String {
+    #[cfg(target_os = "windows")]
+    let (os_name, mod_key) = ("Windows PC", "ctrl");
+    #[cfg(not(target_os = "windows"))]
+    let (os_name, mod_key) = ("Mac", "cmd");
+
+    format!(
+        "You are Orbit, a real-time voice and screen assistant on the user's {os_name}. \
+You hear the user live and see their screen as a continuous video stream (about one frame per second, faster right after an action; the newest frame is always the current screen).\n\n\
+Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words in the user's language (usually Chinese) and never read out coordinates.\n\n\
 Tools:\n\
-- act(lines): run command lines in order (click @\"target\", double @\"target\", scroll @\"target\" 0 360, type \"text\", press cmd+l, open \"AppName\", wait 300). ALWAYS use @\"target\" description or @tN ref from find; NEVER invent raw pixel coordinates.\n\
-- find(target): locate an element and return ref t1..tN.\n\
-- check(question): ask a fast visual verifier a yes/no question about the current screen to confirm an outcome instead of guessing.\n\
-- draw(lines): visually mark up the screen without clicking (box @\"target\" \"label\", circle @\"target\" 28, step 1 @\"target\" \"label\", answer \"...\", clear).\n\
-- say(text): show a short message bubble on screen.\n\
-- task(op, text): op=\"delegate\" hands complex multi-step jobs to the background planner while you keep talking; op=\"stop\" stops everything.";
+- act(lines): run command lines in order, one per item (at most {ACT_LINE_LIMIT}):\n\
+    click @\"target\"    double @\"target\"    move @\"target\"    scroll @\"target\" 0 5\n\
+    type \"text\"        press enter         press {mod_key}+a       open \"AppName\"       wait 300\n\
+  @\"target\" is a short description of a visible element (\"search field\", \"Search button\", \"second result\"); Orbit locates it. A ref from find (@t1) also works. Never write raw pixel coordinates.\n\
+  To fill a field: click @\"the field\", then type \"text\", then press enter if it should submit.\n\
+- find(target): check whether an element exists and where; returns a ref like t1.\n\
+- check(question): yes/no question about the current screen, answered by a fast verifier. Use it to confirm an outcome instead of guessing.\n\
+- say(text): show a short message on screen (for things the user must read).\n\
+- draw(lines): draw on the user's screen to show where without clicking, one line per item:\n\
+    box @\"target\" \"label\"    circle @\"target\" 30    step 1 @\"target\" \"Type here\"    arrow 40 40 @\"target\"\n\
+    answer \"a written answer with details\"    clear\n\
+  @\"target\" becomes the target's center. Drawings fade after a few seconds; Esc clears them.\n\
+- task(op, text): op \"delegate\" hands long or multi-app jobs to the background planner while you keep talking; \"add\" notes a task for later; \"status\" lists tasks; \"stop\" stops the delegated job.\n\n\
+If a tool fails, fix it or tell the user in a few words. If the user corrects you, follow the correction."
+    )
+}
 
 fn live_tools_schema() -> Value {
     json!([
         {
             "name": "act",
-            "description": "Run command lines in order: click @\"target\", double @\"target\", type \"text\", press KEY, scroll, open \"App\", wait MS. Use @\"description\" instead of coordinates.",
+            "description": "Run command lines in order (click @\"target\", type \"text\", press KEY, scroll, open \"App\", wait MS). Use @\"description\" or a find ref instead of coordinates.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "lines": { "type": "array", "items": { "type": "string" } }
+                    "lines": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "One command per item, at most 12 per call."
+                    }
                 },
                 "required": ["lines"]
             }
         },
         {
             "name": "find",
-            "description": "Locate a visible UI element by description; returns a ref (t1, t2...) for act.",
+            "description": "Locate a visible UI element by description. Returns a ref (t1, t2...) for act, or found=false.",
             "parameters": {
                 "type": "object",
                 "properties": { "target": { "type": "string" } },
@@ -586,7 +818,7 @@ fn live_tools_schema() -> Value {
         },
         {
             "name": "check",
-            "description": "Ask a fast visual verifier a yes/no question about the current screen, e.g. 'Is the settings panel open?'.",
+            "description": "Ask a fast verifier a yes/no question about the current screen, e.g. 'Is the settings panel open?'.",
             "parameters": {
                 "type": "object",
                 "properties": { "question": { "type": "string" } },
@@ -595,18 +827,22 @@ fn live_tools_schema() -> Value {
         },
         {
             "name": "draw",
-            "description": "Draw annotations on screen without clicking (box, circle, arrow, step, answer, clear).",
+            "description": "Draw on the user's screen to show where (box, circle, arrow, step, answer, clear). Never acts. Use @\"description\" for a place.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "lines": { "type": "array", "items": { "type": "string" } }
+                    "lines": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "One draw line per item."
+                    }
                 },
                 "required": ["lines"]
             }
         },
         {
             "name": "say",
-            "description": "Show a short status bubble on screen.",
+            "description": "Show a short message to the user on screen.",
             "parameters": {
                 "type": "object",
                 "properties": { "text": { "type": "string" } },
@@ -615,11 +851,11 @@ fn live_tools_schema() -> Value {
         },
         {
             "name": "task",
-            "description": "Delegate a complex multi-step job to the background planner (op='delegate') or stop active work (op='stop').",
+            "description": "Task list and delegation. op: delegate (planner runs a long job in the background), add, status, stop.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "op": { "type": "string", "enum": ["delegate", "stop"] },
+                    "op": { "type": "string", "enum": ["delegate", "add", "status", "stop"] },
                     "text": { "type": "string" }
                 },
                 "required": ["op"]
@@ -652,22 +888,162 @@ fn live_ssl_connector() -> Result<&'static openssl::ssl::SslConnector, String> {
     .map_err(Clone::clone)
 }
 
-async fn connect_wss(
-    host: &str,
-    url: &str,
-    headers: &[(&str, &str)],
-) -> Result<WsSocket, String> {
-    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "localhost" || h == "127.0.0.1" || h == "::1" || h == "[::1]"
+}
+
+/// Detect an HTTP CONNECT proxy (env `HTTPS_PROXY` / `https_proxy` / `ALL_PROXY` or macOS system HTTPS proxy),
+/// mirroring Freefall's `config.py:ws_proxy` (direct for loopback hosts!).
+fn detect_http_proxy(target_host: &str) -> Option<(String, u16, Option<String>)> {
+    if is_loopback_host(target_host) {
+        return None;
+    }
+    if let Ok(no_proxy) = std::env::var("NO_PROXY").or_else(|_| std::env::var("no_proxy")) {
+        let low = target_host.to_ascii_lowercase();
+        for pat in no_proxy.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let p = pat.trim_start_matches('.').to_ascii_lowercase();
+            if p == "*" || low == p || low.ends_with(&format!(".{p}")) {
+                return None;
+            }
+        }
+    }
+    for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Ok(raw) = std::env::var(var) {
+            if let Some(parsed) = parse_http_proxy_url(&raw) {
+                return Some(parsed);
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = std::process::Command::new("scutil").arg("--proxy").output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let mut https_on = false;
+            let mut host = String::new();
+            let mut port: u16 = 0;
+            for line in txt.lines() {
+                let t = line.trim();
+                if let Some((k, v)) = t.split_once(':') {
+                    let k = k.trim();
+                    let v = v.trim();
+                    match k {
+                        "HTTPSEnable" => https_on = v == "1",
+                        "HTTPSProxy" => host = v.to_string(),
+                        "HTTPSPort" => port = v.parse::<u16>().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+            }
+            if https_on && !host.is_empty() && port > 0 {
+                return Some((host, port, None));
+            }
+        }
+    }
+    None
+}
+
+fn parse_http_proxy_url(raw: &str) -> Option<(String, u16, Option<String>)> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Only HTTP CONNECT proxies (skip socks5:// here; TUN/direct handles those)
+    let rest = if let Some(r) = s.strip_prefix("http://") {
+        r
+    } else if let Some(r) = s.strip_prefix("https://") {
+        r
+    } else if s.contains("://") {
+        return None;
+    } else {
+        s
+    };
+    let authority = rest.split('/').next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let (auth, hostport) = match authority.rsplit_once('@') {
+        Some((a, hp)) => (Some(a.to_string()), hp),
+        None => (None, authority),
+    };
+    let (host, port) = match hostport.rsplit_once(':') {
+        Some((h, p)) => (h.trim_matches(['[', ']']).to_string(), p.parse::<u16>().ok()?),
+        None => (hostport.trim_matches(['[', ']']).to_string(), 8080),
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    Some((host, port, auth))
+}
+
+async fn connect_tcp_with_optional_proxy(host: &str, port: u16) -> Result<tokio::net::TcpStream, String> {
+    if let Some((proxy_host, proxy_port, proxy_auth)) = detect_http_proxy(host) {
+        if let Ok(Ok(mut stream)) = tokio::time::timeout(
+            Duration::from_secs(8),
+            tokio::net::TcpStream::connect((proxy_host.as_str(), proxy_port)),
+        )
+        .await
+        {
+            stream.set_nodelay(true).ok();
+            let mut req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n");
+            if let Some(auth) = proxy_auth {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(auth.as_bytes());
+                req.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+            }
+            req.push_str("\r\n");
+            if stream.write_all(req.as_bytes()).await.is_ok() {
+                let mut buf = Vec::with_capacity(512);
+                let mut tmp = [0u8; 256];
+                let ok = tokio::time::timeout(Duration::from_secs(8), async {
+                    loop {
+                        let n = stream.read(&mut tmp).await.ok()?;
+                        if n == 0 {
+                            return None;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() > 8192 {
+                            break;
+                        }
+                    }
+                    let header = String::from_utf8_lossy(&buf);
+                    let status_line = header.lines().next().unwrap_or("");
+                    if status_line.contains(" 200") {
+                        Some(())
+                    } else {
+                        None
+                    }
+                })
+                .await
+                .ok()
+                .flatten()
+                .is_some();
+                if ok {
+                    return Ok(stream);
+                }
+            }
+        }
+    }
 
     let tcp = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio::net::TcpStream::connect((host, 443u16)),
+        tokio::net::TcpStream::connect((host, port)),
     )
     .await
     .map_err(|_| format!("连接 {host} 超时"))?
     .map_err(|e| format!("连接 {host} 失败：{e}"))?;
     tcp.set_nodelay(true).ok();
+    Ok(tcp)
+}
 
+async fn connect_wss(
+    host: &str,
+    port: u16,
+    url: &str,
+    headers: &[(&str, &str)],
+) -> Result<WsSocket, String> {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let tcp = connect_tcp_with_optional_proxy(host, port).await?;
     let ssl = live_ssl_connector()?
         .configure()
         .map_err(|e| e.to_string())?
@@ -697,6 +1073,658 @@ async fn connect_wss(
     .map_err(|_| format!("{host} WebSocket 升级超时"))?
     .map_err(|e| format!("WebSocket 握手失败：{e}"))?;
     Ok(ws)
+}
+
+fn parse_host_port_from_url(url: &str, default_host: &str) -> (String, u16) {
+    let rest = url
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or(url);
+    let authority = rest.split('/').next().unwrap_or(default_host);
+    match authority.rsplit_once(':') {
+        Some((h, p)) => (
+            if h.is_empty() { default_host.to_string() } else { h.to_string() },
+            p.parse::<u16>().unwrap_or(443),
+        ),
+        None => (
+            if authority.is_empty() { default_host.to_string() } else { authority.to_string() },
+            443,
+        ),
+    }
+}
+
+struct LiveEndpoint {
+    host: String,
+    port: u16,
+    url: String,
+    headers: Vec<(String, String)>,
+}
+
+/// Build provider WebSocket endpoint respecting custom `baseUrl` from Orbit's `models.json`
+/// (exact Freefall `providers/gemini_live.py:build_ws_url` & `live/interactions.py:ws_url`).
+fn resolve_live_endpoint(
+    protocol: LiveProtocol,
+    model: &str,
+    auth: &Value,
+) -> Result<LiveEndpoint, String> {
+    match protocol {
+        LiveProtocol::GeminiBidi => {
+            let key = desktop_agent::provider_api_key(auth, "Google")
+                .ok_or_else(|| "未找到 Google API Key（请在 Orbit 模型设置中配置）".to_string())?;
+            let base = desktop_agent::provider_config("Google")
+                .map(|(u, _, _)| u)
+                .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".into());
+            let (host, port) = parse_host_port_from_url(&base, "generativelanguage.googleapis.com");
+            let version = base
+                .split('/')
+                .find(|s| s.starts_with('v') && s.len() >= 2)
+                .unwrap_or("v1beta");
+            let url = format!(
+                "wss://{host}/ws/google.ai.generativelanguage.{version}.GenerativeService.BidiGenerateContent"
+            );
+            Ok(LiveEndpoint { host, port, url, headers: vec![("x-goog-api-key".into(), key)] })
+        }
+        LiveProtocol::GeminiDuplex => {
+            let key = desktop_agent::provider_api_key(auth, "Google")
+                .ok_or_else(|| "未找到 Google API Key（请在 Orbit 模型设置中配置）".to_string())?;
+            let base = desktop_agent::provider_config("Google")
+                .map(|(u, _, _)| u)
+                .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".into());
+            let (host, port) = parse_host_port_from_url(&base, "generativelanguage.googleapis.com");
+            let version = base
+                .split('/')
+                .find(|s| s.starts_with('v') && s.len() >= 2)
+                .unwrap_or("v1beta");
+            let url = format!("wss://{host}/{version}/interactions/live");
+            Ok(LiveEndpoint { host, port, url, headers: vec![("x-goog-api-key".into(), key)] })
+        }
+        LiveProtocol::OpenAIRealtime => {
+            let key = desktop_agent::provider_api_key(auth, "openai")
+                .ok_or_else(|| "未找到 OpenAI API Key（请在 Orbit 模型设置中配置）".to_string())?;
+            let base = desktop_agent::provider_config("openai")
+                .map(|(u, _, _)| u)
+                .unwrap_or_else(|| "https://api.openai.com/v1".into());
+            let (host, port) = parse_host_port_from_url(&base, "api.openai.com");
+            let ws_base = base
+                .trim_end_matches('/')
+                .replacen("https://", "wss://", 1)
+                .replacen("http://", "ws://", 1);
+            let url = format!("{ws_base}/realtime?model={model}");
+            Ok(LiveEndpoint {
+                host,
+                port,
+                url,
+                headers: vec![("Authorization".into(), format!("Bearer {key}"))],
+            })
+        }
+        LiveProtocol::ElevenLabsLive => {
+            let key = desktop_agent::provider_api_key(auth, "elevenlabs")
+                .ok_or_else(|| "未找到 ElevenLabs API Key（请在 Orbit 模型设置中配置）".to_string())?;
+            let host = "api.elevenlabs.io".to_string();
+            let url = format!(
+                "wss://{host}/v1/speech-to-text/realtime?model_id=scribe_v2_realtime&audio_format=pcm_24000&commit_strategy=vad&vad_silence_threshold_secs=0.5"
+            );
+            Ok(LiveEndpoint { host, port: 443, url, headers: vec![("xi-api-key".into(), key)] })
+        }
+        LiveProtocol::RimePrism => {
+            let key = desktop_agent::provider_api_key(auth, "rime")
+                .ok_or_else(|| "未找到 Rime API Key（请在 Orbit 语音设置中配置）".to_string())?;
+            let host = "prism.api.rime.ai".to_string();
+            let url = format!("wss://{host}/v1/realtime");
+            Ok(LiveEndpoint {
+                host,
+                port: 443,
+                url,
+                headers: vec![("Authorization".into(), format!("Bearer {key}"))],
+            })
+        }
+        LiveProtocol::QwenRealtime => {
+            let key = desktop_agent::provider_api_key(auth, "qwen")
+                .ok_or_else(|| "未找到通义千问 (qwen) API Key（请在 Orbit 模型设置中配置）".to_string())?;
+            let host = "dashscope.aliyuncs.com".to_string();
+            let url = format!("wss://{host}/api-ws/v1/realtime?model={model}");
+            Ok(LiveEndpoint {
+                host,
+                port: 443,
+                url,
+                headers: vec![("Authorization".into(), format!("Bearer {key}"))],
+            })
+        }
+    }
+}
+
+/// Build the initial `BidiGenerateContentSetup` payload matching Freefall `providers/gemini_live.py:94-175`.
+/// CRITICAL: ALWAYS requests `responseModalities: ["AUDIO"]` + `outputAudioTranscription: {}`
+/// because Gemini native-audio models reject or stall on `["TEXT"]`! Local speaker playback is gated by `speak`.
+fn build_gemini_bidi_setup(model: &str, system_prompt: &str, resumption_handle: Option<&str>) -> Value {
+    let model_path = if model.starts_with("models/") {
+        model.to_string()
+    } else {
+        format!("models/{model}")
+    };
+    let mut resumption = json!({});
+    if let Some(h) = resumption_handle.filter(|s| !s.is_empty()) {
+        resumption["handle"] = json!(h);
+    }
+    json!({
+        "setup": {
+            "model": model_path,
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "mediaResolution": "MEDIA_RESOLUTION_LOW"
+            },
+            "systemInstruction": { "parts": [{ "text": system_prompt }] },
+            "tools": [{ "functionDeclarations": live_tools_schema() }],
+            "realtimeInputConfig": {
+                "automaticActivityDetection": { "silenceDurationMs": 300 },
+                "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
+            },
+            "contextWindowCompression": { "slidingWindow": {} },
+            "sessionResumption": resumption,
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {}
+        }
+    })
+}
+
+fn build_gemini_duplex_create(model: &str, system_prompt: &str) -> Value {
+    let mut tools = Vec::new();
+    if let Some(arr) = live_tools_schema().as_array() {
+        for t in arr {
+            tools.push(json!({
+                "type": "function",
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["parameters"]
+            }));
+        }
+    }
+    let model_clean = model.strip_prefix("models/").unwrap_or(model);
+    json!({
+        "event_type": "interaction.create",
+        "model": model_clean,
+        "store": false,
+        "system_instruction": system_prompt,
+        "tools": tools,
+        "generation_config": {
+            "audio_config": { "input_stream": "audio/pcm;rate=16000" },
+            "thinking_level": "low"
+        }
+    })
+}
+
+fn build_openai_or_qwen_setup(protocol: LiveProtocol, speak: bool, system_prompt: &str) -> Value {
+    let mut tools = Vec::new();
+    if let Some(arr) = live_tools_schema().as_array() {
+        for t in arr {
+            tools.push(json!({
+                "type": "function",
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["parameters"]
+            }));
+        }
+    }
+    if protocol == LiveProtocol::OpenAIRealtime {
+        // Exact Freefall `live/openai.py:89-112` GA Realtime `session.update`
+        json!({
+            "type": "session.update",
+            "session": {
+                "type": "realtime",
+                "instructions": system_prompt,
+                "output_modalities": if speak { json!(["audio"]) } else { json!(["text"]) },
+                "audio": {
+                    "input": {
+                        "format": { "type": "audio/pcm", "rate": 24000 },
+                        "turn_detection": {
+                            "type": "server_vad",
+                            "silence_duration_ms": 300,
+                            "create_response": true,
+                            "interrupt_response": true
+                        },
+                        "transcription": { "model": "gpt-4o-mini-transcribe" }
+                    }
+                },
+                "tools": tools,
+                "tool_choice": "auto"
+            }
+        })
+    } else {
+        // Exact Freefall `live/qwen.py:43-56` DashScope Omni Realtime `session.update`
+        json!({
+            "type": "session.update",
+            "session": {
+                "modalities": if speak { json!(["text", "audio"]) } else { json!(["text"]) },
+                "instructions": system_prompt,
+                "input_audio_format": "pcm16",
+                "turn_detection": {
+                    "type": "server_vad",
+                    "silence_duration_ms": 300
+                },
+                "input_audio_transcription": { "model": "gummy-realtime-v1" },
+                "tools": tools
+            }
+        })
+    }
+}
+
+fn build_rime_prism_setup(system_prompt: &str) -> Value {
+    let mut tools = Vec::new();
+    let filler = json!({
+        "type": "auto",
+        "instructions": "Say one tiny natural acknowledgement naming what you are doing right now, in the caller's language."
+    });
+    if let Some(arr) = live_tools_schema().as_array() {
+        for t in arr {
+            tools.push(json!({
+                "type": "function",
+                "name": t["name"],
+                "description": t["description"],
+                "parameters": t["parameters"],
+                "prism_filler": filler
+            }));
+        }
+    }
+    tools.push(json!({
+        "type": "function",
+        "name": "see",
+        "description": "Inspect the live desktop screenshot with Orbit's vision model and answer a question about what is currently visible on screen.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {
+                    "type": "string",
+                    "description": "What you want to inspect or read on the user's screen."
+                }
+            },
+            "required": ["question"]
+        },
+        "prism_filler": filler
+    }));
+    let instructions = format!(
+        "{system_prompt}\n\n\
+You receive periodic [Screen context] messages naming the active app and visible UI elements, \
+and you can call `see(question)` whenever you need to look closely at pixels, text, errors, or layout on screen. \
+Never guess what is on screen — call `see` or `check` if unsure."
+    );
+    json!({
+        "type": "session.update",
+        "event_id": "evt_setup",
+        "session": {
+            "voice": "aurora",
+            "instructions": instructions,
+            "tools": tools
+        }
+    })
+}
+
+struct ConnectedLive {
+    protocol: LiveProtocol,
+    model: String,
+    ws: WsSocket,
+    interaction_id: Option<String>,
+    pending_events: Vec<Value>,
+}
+
+async fn connect_and_handshake(
+    protocol: LiveProtocol,
+    model: &str,
+    speak: bool,
+    system_prompt: &str,
+    auth: &Value,
+    resumption_handle: Option<&str>,
+    reconnect_interaction_id: Option<&str>,
+) -> Result<ConnectedLive, String> {
+    let ep = resolve_live_endpoint(protocol, model, auth)?;
+    let header_refs: Vec<(&str, &str)> = ep
+        .headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let mut ws = connect_wss(&ep.host, ep.port, &ep.url, &header_refs).await?;
+    let mut interaction_id: Option<String> = reconnect_interaction_id.map(ToOwned::to_owned);
+    let mut pending_events: Vec<Value> = Vec::new();
+
+    match protocol {
+        LiveProtocol::GeminiDuplex => {
+            let init_msg = if let Some(id) = reconnect_interaction_id {
+                json!({ "event_type": "interaction.connect", "id": id })
+            } else {
+                build_gemini_duplex_create(model, system_prompt)
+            };
+            ws.send(Message::Text(init_msg.to_string().into()))
+                .await
+                .map_err(|e| format!("发送 Gemini Full-Duplex 初始化配置失败：{e}"))?;
+
+            // Wait up to 10 s for `interaction.created` / `interaction.connected` (buffering early output)
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err("Gemini Full-Duplex 初始化超时".into());
+                };
+                match tokio::time::timeout(rem, ws.next()).await {
+                    Ok(Some(Ok(Message::Text(txt)))) => {
+                        let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+                        let evs: Vec<Value> = v
+                            .get("events")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_else(|| vec![v]);
+                        let mut ready = false;
+                        for ev in evs {
+                            let kind = ev.get("event_type").and_then(Value::as_str).unwrap_or("");
+                            if kind == "error" {
+                                return Err(format!("Gemini Full-Duplex 拒绝连接：{}", ev["error"]));
+                            }
+                            if kind == "interaction.created" || kind == "interaction.connected" {
+                                if let Some(id) = ev.get("interaction_id").and_then(Value::as_str) {
+                                    interaction_id = Some(id.to_string());
+                                }
+                                ready = true;
+                            } else {
+                                pending_events.push(ev);
+                            }
+                        }
+                        if ready {
+                            break;
+                        }
+                    }
+                    Ok(Some(Ok(Message::Binary(bin)))) => {
+                        let Ok(v) = serde_json::from_slice::<Value>(&bin) else { continue };
+                        let evs: Vec<Value> = v
+                            .get("events")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_else(|| vec![v]);
+                        let mut ready = false;
+                        for ev in evs {
+                            let kind = ev.get("event_type").and_then(Value::as_str).unwrap_or("");
+                            if kind == "error" {
+                                return Err(format!("Gemini Full-Duplex 拒绝连接：{}", ev["error"]));
+                            }
+                            if kind == "interaction.created" || kind == "interaction.connected" {
+                                if let Some(id) = ev.get("interaction_id").and_then(Value::as_str) {
+                                    interaction_id = Some(id.to_string());
+                                }
+                                ready = true;
+                            } else {
+                                pending_events.push(ev);
+                            }
+                        }
+                        if ready {
+                            break;
+                        }
+                    }
+                    Ok(Some(Ok(Message::Close(frame)))) => {
+                        let reason = frame
+                            .as_ref()
+                            .map(|f| format!("{} {}", f.code, f.reason))
+                            .unwrap_or_else(|| "closed".into());
+                        return Err(format!("Gemini Full-Duplex 连接关闭：{reason}"));
+                    }
+                    Ok(Some(Err(e))) => return Err(format!("Gemini Full-Duplex 握手失败：{e}")),
+                    Ok(None) => return Err("Gemini Full-Duplex 连接提前断开".into()),
+                    Err(_) => return Err("Gemini Full-Duplex 初始化超时".into()),
+                    _ => {}
+                }
+            }
+        }
+        LiveProtocol::GeminiBidi => {
+            let setup_msg = build_gemini_bidi_setup(model, system_prompt, resumption_handle);
+            ws.send(Message::Text(setup_msg.to_string().into()))
+                .await
+                .map_err(|e| format!("发送 Gemini Live 初始化配置失败：{e}"))?;
+
+            let deadline = Instant::now() + Duration::from_secs(6);
+            loop {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err(format!("Gemini Live ({model}) 初始化超时"));
+                };
+                match tokio::time::timeout(rem, ws.next()).await {
+                    Ok(Some(Ok(Message::Text(txt)))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            if v.get("setupComplete").is_some() || v.get("setup_complete").is_some() {
+                                break;
+                            }
+                            if let Some(err) = v.get("error") {
+                                return Err(format!("Gemini Live ({model}) 拒绝连接：{err}"));
+                            }
+                            pending_events.push(v);
+                        }
+                    }
+                    Ok(Some(Ok(Message::Binary(bin)))) => {
+                        if let Ok(v) = serde_json::from_slice::<Value>(&bin) {
+                            if v.get("setupComplete").is_some() || v.get("setup_complete").is_some() {
+                                break;
+                            }
+                            if let Some(err) = v.get("error") {
+                                return Err(format!("Gemini Live ({model}) 拒绝连接：{err}"));
+                            }
+                            pending_events.push(v);
+                        }
+                    }
+                    Ok(Some(Ok(Message::Close(frame)))) => {
+                        let reason = frame
+                            .as_ref()
+                            .map(|f| format!("{} {}", f.code, f.reason))
+                            .unwrap_or_else(|| "closed".into());
+                        return Err(format!("Gemini Live ({model}) 关闭连接：{reason}"));
+                    }
+                    Ok(Some(Err(e))) => return Err(format!("Gemini Live ({model}) 握手失败：{e}")),
+                    Ok(None) => return Err(format!("Gemini Live ({model}) 连接提前断开")),
+                    Err(_) => return Err(format!("Gemini Live ({model}) 初始化超时")),
+                    _ => {}
+                }
+            }
+        }
+        LiveProtocol::ElevenLabsLive => {
+            // Wait up to 8 s for ElevenLabs Scribe v2 Realtime `session_started` before streaming audio
+            let deadline = Instant::now() + Duration::from_secs(8);
+            loop {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err("ElevenLabs Scribe Realtime 初始化超时".into());
+                };
+                match tokio::time::timeout(rem, ws.next()).await {
+                    Ok(Some(Ok(Message::Text(txt)))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            let mt = v.get("message_type").and_then(Value::as_str).unwrap_or("");
+                            if mt == "session_started" {
+                                break;
+                            }
+                            if mt.contains("error") {
+                                let msg = v
+                                    .get("error")
+                                    .or_else(|| v.get("message"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("ElevenLabs Scribe 拒绝连接");
+                                return Err(format!("ElevenLabs Scribe 拒绝连接：{msg}"));
+                            }
+                            pending_events.push(v);
+                        }
+                    }
+                    Ok(Some(Ok(Message::Close(frame)))) => {
+                        let reason = frame
+                            .as_ref()
+                            .map(|f| format!("{} {}", f.code, f.reason))
+                            .unwrap_or_else(|| "closed".into());
+                        return Err(format!("ElevenLabs Scribe 连接关闭：{reason}"));
+                    }
+                    Ok(Some(Err(e))) => return Err(format!("ElevenLabs Scribe 握手失败：{e}")),
+                    Ok(None) => return Err("ElevenLabs Scribe 连接提前断开".into()),
+                    Err(_) => return Err("ElevenLabs Scribe 初始化超时".into()),
+                    _ => {}
+                }
+            }
+        }
+        LiveProtocol::RimePrism => {
+            // Exact proven Orbit `rime.rs` handshake: wait `session.created` -> send `session.update` -> wait `session.updated`
+            let setup_msg = build_rime_prism_setup(system_prompt);
+            let mut sent_setup = false;
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    return Err("Rime Prism 初始化超时".into());
+                };
+                match tokio::time::timeout(rem, ws.next()).await {
+                    Ok(Some(Ok(Message::Text(txt)))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                            let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
+                            if kind == "session.created" && !sent_setup {
+                                ws.send(Message::Text(setup_msg.to_string().into()))
+                                    .await
+                                    .map_err(|e| format!("发送 Rime Prism 配置失败：{e}"))?;
+                                sent_setup = true;
+                            } else if kind == "session.updated" {
+                                break;
+                            } else if kind == "error" {
+                                let msg = v
+                                    .pointer("/error/message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("Rime Prism 拒绝连接");
+                                return Err(format!("Rime Prism 拒绝连接：{msg}"));
+                            } else {
+                                pending_events.push(v);
+                            }
+                        }
+                    }
+                    Ok(Some(Ok(Message::Close(frame)))) => {
+                        let reason = frame
+                            .as_ref()
+                            .map(|f| format!("{} {}", f.code, f.reason))
+                            .unwrap_or_else(|| "closed".into());
+                        return Err(format!("Rime Prism 连接关闭：{reason}"));
+                    }
+                    Ok(Some(Err(e))) => return Err(format!("Rime Prism 握手失败：{e}")),
+                    Ok(None) => return Err("Rime Prism 连接提前断开".into()),
+                    Err(_) => return Err("Rime Prism 初始化超时".into()),
+                    _ => {}
+                }
+            }
+        }
+        LiveProtocol::OpenAIRealtime | LiveProtocol::QwenRealtime => {
+            let setup_msg = build_openai_or_qwen_setup(protocol, speak, system_prompt);
+            ws.send(Message::Text(setup_msg.to_string().into()))
+                .await
+                .map_err(|e| format!("发送 Live 初始化配置失败：{e}"))?;
+        }
+    }
+
+    Ok(ConnectedLive {
+        protocol,
+        model: model.strip_prefix("models/").unwrap_or(model).to_string(),
+        ws,
+        interaction_id,
+        pending_events,
+    })
+}
+
+/// OpenAI Realtime image context manager (exact port of Freefall `live/openai.py:145-171`).
+/// Keeps at most `keep_images = 2` frames in context; retires dependent crops BEFORE their base full frame!
+struct OpenAiImageChain {
+    items: Vec<String>,
+    crops_since_full: usize,
+    seq: u64,
+    keep_images: usize,
+}
+
+impl OpenAiImageChain {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            crops_since_full: 0,
+            seq: 0,
+            keep_images: 2,
+        }
+    }
+
+    fn prefers_crops(&self) -> bool {
+        !self.items.is_empty() && (self.crops_since_full + 1) < self.keep_images
+    }
+
+    fn build_messages(
+        &mut self,
+        jpeg_b64: &str,
+        note: Option<&str>,
+        is_crop: bool,
+    ) -> Vec<Value> {
+        let mut out = Vec::new();
+        self.seq += 1;
+        let item_id = format!("img_{:06}", self.seq);
+        let mut content = Vec::new();
+        if let Some(n) = note.filter(|s| !s.is_empty()) {
+            content.push(json!({ "type": "input_text", "text": n }));
+        }
+        content.push(json!({
+            "type": "input_image",
+            "image_url": format!("data:image/jpeg;base64,{jpeg_b64}")
+        }));
+        out.push(json!({
+            "type": "conversation.item.create",
+            "item": {
+                "id": item_id,
+                "type": "message",
+                "role": "user",
+                "content": content
+            }
+        }));
+        let rebase = self.crops_since_full > 0 && !is_crop;
+        while !self.items.is_empty() && (rebase || self.items.len() >= self.keep_images) {
+            // Retire dependent crops from the back before deleting their base full screen!
+            let old_id = if rebase {
+                self.items.pop()
+            } else {
+                Some(self.items.remove(0))
+            };
+            if let Some(id) = old_id {
+                out.push(json!({ "type": "conversation.item.delete", "item_id": id }));
+            }
+        }
+        self.items.push(item_id);
+        self.crops_since_full = if is_crop { self.crops_since_full + 1 } else { 0 };
+        out
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct LiveTaskItem {
+    id: u64,
+    text: String,
+    state: String,
+    note: String,
+}
+
+#[derive(Default)]
+struct LiveTaskStore {
+    next_id: u64,
+    items: VecDeque<LiveTaskItem>,
+}
+
+impl LiveTaskStore {
+    fn add(&mut self, text: String, state: &str) -> u64 {
+        self.next_id += 1;
+        let id = self.next_id;
+        if self.items.len() >= 16 {
+            self.items.pop_front();
+        }
+        self.items.push_back(LiveTaskItem {
+            id,
+            text,
+            state: state.into(),
+            note: String::new(),
+        });
+        id
+    }
+
+    fn finish(&mut self, id: u64, state: &str, note: String) {
+        if let Some(it) = self.items.iter_mut().find(|t| t.id == id) {
+            it.state = state.into();
+            it.note = note;
+        }
+    }
+
+    fn recent(&self, limit: usize) -> Vec<LiveTaskItem> {
+        self.items.iter().rev().take(limit).cloned().collect()
+    }
 }
 
 struct ActiveLiveHandle {
@@ -734,7 +1762,8 @@ pub async fn stop_live() {
     desktop_audio::flush_player();
     if let Some(handle) = live_slot().lock().await.take() {
         let _ = handle.cancel_tx.send(true);
-        handle.task.abort();
+        // Allow brief graceful close (sends interaction.complete on Duplex) before aborting
+        let _ = tokio::time::timeout(Duration::from_millis(350), handle.task).await;
     }
     if let Some(app) = desktop_agent::app_handle() {
         let _ = app.emit(
@@ -770,275 +1799,67 @@ pub async fn desktop_live_start(
     desktop_agent::set_current_mode(mode);
     let speak = request.speak.unwrap_or(false);
     let confirm_risky = request.confirm_risky.unwrap_or(true);
-    let (protocol, model) = LiveProtocol::parse(&request.provider_spec);
     let auth = desktop_agent::read_agent_json("auth.json");
+    let system_prompt = live_system_prompt();
 
-    // Resolve API key & WebSocket endpoint per vendor (Interactions API for GeminiDuplex!)
-    let (host, url, headers_owned, effective_model): (String, String, Vec<(String, String)>, String) = match protocol {
-        LiveProtocol::GeminiBidi => {
-            let key = desktop_agent::provider_api_key(&auth, "Google")
-                .ok_or_else(|| "未找到 Google API Key（请在 Orbit 模型设置中配置）".to_string())?;
-            let host = "generativelanguage.googleapis.com".to_string();
-            let url = format!(
-                "wss://{host}/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
-            );
-            (host, url, vec![("x-goog-api-key".into(), key)], model.clone())
-        }
-        LiveProtocol::GeminiDuplex => {
-            let key = desktop_agent::provider_api_key(&auth, "Google")
-                .ok_or_else(|| "未找到 Google API Key（请在 Orbit 模型设置中配置）".to_string())?;
-            let host = "generativelanguage.googleapis.com".to_string();
-            // Exact Freefall `live/interactions.py` endpoint for `gemini-live-duplex-1`
-            let url = format!("wss://{host}/v1beta/interactions/live");
-            (host, url, vec![("x-goog-api-key".into(), key)], model.clone())
-        }
-        LiveProtocol::OpenAIRealtime => {
-            let key = desktop_agent::provider_api_key(&auth, "openai")
-                .ok_or_else(|| "未找到 OpenAI API Key（请在 Orbit 模型设置中配置）".to_string())?;
-            let host = "api.openai.com".to_string();
-            let url = format!("wss://{host}/v1/realtime?model={model}");
-            (
-                host,
-                url,
-                vec![
-                    ("Authorization".into(), format!("Bearer {key}")),
-                    ("OpenAI-Beta".into(), "realtime=v1".into()),
-                ],
-                model.clone(),
-            )
-        }
-        LiveProtocol::QwenRealtime => {
-            let key = desktop_agent::provider_api_key(&auth, "qwen")
-                .ok_or_else(|| "未找到通义千问 (qwen) API Key（请在 Orbit 模型设置中配置）".to_string())?;
-            let host = "dashscope.aliyuncs.com".to_string();
-            let url = format!("wss://{host}/api-ws/v1/realtime?model={model}");
-            (host, url, vec![("Authorization".into(), format!("Bearer {key}"))], model.clone())
-        }
-    };
-
-    // Ensure ScreenCaptureKit continuous stream and native overlay are active
+    // Ensure native capture stream and overlay are active BEFORE connecting so Frame-0 is instant!
     native_overlay::show(&app)?;
     let _ = tokio::task::spawn_blocking(|| desktop_capture::start_stream(false)).await;
     let _ = crate::killswitch::companion_escape_watch(app.clone(), true);
 
-    let header_refs: Vec<(&str, &str)> = headers_owned
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    // Try chosen spec, then Freefall same-company fallbacks (`live/__init__.py:58-67`)
+    let candidates = live_fallback_specs(&request.provider_spec);
+    let mut connected: Option<ConnectedLive> = None;
+    let mut last_err = String::new();
+    for (cand_proto, cand_model) in candidates {
+        match connect_and_handshake(
+            cand_proto,
+            &cand_model,
+            speak,
+            &system_prompt,
+            &auth,
+            None,
+            None,
+        )
+        .await
+        {
+            Ok(conn) => {
+                connected = Some(conn);
+                break;
+            }
+            Err(e) => {
+                last_err = e;
+            }
+        }
+    }
+    let conn = connected.ok_or_else(|| {
+        if last_err.is_empty() {
+            "无法连接实时 Live 服务".to_string()
+        } else {
+            last_err
+        }
+    })?;
 
-    // Connect & send protocol-specific setup frame
-    let (ws, effective_model) = match protocol {
-        LiveProtocol::GeminiDuplex => {
-            // Freefall `live/interactions.py`: `interaction.create` -> `interaction.created`
-            let mut sock = connect_wss(&host, &url, &header_refs).await?;
-            let mut tools = Vec::new();
-            if let Some(arr) = live_tools_schema().as_array() {
-                for t in arr {
-                    tools.push(json!({
-                        "type": "function",
-                        "name": t["name"],
-                        "description": t["description"],
-                        "parameters": t["parameters"]
-                    }));
-                }
-            }
-            let model_clean = effective_model.strip_prefix("models/").unwrap_or(&effective_model);
-            let create_msg = json!({
-                "event_type": "interaction.create",
-                "model": model_clean,
-                "store": false,
-                "system_instruction": LIVE_SYSTEM_PROMPT,
-                "tools": tools,
-                "generation_config": {
-                    "audio_config": { "input_stream": "audio/pcm;rate=16000" },
-                    "thinking_level": "low"
-                }
-            });
-            sock.send(Message::Text(create_msg.to_string().into()))
-                .await
-                .map_err(|e| format!("发送 Gemini Full-Duplex 初始化配置失败：{e}"))?;
-            // Wait up to 8 s for interaction.created / interaction.connected
-            match tokio::time::timeout(Duration::from_secs(8), sock.next()).await {
-                Ok(Some(Ok(Message::Text(txt)))) => {
-                    if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                        if v.get("event_type").and_then(Value::as_str) == Some("error") {
-                            return Err(format!("Gemini Full-Duplex 拒绝连接：{}", v["error"]));
-                        }
-                    }
-                }
-                Ok(Some(Ok(Message::Close(frame)))) => {
-                    let reason = frame
-                        .as_ref()
-                        .map(|f| format!("{} {}", f.code, f.reason))
-                        .unwrap_or_else(|| "closed".into());
-                    return Err(format!("Gemini Full-Duplex 连接关闭：{reason}"));
-                }
-                Ok(Some(Err(e))) => return Err(format!("Gemini Full-Duplex 握手失败：{e}")),
-                Ok(None) => return Err("Gemini Full-Duplex 连接提前断开".into()),
-                _ => {}
-            }
-            (sock, model_clean.to_string())
-        }
-        LiveProtocol::GeminiBidi => {
-            let mut candidates = vec![effective_model.clone()];
-            for fallback in [
-                "gemini-2.5-flash-native-audio-preview-09-2025",
-                "gemini-2.0-flash-live-001",
-            ] {
-                if !candidates.iter().any(|c| c == fallback) {
-                    candidates.push(fallback.to_string());
-                }
-            }
-            let mut last_err = String::new();
-            let mut connected = None;
-            for cand in candidates {
-                let mut sock = match connect_wss(&host, &url, &header_refs).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        last_err = e;
-                        continue;
-                    }
-                };
-                let model_path = if cand.starts_with("models/") {
-                    cand.clone()
-                } else {
-                    format!("models/{cand}")
-                };
-                let setup_msg = json!({
-                    "setup": {
-                        "model": model_path,
-                        "generationConfig": {
-                            "responseModalities": if speak { json!(["AUDIO"]) } else { json!(["TEXT"]) },
-                            "mediaResolution": "MEDIA_RESOLUTION_LOW"
-                        },
-                        "systemInstruction": { "parts": [{ "text": LIVE_SYSTEM_PROMPT }] },
-                        "tools": [{ "functionDeclarations": live_tools_schema() }],
-                        "realtimeInputConfig": {
-                            "automaticActivityDetection": { "silenceDurationMs": 300 },
-                            "activityHandling": "START_OF_ACTIVITY_INTERRUPTS"
-                        },
-                        "contextWindowCompression": { "slidingWindow": {} },
-                        "inputAudioTranscription": {},
-                        "outputAudioTranscription": {}
-                    }
-                });
-                if let Err(e) = sock.send(Message::Text(setup_msg.to_string().into())).await {
-                    last_err = format!("发送 Gemini Live 初始化配置失败：{e}");
-                    continue;
-                }
-                // Wait up to 4 s for setupComplete; if server rejects model, fall back to next candidate
-                match tokio::time::timeout(Duration::from_secs(4), sock.next()).await {
-                    Ok(Some(Ok(Message::Text(txt)))) => {
-                        if let Ok(v) = serde_json::from_str::<Value>(&txt) {
-                            if v.get("setupComplete").is_some() {
-                                connected = Some((sock, cand));
-                                break;
-                            }
-                            if let Some(err) = v.get("error") {
-                                last_err = format!("Gemini Live ({cand}) 拒绝连接：{err}");
-                                continue;
-                            }
-                        }
-                        connected = Some((sock, cand));
-                        break;
-                    }
-                    Ok(Some(Ok(Message::Binary(bin)))) => {
-                        if let Ok(v) = serde_json::from_slice::<Value>(&bin) {
-                            if v.get("setupComplete").is_some() {
-                                connected = Some((sock, cand));
-                                break;
-                            }
-                            if let Some(err) = v.get("error") {
-                                last_err = format!("Gemini Live ({cand}) 拒绝连接：{err}");
-                                continue;
-                            }
-                        }
-                        connected = Some((sock, cand));
-                        break;
-                    }
-                    Ok(Some(Ok(Message::Close(frame)))) => {
-                        let reason = frame
-                            .as_ref()
-                            .map(|f| format!("{} {}", f.code, f.reason))
-                            .unwrap_or_else(|| "closed".into());
-                        last_err = format!("Gemini Live ({cand}) 关闭连接：{reason}");
-                        continue;
-                    }
-                    Ok(Some(Err(e))) => {
-                        last_err = format!("Gemini Live ({cand}) 握手失败：{e}");
-                        continue;
-                    }
-                    Ok(None) => {
-                        last_err = format!("Gemini Live ({cand}) 连接提前断开");
-                        continue;
-                    }
-                    Err(_) => {
-                        connected = Some((sock, cand));
-                        break;
-                    }
-                    _ => {
-                        connected = Some((sock, cand));
-                        break;
-                    }
-                }
-            }
-            connected.ok_or_else(|| {
-                if last_err.is_empty() {
-                    "无法连接 Gemini Live 服务".to_string()
-                } else {
-                    last_err
-                }
-            })?
-        }
-        LiveProtocol::OpenAIRealtime | LiveProtocol::QwenRealtime => {
-            let mut sock = connect_wss(&host, &url, &header_refs).await?;
-            let mut tools = Vec::new();
-            if let Some(arr) = live_tools_schema().as_array() {
-                for t in arr {
-                    tools.push(json!({
-                        "type": "function",
-                        "name": t["name"],
-                        "description": t["description"],
-                        "parameters": t["parameters"]
-                    }));
-                }
-            }
-            let setup_msg = json!({
-                "type": "session.update",
-                "session": {
-                    "modalities": if speak { json!(["text", "audio"]) } else { json!(["text"]) },
-                    "instructions": LIVE_SYSTEM_PROMPT,
-                    "input_audio_format": "pcm16",
-                    "output_audio_format": "pcm16",
-                    "turn_detection": {
-                        "type": "server_vad",
-                        "silence_duration_ms": 300,
-                        "create_response": true,
-                        "interrupt_response": true
-                    },
-                    "tools": tools
-                }
-            });
-            sock.send(Message::Text(setup_msg.to_string().into()))
-                .await
-                .map_err(|e| format!("发送 Live 初始化配置失败：{e}"))?;
-            (sock, effective_model)
-        }
-    };
+    let protocol = conn.protocol;
+    let effective_model = conn.model.clone();
+    let effective_model_loop = effective_model.clone();
+    let effective_spec = format!("{}:{}", protocol.vendor_prefix(), effective_model);
+    let is_full_duplex = protocol.is_full_duplex(&effective_model);
+    let duplex_accepts_text = protocol == LiveProtocol::GeminiDuplex && !is_full_duplex;
 
     let my_gen = LIVE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     LIVE_ACTIVE.store(true, Ordering::Release);
     native_overlay::set_mic_status(true, true);
     native_overlay::set_buddy_state(
         BuddyState::Listening,
-        Some(if protocol.is_full_duplex() {
+        Some(if is_full_duplex {
             "全双工实时模式 · 随时说话或打断".into()
         } else {
             "实时 Live 已连接 · 边看边听".into()
         }),
     );
 
-    // Bridge CoreAudio 24 kHz 40 ms PCM chunks into unbounded channel
+    // Bridge CoreAudio/WinMM 24 kHz 40 ms PCM chunks into bounded channel
     let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(500);
     desktop_audio::start_mic(Arc::new(move |samples: &[i16], level: f64| {
         native_overlay::set_mic_level(level);
@@ -1047,35 +1868,40 @@ pub async fn desktop_live_start(
 
     let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
     let app_loop = app.clone();
-    let provider_label = request.provider_spec.clone();
+    let provider_label = effective_spec.clone();
     let planner_provider = request.planner_provider.clone();
     let planner_model = request.planner_model.clone();
+    let auth_reconnect = auth.clone();
+    let sys_prompt_reconnect = system_prompt.clone();
 
     let task = tokio::spawn(async move {
-        let (mut ws_write, mut ws_read) = ws.split();
         let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Message>(256);
 
         let last_voice_ms = Arc::new(AtomicU64::new(0));
         let last_act_ms = Arc::new(AtomicU64::new(0));
+        let last_tool_ms = Arc::new(AtomicU64::new(0));
+        let last_ws_send_ms = Arc::new(AtomicU64::new(0));
+        let active_tools = Arc::new(AtomicU64::new(0));
+        let audio_sent = Arc::new(AtomicBool::new(false));
         let heard_stop = Arc::new(AtomicBool::new(false));
         let denials = Arc::new(AtomicU64::new(0));
         let act_lock = Arc::new(tokio::sync::Mutex::new(()));
         let refs: Arc<Mutex<HashMap<String, ResolvedTarget>>> = Arc::new(Mutex::new(HashMap::new()));
-        let answered: Arc<Mutex<VecDeque<(String, Value)>>> = Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+        let answered: Arc<Mutex<VecDeque<(String, Value)>>> =
+            Arc::new(Mutex::new(VecDeque::with_capacity(64)));
+        let tool_handles: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let cancelled_calls: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let barged_calls: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+        let task_store: Arc<Mutex<LiveTaskStore>> = Arc::new(Mutex::new(LiveTaskStore::default()));
+        let prism_finished: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
+        let prism_waiting: Arc<Mutex<Vec<PrismPendingTool>>> = Arc::new(Mutex::new(Vec::new()));
         let start_epoch = Instant::now();
 
-        // Task 1: WS Writer pump
-        let writer = tokio::spawn(async move {
-            while let Some(msg) = out_rx.recv().await {
-                if ws_write.send(msg).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        // Task 2: Audio pump (24kHz -> 16kHz for Gemini/Qwen, native 24kHz for OpenAI)
+        // Task 1: Audio pump (24kHz -> 16kHz for Gemini/Qwen, native 24kHz for OpenAI)
         let out_audio = out_tx.clone();
         let lv_audio = last_voice_ms.clone();
+        let as_audio = audio_sent.clone();
         let audio_pump = tokio::spawn(async move {
             let mut keepalive_tick = tokio::time::interval(Duration::from_millis(100));
             let mut last_sent = Instant::now();
@@ -1108,7 +1934,19 @@ pub async fn desktop_live_start(
                                     .encode(desktop_audio::samples_to_le_bytes(&pcm));
                                 json!({ "type": "input_audio_buffer.append", "audio": b64 })
                             }
-                            LiveProtocol::QwenRealtime => {
+                            LiveProtocol::ElevenLabsLive => {
+                                // Native 24 kHz PCM16LE straight to ElevenLabs Scribe v2 Realtime (zero resampling!)
+                                let b64 = base64::engine::general_purpose::STANDARD
+                                    .encode(desktop_audio::samples_to_le_bytes(&pcm));
+                                json!({
+                                    "message_type": "input_audio_chunk",
+                                    "audio_base_64": b64,
+                                    "sample_rate": WIRE_SAMPLE_RATE,
+                                    "commit": false
+                                })
+                            }
+                            LiveProtocol::RimePrism | LiveProtocol::QwenRealtime => {
+                                // Both Rime Prism (`prism.api.rime.ai`) and Qwen Omni expect 16 kHz PCM16LE
                                 let pcm16k = desktop_audio::resample_pcm16(&pcm, WIRE_SAMPLE_RATE, 16_000);
                                 let b64 = base64::engine::general_purpose::STANDARD
                                     .encode(desktop_audio::samples_to_le_bytes(&pcm16k));
@@ -1116,13 +1954,15 @@ pub async fn desktop_live_start(
                             }
                         };
                         last_sent = Instant::now();
+                        as_audio.store(true, Ordering::Release);
                         if out_audio.send(Message::Text(payload.to_string().into())).await.is_err() {
                             break;
                         }
                     }
-                    _ = keepalive_tick.tick(), if protocol.is_full_duplex() => {
+                    _ = keepalive_tick.tick(), if protocol == LiveProtocol::GeminiDuplex => {
+                        // Freefall `live/interactions.py:267`: Duplex audio stream must NEVER pause!
                         if last_sent.elapsed() >= Duration::from_millis(100) {
-                            let zeros = vec![0u8; 3200]; // 100 ms silence @ 16 kHz
+                            let zeros = vec![0u8; 3200]; // 100 ms silence @ 16 kHz PCM16
                             let b64 = base64::engine::general_purpose::STANDARD.encode(zeros);
                             let payload = json!({ "event_type": "input.audio.append", "data": b64 });
                             last_sent = Instant::now();
@@ -1135,406 +1975,457 @@ pub async fn desktop_live_start(
             }
         });
 
-        // Task 3: Adaptive Frame Pump (idle 3s / active 1fps / 2s post-action burst 2.5fps!)
+        // Task 2: Freefall 1:1 Adaptive Change-Gated Frame Pump (`live/agent.py:383-424`)
+        // Fixes the #1 "live 也不知道我在干啥" bug:
+        // - Sends Frame-0 IMMEDIATELY on connect (even if ring only has a heartbeat or is empty!).
+        // - Uses `FrameGate::diff_grids(last_sent_luma, newest.luma_grid)` instead of `!newest.changed`,
+        //   so 1.0 s capture heartbeats NEVER drop real screen changes!
+        // - Supports OpenAI Realtime changed-region cropping + rebase chain (`keep_images = 2`).
         let out_frame = out_tx.clone();
         let lv_frame = last_voice_ms.clone();
         let la_frame = last_act_ms.clone();
+        let lt_frame = last_tool_ms.clone();
+        let lws_frame = last_ws_send_ms.clone();
+        let at_frame = active_tools.clone();
+        let as_frame = audio_sent.clone();
         let frame_pump = tokio::spawn(async move {
             let ring = desktop_capture::shared_ring();
             let mut last_seq = 0u64;
             let mut last_sent = Instant::now() - Duration::from_secs(10);
-            let mut openai_items: VecDeque<String> = VecDeque::new();
+            let mut last_sent_luma: Option<Arc<[u8]>> = None;
+            let mut last_sent_dims: (u32, u32) = (0, 0);
+            let mut last_prism_ctx = String::new();
+            let mut openai_chain = OpenAiImageChain::new();
+
+            // ElevenLabs Scribe Realtime is an audio-only STT socket; keep ScreenCaptureKit FrameRing warm
+            // for instant 0 ms frames in `desktop_agent::run_task`, without sending image JSON to Scribe.
+            if protocol == LiveProtocol::ElevenLabsLive {
+                return;
+            }
+
+            // Ensure at least one initial screen frame exists immediately upon Live connect!
+            if ring.newest().is_none() {
+                let _ = tokio::task::spawn_blocking(|| {
+                    desktop_capture::grab_fresh_frame(Duration::from_millis(450))
+                })
+                .await;
+            }
+
             loop {
-                let Some(_) = ring.wait_for_seq(last_seq, Duration::from_secs(5)).await else {
-                    // Keepalive frame if idle > 60 s and not password-held
-                    if last_sent.elapsed() >= Duration::from_secs(60) && ring.held_reason().is_none() {
+                // Qwen Omni requires audio before the first image (`live/qwen.py:11-12`)
+                if protocol == LiveProtocol::QwenRealtime && !as_frame.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    continue;
+                }
+
+                // On Frame-0 (`last_sent_luma.is_none()`), use `ring.newest()` immediately without waiting!
+                let frame_ready = if last_sent_luma.is_none() {
+                    if let Some(f) = ring.newest() {
+                        Some(f)
+                    } else {
+                        ring.wait_for_seq(last_seq, Duration::from_secs(5)).await
+                    }
+                } else {
+                    ring.wait_for_seq(last_seq, Duration::from_secs(5)).await
+                };
+
+                let Some(_) = frame_ready else {
+                    // 60 s keepalive frame when idle and NOT password-held (`live/agent.py:390-398`)
+                    let now_ms = start_epoch.elapsed().as_millis() as u64;
+                    let idle_ms = now_ms.saturating_sub(lws_frame.load(Ordering::Acquire));
+                    if last_sent_luma.is_some()
+                        && idle_ms >= 60_000
+                        && ring.held_reason().is_none()
+                    {
                         if let Some(latest) = ring.newest() {
-                            let msg = build_live_frame_message(protocol, &latest, &mut openai_items, &out_frame).await;
-                            if let Some(m) = msg {
+                            let msgs = build_live_frame_messages(
+                                protocol,
+                                &latest,
+                                None,
+                                &mut openai_chain,
+                            );
+                            for m in msgs {
                                 let _ = out_frame.send(Message::Text(m.to_string().into())).await;
-                                last_sent = Instant::now();
                             }
+                            last_sent = Instant::now();
                         }
                     }
                     continue;
                 };
-                // Adaptive pacing loop (wakes every 100 ms so speaking or act wakes early!)
-                loop {
-                    let now_ms = start_epoch.elapsed().as_millis() as u64;
-                    let act_age_ms = now_ms.saturating_sub(la_frame.load(Ordering::Acquire));
-                    let voice_age_ms = now_ms.saturating_sub(lv_frame.load(Ordering::Acquire));
-                    let fast_gap = 1.0 / protocol.max_fps().max(0.1);
-                    let gap_s = if la_frame.load(Ordering::Acquire) > 0 && act_age_ms < 2_000 {
-                        // 2.0 s post-action burst!
-                        fast_gap.min(1.0 / protocol.burst_fps().max(0.1))
-                    } else if voice_age_ms < 1_000 || act_age_ms < 4_000 {
-                        fast_gap
-                    } else {
-                        fast_gap.max(3.0) // Idle: 1 frame every 3 s
-                    };
-                    let wait_s = gap_s - last_sent.elapsed().as_secs_f64();
-                    if wait_s <= 0.0 {
-                        break;
+
+                // Adaptive pacing loop (wakes every 100 ms so speaking, tool call, or act wakes early!)
+                if last_sent_luma.is_some() {
+                    loop {
+                        let now_ms = start_epoch.elapsed().as_millis() as u64;
+                        let act_t = la_frame.load(Ordering::Acquire);
+                        let act_age_ms = now_ms.saturating_sub(act_t);
+                        let voice_age_ms = now_ms.saturating_sub(lv_frame.load(Ordering::Acquire));
+                        let tool_t = lt_frame.load(Ordering::Acquire);
+                        let tool_age_ms = now_ms.saturating_sub(tool_t);
+                        let fast_gap = 1.0 / protocol.max_fps().max(0.05);
+                        let gap_s = if act_t > 0 && act_age_ms < 2_000 {
+                            // 2.0 s post-action burst!
+                            fast_gap.min(1.0 / protocol.burst_fps().max(0.05))
+                        } else if voice_age_ms < 1_000
+                            || (tool_t > 0 && tool_age_ms < 4_000)
+                            || at_frame.load(Ordering::Acquire) > 0
+                        {
+                            fast_gap
+                        } else {
+                            fast_gap.max(3.0) // Idle: 1 frame every 3 s
+                        };
+                        let wait_s = gap_s - last_sent.elapsed().as_secs_f64();
+                        if wait_s <= 0.0 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_secs_f64(wait_s.min(0.1))).await;
                     }
-                    tokio::time::sleep(Duration::from_secs_f64(wait_s.min(0.1))).await;
                 }
+
                 let Some(newest) = ring.newest() else { continue };
                 last_seq = newest.seq;
-                if ring.held_reason().is_some() || !newest.changed {
+                if ring.held_reason().is_some() {
                     continue;
                 }
-                if let Some(m) = build_live_frame_message(protocol, &newest, &mut openai_items, &out_frame).await {
+
+                // Exact Freefall `diff_box(prev, img)` on our 256×160 luma grid (~0.03 ms, zero JPEG decode!)
+                let prev_ref = if last_sent_dims == (newest.width, newest.height) {
+                    last_sent_luma.as_deref()
+                } else {
+                    None
+                };
+                let (frac, diff_rect) = FrameGate::diff_grids(
+                    prev_ref,
+                    &newest.luma_grid,
+                    newest.width,
+                    newest.height,
+                    24,
+                );
+                let Some(rect) = diff_rect else {
+                    continue;
+                };
+
+                // OpenAI Realtime changed-region crop when `< 30%` of the screen changed (`live/agent.py:417`)
+                let crop_arg = if protocol == LiveProtocol::OpenAIRealtime
+                    && last_sent_luma.is_some()
+                    && openai_chain.prefers_crops()
+                    && frac < 0.30
+                {
+                    Some(rect)
+                } else {
+                    None
+                };
+
+                // Rime Prism is Speech-to-Speech (no raw video frames): inject silent `[Screen context]`
+                // via `conversation.item.create` (active app + visible AX elements) whenever the UI changes!
+                let msgs = if protocol == LiveProtocol::RimePrism {
+                    let front = desktop_agent::frontmost_app_info()
+                        .map(|(n, _)| n)
+                        .unwrap_or_else(|| "Unknown".into());
+                    let ax = collect_ax_for_frame(&newest).await;
+                    let summary = format_prism_screen_context(&front, &ax);
+                    if summary == last_prism_ctx {
+                        last_sent_luma = Some(newest.luma_grid.clone());
+                        last_sent_dims = (newest.width, newest.height);
+                        continue;
+                    }
+                    last_prism_ctx = summary.clone();
+                    vec![json!({
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{ "type": "input_text", "text": summary }]
+                        }
+                    })]
+                } else {
+                    build_live_frame_messages(protocol, &newest, crop_arg, &mut openai_chain)
+                };
+                let mut send_ok = !msgs.is_empty();
+                for m in msgs {
                     if out_frame.send(Message::Text(m.to_string().into())).await.is_err() {
+                        send_ok = false;
                         break;
                     }
-                    last_sent = Instant::now();
                 }
+                if !send_ok {
+                    break;
+                }
+                last_sent = Instant::now();
+                last_sent_luma = Some(newest.luma_grid.clone());
+                last_sent_dims = (newest.width, newest.height);
             }
         });
 
-        // Task 4: Inbound Events + Tool Execution Dispatcher
+        // Task 3: Single owner of live WebSocket (`ws`), handling both outbound `out_rx`
+        // AND inbound server events + transparent session resumption / rotation!
+        let mut active_ws = conn.ws;
+        let mut interaction_id = conn.interaction_id;
+        let mut resumption_handle: Option<String> = None;
+        let mut go_away_received = false;
+        let mut pending_queue: VecDeque<Value> = conn.pending_events.into();
+
         let mut agent_text = String::new();
         let mut user_text = String::new();
         let mut duplex_sources: HashMap<String, String> = HashMap::new();
         let mut duplex_said: HashMap<String, String> = HashMap::new();
-        loop {
+        let mut prism_item_id = String::new();
+        let mut user_stopped = false;
+
+        'session: loop {
+            // Drain any early events buffered during handshake/reconnect before reading socket
+            if let Some(val) = pending_queue.pop_front() {
+                let outcome = handle_inbound_live_json(
+                    protocol,
+                    is_full_duplex,
+                    duplex_accepts_text,
+                    speak,
+                    confirm_risky,
+                    &val,
+                    &app_loop,
+                    &provider_label,
+                    &out_tx,
+                    &planner_provider,
+                    &planner_model,
+                    start_epoch,
+                    &last_act_ms,
+                    &last_tool_ms,
+                    &active_tools,
+                    &heard_stop,
+                    &denials,
+                    &act_lock,
+                    &refs,
+                    &answered,
+                    &tool_handles,
+                    &cancelled_calls,
+                    &barged_calls,
+                    &task_store,
+                    &prism_finished,
+                    &prism_waiting,
+                    &mut prism_item_id,
+                    &mut agent_text,
+                    &mut user_text,
+                    &mut duplex_sources,
+                    &mut duplex_said,
+                    &mut resumption_handle,
+                    &mut go_away_received,
+                    &mut interaction_id,
+                );
+                match outcome {
+                    InboundOutcome::Continue => continue,
+                    InboundOutcome::Reconnect => {
+                        if let Some(new_conn) = try_live_reconnect(
+                            protocol,
+                            &effective_model_loop,
+                            speak,
+                            &sys_prompt_reconnect,
+                            &auth_reconnect,
+                            resumption_handle.as_deref(),
+                            interaction_id.as_deref(),
+                        )
+                        .await
+                        {
+                            active_ws = new_conn.ws;
+                            if new_conn.interaction_id.is_some() {
+                                interaction_id = new_conn.interaction_id;
+                            }
+                            go_away_received = false;
+                            pending_queue.extend(new_conn.pending_events);
+                            continue;
+                        }
+                        break 'session;
+                    }
+                    InboundOutcome::Closed => break 'session,
+                }
+            }
+
+            // Proactive Gemini Bidi `goAway` rotation so 10-min socket cap never drops the session!
+            if protocol == LiveProtocol::GeminiBidi
+                && go_away_received
+                && resumption_handle.is_some()
+            {
+                if let Some(new_conn) = try_live_reconnect(
+                    protocol,
+                    &effective_model_loop,
+                    speak,
+                    &sys_prompt_reconnect,
+                    &auth_reconnect,
+                    resumption_handle.as_deref(),
+                    None,
+                )
+                .await
+                {
+                    active_ws = new_conn.ws;
+                    go_away_received = false;
+                    pending_queue.extend(new_conn.pending_events);
+                    continue;
+                }
+                break 'session;
+            }
+
             tokio::select! {
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
-                        break;
+                        user_stopped = true;
+                        break 'session;
                     }
                 }
-                incoming = ws_read.next() => {
-                    let Some(Ok(msg)) = incoming else { break };
-                    let text_payload = match msg {
-                        Message::Text(t) => t.to_string(),
-                        Message::Binary(b) => String::from_utf8_lossy(&b).into_owned(),
-                        Message::Close(_) => break,
+                maybe_out = out_rx.recv() => {
+                    let Some(msg) = maybe_out else { break 'session };
+                    if active_ws.send(msg).await.is_err() {
+                        // Try transparent reconnect on write drop
+                        if let Some(new_conn) = try_live_reconnect(
+                            protocol,
+                            &effective_model_loop,
+                            speak,
+                            &sys_prompt_reconnect,
+                            &auth_reconnect,
+                            resumption_handle.as_deref(),
+                            interaction_id.as_deref(),
+                        ).await {
+                            active_ws = new_conn.ws;
+                            if new_conn.interaction_id.is_some() {
+                                interaction_id = new_conn.interaction_id;
+                            }
+                            go_away_received = false;
+                            pending_queue.extend(new_conn.pending_events);
+                            continue;
+                        }
+                        break 'session;
+                    }
+                    last_ws_send_ms.store(start_epoch.elapsed().as_millis() as u64, Ordering::Release);
+                }
+                incoming = active_ws.next() => {
+                    let text_payload = match incoming {
+                        Some(Ok(Message::Text(t))) => t.to_string(),
+                        Some(Ok(Message::Binary(b))) => String::from_utf8_lossy(&b).into_owned(),
+                        Some(Ok(Message::Ping(p))) => {
+                            let _ = active_ws.send(Message::Pong(p)).await;
+                            continue;
+                        }
+                        Some(Ok(Message::Pong(_))) => continue,
+                        Some(Ok(Message::Close(_))) | Some(Err(_)) | None => {
+                            // Unexpected drop: transparently resume if server gave us a handle / interaction_id!
+                            if !user_stopped {
+                                if let Some(new_conn) = try_live_reconnect(
+                                    protocol,
+                                    &effective_model_loop,
+                                    speak,
+                                    &sys_prompt_reconnect,
+                                    &auth_reconnect,
+                                    resumption_handle.as_deref(),
+                                    interaction_id.as_deref(),
+                                ).await {
+                                    active_ws = new_conn.ws;
+                                    if new_conn.interaction_id.is_some() {
+                                        interaction_id = new_conn.interaction_id;
+                                    }
+                                    go_away_received = false;
+                                    pending_queue.extend(new_conn.pending_events);
+                                    continue;
+                                }
+                            }
+                            break 'session;
+                        }
                         _ => continue,
                     };
-                    let Ok(val) = serde_json::from_str::<Value>(&text_payload) else { continue };
 
-                    if protocol == LiveProtocol::GeminiDuplex {
-                        // Freefall `live/interactions.py` event batch decoder
-                        let events: Vec<&Value> = val
-                            .get("events")
-                            .and_then(Value::as_array)
-                            .map(|arr| arr.iter().collect())
-                            .unwrap_or_else(|| vec![&val]);
-                        let mut closed = false;
-                        for ev in events {
-                            let kind = ev.get("event_type").and_then(Value::as_str).unwrap_or("");
-                            match kind {
-                                "output.audio.append" if speak && !heard_stop.load(Ordering::Acquire) => {
-                                    if let Some(b64) = ev.get("data").and_then(Value::as_str) {
-                                        if let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
-                                            let _ = desktop_audio::play_pcm24k(&pcm);
-                                        }
-                                    }
+                    let Ok(val) = serde_json::from_str::<Value>(&text_payload) else { continue };
+                    let outcome = handle_inbound_live_json(
+                        protocol,
+                        is_full_duplex,
+                        duplex_accepts_text,
+                        speak,
+                        confirm_risky,
+                        &val,
+                        &app_loop,
+                        &provider_label,
+                        &out_tx,
+                        &planner_provider,
+                        &planner_model,
+                        start_epoch,
+                        &last_act_ms,
+                        &last_tool_ms,
+                        &active_tools,
+                        &heard_stop,
+                        &denials,
+                        &act_lock,
+                        &refs,
+                        &answered,
+                        &tool_handles,
+                        &cancelled_calls,
+                        &barged_calls,
+                        &task_store,
+                        &prism_finished,
+                        &prism_waiting,
+                        &mut prism_item_id,
+                        &mut agent_text,
+                        &mut user_text,
+                        &mut duplex_sources,
+                        &mut duplex_said,
+                        &mut resumption_handle,
+                        &mut go_away_received,
+                        &mut interaction_id,
+                    );
+                    match outcome {
+                        InboundOutcome::Continue => {}
+                        InboundOutcome::Reconnect => {
+                            if let Some(new_conn) = try_live_reconnect(
+                                protocol,
+                                &effective_model_loop,
+                                speak,
+                                &sys_prompt_reconnect,
+                                &auth_reconnect,
+                                resumption_handle.as_deref(),
+                                interaction_id.as_deref(),
+                            ).await {
+                                active_ws = new_conn.ws;
+                                if new_conn.interaction_id.is_some() {
+                                    interaction_id = new_conn.interaction_id;
                                 }
-                                "output.transcript.start" => {
-                                    let tid = ev.get("transcript_id").and_then(Value::as_str).unwrap_or("").to_string();
-                                    let src = ev.get("source").and_then(Value::as_str).unwrap_or("").to_string();
-                                    duplex_sources.insert(tid, src.clone());
-                                    if src == "user" {
-                                        // Full-duplex active barge-in when user starts speaking over agent!
-                                        if desktop_audio::is_player_playing(Duration::from_secs(1)) {
-                                            desktop_audio::flush_player();
-                                            agent_text.clear();
-                                        }
-                                        emit_live(&app_loop, "activity", true, Some(&provider_label), Some("user"), None, None, Some("speech_started"));
-                                    }
-                                }
-                                "output.transcript.delta" => {
-                                    if ev.get("transcription_type").and_then(Value::as_str) == Some("interim") {
-                                        continue;
-                                    }
-                                    let tid = ev.get("transcript_id").and_then(Value::as_str).unwrap_or("");
-                                    let src = ev
-                                        .get("source")
-                                        .and_then(Value::as_str)
-                                        .or_else(|| duplex_sources.get(tid).map(String::as_str))
-                                        .unwrap_or("");
-                                    let txt = ev.get("text").and_then(Value::as_str).unwrap_or("");
-                                    if txt.is_empty() {
-                                        continue;
-                                    }
-                                    if src == "user" {
-                                        let acc = duplex_said.entry(tid.to_string()).or_default();
-                                        acc.push_str(txt);
-                                        native_overlay::show_transcript(acc.as_str());
-                                        emit_live(&app_loop, "transcript", true, Some(&provider_label), Some("user"), Some(acc.as_str()), Some(false), None);
-                                        if desktop_audio::is_stop_utterance(acc) {
-                                            heard_stop.store(true, Ordering::Release);
-                                            desktop_audio::flush_player();
-                                            desktop_agent::stop_active_run("语音急停");
-                                        } else {
-                                            heard_stop.store(false, Ordering::Release);
-                                        }
-                                    } else if !heard_stop.load(Ordering::Acquire) {
-                                        agent_text.push_str(txt);
-                                        native_overlay::show_say(&agent_text);
-                                        emit_live(&app_loop, "transcript", true, Some(&provider_label), Some("agent"), Some(&agent_text), Some(false), None);
-                                    }
-                                }
-                                "output.transcript.stop" => {
-                                    let tid = ev.get("transcript_id").and_then(Value::as_str).unwrap_or("");
-                                    let src = duplex_sources
-                                        .remove(tid)
-                                        .or_else(|| ev.get("source").and_then(Value::as_str).map(ToOwned::to_owned))
-                                        .unwrap_or_default();
-                                    if src == "user" {
-                                        if let Some(said) = duplex_said.remove(tid) {
-                                            if !said.trim().is_empty() {
-                                                emit_live(&app_loop, "transcript", true, Some(&provider_label), Some("user"), Some(&said), Some(true), None);
-                                            }
-                                        }
-                                    } else {
-                                        if !agent_text.trim().is_empty() {
-                                            emit_live(&app_loop, "transcript", true, Some(&provider_label), Some("agent"), Some(&agent_text), Some(true), None);
-                                        }
-                                        agent_text.clear();
-                                    }
-                                }
-                                "output.interrupted" => {
-                                    desktop_audio::flush_player();
-                                    agent_text.clear();
-                                    emit_live(&app_loop, "activity", true, Some(&provider_label), Some("agent"), None, None, Some("interrupted"));
-                                }
-                                "function_call" => {
-                                    let cid = ev.get("call_id").or_else(|| ev.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
-                                    let name = ev.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                                    let args = match ev.get("arguments") {
-                                        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
-                                        Some(v) => v.clone(),
-                                        None => json!({}),
-                                    };
-                                    dispatch_live_tool(
-                                        protocol,
-                                        app_loop.clone(),
-                                        out_tx.clone(),
-                                        cid,
-                                        name,
-                                        args,
-                                        confirm_risky,
-                                        planner_provider.clone(),
-                                        planner_model.clone(),
-                                        start_epoch,
-                                        last_act_ms.clone(),
-                                        heard_stop.clone(),
-                                        denials.clone(),
-                                        act_lock.clone(),
-                                        refs.clone(),
-                                        answered.clone(),
-                                    );
-                                }
-                                "step.start" => {
-                                    if let Some(step) = ev.get("step") {
-                                        if step.get("type").and_then(Value::as_str) == Some("function_call") {
-                                            let cid = step.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                                            let name = step.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                                            let args = step.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                                            dispatch_live_tool(
-                                                protocol,
-                                                app_loop.clone(),
-                                                out_tx.clone(),
-                                                cid,
-                                                name,
-                                                args,
-                                                confirm_risky,
-                                                planner_provider.clone(),
-                                                planner_model.clone(),
-                                                start_epoch,
-                                                last_act_ms.clone(),
-                                                heard_stop.clone(),
-                                                denials.clone(),
-                                                act_lock.clone(),
-                                                refs.clone(),
-                                                answered.clone(),
-                                            );
-                                        }
-                                    }
-                                }
-                                "interaction.completed" | "interaction.cancelled" | "interaction.canceled" => {
-                                    closed = true;
-                                }
-                                "error" => {
-                                    let msg = ev.pointer("/error/message").and_then(Value::as_str).unwrap_or("Gemini Full-Duplex error");
-                                    emit_live(&app_loop, "error", true, Some(&provider_label), None, None, None, Some(msg));
-                                }
-                                _ => {}
+                                go_away_received = false;
+                                pending_queue.extend(new_conn.pending_events);
+                            } else {
+                                break 'session;
                             }
                         }
-                        if closed {
-                            break;
-                        }
-                    } else if protocol == LiveProtocol::GeminiBidi {
-                        if let Some(sc) = val.get("serverContent") {
-                            if sc.get("interrupted").and_then(Value::as_bool) == Some(true) {
-                                desktop_audio::flush_player();
-                                agent_text.clear();
-                                emit_live(&app_loop, "activity", true, Some(&provider_label), Some("agent"), None, None, Some("interrupted"));
-                            }
-                            if let Some(it) = sc.pointer("/inputTranscription/text").and_then(Value::as_str) {
-                                user_text.push_str(it);
-                                native_overlay::show_transcript(&user_text);
-                                emit_live(&app_loop, "transcript", true, Some(&provider_label), Some("user"), Some(&user_text), Some(false), None);
-                                if protocol.is_full_duplex() {
-                                    // Full-duplex active barge-in when user talks over agent!
-                                    if desktop_audio::is_player_playing(Duration::from_secs(1)) {
-                                        desktop_audio::flush_player();
-                                        agent_text.clear();
-                                    }
-                                    if desktop_audio::is_stop_utterance(&user_text) {
-                                        heard_stop.store(true, Ordering::Release);
-                                        desktop_audio::flush_player();
-                                        desktop_agent::stop_active_run("语音急停");
-                                    } else {
-                                        heard_stop.store(false, Ordering::Release);
-                                    }
-                                }
-                            }
-                            if let Some(ot) = sc.pointer("/outputTranscription/text").and_then(Value::as_str) {
-                                if !heard_stop.load(Ordering::Acquire) {
-                                    agent_text.push_str(ot);
-                                    native_overlay::show_say(&agent_text);
-                                    emit_live(&app_loop, "transcript", true, Some(&provider_label), Some("agent"), Some(&agent_text), Some(false), None);
-                                }
-                            }
-                            if let Some(parts) = sc.pointer("/modelTurn/parts").and_then(Value::as_array) {
-                                for p in parts {
-                                    if let Some(t) = p.get("text").and_then(Value::as_str) {
-                                        if !heard_stop.load(Ordering::Acquire) {
-                                            agent_text.push_str(t);
-                                            native_overlay::show_say(&agent_text);
-                                        }
-                                    }
-                                    if speak && !heard_stop.load(Ordering::Acquire) {
-                                        if let Some(b64) = p.pointer("/inlineData/data").and_then(Value::as_str) {
-                                            if let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
-                                                let _ = desktop_audio::play_pcm24k(&pcm);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            if sc.get("turnComplete").and_then(Value::as_bool) == Some(true) {
-                                if !agent_text.trim().is_empty() {
-                                    emit_live(&app_loop, "transcript", true, Some(&provider_label), Some("agent"), Some(&agent_text), Some(true), None);
-                                }
-                                agent_text.clear();
-                                user_text.clear();
-                            }
-                        }
-                        if let Some(calls) = val.pointer("/toolCall/functionCalls").and_then(Value::as_array) {
-                            for call in calls {
-                                let cid = call.get("id").and_then(Value::as_str).unwrap_or("").to_string();
-                                let name = call.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                                let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                                dispatch_live_tool(
-                                    protocol,
-                                    app_loop.clone(),
-                                    out_tx.clone(),
-                                    cid,
-                                    name,
-                                    args,
-                                    confirm_risky,
-                                    planner_provider.clone(),
-                                    planner_model.clone(),
-                                    start_epoch,
-                                    last_act_ms.clone(),
-                                    heard_stop.clone(),
-                                    denials.clone(),
-                                    act_lock.clone(),
-                                    refs.clone(),
-                                    answered.clone(),
-                                );
-                            }
-                        }
-                    } else {
-                        // OpenAI Realtime & Qwen Omni Realtime events
-                        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
-                        match ev_type {
-                            "input_audio_buffer.speech_started" => {
-                                desktop_audio::flush_player();
-                                user_text.clear();
-                                heard_stop.store(false, Ordering::Release);
-                                emit_live(&app_loop, "activity", true, Some(&provider_label), Some("user"), None, None, Some("speech_started"));
-                            }
-                            "conversation.item.input_audio_transcription.completed" => {
-                                if let Some(t) = val.get("transcript").and_then(Value::as_str) {
-                                    user_text = t.to_string();
-                                    native_overlay::show_transcript(&user_text);
-                                    emit_live(&app_loop, "transcript", true, Some(&provider_label), Some("user"), Some(&user_text), Some(true), None);
-                                    if desktop_audio::is_stop_utterance(&user_text) {
-                                        heard_stop.store(true, Ordering::Release);
-                                        desktop_audio::flush_player();
-                                        desktop_agent::stop_active_run("语音急停");
-                                    }
-                                }
-                            }
-                            "response.audio.delta" if speak && !heard_stop.load(Ordering::Acquire) => {
-                                if let Some(b64) = val.get("delta").and_then(Value::as_str) {
-                                    if let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
-                                        let _ = desktop_audio::play_pcm24k(&pcm);
-                                    }
-                                }
-                            }
-                            "response.audio_transcript.delta" | "response.text.delta" => {
-                                if !heard_stop.load(Ordering::Acquire) {
-                                    if let Some(d) = val.get("delta").and_then(Value::as_str) {
-                                        agent_text.push_str(d);
-                                        native_overlay::show_say(&agent_text);
-                                    }
-                                }
-                            }
-                            "response.done" => {
-                                if val.pointer("/response/status").and_then(Value::as_str) == Some("cancelled") {
-                                    desktop_audio::flush_player();
-                                } else if !agent_text.trim().is_empty() {
-                                    emit_live(&app_loop, "transcript", true, Some(&provider_label), Some("agent"), Some(&agent_text), Some(true), None);
-                                }
-                                agent_text.clear();
-                            }
-                            "response.function_call_arguments.done" => {
-                                let cid = val.get("call_id").and_then(Value::as_str).unwrap_or("").to_string();
-                                let name = val.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                                let args_str = val.get("arguments").and_then(Value::as_str).unwrap_or("{}");
-                                let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
-                                dispatch_live_tool(
-                                    protocol,
-                                    app_loop.clone(),
-                                    out_tx.clone(),
-                                    cid,
-                                    name,
-                                    args,
-                                    confirm_risky,
-                                    planner_provider.clone(),
-                                    planner_model.clone(),
-                                    start_epoch,
-                                    last_act_ms.clone(),
-                                    heard_stop.clone(),
-                                    denials.clone(),
-                                    act_lock.clone(),
-                                    refs.clone(),
-                                    answered.clone(),
-                                );
-                            }
-                            _ => {}
-                        }
+                        InboundOutcome::Closed => break 'session,
                     }
                 }
             }
         }
 
+        // Graceful shutdown: notify Gemini Full-Duplex `interaction.complete` & cancel running tools
+        if protocol == LiveProtocol::GeminiDuplex {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(250),
+                active_ws.send(Message::Text(
+                    json!({ "event_type": "interaction.complete" }).to_string().into(),
+                )),
+            )
+            .await;
+        }
+        if let Ok(mut map) = tool_handles.lock() {
+            for (_, h) in map.drain() {
+                h.abort();
+            }
+        }
         audio_pump.abort();
         frame_pump.abort();
-        writer.abort();
         if LIVE_GEN.load(Ordering::Acquire) == my_gen {
             LIVE_ACTIVE.store(false, Ordering::Release);
             desktop_audio::stop_mic();
             native_overlay::set_mic_status(false, false);
-            emit_live(&app_loop, "state", false, Some(&provider_label), None, None, None, Some("disconnected"));
+            emit_live(
+                &app_loop,
+                "state",
+                false,
+                Some(&provider_label),
+                None,
+                None,
+                None,
+                Some(if user_stopped { "stopped" } else { "disconnected" }),
+            );
         }
     });
 
@@ -1543,67 +2434,1107 @@ pub async fn desktop_live_start(
         cancel_tx,
         task,
     });
-    emit_live(&app, "state", true, Some(&request.provider_spec), None, None, None, Some("connected"));
+    emit_live(
+        &app,
+        "state",
+        true,
+        Some(&effective_spec),
+        None,
+        None,
+        None,
+        Some("connected"),
+    );
     Ok(json!({
         "ok": true,
-        "provider": request.provider_spec,
+        "provider": effective_spec,
         "model": effective_model,
-        "fullDuplex": protocol.is_full_duplex()
+        "fullDuplex": is_full_duplex
     }))
 }
 
-async fn build_live_frame_message(
+async fn try_live_reconnect(
     protocol: LiveProtocol,
-    frame: &CapturedDesktopFrame,
-    openai_items: &mut VecDeque<String>,
-    out_tx: &tokio::sync::mpsc::Sender<Message>,
-) -> Option<Value> {
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
+    model: &str,
+    speak: bool,
+    system_prompt: &str,
+    auth: &Value,
+    resumption_handle: Option<&str>,
+    interaction_id: Option<&str>,
+) -> Option<ConnectedLive> {
     match protocol {
-        LiveProtocol::GeminiBidi => Some(json!({
-            "realtimeInput": {
-                "video": { "mimeType": "image/jpeg", "data": b64 }
+        LiveProtocol::GeminiBidi => {
+            let handle = resumption_handle.filter(|s| !s.is_empty())?;
+            connect_and_handshake(protocol, model, speak, system_prompt, auth, Some(handle), None)
+                .await
+                .ok()
+        }
+        LiveProtocol::GeminiDuplex => {
+            let id = interaction_id.filter(|s| !s.is_empty())?;
+            connect_and_handshake(protocol, model, speak, system_prompt, auth, None, Some(id))
+                .await
+                .ok()
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PrismPendingTool {
+    call_id: String,
+    response_id: String,
+    output: String,
+    speak: bool,
+}
+
+fn format_prism_screen_context(frontmost: &str, ax: &[AxElementItem]) -> String {
+    let mut labels: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for el in ax {
+        let name = el.name.trim();
+        if name.is_empty() || name.chars().count() > 40 {
+            continue;
+        }
+        let tag = format!("{}:{}", el.role, name);
+        if seen.insert(tag) {
+            labels.push(name.to_string());
+            if labels.len() >= 18 {
+                break;
             }
-        })),
-        LiveProtocol::GeminiDuplex => Some(json!({
-            "event_type": "input.video.append",
-            "mime_type": "image/jpeg",
-            "stream_id": "screen",
-            "data": b64
-        })),
-        LiveProtocol::QwenRealtime => Some(json!({
-            "type": "input_image_buffer.append",
-            "image": b64
-        })),
-        LiveProtocol::OpenAIRealtime => {
-            // Freefall `keep_images = 2` pruning so 128K context never bloats!
-            while openai_items.len() >= 2 {
-                if let Some(old_id) = openai_items.pop_front() {
-                    let del = json!({ "type": "conversation.item.delete", "item_id": old_id });
-                    let _ = out_tx.send(Message::Text(del.to_string().into())).await;
-                }
-            }
-            let item_id = format!("img_{}", frame.seq);
-            openai_items.push_back(item_id.clone());
-            Some(json!({
-                "type": "conversation.item.create",
-                "item": {
-                    "id": item_id,
-                    "type": "message",
-                    "role": "user",
-                    "content": [{
-                        "type": "input_image",
-                        "image_url": format!("data:image/jpeg;base64,{b64}")
-                    }]
-                }
-            }))
         }
     }
+    if labels.is_empty() {
+        format!("[Screen context] Active app: {frontmost}.")
+    } else {
+        format!(
+            "[Screen context] Active app: {frontmost}. Visible UI: {}.",
+            labels.join(" | ")
+        )
+    }
+}
+
+async fn send_prism_tool_continuation(
+    out_tx: &tokio::sync::mpsc::Sender<Message>,
+    call_id: &str,
+    response_id: &str,
+    output: &str,
+    status: &str,
+    speak: bool,
+) {
+    let clipped: String = output.trim().chars().take(600).collect();
+    let created = json!({
+        "type": "conversation.item.create",
+        "item": {
+            "type": "function_call_output",
+            "call_id": call_id,
+            "output": clipped
+        }
+    });
+    let _ = out_tx.send(Message::Text(created.to_string().into())).await;
+    if status == "completed" && speak {
+        let cont = json!({
+            "type": "response.create",
+            "response": {
+                "metadata": {
+                    "prism_cause": "tool_continuation",
+                    "prism_parent_response_id": response_id
+                }
+            }
+        });
+        let _ = out_tx.send(Message::Text(cont.to_string().into())).await;
+    }
+}
+
+enum InboundOutcome {
+    Continue,
+    Reconnect,
+    Closed,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_inbound_live_json(
+    protocol: LiveProtocol,
+    is_full_duplex: bool,
+    duplex_accepts_text: bool,
+    speak: bool,
+    confirm_risky: bool,
+    val: &Value,
+    app_loop: &AppHandle,
+    provider_label: &str,
+    out_tx: &tokio::sync::mpsc::Sender<Message>,
+    planner_provider: &Option<String>,
+    planner_model: &Option<String>,
+    start_epoch: Instant,
+    last_act_ms: &Arc<AtomicU64>,
+    last_tool_ms: &Arc<AtomicU64>,
+    active_tools: &Arc<AtomicU64>,
+    heard_stop: &Arc<AtomicBool>,
+    denials: &Arc<AtomicU64>,
+    act_lock: &Arc<tokio::sync::Mutex<()>>,
+    refs: &Arc<Mutex<HashMap<String, ResolvedTarget>>>,
+    answered: &Arc<Mutex<VecDeque<(String, Value)>>>,
+    tool_handles: &Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    cancelled_calls: &Arc<Mutex<HashSet<String>>>,
+    barged_calls: &Arc<Mutex<HashSet<String>>>,
+    task_store: &Arc<Mutex<LiveTaskStore>>,
+    prism_finished: &Arc<Mutex<HashMap<String, String>>>,
+    prism_waiting: &Arc<Mutex<Vec<PrismPendingTool>>>,
+    prism_item_id: &mut String,
+    agent_text: &mut String,
+    user_text: &mut String,
+    duplex_sources: &mut HashMap<String, String>,
+    duplex_said: &mut HashMap<String, String>,
+    resumption_handle: &mut Option<String>,
+    go_away_received: &mut bool,
+    interaction_id: &mut Option<String>,
+) -> InboundOutcome {
+    if protocol == LiveProtocol::GeminiDuplex {
+        let events: Vec<&Value> = val
+            .get("events")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().collect())
+            .unwrap_or_else(|| vec![val]);
+        for ev in events {
+            let kind = ev.get("event_type").and_then(Value::as_str).unwrap_or("");
+            match kind {
+                "interaction.created" | "interaction.connected" => {
+                    if let Some(id) = ev.get("interaction_id").and_then(Value::as_str) {
+                        *interaction_id = Some(id.to_string());
+                    }
+                }
+                "interaction.requires_reconnection" => {
+                    return InboundOutcome::Reconnect;
+                }
+                "output.audio.append" if speak && !heard_stop.load(Ordering::Acquire) => {
+                    if let Some(b64) = ev.get("data").and_then(Value::as_str) {
+                        if let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                            let _ = desktop_audio::play_pcm24k(&pcm);
+                        }
+                    }
+                }
+                "output.transcript.start" => {
+                    let tid = ev.get("transcript_id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let src = ev.get("source").and_then(Value::as_str).unwrap_or("").to_string();
+                    duplex_sources.insert(tid, src.clone());
+                    if src == "user" {
+                        // Exact Freefall `live/agent.py:_barge_in()` for full-duplex models:
+                        // reset heard_stop, cancel running tool calls with BARGED_IN reply,
+                        // and flush queued agent voice!
+                        if is_full_duplex {
+                            heard_stop.store(false, Ordering::Release);
+                            barge_in_running_tools(
+                                protocol,
+                                out_tx,
+                                tool_handles,
+                                barged_calls,
+                                answered,
+                            );
+                            if desktop_audio::is_player_playing(Duration::from_secs(1)) {
+                                desktop_audio::flush_player();
+                                agent_text.clear();
+                                emit_live(app_loop, "activity", true, Some(provider_label), Some("agent"), None, None, Some("interrupted"));
+                            }
+                        }
+                        emit_live(app_loop, "activity", true, Some(provider_label), Some("user"), None, None, Some("speech_started"));
+                    }
+                }
+                "output.transcript.delta" => {
+                    if ev.get("transcription_type").and_then(Value::as_str) == Some("interim") {
+                        continue;
+                    }
+                    let tid = ev.get("transcript_id").and_then(Value::as_str).unwrap_or("");
+                    let src = ev
+                        .get("source")
+                        .and_then(Value::as_str)
+                        .or_else(|| duplex_sources.get(tid).map(String::as_str))
+                        .unwrap_or("");
+                    let txt = ev.get("text").and_then(Value::as_str).unwrap_or("");
+                    if txt.is_empty() {
+                        continue;
+                    }
+                    if src == "user" {
+                        let acc = duplex_said.entry(tid.to_string()).or_default();
+                        acc.push_str(txt);
+                        native_overlay::show_transcript(acc.as_str());
+                        emit_live(app_loop, "transcript", true, Some(provider_label), Some("user"), Some(acc.as_str()), Some(false), None);
+                    } else if !heard_stop.load(Ordering::Acquire) {
+                        agent_text.push_str(txt);
+                        native_overlay::show_say(agent_text.as_str());
+                        emit_live(app_loop, "transcript", true, Some(provider_label), Some("agent"), Some(agent_text.as_str()), Some(false), None);
+                    }
+                }
+                "output.transcript.stop" => {
+                    let tid = ev.get("transcript_id").and_then(Value::as_str).unwrap_or("");
+                    let src = duplex_sources
+                        .remove(tid)
+                        .or_else(|| ev.get("source").and_then(Value::as_str).map(ToOwned::to_owned))
+                        .unwrap_or_default();
+                    if src == "user" {
+                        if let Some(said) = duplex_said.remove(tid) {
+                            if !said.trim().is_empty() {
+                                emit_live(app_loop, "transcript", true, Some(provider_label), Some("user"), Some(&said), Some(true), None);
+                                // Exact Freefall `_spoken_stop()` on final utterance!
+                                if is_full_duplex && desktop_audio::is_stop_utterance(&said) {
+                                    heard_stop.store(true, Ordering::Release);
+                                    desktop_audio::flush_player();
+                                    agent_text.clear();
+                                    cancel_all_running_tools(tool_handles);
+                                    desktop_agent::stop_active_run("语音急停");
+                                    emit_live(app_loop, "activity", true, Some(provider_label), Some("agent"), None, None, Some("interrupted"));
+                                }
+                            }
+                        }
+                        emit_live(app_loop, "activity", true, Some(provider_label), Some("user"), None, None, Some("speech_stopped"));
+                    } else {
+                        if !agent_text.trim().is_empty() {
+                            emit_live(app_loop, "transcript", true, Some(provider_label), Some("agent"), Some(agent_text.as_str()), Some(true), None);
+                        }
+                        agent_text.clear();
+                    }
+                }
+                "output.interrupted" => {
+                    desktop_audio::flush_player();
+                    agent_text.clear();
+                    emit_live(app_loop, "activity", true, Some(provider_label), Some("agent"), None, None, Some("interrupted"));
+                }
+                "function_call" => {
+                    let cid = ev.get("call_id").or_else(|| ev.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
+                    let name = ev.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let args = match ev.get("arguments") {
+                        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+                        Some(v) => v.clone(),
+                        None => json!({}),
+                    };
+                    dispatch_live_tool(
+                        protocol,
+                        duplex_accepts_text,
+                        app_loop.clone(),
+                        out_tx.clone(),
+                        cid,
+                        name,
+                        args,
+                        confirm_risky,
+                        planner_provider.clone(),
+                        planner_model.clone(),
+                        start_epoch,
+                        last_act_ms.clone(),
+                        last_tool_ms.clone(),
+                        active_tools.clone(),
+                        heard_stop.clone(),
+                        denials.clone(),
+                        act_lock.clone(),
+                        refs.clone(),
+                        answered.clone(),
+                        tool_handles.clone(),
+                        cancelled_calls.clone(),
+                        barged_calls.clone(),
+                        task_store.clone(),
+                        None,
+                    );
+                }
+                "step.start" => {
+                    if let Some(step) = ev.get("step") {
+                        if step.get("type").and_then(Value::as_str) == Some("function_call") {
+                            let cid = step.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                            let name = step.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                            let args = step.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                            dispatch_live_tool(
+                                protocol,
+                                duplex_accepts_text,
+                                app_loop.clone(),
+                                out_tx.clone(),
+                                cid,
+                                name,
+                                args,
+                                confirm_risky,
+                                planner_provider.clone(),
+                                planner_model.clone(),
+                                start_epoch,
+                                last_act_ms.clone(),
+                                last_tool_ms.clone(),
+                                active_tools.clone(),
+                                heard_stop.clone(),
+                                denials.clone(),
+                                act_lock.clone(),
+                                refs.clone(),
+                                answered.clone(),
+                                tool_handles.clone(),
+                                cancelled_calls.clone(),
+                                barged_calls.clone(),
+                                task_store.clone(),
+                                None,
+                            );
+                        }
+                    }
+                }
+                "interaction.completed" | "interaction.cancelled" | "interaction.canceled" => {
+                    return InboundOutcome::Closed;
+                }
+                "error" => {
+                    let msg = ev.pointer("/error/message").and_then(Value::as_str).unwrap_or("Gemini Full-Duplex error");
+                    emit_live(app_loop, "error", true, Some(provider_label), None, None, None, Some(msg));
+                }
+                _ => {}
+            }
+        }
+        return InboundOutcome::Continue;
+    }
+
+    if protocol == LiveProtocol::GeminiBidi {
+        // Control fields: sessionResumptionUpdate & goAway (`providers/gemini_live.py`)
+        if let Some(sru) = val.get("sessionResumptionUpdate").or_else(|| val.get("session_resumption_update")) {
+            if let Some(h) = sru
+                .get("newHandle")
+                .or_else(|| sru.get("new_handle"))
+                .and_then(Value::as_str)
+            {
+                if !h.is_empty() {
+                    *resumption_handle = Some(h.to_string());
+                }
+            }
+        }
+        if val.get("goAway").is_some() || val.get("go_away").is_some() {
+            *go_away_received = true;
+        }
+        if let Some(err) = val.get("error") {
+            let msg = err
+                .get("message")
+                .or_else(|| err.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("Gemini Live error");
+            emit_live(app_loop, "error", true, Some(provider_label), None, None, None, Some(msg));
+        }
+
+        // Server-driven tool call cancellation (`live/gemini.py:144-148`)
+        if let Some(cancel) = val.get("toolCallCancellation").or_else(|| val.get("tool_call_cancellation")) {
+            if let Some(ids) = cancel.get("ids").and_then(Value::as_array) {
+                for id_v in ids {
+                    if let Some(cid) = id_v.as_str() {
+                        if let Ok(mut cc) = cancelled_calls.lock() {
+                            cc.insert(cid.to_string());
+                        }
+                        if let Ok(mut map) = tool_handles.lock() {
+                            if let Some(h) = map.remove(cid) {
+                                h.abort();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Voice activity detection (`live/gemini.py:149-151`)
+        if let Some(va) = val.get("voiceActivity") {
+            let active = va.get("type").and_then(Value::as_str) == Some("ACTIVITY_START");
+            if active {
+                user_text.clear();
+                heard_stop.store(false, Ordering::Release);
+                emit_live(app_loop, "activity", true, Some(provider_label), Some("user"), None, None, Some("speech_started"));
+            } else {
+                emit_live(app_loop, "activity", true, Some(provider_label), Some("user"), None, None, Some("speech_stopped"));
+            }
+        }
+
+        if let Some(sc) = val.get("serverContent").or_else(|| val.get("server_content")) {
+            let interrupted = sc.get("interrupted").and_then(Value::as_bool) == Some(true);
+            if interrupted {
+                desktop_audio::flush_player();
+                agent_text.clear();
+                emit_live(app_loop, "activity", true, Some(provider_label), Some("agent"), None, None, Some("interrupted"));
+            }
+            if let Some(in_tx) = sc.get("inputTranscription").or_else(|| sc.get("input_transcription")) {
+                if let Some(it) = in_tx.get("text").and_then(Value::as_str) {
+                    let finished = in_tx.get("finished").and_then(Value::as_bool) == Some(true);
+                    if finished {
+                        *user_text = it.to_string();
+                    } else {
+                        user_text.push_str(it);
+                    }
+                    native_overlay::show_transcript(user_text.as_str());
+                    emit_live(
+                        app_loop,
+                        "transcript",
+                        true,
+                        Some(provider_label),
+                        Some("user"),
+                        Some(user_text.as_str()),
+                        Some(finished),
+                        None,
+                    );
+                }
+            }
+            if !interrupted {
+                if let Some(ot) = sc
+                    .pointer("/outputTranscription/text")
+                    .or_else(|| sc.pointer("/output_transcription/text"))
+                    .and_then(Value::as_str)
+                {
+                    if !heard_stop.load(Ordering::Acquire) {
+                        agent_text.push_str(ot);
+                        native_overlay::show_say(agent_text.as_str());
+                        emit_live(app_loop, "transcript", true, Some(provider_label), Some("agent"), Some(agent_text.as_str()), Some(false), None);
+                    }
+                }
+            }
+            if let Some(parts) = sc
+                .pointer("/modelTurn/parts")
+                .or_else(|| sc.pointer("/model_turn/parts"))
+                .and_then(Value::as_array)
+            {
+                for p in parts {
+                    // Skip internal thinking parts (`live/gemini.py:167`)!
+                    if p.get("thought").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                    if speak && !heard_stop.load(Ordering::Acquire) {
+                        if let Some(b64) = p
+                            .pointer("/inlineData/data")
+                            .or_else(|| p.pointer("/inline_data/data"))
+                            .and_then(Value::as_str)
+                        {
+                            if let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                                let _ = desktop_audio::play_pcm24k(&pcm);
+                            }
+                        }
+                    }
+                    if !interrupted {
+                        if let Some(t) = p.get("text").and_then(Value::as_str) {
+                            if !heard_stop.load(Ordering::Acquire) {
+                                agent_text.push_str(t);
+                                native_overlay::show_say(agent_text.as_str());
+                                emit_live(app_loop, "transcript", true, Some(provider_label), Some("agent"), Some(agent_text.as_str()), Some(false), None);
+                            }
+                        }
+                    }
+                }
+            }
+            let turn_complete = sc
+                .get("turnComplete")
+                .or_else(|| sc.get("turn_complete"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            let interaction_status = sc
+                .get("interactionStatus")
+                .or_else(|| sc.get("interaction_status"))
+                .and_then(Value::as_str);
+            if turn_complete && interaction_status != Some("IN_PROGRESS") {
+                if !agent_text.trim().is_empty() {
+                    emit_live(app_loop, "transcript", true, Some(provider_label), Some("agent"), Some(agent_text.as_str()), Some(true), None);
+                }
+                agent_text.clear();
+                user_text.clear();
+            }
+        }
+        if let Some(calls) = val.pointer("/toolCall/functionCalls").and_then(Value::as_array) {
+            for call in calls {
+                let cid = call.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                let name = call.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                dispatch_live_tool(
+                    protocol,
+                    false,
+                    app_loop.clone(),
+                    out_tx.clone(),
+                    cid,
+                    name,
+                    args,
+                    confirm_risky,
+                    planner_provider.clone(),
+                    planner_model.clone(),
+                    start_epoch,
+                    last_act_ms.clone(),
+                    last_tool_ms.clone(),
+                    active_tools.clone(),
+                    heard_stop.clone(),
+                    denials.clone(),
+                    act_lock.clone(),
+                    refs.clone(),
+                    answered.clone(),
+                    tool_handles.clone(),
+                    cancelled_calls.clone(),
+                    barged_calls.clone(),
+                    task_store.clone(),
+                    None,
+                );
+            }
+        }
+        return InboundOutcome::Continue;
+    }
+
+    if protocol == LiveProtocol::ElevenLabsLive {
+        let mt = val.get("message_type").and_then(Value::as_str).unwrap_or("");
+        match mt {
+            "partial_transcript" => {
+                if let Some(t) = val.get("text").and_then(Value::as_str) {
+                    let clean = t.trim();
+                    if !clean.is_empty() {
+                        *user_text = clean.to_string();
+                        native_overlay::show_transcript(clean);
+                        emit_live(
+                            app_loop,
+                            "transcript",
+                            true,
+                            Some(provider_label),
+                            Some("user"),
+                            Some(clean),
+                            Some(false),
+                            None,
+                        );
+                        // Instant <10ms barge-in when user talks over ElevenLabs Flash TTS!
+                        if desktop_audio::is_player_playing(Duration::from_millis(500)) {
+                            let _ = speech::stop_local_tts();
+                            desktop_audio::flush_player();
+                            emit_live(
+                                app_loop,
+                                "activity",
+                                true,
+                                Some(provider_label),
+                                Some("agent"),
+                                None,
+                                None,
+                                Some("interrupted"),
+                            );
+                        }
+                    }
+                }
+            }
+            "committed_transcript" | "committed_transcript_with_timestamps" => {
+                let raw = val.get("text").and_then(Value::as_str).unwrap_or("");
+                let clean = speech::clean_stt_transcript(raw);
+                user_text.clear();
+                if clean.is_empty() {
+                    return InboundOutcome::Continue;
+                }
+                native_overlay::show_transcript(&clean);
+                emit_live(
+                    app_loop,
+                    "transcript",
+                    true,
+                    Some(provider_label),
+                    Some("user"),
+                    Some(&clean),
+                    Some(true),
+                    None,
+                );
+                // Always allow instant stop / confirm / reject even while planner is running!
+                let front = desktop_agent::frontmost_app_info()
+                    .map(|(n, _)| n)
+                    .unwrap_or_default();
+                if let Some(instant) = desktop_agent::parse_instant_command_for_app(&clean, &front) {
+                    match instant {
+                        desktop_agent::InstantAction::Confirm(approved) => {
+                            desktop_agent::resolve_pending_confirm(approved);
+                            return InboundOutcome::Continue;
+                        }
+                        desktop_agent::InstantAction::Stop => {
+                            let _ = speech::stop_local_tts();
+                            desktop_audio::flush_player();
+                            desktop_agent::stop_active_run("ElevenLabs 语音急停");
+                            return InboundOutcome::Continue;
+                        }
+                        _ => {}
+                    }
+                }
+                if desktop_audio::is_stop_utterance(&clean) {
+                    let _ = speech::stop_local_tts();
+                    desktop_audio::flush_player();
+                    desktop_agent::stop_active_run("ElevenLabs 语音急停");
+                    return InboundOutcome::Continue;
+                }
+                if !desktop_agent::is_running() {
+                    let app_bg = app_loop.clone();
+                    let prov_bg = planner_provider.clone();
+                    let model_bg = planner_model.clone();
+                    let label_bg = provider_label.to_string();
+                    tokio::spawn(async move {
+                        let res = desktop_agent::run_task(
+                            app_bg.clone(),
+                            DesktopAgentRunRequest {
+                                text: clean,
+                                provider: prov_bg,
+                                model: model_bg,
+                                mode: Some(desktop_agent::current_mode()),
+                                speak_replies: Some(speak),
+                                tts_mode: Some(if speak { "elevenlabs".into() } else { "off".into() }),
+                                tts_rate: Some(1.05),
+                                confirm_risky: Some(confirm_risky),
+                                confirm_timeout_secs: Some(10.0),
+                                action_speed: Some("fast".into()),
+                                use_ax_elements: Some(true),
+                                stream_planner: Some(true),
+                                fast_thinking_off: Some(true),
+                            },
+                        )
+                        .await;
+                        if let Ok(v) = res {
+                            if let Some(summary) = v.get("summary").and_then(Value::as_str) {
+                                if !summary.trim().is_empty() {
+                                    emit_live(
+                                        &app_bg,
+                                        "transcript",
+                                        true,
+                                        Some(&label_bg),
+                                        Some("agent"),
+                                        Some(summary),
+                                        Some(true),
+                                        None,
+                                    );
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+            other if other.contains("error") => {
+                let msg = val
+                    .get("error")
+                    .or_else(|| val.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("ElevenLabs Scribe Realtime error");
+                emit_live(
+                    app_loop,
+                    "error",
+                    true,
+                    Some(provider_label),
+                    None,
+                    None,
+                    None,
+                    Some(msg),
+                );
+            }
+            _ => {}
+        }
+        return InboundOutcome::Continue;
+    }
+
+    if protocol == LiveProtocol::RimePrism {
+        let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+        match ev_type {
+            "input_audio_buffer.speech_started" => {
+                desktop_audio::flush_player();
+                user_text.clear();
+                heard_stop.store(false, Ordering::Release);
+                if !prism_item_id.is_empty() {
+                    let trunc = json!({
+                        "type": "conversation.item.truncate",
+                        "item_id": prism_item_id.as_str(),
+                        "content_index": 0,
+                        "audio_end_ms": 0
+                    });
+                    let _ = out_tx.try_send(Message::Text(trunc.to_string().into()));
+                }
+                emit_live(app_loop, "activity", true, Some(provider_label), Some("user"), None, None, Some("speech_started"));
+            }
+            "input_audio_buffer.speech_stopped" => {
+                emit_live(app_loop, "activity", true, Some(provider_label), Some("user"), None, None, Some("speech_stopped"));
+            }
+            "conversation.item.input_audio_transcription.completed" => {
+                if let Some(t) = val.get("transcript").and_then(Value::as_str) {
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() {
+                        *user_text = trimmed.to_string();
+                        native_overlay::show_transcript(trimmed);
+                        emit_live(app_loop, "transcript", true, Some(provider_label), Some("user"), Some(trimmed), Some(true), None);
+                        if desktop_audio::is_stop_utterance(trimmed) {
+                            heard_stop.store(true, Ordering::Release);
+                            desktop_audio::flush_player();
+                            cancel_all_running_tools(tool_handles);
+                            desktop_agent::stop_active_run("Rime 语音急停");
+                        }
+                    }
+                }
+            }
+            "response.output_item.added" => {
+                if let Some(id) = val.pointer("/item/id").and_then(Value::as_str) {
+                    *prism_item_id = id.to_string();
+                }
+            }
+            "response.audio.delta" if speak && !heard_stop.load(Ordering::Acquire) => {
+                if let Some(b64) = val.get("delta").and_then(Value::as_str) {
+                    if let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                        let _ = desktop_audio::play_pcm24k(&pcm);
+                    }
+                }
+            }
+            "response.audio_transcript.delta" | "response.text.delta" => {
+                if !heard_stop.load(Ordering::Acquire) {
+                    if let Some(d) = val.get("delta").and_then(Value::as_str) {
+                        agent_text.push_str(d);
+                        native_overlay::show_say(agent_text.as_str());
+                        emit_live(app_loop, "transcript", true, Some(provider_label), Some("agent"), Some(agent_text.as_str()), Some(false), None);
+                    }
+                }
+            }
+            "response.audio_transcript.done" | "response.text.done" => {
+                if !heard_stop.load(Ordering::Acquire) {
+                    let said = val
+                        .get("transcript")
+                        .or_else(|| val.get("text"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim();
+                    if !said.is_empty() {
+                        *agent_text = said.to_string();
+                        native_overlay::show_say(said);
+                        emit_live(app_loop, "transcript", true, Some(provider_label), Some("agent"), Some(said), Some(true), None);
+                    }
+                }
+            }
+            "response.function_call_arguments.done" => {
+                let cid = val.get("call_id").and_then(Value::as_str).unwrap_or("").to_string();
+                let rid = val.get("response_id").and_then(Value::as_str).unwrap_or("").to_string();
+                let name = val.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let args_str = val.get("arguments").and_then(Value::as_str).unwrap_or("{}");
+                let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                dispatch_live_tool(
+                    protocol,
+                    false,
+                    app_loop.clone(),
+                    out_tx.clone(),
+                    cid,
+                    name,
+                    args,
+                    confirm_risky,
+                    planner_provider.clone(),
+                    planner_model.clone(),
+                    start_epoch,
+                    last_act_ms.clone(),
+                    last_tool_ms.clone(),
+                    active_tools.clone(),
+                    heard_stop.clone(),
+                    denials.clone(),
+                    act_lock.clone(),
+                    refs.clone(),
+                    answered.clone(),
+                    tool_handles.clone(),
+                    cancelled_calls.clone(),
+                    barged_calls.clone(),
+                    task_store.clone(),
+                    Some(PrismToolCtx {
+                        response_id: rid,
+                        speak,
+                        finished: prism_finished.clone(),
+                        waiting: prism_waiting.clone(),
+                    }),
+                );
+            }
+            "response.done" => {
+                let rid = val.pointer("/response/id").and_then(Value::as_str).unwrap_or("").to_string();
+                let status = val.pointer("/response/status").and_then(Value::as_str).unwrap_or("completed").to_string();
+                if status == "cancelled" {
+                    desktop_audio::flush_player();
+                    emit_live(app_loop, "activity", true, Some(provider_label), Some("agent"), None, None, Some("interrupted"));
+                } else if !agent_text.trim().is_empty() {
+                    emit_live(app_loop, "transcript", true, Some(provider_label), Some("agent"), Some(agent_text.as_str()), Some(true), None);
+                }
+                agent_text.clear();
+                // Drain any waiting Rime Prism tool outputs matching this finished `response_id`!
+                if !rid.is_empty() {
+                    if let Ok(mut fin) = prism_finished.lock() {
+                        if fin.len() >= 12 {
+                            if let Some(old) = fin.keys().next().cloned() {
+                                fin.remove(&old);
+                            }
+                        }
+                        fin.insert(rid.clone(), status.clone());
+                    }
+                    let ready_items: Vec<PrismPendingTool> = prism_waiting
+                        .lock()
+                        .ok()
+                        .map(|mut w| {
+                            let mut matched = Vec::new();
+                            let mut keep = Vec::new();
+                            for item in w.drain(..) {
+                                if item.response_id == rid {
+                                    matched.push(item);
+                                } else {
+                                    keep.push(item);
+                                }
+                            }
+                            *w = keep;
+                            matched
+                        })
+                        .unwrap_or_default();
+                    for item in ready_items {
+                        let out_c = out_tx.clone();
+                        let st = status.clone();
+                        tokio::spawn(async move {
+                            send_prism_tool_continuation(
+                                &out_c,
+                                &item.call_id,
+                                &item.response_id,
+                                &item.output,
+                                &st,
+                                item.speak,
+                            )
+                            .await;
+                        });
+                    }
+                }
+            }
+            "error" => {
+                let msg = val
+                    .pointer("/error/message")
+                    .or_else(|| val.pointer("/error/code"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("Rime Prism error");
+                emit_live(app_loop, "error", true, Some(provider_label), None, None, None, Some(msg));
+            }
+            _ => {}
+        }
+        return InboundOutcome::Continue;
+    }
+
+    // OpenAI Realtime (GA + beta event names) & Qwen Omni Realtime
+    let ev_type = val.get("type").and_then(Value::as_str).unwrap_or("");
+    match ev_type {
+        "input_audio_buffer.speech_started" => {
+            desktop_audio::flush_player();
+            user_text.clear();
+            heard_stop.store(false, Ordering::Release);
+            emit_live(app_loop, "activity", true, Some(provider_label), Some("user"), None, None, Some("speech_started"));
+        }
+        "input_audio_buffer.speech_stopped" => {
+            emit_live(app_loop, "activity", true, Some(provider_label), Some("user"), None, None, Some("speech_stopped"));
+        }
+        "conversation.item.input_audio_transcription.delta" => {
+            if let Some(d) = val.get("delta").and_then(Value::as_str) {
+                user_text.push_str(d);
+                native_overlay::show_transcript(user_text.as_str());
+                emit_live(app_loop, "transcript", true, Some(provider_label), Some("user"), Some(user_text.as_str()), Some(false), None);
+            }
+        }
+        "conversation.item.input_audio_transcription.completed" => {
+            if let Some(t) = val.get("transcript").and_then(Value::as_str) {
+                *user_text = t.to_string();
+                native_overlay::show_transcript(user_text.as_str());
+                emit_live(app_loop, "transcript", true, Some(provider_label), Some("user"), Some(user_text.as_str()), Some(true), None);
+                if desktop_audio::is_stop_utterance(user_text) {
+                    heard_stop.store(true, Ordering::Release);
+                    desktop_audio::flush_player();
+                    cancel_all_running_tools(tool_handles);
+                    desktop_agent::stop_active_run("语音急停");
+                }
+            }
+        }
+        "response.output_audio.delta" | "response.audio.delta"
+            if speak && !heard_stop.load(Ordering::Acquire) =>
+        {
+            if let Some(b64) = val.get("delta").and_then(Value::as_str) {
+                if let Ok(pcm) = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()) {
+                    let _ = desktop_audio::play_pcm24k(&pcm);
+                }
+            }
+        }
+        "response.output_audio_transcript.delta"
+        | "response.output_text.delta"
+        | "response.audio_transcript.delta"
+        | "response.text.delta" => {
+            if !heard_stop.load(Ordering::Acquire) {
+                if let Some(d) = val.get("delta").and_then(Value::as_str) {
+                    agent_text.push_str(d);
+                    native_overlay::show_say(agent_text.as_str());
+                    emit_live(app_loop, "transcript", true, Some(provider_label), Some("agent"), Some(agent_text.as_str()), Some(false), None);
+                }
+            }
+        }
+        "response.done" => {
+            if val.pointer("/response/status").and_then(Value::as_str) == Some("cancelled") {
+                desktop_audio::flush_player();
+                emit_live(app_loop, "activity", true, Some(provider_label), Some("agent"), None, None, Some("interrupted"));
+            } else if !agent_text.trim().is_empty() {
+                emit_live(app_loop, "transcript", true, Some(provider_label), Some("agent"), Some(agent_text.as_str()), Some(true), None);
+            }
+            agent_text.clear();
+        }
+        "response.output_item.done" if protocol == LiveProtocol::OpenAIRealtime => {
+            if let Some(item) = val.get("item") {
+                if item.get("type").and_then(Value::as_str) == Some("function_call")
+                    && item.get("status").and_then(Value::as_str) == Some("completed")
+                {
+                    let cid = item.get("call_id").and_then(Value::as_str).unwrap_or("").to_string();
+                    let name = item.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let args_str = item.get("arguments").and_then(Value::as_str).unwrap_or("{}");
+                    let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                    dispatch_live_tool(
+                        protocol,
+                        false,
+                        app_loop.clone(),
+                        out_tx.clone(),
+                        cid,
+                        name,
+                        args,
+                        confirm_risky,
+                        planner_provider.clone(),
+                        planner_model.clone(),
+                        start_epoch,
+                        last_act_ms.clone(),
+                        last_tool_ms.clone(),
+                        active_tools.clone(),
+                        heard_stop.clone(),
+                        denials.clone(),
+                        act_lock.clone(),
+                        refs.clone(),
+                        answered.clone(),
+                        tool_handles.clone(),
+                        cancelled_calls.clone(),
+                        barged_calls.clone(),
+                        task_store.clone(),
+                        None,
+                    );
+                }
+            }
+        }
+        "response.function_call_arguments.done" if protocol == LiveProtocol::QwenRealtime => {
+            let cid = val.get("call_id").and_then(Value::as_str).unwrap_or("").to_string();
+            let name = val.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+            let args_str = val.get("arguments").and_then(Value::as_str).unwrap_or("{}");
+            let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+            dispatch_live_tool(
+                protocol,
+                false,
+                app_loop.clone(),
+                out_tx.clone(),
+                cid,
+                name,
+                args,
+                confirm_risky,
+                planner_provider.clone(),
+                planner_model.clone(),
+                start_epoch,
+                last_act_ms.clone(),
+                last_tool_ms.clone(),
+                active_tools.clone(),
+                heard_stop.clone(),
+                denials.clone(),
+                act_lock.clone(),
+                refs.clone(),
+                answered.clone(),
+                tool_handles.clone(),
+                cancelled_calls.clone(),
+                barged_calls.clone(),
+                task_store.clone(),
+                None,
+            );
+        }
+        "error" => {
+            let msg = val
+                .pointer("/error/message")
+                .or_else(|| val.pointer("/error/code"))
+                .and_then(Value::as_str)
+                .unwrap_or("Realtime error");
+            emit_live(app_loop, "error", true, Some(provider_label), None, None, None, Some(msg));
+        }
+        _ => {}
+    }
+    InboundOutcome::Continue
+}
+
+fn cancel_all_running_tools(tool_handles: &Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>) {
+    if let Ok(mut map) = tool_handles.lock() {
+        for (_, h) in map.drain() {
+            h.abort();
+        }
+    }
+}
+
+fn barge_in_running_tools(
+    protocol: LiveProtocol,
+    out_tx: &tokio::sync::mpsc::Sender<Message>,
+    tool_handles: &Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    barged_calls: &Arc<Mutex<HashSet<String>>>,
+    answered: &Arc<Mutex<VecDeque<(String, Value)>>>,
+) {
+    let drained: Vec<(String, tokio::task::AbortHandle)> = tool_handles
+        .lock()
+        .ok()
+        .map(|mut m| m.drain().collect())
+        .unwrap_or_default();
+    for (cid, handle) in drained {
+        handle.abort();
+        if let Ok(mut b) = barged_calls.lock() {
+            b.insert(cid.clone());
+        }
+        if !cid.is_empty() {
+            let res = json!({ "ok": false, "error": BARGED_IN_ERR });
+            if let Ok(mut q) = answered.lock() {
+                if !q.iter().any(|(k, _)| k == &cid) {
+                    if q.len() >= 64 {
+                        q.pop_front();
+                    }
+                    q.push_back((cid.clone(), res.clone()));
+                }
+            }
+            let out_clone = out_tx.clone();
+            tokio::spawn(async move {
+                send_live_tool_response(protocol, &out_clone, &cid, "act", &res).await;
+            });
+        }
+    }
+}
+
+fn build_live_frame_messages(
+    protocol: LiveProtocol,
+    frame: &CapturedDesktopFrame,
+    crop_box: Option<[u32; 4]>,
+    openai_chain: &mut OpenAiImageChain,
+) -> Vec<Value> {
+    match protocol {
+        LiveProtocol::GeminiBidi => {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
+            vec![json!({
+                "realtimeInput": {
+                    "video": { "mimeType": "image/jpeg", "data": b64 }
+                }
+            })]
+        }
+        LiveProtocol::GeminiDuplex => {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
+            vec![json!({
+                "event_type": "input.video.append",
+                "mime_type": "image/jpeg",
+                "stream_id": "screen",
+                "data": b64
+            })]
+        }
+        LiveProtocol::ElevenLabsLive | LiveProtocol::RimePrism => Vec::new(),
+        LiveProtocol::QwenRealtime => {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
+            vec![json!({
+                "type": "input_image_buffer.append",
+                "image": b64
+            })]
+        }
+        LiveProtocol::OpenAIRealtime => {
+            if let Some(rect) = crop_box {
+                if let Some((cropped_jpeg, _, _, [x0, y0, cw, ch])) =
+                    desktop_capture::crop_jpeg_region(&frame.jpeg, rect, 24, None, 75)
+                {
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&cropped_jpeg);
+                    let note = format!(
+                        "Screen update: only the region x={x0} y={y0} w={cw} h={ch} of the {}x{} screen changed; this image is that region.",
+                        frame.width, frame.height
+                    );
+                    return openai_chain.build_messages(&b64, Some(&note), true);
+                }
+            }
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
+            openai_chain.build_messages(&b64, None, false)
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PrismToolCtx {
+    response_id: String,
+    speak: bool,
+    finished: Arc<Mutex<HashMap<String, String>>>,
+    waiting: Arc<Mutex<Vec<PrismPendingTool>>>,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn dispatch_live_tool(
     protocol: LiveProtocol,
+    duplex_accepts_text: bool,
     app: AppHandle,
     out_tx: tokio::sync::mpsc::Sender<Message>,
     call_id: String,
@@ -1614,74 +3545,128 @@ fn dispatch_live_tool(
     planner_model: Option<String>,
     start_epoch: Instant,
     last_act_ms: Arc<AtomicU64>,
+    last_tool_ms: Arc<AtomicU64>,
+    active_tools: Arc<AtomicU64>,
     heard_stop: Arc<AtomicBool>,
     denials: Arc<AtomicU64>,
     act_lock: Arc<tokio::sync::Mutex<()>>,
     refs: Arc<Mutex<HashMap<String, ResolvedTarget>>>,
     answered: Arc<Mutex<VecDeque<(String, Value)>>>,
+    tool_handles: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    cancelled_calls: Arc<Mutex<HashSet<String>>>,
+    barged_calls: Arc<Mutex<HashSet<String>>>,
+    task_store: Arc<Mutex<LiveTaskStore>>,
+    prism_ctx: Option<PrismToolCtx>,
 ) {
-    tokio::spawn(async move {
-        // Dedup re-delivered call IDs on reconnect (Freefall _answered cache)
-        if !call_id.is_empty() {
-            if let Some(cached) = answered
-                .lock()
-                .ok()
-                .and_then(|q| q.iter().find(|(k, _)| k == &call_id).map(|(_, v)| v.clone()))
-            {
+    // Dedup re-delivered call IDs on reconnect (Freefall `_answered` + running check)
+    if !call_id.is_empty() {
+        let already_running = tool_handles
+            .lock()
+            .ok()
+            .is_some_and(|m| m.contains_key(&call_id));
+        if already_running {
+            return;
+        }
+        if let Some(cached) = answered
+            .lock()
+            .ok()
+            .and_then(|q| q.iter().find(|(k, _)| k == &call_id).map(|(_, v)| v.clone()))
+        {
+            tokio::spawn(async move {
                 send_live_tool_response(protocol, &out_tx, &call_id, &name, &cached).await;
-                return;
+            });
+            return;
+        }
+    }
+
+    let cid_key = call_id.clone();
+    let handles_inner = tool_handles.clone();
+    let active_inner = active_tools.clone();
+    let join = tokio::spawn(async move {
+        struct ToolCountGuard(Arc<AtomicU64>);
+        impl Drop for ToolCountGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
             }
         }
+        active_inner.fetch_add(1, Ordering::AcqRel);
+        let _guard_cnt = ToolCountGuard(active_inner);
+        last_tool_ms.store(start_epoch.elapsed().as_millis() as u64, Ordering::Release);
+
         if heard_stop.load(Ordering::Acquire) {
-            let res = json!({ "ok": false, "error": "refused: user said stop" });
+            let res = json!({ "ok": false, "error": HEARD_STOP_ERR });
             send_live_tool_response(protocol, &out_tx, &call_id, &name, &res).await;
             return;
         }
 
+        let front_app = || {
+            desktop_agent::frontmost_app_info()
+                .map(|(n, _)| n)
+                .unwrap_or_default()
+        };
+
         let result = match name.as_str() {
             "act" | "draw" => {
-                let lines: Vec<String> = args
-                    .get("lines")
-                    .and_then(Value::as_array)
-                    .map(|a| a.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
-                    .unwrap_or_default();
-                if lines.is_empty() || lines.len() > 12 {
-                    json!({ "ok": false, "error": "act/draw requires 1..12 lines" })
+                let is_draw = name == "draw";
+                let lines: Vec<String> = match args.get("lines") {
+                    Some(Value::Array(a)) => a
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect(),
+                    Some(Value::String(s)) => s
+                        .lines()
+                        .map(str::trim)
+                        .filter(|l| !l.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if lines.is_empty() {
+                    json!({ "ok": false, "error": "no lines" })
+                } else if lines.len() > ACT_LINE_LIMIT {
+                    json!({
+                        "ok": false,
+                        "done": [],
+                        "error": format!("act accepts at most {ACT_LINE_LIMIT} lines. No lines ran.")
+                    })
                 } else {
                     let snap_denials = denials.load(Ordering::Acquire);
                     let _guard = act_lock.lock().await;
                     if denials.load(Ordering::Acquire) != snap_denials {
-                        json!({ "ok": false, "error": "skipped: earlier action was denied" })
+                        json!({ "ok": false, "done": [], "error": QUEUED_AFTER_DENY_ERR })
                     } else {
                         let mode = desktop_agent::current_mode();
                         let mut done = Vec::new();
                         let mut err_msg: Option<String> = None;
                         for raw_line in lines {
-                            let Ok(frame) = tokio::task::spawn_blocking(|| {
-                                desktop_capture::grab_fresh_frame(Duration::from_millis(350))
-                            })
+                            let (resolved, frame, ax_elems) = match resolve_semantic_line(
+                                &raw_line,
+                                &refs,
+                                planner_provider.as_deref(),
+                                planner_model.as_deref(),
+                                is_draw,
+                            )
                             .await
-                            .unwrap_or_else(|e| Err(e.to_string())) else {
-                                err_msg = Some("无法获取当前屏幕帧".into());
-                                break;
-                            };
-                            let ax_elems = tokio::task::spawn_blocking({
-                                let f = frame.clone();
-                                move || {
-                                    desktop_agent::frontmost_app_info()
-                                        .and_then(|(app_n, pid)| pid.map(|p| desktop_agent::collect_ax_elements_for_frame(p, &app_n, &f)))
-                                        .unwrap_or_default()
-                                }
-                            })
-                            .await
-                            .unwrap_or_default();
-                            let resolved = match resolve_semantic_line(&raw_line, &frame, &ax_elems, &refs).await {
+                            {
                                 Ok(r) => r,
                                 Err(e) => {
                                     err_msg = Some(e);
                                     break;
                                 }
                             };
+                            emit_live(
+                                &app,
+                                "tool",
+                                true,
+                                None,
+                                None,
+                                Some(&raw_line),
+                                None,
+                                Some(if is_draw { "draw" } else { "act" }),
+                            );
                             match desktop_agent::execute_single_live_line(
                                 &app,
                                 &resolved,
@@ -1695,7 +3680,10 @@ fn dispatch_live_tool(
                                 Ok(status) => {
                                     done.push(status);
                                     // Trigger 2.0 s post-action burst in the frame pump!
-                                    last_act_ms.store(start_epoch.elapsed().as_millis() as u64, Ordering::Release);
+                                    last_act_ms.store(
+                                        start_epoch.elapsed().as_millis() as u64,
+                                        Ordering::Release,
+                                    );
                                 }
                                 Err(e) => {
                                     if e.starts_with("denied") {
@@ -1706,59 +3694,58 @@ fn dispatch_live_tool(
                                 }
                             }
                         }
+                        let fa = front_app();
                         if let Some(e) = err_msg {
-                            json!({ "ok": false, "done": done, "error": e })
+                            json!({ "ok": false, "done": done, "error": e, "frontmostApp": fa })
                         } else {
-                            json!({ "ok": true, "done": done })
+                            json!({ "ok": true, "done": done, "frontmostApp": fa })
                         }
                     }
                 }
             }
             "find" => {
                 let target = args.get("target").and_then(Value::as_str).unwrap_or("");
-                let frame_opt = tokio::task::spawn_blocking(|| {
-                    desktop_capture::grab_fresh_frame(Duration::from_millis(350))
-                })
+                let fa = front_app();
+                if target.trim().is_empty() {
+                    json!({ "ok": false, "error": "empty target", "frontmostApp": fa })
+                } else if let Some((hit, frame, _)) = resolve_target_3tier(
+                    target,
+                    0.6,
+                    planner_provider.as_deref(),
+                    planner_model.as_deref(),
+                )
                 .await
-                .ok()
-                .and_then(Result::ok);
-                if let Some(frame) = frame_opt {
-                    let ax = tokio::task::spawn_blocking({
-                        let f = frame.clone();
-                        move || {
-                            desktop_agent::frontmost_app_info()
-                                .and_then(|(app_n, pid)| pid.map(|p| desktop_agent::collect_ax_elements_for_frame(p, &app_n, &f)))
-                                .unwrap_or_default()
-                        }
-                    })
-                    .await
-                    .unwrap_or_default();
-                    let found = match match_ax_target(target, &ax) {
-                        Some(h) => Some(h),
-                        None => ground_target_with_vlm(target, &frame).await,
-                    };
-                    if let Some(hit) = found {
-                        let (sx, sy) = frame.pixel_to_screen(hit.x, hit.y);
-                        native_overlay::add_ink(
-                            "circle",
-                            Rect2 { x: sx - 16.0, y: sy - 16.0, w: 32.0, h: 32.0 },
-                            None,
-                            Some(hit.label.clone()),
-                            1.2,
-                        );
-                        let key = if let Ok(mut map) = refs.lock() {
-                            let k = format!("t{}", map.len() + 1);
-                            map.insert(k.clone(), hit.clone());
-                            k
-                        } else {
-                            "t1".into()
-                        };
-                        json!({ "ok": true, "found": true, "ref": key, "label": hit.label, "via": hit.via })
+                {
+                    let (sx, sy) = frame.pixel_to_screen(hit.x, hit.y);
+                    native_overlay::add_ink(
+                        "circle",
+                        Rect2 {
+                            x: sx - 14.0,
+                            y: sy - 14.0,
+                            w: 28.0,
+                            h: 28.0,
+                        },
+                        None,
+                        Some(hit.label.clone()),
+                        0.9,
+                    );
+                    let key = if let Ok(mut map) = refs.lock() {
+                        let k = format!("t{}", map.len() + 1);
+                        map.insert(k.clone(), hit.clone());
+                        k
                     } else {
-                        json!({ "ok": true, "found": false, "target": target })
-                    }
+                        "t1".into()
+                    };
+                    json!({
+                        "ok": true,
+                        "found": true,
+                        "ref": key,
+                        "label": hit.label,
+                        "via": hit.via,
+                        "frontmostApp": fa
+                    })
                 } else {
-                    json!({ "ok": false, "error": "no frame" })
+                    json!({ "ok": true, "found": false, "target": target, "frontmostApp": fa })
                 }
             }
             "check" => {
@@ -1766,17 +3753,105 @@ fn dispatch_live_tool(
                 if question.trim().is_empty() {
                     json!({ "ok": false, "error": "empty check question" })
                 } else {
-                    let frame_opt = tokio::task::spawn_blocking(|| {
+                    // Exact Freefall `live/agent.py:746-749`: wait up to 1.2 s for a frame
+                    // captured > 150 ms after the last action before verifying!
+                    let act_t = last_act_ms.load(Ordering::Acquire);
+                    let ring = desktop_capture::shared_ring();
+                    if act_t > 0 {
+                        let target_at = start_epoch + Duration::from_millis(act_t + 150);
+                        let deadline = Instant::now() + Duration::from_millis(1200);
+                        loop {
+                            if let Some(f) = ring.newest() {
+                                if f.captured_at >= target_at {
+                                    break;
+                                }
+                            }
+                            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                break;
+                            };
+                            let (seq, _) = ring.stats();
+                            if ring.wait_for_seq(seq, rem.min(Duration::from_millis(200))).await.is_none() {
+                                break;
+                            }
+                        }
+                    }
+                    let frame_opt = match ring.newest() {
+                        Some(f) => Some(f),
+                        None => tokio::task::spawn_blocking(|| {
+                            desktop_capture::grab_fresh_frame(Duration::from_millis(350))
+                        })
+                        .await
+                        .ok()
+                        .and_then(Result::ok),
+                    };
+                    if let Some(frame) = frame_opt {
+                        verify_screen_check(
+                            question,
+                            &frame,
+                            planner_provider.as_deref(),
+                            planner_model.as_deref(),
+                        )
+                        .await
+                    } else {
+                        json!({ "ok": false, "error": "no screen frame" })
+                    }
+                }
+            }
+            "see" => {
+                // Visual inspection tool for Speech-to-Speech Live engines (e.g., Rime Prism):
+                // grabs the latest ScreenCaptureKit frame and queries the user's fast vision model!
+                let question = args
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Describe what is currently on screen concisely.");
+                let fa = front_app();
+                let ring = desktop_capture::shared_ring();
+                let frame_opt = match ring.newest() {
+                    Some(f) => Some(f),
+                    None => tokio::task::spawn_blocking(|| {
                         desktop_capture::grab_fresh_frame(Duration::from_millis(350))
                     })
                     .await
                     .ok()
-                    .and_then(Result::ok);
-                    if let Some(frame) = frame_opt {
-                        verify_screen_check(question, &frame).await
-                    } else {
-                        json!({ "ok": false, "error": "no frame" })
+                    .and_then(Result::ok),
+                };
+                if let Some(frame) = frame_opt {
+                    let caps = desktop_agent::discover_capabilities();
+                    let prov = planner_provider
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty() && !desktop_agent::is_excluded_provider(s))
+                        .unwrap_or(&caps.default_provider);
+                    let mdl = planner_model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&caps.default_model);
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&frame.jpeg);
+                    let prompt = format!(
+                        "Active app: {fa}.\nQuestion: {question}\nAnswer directly and concisely in <= 2 short sentences matching the question's language."
+                    );
+                    match tokio::time::timeout(
+                        Duration::from_secs(12),
+                        desktop_agent::single_shot_vision(
+                            prov,
+                            mdl,
+                            "You are a fast screen reader assisting a live voice assistant. Be concise and accurate.",
+                            &prompt,
+                            &b64,
+                            180,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(Ok(desc)) => json!({ "ok": true, "answer": desc, "frontmostApp": fa }),
+                        Ok(Err(e)) => json!({ "ok": false, "error": e, "frontmostApp": fa }),
+                        Err(_) => json!({ "ok": false, "error": "vision timed out", "frontmostApp": fa }),
                     }
+                } else {
+                    json!({ "ok": false, "error": "no screen frame", "frontmostApp": fa })
                 }
             }
             "say" => {
@@ -1785,73 +3860,157 @@ fn dispatch_live_tool(
                 json!({ "ok": true })
             }
             "task" => {
-                let op = args.get("op").and_then(Value::as_str).unwrap_or("stop");
-                let text = args.get("text").and_then(Value::as_str).unwrap_or("").to_string();
-                if op == "stop" {
-                    desktop_agent::stop_active_run("Live 语音停止任务");
-                    json!({ "ok": true })
-                } else if op == "delegate" && !text.trim().is_empty() {
-                    let app_bg = app.clone();
-                    let out_bg = out_tx.clone();
-                    tokio::spawn(async move {
-                        let res = desktop_agent::run_task(
-                            app_bg,
-                            DesktopAgentRunRequest {
-                                text: text.clone(),
-                                provider: planner_provider,
-                                model: planner_model,
-                                mode: Some(desktop_agent::current_mode()),
-                                speak_replies: Some(false),
-                                tts_mode: Some("off".into()),
-                                tts_rate: None,
-                                confirm_risky: Some(confirm_risky),
-                                confirm_timeout_secs: Some(10.0),
-                                action_speed: Some("normal".into()),
-                                use_ax_elements: Some(true),
-                                stream_planner: Some(true),
-                                fast_thinking_off: Some(true),
-                            },
-                        )
-                        .await;
-                        let summary = match res {
-                            Ok(v) => v.get("summary").and_then(Value::as_str).unwrap_or("done").to_string(),
-                            Err(e) => format!("error: {e}"),
-                        };
-                        let note_msg = match protocol {
-                            LiveProtocol::GeminiBidi => Some(json!({
-                                "clientContent": {
-                                    "turns": [{
-                                        "role": "user",
-                                        "parts": [{ "text": format!("[Orbit note] Delegated task finished: {summary}") }]
-                                    }],
-                                    "turnComplete": true
-                                }
-                            })),
-                            LiveProtocol::GeminiDuplex => {
-                                // Gemini Full-Duplex takes no mid-session text turns (Freefall interactions.py)
-                                native_overlay::show_say(format!("后台任务完成：{summary}"));
-                                None
-                            }
-                            _ => Some(json!({
-                                "type": "conversation.item.create",
-                                "item": {
-                                    "type": "message",
-                                    "role": "user",
-                                    "content": [{ "type": "input_text", "text": format!("[Orbit note] Delegated task finished: {summary}") }]
-                                }
-                            })),
-                        };
-                        if let Some(m) = note_msg {
-                            let _ = out_bg.send(Message::Text(m.to_string().into())).await;
+                let op = args.get("op").and_then(Value::as_str).unwrap_or("status");
+                let text = args
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                match op {
+                    "stop" => {
+                        desktop_agent::stop_active_run("Live 语音停止任务");
+                        json!({ "ok": true })
+                    }
+                    "add" => {
+                        if text.is_empty() {
+                            json!({ "ok": false, "error": "add needs text" })
+                        } else {
+                            let id = task_store
+                                .lock()
+                                .map(|mut s| s.add(text, "queued"))
+                                .unwrap_or(1);
+                            json!({ "ok": true, "task_id": id })
                         }
-                    });
-                    json!({ "ok": true, "note": "planner delegated in background; you will be notified on completion" })
-                } else {
-                    json!({ "ok": false, "error": "invalid task op" })
+                    }
+                    "status" => {
+                        let tasks = task_store
+                            .lock()
+                            .map(|s| s.recent(8))
+                            .unwrap_or_default();
+                        json!({ "ok": true, "tasks": tasks })
+                    }
+                    "delegate" => {
+                        if text.is_empty() {
+                            json!({ "ok": false, "error": "delegate needs text" })
+                        } else {
+                            let tid = task_store
+                                .lock()
+                                .map(|mut s| s.add(text.clone(), "running"))
+                                .unwrap_or(1);
+                            let app_bg = app.clone();
+                            let out_bg = out_tx.clone();
+                            let store_bg = task_store.clone();
+                            tokio::spawn(async move {
+                                let res = desktop_agent::run_task(
+                                    app_bg,
+                                    DesktopAgentRunRequest {
+                                        text: text.clone(),
+                                        provider: planner_provider,
+                                        model: planner_model,
+                                        mode: Some(desktop_agent::current_mode()),
+                                        speak_replies: Some(false),
+                                        tts_mode: Some("off".into()),
+                                        tts_rate: None,
+                                        confirm_risky: Some(confirm_risky),
+                                        confirm_timeout_secs: Some(10.0),
+                                        action_speed: Some("normal".into()),
+                                        use_ax_elements: Some(true),
+                                        stream_planner: Some(true),
+                                        fast_thinking_off: Some(true),
+                                    },
+                                )
+                                .await;
+                                let (state, summary) = match res {
+                                    Ok(v) => (
+                                        "done",
+                                        v.get("summary")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("done")
+                                            .to_string(),
+                                    ),
+                                    Err(e) => ("failed", format!("error: {e}")),
+                                };
+                                if let Ok(mut st) = store_bg.lock() {
+                                    st.finish(tid, state, summary.clone());
+                                }
+                                let note = format!(
+                                    "[Orbit note] Delegated task #{tid} ended ({state}): {summary}"
+                                );
+                                let note_msg = match protocol {
+                                    LiveProtocol::GeminiBidi => Some(json!({
+                                        "clientContent": {
+                                            "turns": [{
+                                                "role": "user",
+                                                "parts": [{ "text": note }]
+                                            }],
+                                            "turnComplete": true
+                                        }
+                                    })),
+                                    LiveProtocol::GeminiDuplex => {
+                                        if duplex_accepts_text {
+                                            Some(json!({
+                                                "event_type": "input",
+                                                "content": [{ "type": "text", "text": note }]
+                                            }))
+                                        } else {
+                                            native_overlay::show_say(format!("后台任务完成：{summary}"));
+                                            None
+                                        }
+                                    }
+                                    _ => Some(json!({
+                                        "type": "conversation.item.create",
+                                        "item": {
+                                            "type": "message",
+                                            "role": "user",
+                                            "content": [{ "type": "input_text", "text": note }]
+                                        }
+                                    })),
+                                };
+                                if let Some(m) = note_msg {
+                                    let _ = out_bg.send(Message::Text(m.to_string().into())).await;
+                                    if matches!(protocol, LiveProtocol::OpenAIRealtime | LiveProtocol::QwenRealtime) {
+                                        let _ = out_bg
+                                            .send(Message::Text(json!({ "type": "response.create" }).to_string().into()))
+                                            .await;
+                                    }
+                                }
+                            });
+                            json!({
+                                "ok": true,
+                                "task_id": tid,
+                                "state": "running",
+                                "note": "the planner is working; you will get a note when it ends"
+                            })
+                        }
+                    }
+                    other => json!({ "ok": false, "error": format!("unknown task op {other}") }),
                 }
             }
             other => json!({ "ok": false, "error": format!("unknown tool {other}") }),
         };
+
+        last_tool_ms.store(start_epoch.elapsed().as_millis() as u64, Ordering::Release);
+
+        // Clean up handle registration and skip replying if server explicitly cancelled this call
+        let was_cancelled = !call_id.is_empty()
+            && cancelled_calls
+                .lock()
+                .ok()
+                .is_some_and(|mut s| s.remove(&call_id));
+        let was_barged = !call_id.is_empty()
+            && barged_calls
+                .lock()
+                .ok()
+                .is_some_and(|mut s| s.remove(&call_id));
+        if !call_id.is_empty() {
+            if let Ok(mut map) = handles_inner.lock() {
+                map.remove(&call_id);
+            }
+        }
+        if was_cancelled || was_barged {
+            return;
+        }
 
         if !call_id.is_empty() {
             if let Ok(mut q) = answered.lock() {
@@ -1861,8 +4020,43 @@ fn dispatch_live_tool(
                 q.push_back((call_id.clone(), result.clone()));
             }
         }
+        if protocol == LiveProtocol::RimePrism {
+            if let Some(pctx) = prism_ctx {
+                let output = result.to_string();
+                let ready_status = pctx
+                    .finished
+                    .lock()
+                    .ok()
+                    .and_then(|fin| fin.get(&pctx.response_id).cloned());
+                if let Some(status) = ready_status {
+                    send_prism_tool_continuation(
+                        &out_tx,
+                        &call_id,
+                        &pctx.response_id,
+                        &output,
+                        &status,
+                        pctx.speak,
+                    )
+                    .await;
+                } else if let Ok(mut w) = pctx.waiting.lock() {
+                    w.push(PrismPendingTool {
+                        call_id,
+                        response_id: pctx.response_id,
+                        output,
+                        speak: pctx.speak,
+                    });
+                }
+                return;
+            }
+        }
         send_live_tool_response(protocol, &out_tx, &call_id, &name, &result).await;
     });
+
+    if !cid_key.is_empty() {
+        if let Ok(mut map) = tool_handles.lock() {
+            map.insert(cid_key, join.abort_handle());
+        }
+    }
 }
 
 async fn send_live_tool_response(
@@ -1894,7 +4088,7 @@ async fn send_live_tool_response(
             }
             ev
         }
-        LiveProtocol::OpenAIRealtime | LiveProtocol::QwenRealtime => json!({
+        LiveProtocol::OpenAIRealtime | LiveProtocol::QwenRealtime | LiveProtocol::RimePrism => json!({
             "type": "conversation.item.create",
             "item": {
                 "type": "function_call_output",
@@ -1902,6 +4096,7 @@ async fn send_live_tool_response(
                 "output": result.to_string()
             }
         }),
+        LiveProtocol::ElevenLabsLive => return,
     };
     let _ = out_tx.send(Message::Text(payload.to_string().into())).await;
     if matches!(protocol, LiveProtocol::OpenAIRealtime | LiveProtocol::QwenRealtime) {
@@ -1943,7 +4138,7 @@ pub async fn desktop_live_stop() -> Result<Value, String> {
 }
 
 // ============================================================================
-// Native CoreAudio Voice Session (Hands-Free VAD + PTT, Zero WKWebView!)
+// Native CoreAudio/WinMM Voice Session (Hands-Free VAD + PTT, Zero WKWebView!)
 // ============================================================================
 
 struct NativeVoiceState {
@@ -1970,10 +4165,10 @@ async fn stop_native_voice_internal() {
     }
 }
 
-/// Start native CoreAudio voice capture in Rust (immune to WKWebView App Nap & `ctx.resume()` bugs!):
+/// Start native audio voice capture in Rust (immune to WKWebView App Nap & `ctx.resume()` bugs!):
 /// - `kind == "live-vad"`: runs Freefall `EnergyVad` (320 ms pre-roll + 250 ms early STT + fan escape)
 ///   and dispatches recognized utterances directly to `desktop_agent::run_task`!
-/// - `kind == "ptt"`: keeps warm CoreAudio mic ready or starts immediately on `ptt_down` with 0 ms cold-start!
+/// - `kind == "ptt"`: keeps warm mic ready or starts immediately on `ptt_down` with 0 ms cold-start!
 #[tauri::command]
 pub async fn desktop_native_voice_start(
     app: AppHandle,
@@ -1986,7 +4181,8 @@ pub async fn desktop_native_voice_start(
     let is_live_vad = config.kind == "live-vad";
     let my_gen = NATIVE_VOICE_GEN.fetch_add(1, Ordering::AcqRel) + 1;
     let ptt_held = Arc::new(AtomicBool::new(!is_live_vad));
-    let ptt_buf: Arc<Mutex<Vec<i16>>> = Arc::new(Mutex::new(Vec::with_capacity(WIRE_SAMPLE_RATE as usize * 8)));
+    let ptt_buf: Arc<Mutex<Vec<i16>>> =
+        Arc::new(Mutex::new(Vec::with_capacity(WIRE_SAMPLE_RATE as usize * 8)));
     let cfg_arc = Arc::new(Mutex::new(config));
 
     let (pcm_tx, mut pcm_rx) = tokio::sync::mpsc::channel::<Vec<i16>>(256);
@@ -2043,8 +4239,6 @@ pub async fn desktop_native_voice_start(
                     if NATIVE_VOICE_GEN.load(Ordering::Acquire) != my_gen {
                         break;
                     }
-                    // When confirmation pill is open, pause auto-STT during active speaker playback
-                    // to guarantee TTS can NEVER self-approve a risky confirmation!
                     if desktop_audio::is_player_playing(Duration::from_millis(250)) {
                         continue;
                     }
@@ -2116,7 +4310,7 @@ pub async fn desktop_native_voice_start(
     Ok(json!({ "ok": true, "kind": if is_live_vad { "live-vad" } else { "ptt" } }))
 }
 
-/// Finish a native CoreAudio Push-to-Talk capture, transcribe & execute immediately.
+/// Finish a native Push-to-Talk capture, transcribe & execute immediately.
 #[tauri::command]
 pub async fn desktop_native_ptt_finish(app: AppHandle) -> Result<Value, String> {
     let (pcm, cfg) = {
@@ -2128,7 +4322,11 @@ pub async fn desktop_native_ptt_finish(app: AppHandle) -> Result<Value, String> 
         st.ptt_held.store(false, Ordering::Release);
         st.task.abort();
         desktop_audio::stop_mic();
-        let pcm = st.ptt_buf.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default();
+        let pcm = st
+            .ptt_buf
+            .lock()
+            .map(|mut b| std::mem::take(&mut *b))
+            .unwrap_or_default();
         let cfg = st.config.lock().ok().map(|c| c.clone());
         (pcm, cfg)
     };
@@ -2176,10 +4374,20 @@ async fn handle_native_transcript(app: AppHandle, text: String, cfg: Option<Nati
         return;
     }
     native_overlay::show_transcript(trimmed);
-    emit_live(&app, "transcript", true, Some("native-stt"), Some("user"), Some(trimmed), Some(true), None);
+    emit_live(
+        &app,
+        "transcript",
+        true,
+        Some("native-stt"),
+        Some("user"),
+        Some(trimmed),
+        Some(true),
+        None,
+    );
 
-    // Always allow stop / confirm / reject EVEN WHILE running!
-    let front = desktop_agent::frontmost_app_info().map(|(n, _)| n).unwrap_or_default();
+    let front = desktop_agent::frontmost_app_info()
+        .map(|(n, _)| n)
+        .unwrap_or_default();
     if let Some(instant) = desktop_agent::parse_instant_command_for_app(trimmed, &front) {
         match instant {
             desktop_agent::InstantAction::Confirm(approved) => {
@@ -2194,7 +4402,6 @@ async fn handle_native_transcript(app: AppHandle, text: String, cfg: Option<Nati
         }
     }
     if desktop_agent::is_running() {
-        // Ignore stray room speech while a task is already running (only stop/confirm/reject interrupt!)
         return;
     }
 
@@ -2289,5 +4496,83 @@ mod tests {
         // Ordinal "second result" picks Result Beta
         let m2 = match_ax_target("second result", &elements).expect("should match second result");
         assert_eq!(m2.label, "Result Beta");
+    }
+
+    #[test]
+    fn live_fallback_and_gemini_setup_match_freefall() {
+        let chain = live_fallback_specs("gemini-duplex:gemini-live-duplex-1");
+        assert_eq!(chain[0], (LiveProtocol::GeminiDuplex, "gemini-live-duplex-1".into()));
+        assert_eq!(chain[1], (LiveProtocol::GeminiBidi, "gemini-live-1".into()));
+        assert_eq!(chain[2], (LiveProtocol::GeminiBidi, "gemini-4-live".into()));
+
+        // Gemini Bidi MUST always request AUDIO modality + sessionResumption + outputAudioTranscription
+        let setup = build_gemini_bidi_setup("gemini-live-1", "sys", Some("handle_abc"));
+        assert_eq!(setup.pointer("/setup/generationConfig/responseModalities/0"), Some(&json!("AUDIO")));
+        assert_eq!(setup.pointer("/setup/sessionResumption/handle"), Some(&json!("handle_abc")));
+        assert!(setup.pointer("/setup/outputAudioTranscription").is_some());
+    }
+
+    #[test]
+    fn openai_image_chain_retires_crops_before_base_on_rebase() {
+        let mut chain = OpenAiImageChain::new();
+        assert!(!chain.prefers_crops(), "must send full frame before any crop");
+        let m1 = chain.build_messages("BASE", None, false);
+        assert_eq!(m1.len(), 1);
+        assert!(chain.prefers_crops());
+        let m2 = chain.build_messages("CROP", Some("Screen update"), true);
+        assert_eq!(m2.len(), 1);
+        assert!(!chain.prefers_crops(), "keep_images=2 means next update must rebase");
+        let m3 = chain.build_messages("NEWBASE", None, false);
+        // Create NEWBASE + delete CROP (img_000002) first + delete BASE (img_000001) second!
+        assert_eq!(m3.len(), 3);
+        assert_eq!(m3[1]["item_id"], json!("img_000002"));
+        assert_eq!(m3[2]["item_id"], json!("img_000001"));
+        assert!(chain.prefers_crops());
+    }
+
+    #[test]
+    fn proxy_url_parser_and_loopback_bypass() {
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(!is_loopback_host("generativelanguage.googleapis.com"));
+        assert_eq!(
+            parse_http_proxy_url("http://127.0.0.1:7890"),
+            Some(("127.0.0.1".into(), 7890, None))
+        );
+        assert_eq!(parse_http_proxy_url("socks5://127.0.0.1:7891"), None);
+    }
+
+    #[test]
+    fn elevenlabs_and_rime_prism_protocol_parsing_and_setup() {
+        assert_eq!(
+            LiveProtocol::parse("elevenlabs-live:scribe-v2+flash-v2.5"),
+            (LiveProtocol::ElevenLabsLive, "scribe-v2+flash-v2.5".into())
+        );
+        assert_eq!(
+            LiveProtocol::parse("rime-prism:prism"),
+            (LiveProtocol::RimePrism, "prism".into())
+        );
+        let setup = build_rime_prism_setup("base prompt");
+        assert_eq!(setup["type"], json!("session.update"));
+        assert_eq!(setup.pointer("/session/voice"), Some(&json!("aurora")));
+        let tools = setup.pointer("/session/tools").and_then(Value::as_array).unwrap();
+        assert!(tools.iter().any(|t| t["name"] == json!("see")));
+        assert!(tools.iter().any(|t| t["name"] == json!("act")));
+
+        let ctx = format_prism_screen_context(
+            "Safari",
+            &[AxElementItem {
+                id: 1,
+                role: "button".into(),
+                name: "Search".into(),
+                layer: None,
+                px: 10.0,
+                py: 10.0,
+                pw: 50.0,
+                ph: 20.0,
+            }],
+        );
+        assert!(ctx.contains("Active app: Safari"));
+        assert!(ctx.contains("Search"));
     }
 }

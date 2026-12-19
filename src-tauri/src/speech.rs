@@ -54,14 +54,25 @@ const DEFAULT_MODEL_NAME: &str = "bigmodel";
 const DEFAULT_OPENAI_MODEL: &str = "step-asr";
 const DEFAULT_ARK_PROVIDER: &str = "volcengine";
 
-const TRANSPORTS: [&str; 6] = [
+const TRANSPORTS: [&str; 7] = [
     "volcengine-speech",
+    "elevenlabs-scribe",
     "ark-audio",
     "openai-compat",
     "qwen-omni",
     "gemini-audio",
     "local-whisper",
 ];
+
+const ELEVENLABS_STT_URL: &str = "https://api.elevenlabs.io/v1/speech-to-text";
+#[cfg(desktop)]
+const ELEVENLABS_DEFAULT_VOICE_ID: &str = "JBFqnCBsd6RMkjVDRZzb";
+#[cfg(desktop)]
+const ELEVENLABS_TTS_MODEL: &str = "eleven_flash_v2_5";
+#[cfg(desktop)]
+const RIME_CODA_URL: &str = "https://coda.api.rime.ai/";
+#[cfg(desktop)]
+const RIME_DEFAULT_SPEAKER: &str = "celeste";
 
 fn speech_http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
@@ -76,7 +87,7 @@ fn speech_http_client() -> &'static reqwest::Client {
     })
 }
 const AUTH_MODES: [&str; 2] = ["api-key", "app-token"];
-const TTS_MODES: [&str; 3] = ["off", "system", "volcengine"];
+const TTS_MODES: [&str; 5] = ["off", "system", "volcengine", "elevenlabs", "rime"];
 
 const KNOWN_KEYS: [&str; 17] = [
     "transport",
@@ -259,6 +270,14 @@ fn has_provider_key(provider: &str) -> bool {
 
 pub fn has_volcengine_speech_key() -> bool {
     has_provider_key(DEFAULT_PROVIDER_ID)
+}
+
+pub fn has_elevenlabs_key() -> bool {
+    any_provider_key("elevenlabs").is_some()
+}
+
+pub fn has_rime_key() -> bool {
+    any_provider_key("rime").is_some()
 }
 
 fn models_provider_base_url(provider: &str) -> Option<String> {
@@ -526,6 +545,8 @@ pub async fn transcribe_audio(
         .unwrap_or_else(|| {
             if has_volc_speech {
                 "volcengine-speech"
+            } else if any_provider_key("elevenlabs").is_some() {
+                "elevenlabs-scribe"
             } else if any_provider_key(ark_provider).is_some() && stored.get("appid").is_none() {
                 "ark-audio"
             } else if any_provider_key("qwen").is_some() {
@@ -540,6 +561,7 @@ pub async fn transcribe_audio(
     let format = audio_format(mime);
     let client = speech_http_client();
     match transport {
+        "elevenlabs-scribe" => transcribe_elevenlabs_scribe(client, &stored, audio_base64, mime, &format).await,
         "qwen-omni" => transcribe_qwen_omni(client, audio_base64, &format).await,
         "gemini-audio" => transcribe_gemini_audio(client, audio_base64, mime).await,
         "local-whisper" => {
@@ -556,6 +578,88 @@ pub async fn transcribe_audio(
         "ark-audio" => transcribe_ark_audio(client, &stored, audio_base64, &format).await,
         _ => transcribe_volcengine_flash(client, &stored, audio_base64, &format).await,
     }
+}
+
+/// 复用 Orbit 已配置的 ElevenLabs Key，调用官方 Scribe v2 (`POST /v1/speech-to-text`) 语音转写。
+async fn transcribe_elevenlabs_scribe(
+    client: &reqwest::Client,
+    stored: &Value,
+    audio_base64: String,
+    mime: &str,
+    format: &str,
+) -> Result<Value, String> {
+    let key = any_provider_key("elevenlabs")
+        .ok_or_else(|| "未找到 Orbit 已保存的 ElevenLabs API Key".to_string())?;
+    let audio = base64::engine::general_purpose::STANDARD
+        .decode(audio_base64.as_bytes())
+        .map_err(|e| format!("录音数据无法解码：{e}"))?;
+
+    let ext = if format.is_empty() { "wav" } else { format };
+    let boundary = format!("orbit-el-{}", Uuid::new_v4().simple());
+    let mut body = Vec::with_capacity(audio.len() + 640);
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model_id\"\r\n\r\nscribe_v2\r\n"
+        )
+        .as_bytes(),
+    );
+    if let Some(lang) = stored
+        .get("language")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty() && *v != "auto")
+    {
+        let code = if lang.eq_ignore_ascii_case("zh") {
+            "zho"
+        } else if lang.eq_ignore_ascii_case("en") {
+            "eng"
+        } else {
+            lang
+        };
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"language_code\"\r\n\r\n{code}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.{ext}\"\r\nContent-Type: {mime}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&audio);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+    let response = client
+        .post(ELEVENLABS_STT_URL)
+        .header("xi-api-key", &key)
+        .header(
+            reqwest::header::CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("ElevenLabs Scribe 语音转写请求失败：{e}"))?;
+    let status = response.status();
+    let raw = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "ElevenLabs Scribe 语音转写失败（{status}）：{}",
+            truncate(&raw)
+        ));
+    }
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("解析 ElevenLabs Scribe 响应失败：{e}"))?;
+    let raw_text = parsed.get("text").and_then(Value::as_str).unwrap_or("");
+    let text = clean_stt_transcript(raw_text);
+    Ok(json!({
+        "text": text,
+        "noSpeech": text.is_empty(),
+        "transport": "elevenlabs-scribe",
+        "model": "scribe_v2"
+    }))
 }
 
 /// 复用 Orbit 已配置的 qwen Key，调用 qwen3.5-omni-flash 原生音频转写（国内直连）。
@@ -811,7 +915,7 @@ fn pick_volcengine_audio_model(provider: &str) -> Option<String> {
 
 /// 复用 Orbit 已保存的火山方舟 Ark Key，经 Doubao-Seed 音频多模态极速直连转写（thinking: disabled，~600ms）。
 /// Filters silence markers, non-speech tags, and LLM silence hallucinations (e.g. "空。", "[SILENCE]", "嗯。").
-fn clean_stt_transcript(raw: &str) -> String {
+pub fn clean_stt_transcript(raw: &str) -> String {
     let mut s = raw
         .trim()
         .trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”' | '「' | '」' | '`'))
@@ -1626,10 +1730,9 @@ pub fn speak_with_rate(text: &str, rate: f64) {
     }
 }
 
-/// Speak using the configured or overridden TTS mode (`"off"` | `"system"` | `"volcengine"`).
-/// When `"volcengine"` is active on desktop, streams 24 kHz PCM straight into CoreAudio
-/// (`desktop_audio::play_pcm24k`) with instant barge-in cancellation; falls back to `say` if
-/// Volcengine fails before first audio plays.
+/// Speak using the configured or overridden TTS mode (`"off"` | `"system"` | `"volcengine"` | `"elevenlabs"` | `"rime"`).
+/// When `"volcengine"`, `"elevenlabs"`, or `"rime"` is active on desktop, streams 24 kHz PCM straight into CoreAudio/WinMM
+/// (`desktop_audio::play_pcm24k`) with instant barge-in cancellation; falls back to OS speech if streaming fails before first audio plays.
 pub fn speak_with_mode_and_rate(text: &str, mode_override: Option<&str>, rate: f64) {
     let sentence: String = text.trim().chars().take(240).collect();
     if sentence.is_empty() {
@@ -1658,9 +1761,14 @@ pub fn speak_with_mode_and_rate(text: &str, mode_override: Option<&str>, rate: f
         let _ = stop_local_tts();
         let my_gen = TTS_GEN.load(std::sync::atomic::Ordering::Acquire);
         tauri::async_runtime::spawn(async move {
-            if let Err(err) = stream_volcengine_tts_to_coreaudio(&sentence, rate, my_gen).await {
+            let res = match mode.as_str() {
+                "elevenlabs" => stream_elevenlabs_tts_to_coreaudio(&sentence, rate, my_gen).await,
+                "rime" => stream_rime_tts_to_coreaudio(&sentence, rate, my_gen).await,
+                _ => stream_volcengine_tts_to_coreaudio(&sentence, rate, my_gen).await,
+            };
+            if let Err(err) = res {
                 if TTS_GEN.load(std::sync::atomic::Ordering::Acquire) == my_gen {
-                    log::warn!("[speech] Volcengine streaming TTS failed ({err}), falling back to system say");
+                    log::warn!("[speech] {mode} streaming TTS failed ({err}), falling back to system say");
                     speak_with_rate(&sentence, rate);
                 }
             }
@@ -1670,6 +1778,126 @@ pub fn speak_with_mode_and_rate(text: &str, mode_override: Option<&str>, rate: f
     {
         speak_with_rate(&sentence, rate);
     }
+}
+
+/// Align raw streaming HTTP PCM16LE chunks to 2-byte sample boundaries so odd-length
+/// network packets never swap endianness and cause static bursts.
+#[cfg(any(desktop, test))]
+fn align_pcm16_chunk(rem: &mut Option<u8>, chunk: &[u8]) -> Vec<u8> {
+    if chunk.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(chunk.len() + usize::from(rem.is_some()));
+    if let Some(b) = rem.take() {
+        out.push(b);
+    }
+    out.extend_from_slice(chunk);
+    if out.len() % 2 == 1 {
+        *rem = out.pop();
+    }
+    out
+}
+
+/// Stream ElevenLabs Flash v2.5 (`eleven_flash_v2_5`, ~75ms TTFB, full Chinese + English)
+/// raw 24 kHz PCM straight into CoreAudio/WinMM (`desktop_audio::play_pcm24k`).
+#[cfg(desktop)]
+async fn stream_elevenlabs_tts_to_coreaudio(sentence: &str, rate: f64, my_gen: u64) -> Result<(), String> {
+    let key = any_provider_key("elevenlabs")
+        .ok_or_else(|| "未找到 Orbit 已保存的 ElevenLabs API Key".to_string())?;
+    let stored = read_stored();
+    let voice_id = stored
+        .get("ttsSpeaker")
+        .and_then(Value::as_str)
+        .filter(|v| !v.is_empty() && v.len() >= 12 && v.chars().all(|c| c.is_ascii_alphanumeric()))
+        .unwrap_or(ELEVENLABS_DEFAULT_VOICE_ID);
+    // ElevenLabs `voice_settings.speed` accepts 0.7..=1.2 per official docs
+    let speed = rate.clamp(0.7, 1.2);
+    let url = format!(
+        "https://api.elevenlabs.io/v1/text-to-speech/{voice_id}/stream?output_format=pcm_24000&optimize_streaming_latency=3"
+    );
+    let body = json!({
+        "text": sentence,
+        "model_id": ELEVENLABS_TTS_MODEL,
+        "voice_settings": {
+            "stability": 0.5,
+            "similarity_boost": 0.75,
+            "speed": speed
+        }
+    });
+    let mut resp = speech_http_client()
+        .post(&url)
+        .header("xi-api-key", &key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("ElevenLabs 流式语音合成失败：{e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let raw = resp.text().await.unwrap_or_default();
+        return Err(format!("ElevenLabs 语音合成失败（{status}）：{}", truncate(&raw)));
+    }
+    let mut rem: Option<u8> = None;
+    let mut played_any = false;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if TTS_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+            return Ok(());
+        }
+        let aligned = align_pcm16_chunk(&mut rem, &chunk);
+        if !aligned.is_empty() {
+            crate::desktop_audio::play_pcm24k(&aligned)?;
+            played_any = true;
+        }
+    }
+    if !played_any {
+        return Err("ElevenLabs 流式语音合成未返回 PCM 数据".into());
+    }
+    Ok(())
+}
+
+/// Stream Rime Coda (`https://coda.api.rime.ai/`, `Accept: audio/pcm`, `samplingRate: 24000`)
+/// raw 24 kHz PCM straight into CoreAudio/WinMM (`desktop_audio::play_pcm24k`).
+#[cfg(desktop)]
+async fn stream_rime_tts_to_coreaudio(sentence: &str, rate: f64, my_gen: u64) -> Result<(), String> {
+    let key = any_provider_key("rime")
+        .ok_or_else(|| "未找到 Orbit 已保存的 Rime API Key".to_string())?;
+    // Rime `speedAlpha`: < 1.0 is faster, > 1.0 is slower
+    let speed_alpha = (1.0 / rate.clamp(0.6, 1.8)).clamp(0.5, 1.8);
+    let body = json!({
+        "modelId": "coda",
+        "speaker": RIME_DEFAULT_SPEAKER,
+        "text": sentence,
+        "samplingRate": 24000,
+        "speedAlpha": speed_alpha
+    });
+    let mut resp = speech_http_client()
+        .post(RIME_CODA_URL)
+        .header("Authorization", format!("Bearer {key}"))
+        .header("Accept", "audio/pcm")
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Rime 流式语音合成失败：{e}"))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let raw = resp.text().await.unwrap_or_default();
+        return Err(format!("Rime 语音合成失败（{status}）：{}", truncate(&raw)));
+    }
+    let mut rem: Option<u8> = None;
+    let mut played_any = false;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if TTS_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+            return Ok(());
+        }
+        let aligned = align_pcm16_chunk(&mut rem, &chunk);
+        if !aligned.is_empty() {
+            crate::desktop_audio::play_pcm24k(&aligned)?;
+            played_any = true;
+        }
+    }
+    if !played_any {
+        return Err("Rime 流式语音合成未返回 PCM 数据".into());
+    }
+    Ok(())
 }
 
 #[cfg(desktop)]
@@ -1801,8 +2029,18 @@ pub async fn speech_speak(
     {
         let _ = stop_local_tts();
         let my_gen = TTS_GEN.load(std::sync::atomic::Ordering::Acquire);
-        stream_volcengine_tts_to_coreaudio(&sentence, rate.unwrap_or(1.0), my_gen).await?;
-        Ok(json!({ "mode": "streamed" }))
+        match mode {
+            "elevenlabs" => {
+                stream_elevenlabs_tts_to_coreaudio(&sentence, rate.unwrap_or(1.0), my_gen).await?;
+            }
+            "rime" => {
+                stream_rime_tts_to_coreaudio(&sentence, rate.unwrap_or(1.0), my_gen).await?;
+            }
+            _ => {
+                stream_volcengine_tts_to_coreaudio(&sentence, rate.unwrap_or(1.0), my_gen).await?;
+            }
+        }
+        Ok(json!({ "mode": "streamed", "engine": mode }))
     }
     #[cfg(not(desktop))]
     {
@@ -2036,5 +2274,25 @@ mod tests {
         assert_eq!(clean_stt_transcript("嗯。"), "");
         assert_eq!(clean_stt_transcript("停"), "停");
         assert_eq!(clean_stt_transcript("关闭计算器。"), "关闭计算器。");
+    }
+
+    #[test]
+    fn elevenlabs_and_rime_modes_validate_and_align_odd_pcm_chunks() {
+        let el = saved(
+            &json!({}),
+            json!({ "transport": "elevenlabs-scribe", "ttsMode": "elevenlabs" }),
+        );
+        assert_eq!(el["transport"], json!("elevenlabs-scribe"));
+        assert_eq!(el["ttsMode"], json!("elevenlabs"));
+        let rime = saved(&json!({}), json!({ "ttsMode": "rime" }));
+        assert_eq!(rime["ttsMode"], json!("rime"));
+
+        let mut rem = None;
+        let a = align_pcm16_chunk(&mut rem, &[1, 2, 3]);
+        assert_eq!(a, vec![1, 2]);
+        assert_eq!(rem, Some(3));
+        let b = align_pcm16_chunk(&mut rem, &[4, 5, 6]);
+        assert_eq!(b, vec![3, 4, 5, 6]);
+        assert_eq!(rem, None);
     }
 }

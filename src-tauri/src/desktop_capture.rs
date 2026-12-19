@@ -29,6 +29,10 @@ pub struct CapturedDesktopFrame {
     pub seq: u64,
     pub captured_at: Instant,
     pub jpeg: Vec<u8>,
+    /// 256×160 luma grid (40 KB) sampled right from BGRA before JPEG encoding.
+    /// Enables 0.03 ms diffing against the last frame sent to Live (Freefall `diff_box`)
+    /// without re-decoding JPEG on every tick!
+    pub luma_grid: Arc<[u8]>,
     pub width: u32,
     pub height: u32,
     pub display_id: u32,
@@ -158,10 +162,103 @@ impl FrameGate {
         Some([x, y, x2.saturating_sub(x).max(1), y2.saturating_sub(y).max(1)])
     }
 
+    /// Exact Rust port of Freefall `live/agent.py:diff_box(prev, cur)` on the 256×160 luma grid.
+    /// Returns `(changed_area_fraction_0_to_1, Some([x, y, w, h]))` in frame pixels,
+    /// or `(0.0, None)` when nothing changed beyond `threshold`.
+    /// When `prev` is `None` (initial frame!) or sizes mismatch, always returns `(1.0, full_rect)`.
+    pub fn diff_grids(
+        prev: Option<&[u8]>,
+        cur: &[u8],
+        width: u32,
+        height: u32,
+        threshold: i32,
+    ) -> (f64, Option<[u32; 4]>) {
+        if width == 0 || height == 0 || cur.is_empty() {
+            return (0.0, None);
+        }
+        let Some(prev) = prev else {
+            return (1.0, Some([0, 0, width, height]));
+        };
+        if prev.len() != cur.len() || cur.len() != Self::COLS * Self::ROWS {
+            return (1.0, Some([0, 0, width, height]));
+        }
+        let mut min_c = usize::MAX;
+        let mut min_r = usize::MAX;
+        let mut max_c: isize = -1;
+        let mut max_r: isize = -1;
+        for (i, (&c_val, &p_val)) in cur.iter().zip(prev.iter()).enumerate() {
+            if (i32::from(c_val) - i32::from(p_val)).abs() > threshold {
+                let r = i / Self::COLS;
+                let c = i % Self::COLS;
+                min_c = min_c.min(c);
+                max_c = max_c.max(c as isize);
+                min_r = min_r.min(r);
+                max_r = max_r.max(r as isize);
+            }
+        }
+        if max_c < 0 {
+            return (0.0, None);
+        }
+        let box_cols = (max_c as usize + 1).saturating_sub(min_c);
+        let box_rows = (max_r as usize + 1).saturating_sub(min_r);
+        let frac = (box_cols * box_rows) as f64 / (Self::COLS * Self::ROWS) as f64;
+        let cw = f64::from(width) / Self::COLS as f64;
+        let rh = f64::from(height) / Self::ROWS as f64;
+        let x = (min_c as f64 * cw).floor().max(0.0) as u32;
+        let y = (min_r as f64 * rh).floor().max(0.0) as u32;
+        let x2 = (((max_c as usize + 1) as f64 * cw).ceil() as u32).min(width);
+        let y2 = (((max_r as usize + 1) as f64 * rh).ceil() as u32).min(height);
+        (frac, Some([x, y, x2.saturating_sub(x).max(1), y2.saturating_sub(y).max(1)]))
+    }
+
     #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.last = None;
     }
+}
+
+/// Crop a `[x, y, w, h]` region from a JPEG frame with optional outward padding and upscaling
+/// (powers Freefall's `inspect X Y W H` zoom and OpenAI Realtime changed-region cropping).
+pub fn crop_jpeg_region(
+    jpeg: &[u8],
+    box_xywh: [u32; 4],
+    pad: u32,
+    upscale_max_edge: Option<u32>,
+    quality: u8,
+) -> Option<(Vec<u8>, u32, u32, [u32; 4])> {
+    use image::imageops::FilterType;
+    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
+    let iw = img.width();
+    let ih = img.height();
+    if iw == 0 || ih == 0 {
+        return None;
+    }
+    let x0 = box_xywh[0].saturating_sub(pad).min(iw.saturating_sub(1));
+    let y0 = box_xywh[1].saturating_sub(pad).min(ih.saturating_sub(1));
+    let x1 = box_xywh[0].saturating_add(box_xywh[2]).saturating_add(pad).min(iw);
+    let y1 = box_xywh[1].saturating_add(box_xywh[3]).saturating_add(pad).min(ih);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let mut cropped = img.crop_imm(x0, y0, cw, ch);
+    if let Some(target_edge) = upscale_max_edge {
+        let longest = cw.max(ch).max(1);
+        let scale = (f64::from(target_edge) / f64::from(longest)).min(4.0);
+        if scale > 1.05 {
+            let nw = ((f64::from(cw) * scale).round() as u32).max(1);
+            let nh = ((f64::from(ch) * scale).round() as u32).max(1);
+            cropped = cropped.resize(nw, nh, FilterType::Triangle);
+        }
+    }
+    let rgb = cropped.to_rgb8();
+    let out_w = rgb.width();
+    let out_h = rgb.height();
+    let mut out = Vec::with_capacity(32 * 1024);
+    let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality.clamp(40, 95));
+    enc.encode(rgb.as_raw(), out_w, out_h, image::ExtendedColorType::Rgb8).ok()?;
+    Some((out, out_w, out_h, [x0, y0, cw, ch]))
 }
 
 /// Black out password / secure field rectangles directly in a BGRA buffer (2px outward margin).
@@ -818,12 +915,14 @@ mod macos {
                 bounds.size.height,
                 &mask,
             );
+            let luma_grid: Arc<[u8]> = FrameGate::sample_bgra(&bgra, dst_w as usize, dst_h as usize, bytes_per_row).into();
             let jpeg = encode_bgra_jpeg(&bgra, dst_w as usize, dst_h as usize, bytes_per_row, DEFAULT_JPEG_QUALITY)
                 .ok_or_else(|| "JPEG 编码失败".to_string())?;
             Ok(CapturedDesktopFrame {
                 seq: 0,
                 captured_at: Instant::now(),
                 jpeg,
+                luma_grid,
                 width: dst_w,
                 height: dst_h,
                 display_id,
@@ -928,6 +1027,7 @@ mod macos {
         }
         let slice = std::slice::from_raw_parts(base, stride * height);
         let grid = FrameGate::sample_bgra(slice, width, height, stride);
+        let luma_arc: Arc<[u8]> = grid.clone().into();
         let changed_rect = shared
             .gate
             .lock()
@@ -956,8 +1056,8 @@ mod macos {
             }
         };
 
-        let jpeg = if mask_rects.is_empty() {
-            encode_bgra_jpeg(slice, width, height, stride, DEFAULT_JPEG_QUALITY)
+        let (jpeg, final_luma) = if mask_rects.is_empty() {
+            (encode_bgra_jpeg(slice, width, height, stride, DEFAULT_JPEG_QUALITY), luma_arc)
         } else {
             let mut copy = slice.to_vec();
             redact_bgra_rects(
@@ -971,7 +1071,8 @@ mod macos {
                 shared.logical_h,
                 &mask_rects,
             );
-            encode_bgra_jpeg(&copy, width, height, stride, DEFAULT_JPEG_QUALITY)
+            let redacted_luma: Arc<[u8]> = FrameGate::sample_bgra(&copy, width, height, stride).into();
+            (encode_bgra_jpeg(&copy, width, height, stride, DEFAULT_JPEG_QUALITY), redacted_luma)
         };
         CVPixelBufferUnlockBaseAddress(pb_ptr, 1);
 
@@ -983,6 +1084,7 @@ mod macos {
             seq: 0,
             captured_at: now,
             jpeg,
+            luma_grid: final_luma,
             width: width as u32,
             height: height as u32,
             display_id: shared.display_id,
@@ -1623,10 +1725,12 @@ mod win32 {
             }
         }
 
+        let luma_grid: Arc<[u8]> = FrameGate::sample_bgra(&scaled, dw as usize, dh as usize, dw as usize * 4).into();
         let jpeg = encode_bgra_jpeg(&scaled, dw, dh)?;
         Ok(Some(CapturedDesktopFrame {
             seq: 0,
             jpeg,
+            luma_grid,
             width: dw,
             height: dh,
             display_id: disp_id,
@@ -1757,5 +1861,37 @@ mod tests {
     fn scaled_size_fits_max_edge_without_upscaling() {
         assert_eq!(scaled_frame_size(3456, 2234, 1280), (1280, 826));
         assert_eq!(scaled_frame_size(800, 600, 1280), (800, 600));
+    }
+
+    #[test]
+    fn diff_grids_always_sends_first_frame_and_catches_changes_across_heartbeats() {
+        let w = 640usize;
+        let h = 400usize;
+        let mut buf = vec![80u8; w * h * 4];
+        let g1 = FrameGate::sample_bgra(&buf, w, h, w * 4);
+        // First frame (prev = None) ALWAYS returns full change (never drops initial screen!)
+        let (frac1, rect1) = FrameGate::diff_grids(None, &g1, w as u32, h as u32, 16);
+        assert_eq!(frac1, 1.0);
+        assert_eq!(rect1, Some([0, 0, w as u32, h as u32]));
+
+        // Identical frame returns (0.0, None)
+        let (frac_same, rect_same) = FrameGate::diff_grids(Some(&g1), &g1, w as u32, h as u32, 16);
+        assert_eq!(frac_same, 0.0);
+        assert_eq!(rect_same, None);
+
+        // Localized edit compared against last SENT grid still triggers even on a later heartbeat!
+        for y in 40..80 {
+            for x in 60..140 {
+                let o = (y * w + x) * 4;
+                buf[o] = 240;
+                buf[o + 1] = 240;
+                buf[o + 2] = 240;
+            }
+        }
+        let g2 = FrameGate::sample_bgra(&buf, w, h, w * 4);
+        let (frac2, rect2) = FrameGate::diff_grids(Some(&g1), &g2, w as u32, h as u32, 16);
+        assert!(frac2 > 0.0 && frac2 < 0.25, "expected localized frac, got {frac2}");
+        let r = rect2.expect("localized change box");
+        assert!(r[0] <= 65 && r[0] + r[2] >= 135);
     }
 }

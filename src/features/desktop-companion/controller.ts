@@ -26,7 +26,7 @@ export type VoiceEngineMode = "ptt" | "live-vad" | "realtime-live";
 export type CursorSpeedPreset = "slow" | "normal" | "fast";
 export type ActionSpeedPreset = "careful" | "normal" | "fast";
 export type TakeoverPreset = "off" | "standard" | "sensitive";
-export type TtsMode = "system" | "volcengine" | "off";
+export type TtsMode = "system" | "volcengine" | "elevenlabs" | "rime" | "off";
 export type SttLanguage = "auto" | "zh" | "en";
 
 interface VisionModelOption {
@@ -148,12 +148,12 @@ const COMPANION_KILL_EVENT = "orbit:companion-kill";
 const COMPANION_TAKEOVER_EVENT = "orbit:companion-takeover";
 
 const DEFAULT_PREFS: PersistedPrefs = {
-  prefsVersion: 3,
+  prefsVersion: 4,
   mode: "drive",
   voiceEngine: "ptt",
   liveMode: false,
-  liveProvider: "",
-  liveSpeak: false,
+  liveProvider: "gemini-duplex:gemini-live-duplex-1",
+  liveSpeak: true,
   minimizeOnStart: true,
   showBuddy: true,
   followPointer: true,
@@ -167,12 +167,12 @@ const DEFAULT_PREFS: PersistedPrefs = {
   confirmTimeoutSecs: 10,
   ttsMode: "system",
   ttsRate: 1.05,
-  sttMode: "ark-audio",
+  sttMode: "elevenlabs-scribe",
   sttLanguage: "auto",
   earlyTranscribe: true,
   talkShortcut: DEFAULT_TALK_SHORTCUT,
-  provider: "volcengine",
-  model: "doubao-seed-2-0-mini-260428",
+  provider: "github-copilot",
+  model: "claude-haiku-5.5",
   useAxElements: true,
   streamPlanner: true,
   fastThinkingOff: true,
@@ -210,11 +210,25 @@ function loadPersistedPrefs(): PersistedPrefs {
     const pickEnum = <T extends string>(v: unknown, valid: readonly T[], fallback: T): T =>
       typeof v === "string" && (valid as readonly string[]).includes(v) ? (v as T) : fallback;
 
-    const rawProvider = pickStr(parsed.provider, DEFAULT_PREFS.provider);
+    let rawProvider = pickStr(parsed.provider, DEFAULT_PREFS.provider);
     let rawModel = pickStr(parsed.model, DEFAULT_PREFS.model);
     const savedVer = typeof parsed.prefsVersion === "number" ? parsed.prefsVersion : 1;
-    if (rawProvider === "volcengine" && rawModel === "doubao-seed-2-1-turbo-260628") {
+    // Never route Desktop Companion through `dcloud`
+    if (rawProvider.toLowerCase() === "dcloud") {
+      rawProvider = DEFAULT_PREFS.provider;
       rawModel = DEFAULT_PREFS.model;
+    }
+    if (rawProvider === "volcengine" && rawModel === "doubao-seed-2-1-turbo-260628") {
+      rawModel = "doubao-seed-2-0-mini-260428";
+    }
+    let rawLiveProvider = pickStr(parsed.liveProvider, DEFAULT_PREFS.liveProvider);
+    if (
+      savedVer < 4 &&
+      (rawLiveProvider.startsWith("qwen-realtime:") ||
+        rawLiveProvider === "openai-realtime:gpt-4o-realtime-preview")
+    ) {
+      // Upgrade stale/experimental legacy Live defaults so Google Duplex / ElevenLabs Live is auto-selected
+      rawLiveProvider = "";
     }
 
     const legacyLive = savedVer < 2 ? false : pickBool(parsed.liveMode, DEFAULT_PREFS.liveMode);
@@ -225,12 +239,12 @@ function loadPersistedPrefs(): PersistedPrefs {
     );
 
     return {
-      prefsVersion: 3,
+      prefsVersion: 4,
       mode: pickEnum(parsed.mode, ["drive", "guide", "dry-run"] as const, DEFAULT_PREFS.mode),
       voiceEngine,
       liveMode: voiceEngine !== "ptt",
-      liveProvider: pickStr(parsed.liveProvider, DEFAULT_PREFS.liveProvider),
-      liveSpeak: pickBool(parsed.liveSpeak, DEFAULT_PREFS.liveSpeak),
+      liveProvider: rawLiveProvider,
+      liveSpeak: savedVer < 4 ? true : pickBool(parsed.liveSpeak, DEFAULT_PREFS.liveSpeak),
       minimizeOnStart: pickBool(parsed.minimizeOnStart, DEFAULT_PREFS.minimizeOnStart),
       showBuddy: pickBool(parsed.showBuddy, DEFAULT_PREFS.showBuddy),
       followPointer: pickBool(parsed.followPointer, DEFAULT_PREFS.followPointer),
@@ -246,7 +260,11 @@ function loadPersistedPrefs(): PersistedPrefs {
       driveAllowed: pickBool(parsed.driveAllowed, DEFAULT_PREFS.driveAllowed),
       confirmRisky: pickBool(parsed.confirmRisky, DEFAULT_PREFS.confirmRisky),
       confirmTimeoutSecs: pickNum(parsed.confirmTimeoutSecs, 3, 30, DEFAULT_PREFS.confirmTimeoutSecs),
-      ttsMode: pickEnum(parsed.ttsMode, ["system", "volcengine", "off"] as const, DEFAULT_PREFS.ttsMode),
+      ttsMode: pickEnum(
+        parsed.ttsMode,
+        ["system", "volcengine", "elevenlabs", "rime", "off"] as const,
+        DEFAULT_PREFS.ttsMode,
+      ),
       ttsRate: pickNum(parsed.ttsRate, 0.6, 1.6, DEFAULT_PREFS.ttsRate),
       sttMode: pickStr(parsed.sttMode, DEFAULT_PREFS.sttMode),
       sttLanguage: pickEnum(parsed.sttLanguage, ["auto", "zh", "en"] as const, DEFAULT_PREFS.sttLanguage),
@@ -318,7 +336,7 @@ class DesktopCompanionController {
     };
     this.set(normalizedPatch);
     const persisted: PersistedPrefs = {
-      prefsVersion: 3,
+      prefsVersion: 4,
       mode: this.snap.mode,
       voiceEngine: this.snap.voiceEngine,
       liveMode: this.snap.liveMode,
@@ -878,6 +896,40 @@ class DesktopCompanionController {
   resetDefaults() {
     this.savePrefs({ ...DEFAULT_PREFS }, true);
     void this.setTalkShortcut(DEFAULT_PREFS.talkShortcut);
+  }
+
+  /** Apply the optimal Freefall-parity fast combo based on currently authenticated local providers. */
+  applyRecommendedFastPreset() {
+    const caps = this.snap.capabilities;
+    const provider = caps?.defaultProvider || DEFAULT_PREFS.provider;
+    const model = caps?.defaultModel || DEFAULT_PREFS.model;
+    const liveProvider =
+      caps?.defaultLive ||
+      caps?.liveOptions.find((l) => l.ready)?.id ||
+      DEFAULT_PREFS.liveProvider;
+    const sttMode = caps?.defaultStt || DEFAULT_PREFS.sttMode;
+    const hasElevenLabs = caps?.liveOptions.some((l) => l.id.startsWith("elevenlabs") && l.ready);
+    const ttsMode: TtsMode = hasElevenLabs ? "elevenlabs" : "system";
+    this.savePrefs(
+      {
+        voiceEngine: "realtime-live",
+        liveProvider,
+        liveSpeak: true,
+        provider,
+        model,
+        sttMode,
+        ttsMode,
+        actionSpeed: "fast",
+        cursorSpeed: "fast",
+        useAxElements: true,
+        streamPlanner: true,
+        fastThinkingOff: true,
+      },
+      true,
+    );
+    if (this.snap.active) {
+      void this.startRealtimeLive();
+    }
   }
 
   clearSteps() {

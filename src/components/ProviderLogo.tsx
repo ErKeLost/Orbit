@@ -52,6 +52,7 @@ import CloudflareColor from "@lobehub/icons/es/Cloudflare/components/Color";
 import CloudflareMono from "@lobehub/icons/es/Cloudflare/components/Mono";
 import GithubCopilotMono from "@lobehub/icons/es/GithubCopilot/components/Mono";
 import OpenCodeMono from "@lobehub/icons/es/OpenCode/components/Mono";
+import ElevenLabsMono from "@lobehub/icons/es/ElevenLabs/components/Mono";
 import { DCloudMark, RadiusMark } from "./providerBrandMarks";
 import { normalizeProviderId } from "./providerIdentity";
 
@@ -97,6 +98,7 @@ const LOGOS: Record<string, BrandLogo> = {
   cloudflare: { color: CloudflareColor, mono: CloudflareMono },
   githubcopilot: { mono: GithubCopilotMono },
   opencode: { mono: OpenCodeMono },
+  elevenlabs: { mono: ElevenLabsMono },
   // 这两家在 `@lobehub/icons` 里没有条目，标记内置在 `providerBrandMarks.tsx`。
   dcloud: { color: DCloudMark },
   radius: { mono: RadiusMark },
@@ -113,6 +115,7 @@ const monochromeProviderIcons = new Set([
   "xai",
   "githubcopilot",
   "opencode",
+  "elevenlabs",
   "radius",
 ]);
 
