@@ -6,6 +6,15 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.169
+
+- **桌面操控 Live 与视觉规划器全量对齐 Freefall 源码（根治 Live 丢帧与慢思考）**：
+  - **Live 画面流彻底修复（`FrameGate::diff_grids`）**：将 256×160 亮度网格直接携带在每帧中，替换原先受 1s 心跳帧覆盖而丢帧的 `!newest.changed` 判断；连接瞬间必发第 0 帧，跨心跳画面变化零漏发；补齐 OpenAI Realtime 小变化局部裁剪 + 依赖链回收（`keep_images = 2`）、Gemini Bidi `AUDIO` 模态修正、`sessionResumption`/`goAway` 旋转与 Gemini Full-Duplex `interaction.connect` 无感续连及同厂自动回退链，并支持 HTTP CONNECT 代理隧道（回环直连）。
+  - **4 协议视觉规划器 + GitHub Copilot OAuth + 快速裁判（Decisions API）**：打通 `github-copilot`（`claude-haiku-5.5` / `gpt-6-luna` / `gemini-3.8-flash` 等，显式排除 `dcloud`）与 Google/Anthropic/OpenAI Responses/Completions 四协议流式规划；补齐 Gemini 思考档位与 HTTP 400 自动重试、零输出 Token Decisions API（`decide_predicate` / `decide_ax_choice`）、`inspect` 局部 4× 放大、`note` 工作记忆、`focus`/`type #N`、同轮 `done` + `_settle` + `verify_done`、并发 `early_done` 提前截断，以及 Live 3 级语义定位器（AX 变化唤醒重试 → Decisions API 选控件 → 全协议 Vision Grounder）与全双工打断/工具取消。
+- **ElevenLabs & Rime 实时语音全栈打通**：
+  - **ElevenLabs Live（`elevenlabs-live:scribe-v2+flash-v2.5`）**：直连 `scribe_v2_realtime` 24kHz 零重采样服务端 VAD 流式识别 + 开口 `<10ms` 打断 + 调用顶级视觉规划器看屏操控 + Flash v2.5 (`pcm_24000`) 流式发声；同时接入 **`elevenlabs-scribe`** 语音识别（STT）与 **`elevenlabs`** 原生 24kHz 流式播报（TTS），补齐官方品牌图标。
+  - **Rime Prism Live（`rime-prism:prism`）与 Rime Coda TTS**：直连 `prism.api.rime.ai` 亚秒级语音对讲（完整复用 `response_id` 工具续接 + `prism_filler` + `truncate` 打断），新增静默 `[Screen context]` 前台控件上下文推送与 `see(question)` 视觉读屏工具，并接入 **`rime`**（Coda 24kHz PCM）原生流式播报及桌面操控页「一键极速推荐」快捷配置。
+
 ## v1.0.168
 
 - **Worktree 架构 V2 全面重构（核心并发 / 完整生命周期 / 子 Agent / 全端 UI）**：
