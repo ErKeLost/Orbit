@@ -6,6 +6,16 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.171
+
+- **彻底修复桌面操控「每说两个字被打断 + 12 轮疯狂思考死循环」**：
+  - **补齐 Freefall `_asked()` 对话回合终止逻辑**：在 [`src-tauri/src/desktop_agent.rs`](src-tauri/src/desktop_agent.rs) 中当回合仅输出 `say` / `answer`（无键鼠动作、`wait`、`inspect` 或 `done`）时立即正常结束并等待用户继续说话，彻底杜绝 12 轮连续自言自语并每 1.1 秒掐断自己语音的死循环；同时避免同轮 `done` 覆盖刚播出的 `say` 语音，修复非变更回合误判 `screen_changed = true` 的问题。
+  - **全链路扬声器回声门控（`speech::is_tts_busy`）**：统一追踪 macOS `/usr/bin/say`、Windows SAPI、云端流式 TTS（ElevenLabs / Rime / 豆包）与 CoreAudio / WinMM 24kHz 播放器及房间混响尾音；`live-vad` 播报期间自动静默并重置 VAD 防止自听自断与回声循环，`realtime-live` 播报期间持续发送静音 PCM 维持时钟稳定，彻底消除外放自打断，同时 `Esc` / 快捷键打断后 0ms 立即解锁麦克风。
+  - **补齐 Live 引擎与原生收音结构化诊断日志**：将 Live 连接、回退、工具调用、断线重连及原生转写统一写入 `orbit-*.log`。
+- **多角色拟人声线选择器 + 修复点选 Live 引擎未自动切换交互模式的陷阱**：
+  - 点击「实时多模态 Live 引擎」任意引擎时自动将交互模式切换至「实时 Live」，不再停留在旧 `live-vad` + 系统机械音；
+  - 新增 `speech_list_voices` 命令与桌面操控页 **Live / TTS 角色声线选择器**：支持 **Gemini Live 8 款原生中英拟人角色**（`Aoede` / `Puck` / `Kore` / `Zephyr` / `Charon` / `Fenrir` / `Leda` / `Orus`）、**Rime Prism & Coda 40+ 拟人角色**（`aurora` / `astra` / `brando` / `wawona` / `celeste` 等，自动过滤 `marielle`）、**ElevenLabs 账号内全部角色**（动态拉取 `/v1/voices`）、**OpenAI Realtime 8 款角色**与豆包 Seed-TTS 2.0 音色，并优化自然口语人设提示词，告别客服机械回复。
+
 ## v1.0.170
 
 - **修复 Android ARM64 构建阻塞（让 4 端正式发布全部绿灯）**：在 [`src-tauri/src/git.rs`](src-tauri/src/git.rs) 中将桌面端专属的 `dunce::canonicalize` 改为按平台门控（桌面端继续用 `dunce` 去除 Windows `\\?\` 前缀，Android / iOS 使用 `std::fs::canonicalize`），并消除移动端 `speech.rs` 未使用变量告警；包含 `v1.0.168` Worktree V2 与 `v1.0.169` 桌面操控 Freefall 1:1 实时引擎及 ElevenLabs / Rime 全栈语音接入的全部功能。
