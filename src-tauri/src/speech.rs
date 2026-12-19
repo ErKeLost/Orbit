@@ -2044,7 +2044,8 @@ pub async fn speech_speak(
     }
     #[cfg(not(desktop))]
     {
-        Err("火山流式语音播报目前仅支持桌面端".into())
+        let _ = rate;
+        Err("流式语音播报目前仅支持桌面端".into())
     }
 }
 

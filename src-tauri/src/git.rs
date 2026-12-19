@@ -407,12 +407,23 @@ pub struct GitBranchEntry {
     pub managed_worktree: bool,
 }
 
+fn canonicalize_path(path: impl AsRef<Path>) -> PathBuf {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        dunce::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        std::fs::canonicalize(path.as_ref()).unwrap_or_else(|_| path.as_ref().to_path_buf())
+    }
+}
+
 /// Parse `git worktree list --porcelain -z` into a map of `branch_short_name -> checkout_path`
 /// excluding `current_top` so callers know which branches are locked by sibling worktrees.
 fn sibling_checked_out_branches(root: &Path) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let current_top = git_stdout(root, &["rev-parse", "--show-toplevel"])
-        .map(|p| dunce::canonicalize(&p).unwrap_or_else(|_| PathBuf::from(p)));
+        .map(canonicalize_path);
     let Some(raw) = git_run(root, &["worktree", "list", "--porcelain", "-z"]) else {
         return map;
     };
@@ -426,7 +437,7 @@ fn sibling_checked_out_branches(root: &Path) -> HashMap<String, String> {
             cur_path = Some(p.to_owned());
         } else if let Some(b) = entry.strip_prefix("branch refs/heads/") {
             if let Some(wt_path) = cur_path.as_deref() {
-                let canon = dunce::canonicalize(wt_path).unwrap_or_else(|_| PathBuf::from(wt_path));
+                let canon = canonicalize_path(wt_path);
                 let is_self = current_top.as_ref().is_some_and(|top| top == &canon);
                 if !is_self {
                     map.insert(b.to_owned(), wt_path.to_owned());
