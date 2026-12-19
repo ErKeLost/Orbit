@@ -1,6 +1,6 @@
 [package]
 name = "orbit"
-version = "1.0.167"
+version = "1.0.168"
 default-run = "orbit"
 description = "A local desktop workspace for Orbit"
 authors = ["you"]

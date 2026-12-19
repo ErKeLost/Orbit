@@ -6,6 +6,15 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.168
+
+- **Worktree 架构 V2 全面重构（核心并发 / 完整生命周期 / 子 Agent / 全端 UI）**：
+  - **分项目细粒度锁与非阻塞管线**：将全局 `CHECKOUT_GATE` 替换为按项目分片的 `checkout_lock`（主仓与下属工作树共享锁桶、跨项目完全隔离）；`create_session_worktree` 在锁外执行远端 `git fetch`，MR 复核提前释放读锁，`pi_connect` 先校验路径与复核租约再停旧 worker，`active_checkout_paths` 同步纳管 PTY 终端与后台复核租约。
+  - **完整生命周期（合回 / 归档 / 彻底清理）与 APFS 零拷贝**：新增 `merge_session_worktree`（支持合并提交、压缩合并、三方补丁应用）与 `purge_session_worktree`（彻底移除工作树、非受保护分支与元数据）；归档区分未提交改动与 `.worktreeinclude`/构建产物等 ignored 文件，自动同步工作树内切分支/改名；macOS `.worktreeinclude` 优先使用 APFS `clonefile` 零拷贝。
+  - **Worktree 感知 Git / 会话 / 跨端同步**：`git_branches` 标记兄弟工作树占用状态并折叠托管 `orbit/*` 分支；`git_diff_index`/`git_range_context` 以 worktree 记录的基准提交对比；`SessionSummary` 原生内嵌 `worktree` 元信息并透传移动端 `host.snapshot`；统一 Windows（`\\?\`、反斜杠、盘符大小写）与 POSIX 归属路径归一化。
+  - **子 Agent 隔离与零丢稿**：子 Agent 工作树迁至 `<agentDir>/subagent-worktrees/` 消除命名空间冲突，修复未追踪目录与重命名拷贝，清理前自动为未提交改动打 checkpoint commit 且移除危险的全局 `git worktree prune`。
+  - **分叉事务、标签页、分屏、终端与钉钉多根隔离**：worktree 分叉失败自动回滚、`_btw` 升格还原真实父会话；保护钉钉多根独立工作树不被项目根目录同步覆盖，修复切换项目竞态、归档回退、自动恢复、同项目切换保留终端及工作树管理弹窗/侧栏徽章。
+
 ## v1.0.167
 
 - **桌面操控引擎全面对标 Freefall v0.3.0+（原生 macOS + 原生 Windows 双端 1:1 落地）**：
