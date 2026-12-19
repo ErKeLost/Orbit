@@ -5,9 +5,10 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Orbit</title>
     <!--
-      启动画面。和 index.html 同一段外观引导：主题色相/饱和度/暗部亮度与亮暗
-      都在首帧之前落到 <html>，splash 的底色就是主窗口揭示后的底色——两个窗口
-      交接的那一帧，除了 logo 消失、界面出现，什么都不该变。
+      启动画面：居中的 Orbit 徽标，两条椭圆轨道各带一颗彗星绕行，没有文案。
+      和 index.html 同一段外观引导：主题色相/饱和度/暗部亮度与亮暗都在首帧之前
+      落到 <html>，splash 的底色就是主窗口揭示后的底色——交接的那一帧，除了
+      logo 消失、界面出现，什么都不该变。
     -->
     <script>
       (function () {
@@ -35,10 +36,12 @@
         --content-lightness: 92%;
         --bg: hsl(var(--theme-hue) var(--theme-saturation) var(--background-lightness));
         --ink: hsl(var(--theme-hue) var(--theme-saturation) var(--content-lightness));
-        --ink-2: color-mix(in srgb, var(--ink) 62%, var(--bg));
-        --ink-3: color-mix(in srgb, var(--ink) 42%, var(--bg));
-        --grid: color-mix(in srgb, var(--ink) 7%, transparent);
-        --ring: color-mix(in srgb, var(--ink) 11%, transparent);
+        --grid: color-mix(in srgb, var(--ink) 6%, transparent);
+        --orbit: color-mix(in srgb, var(--ink) 13%, transparent);
+        /* 彗星取徽标自己的颜色：眼睛的蓝、腮红的粉，和墨色混一下，亮暗都看得见。 */
+        --comet-a: color-mix(in srgb, #9db8f5 70%, var(--ink));
+        --comet-b: color-mix(in srgb, #f4b9cf 70%, var(--ink));
+        --star: color-mix(in srgb, #f8e7a6 75%, var(--ink));
       }
       html.theme-light {
         --background-lightness: 97%;
@@ -55,24 +58,27 @@
         -webkit-user-select: none;
         cursor: default;
       }
-      body {
-        font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
-        -webkit-font-smoothing: antialiased;
-      }
 
-      /* 整张画布：首页那块 6px 终端网格，只在中间 logo 周围显出来，向四周化开。 */
+      /* 整张画布：中间一点微光，首页那块 6px 终端网格只在 logo 周围显出来，向四周化开。 */
       .stage {
         position: fixed;
         inset: 0;
         display: grid;
         place-items: center;
         background-image:
+          radial-gradient(ellipse 50% 45% at 50% 50%, color-mix(in srgb, var(--ink) 4%, transparent), transparent 100%),
           linear-gradient(var(--grid) 1px, transparent 1px),
           linear-gradient(90deg, var(--grid) 1px, transparent 1px);
-        background-size: 7px 7px;
-        background-position: -1px -1px;
-        -webkit-mask-image: radial-gradient(ellipse 60% 60% at 50% 50%, #000 20%, transparent 100%);
-        mask-image: radial-gradient(ellipse 60% 60% at 50% 50%, #000 20%, transparent 100%);
+        background-size:
+          100% 100%,
+          7px 7px,
+          7px 7px;
+        background-position:
+          0 0,
+          -1px -1px,
+          -1px -1px;
+        -webkit-mask-image: radial-gradient(ellipse 46% 50% at 50% 50%, #000 12%, transparent 88%);
+        mask-image: radial-gradient(ellipse 46% 50% at 50% 50%, #000 12%, transparent 88%);
         transition:
           opacity 180ms cubic-bezier(0.22, 1, 0.36, 1),
           transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -82,121 +88,178 @@
         transform: scale(0.985);
       }
 
-      .piece {
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 26px;
-      }
-
-      .mark {
+      /* 场景：一个会轻轻浮动的整体——环和徽标一起动，像一件东西。 */
+      .scene {
         position: relative;
-        width: 116px;
-        height: 116px;
+        width: 124px;
+        height: 124px;
+        animation: float 4.2s ease-in-out infinite;
       }
-      /* 光晕就是 logo 自己的颜色化开：不是另加一层渐变，是把它模糊后垫在底下。 */
-      .mark .halo {
+      /* 光晕就是徽标自己的颜色化开：不是另加一层渐变，是把它模糊后垫在底下。 */
+      .halo {
         position: absolute;
-        inset: -18%;
-        width: 136%;
-        height: 136%;
-        object-fit: contain;
-        filter: blur(30px) saturate(130%);
-        opacity: 0.34;
-        transform: translateY(10px);
-      }
-      /* 轨道：一圈细线，一颗小卫星绕着走，经过云朵后面时被挡住。 */
-      .mark .orbit {
-        position: absolute;
-        inset: -30px;
-        border: 1px solid var(--ring);
-        border-radius: 50%;
-        animation: orbit 5.2s linear infinite;
-      }
-      .mark .orbit::after {
-        content: "";
-        position: absolute;
-        top: -3px;
         left: 50%;
-        width: 5px;
-        height: 5px;
-        margin-left: -2.5px;
-        border-radius: 50%;
-        background: var(--ink);
-        box-shadow: 0 0 6px color-mix(in srgb, var(--ink) 55%, transparent);
+        top: 50%;
+        width: 190px;
+        height: 190px;
+        margin: -95px 0 0 -95px;
+        object-fit: contain;
+        filter: blur(34px) saturate(130%);
+        opacity: 0.32;
+        animation: breathe 4.2s ease-in-out infinite;
       }
-      .mark .logo {
-        position: relative;
+      /* 两层轨道：后半个椭圆在徽标后面，前半个在徽标前面——卫星绕到背面时被云朵挡住。 */
+      .rings {
+        position: absolute;
+        left: 50%;
+        top: 50%;
+        width: 296px;
+        height: 224px;
+        margin: -112px 0 0 -148px;
+        overflow: visible;
+      }
+      .rings.back { z-index: 0; }
+      .rings.front { z-index: 2; }
+      .logo {
+        position: absolute;
+        inset: 0;
+        z-index: 1;
         display: block;
         width: 100%;
         height: 100%;
-        animation: float 3.6s ease-in-out infinite;
-        filter: drop-shadow(0 18px 26px rgba(0, 0, 0, 0.32));
+        filter: drop-shadow(0 20px 30px rgba(0, 0, 0, 0.32));
       }
-      html.theme-light .mark .logo {
+      html.theme-light .logo {
         filter: drop-shadow(0 14px 22px rgba(0, 0, 0, 0.12));
       }
 
-      .wordmark {
-        font-size: 15px;
-        font-weight: 600;
-        letter-spacing: 0.01em;
-        color: var(--ink);
+      .orbit-line {
+        fill: none;
+        stroke: var(--orbit);
+        stroke-width: 1;
       }
-      .status {
-        display: flex;
-        align-items: baseline;
-        gap: 2px;
-        margin-top: -14px;
-        font-size: 12px;
-        color: var(--ink-3);
+      .rings.back .orbit-line {
+        opacity: 0.7;
       }
-      .status i {
-        font-style: normal;
+      /* 彗星 = 同一条弧上三段不同长度、不同亮度的虚线，头对齐：亮的是头，淡的是尾。 */
+      .comet {
+        fill: none;
+        stroke-linecap: round;
+        stroke-dasharray: 64 336;
+        opacity: 0.16;
+        stroke-width: 2;
       }
-      .status i::before {
-        content: ".";
-        animation: blink 1.4s ease-in-out infinite;
+      .comet.mid {
+        stroke-dasharray: 40 360;
+        opacity: 0.42;
       }
-      .status i:nth-child(2)::before { animation-delay: 0.2s; }
-      .status i:nth-child(3)::before { animation-delay: 0.4s; }
+      .comet.head {
+        stroke-dasharray: 12 388;
+        opacity: 0.95;
+        stroke-width: 3;
+      }
+      .ring-a .comet { stroke: var(--comet-a); }
+      .ring-b .comet { stroke: var(--comet-b); opacity: 0.12; }
+      .ring-b .comet.mid { opacity: 0.3; }
+      .ring-b .comet.head { opacity: 0.8; }
+
+      /* A 环顺时针：三层的头都落在前进方向的前端，所以偏移量依次差 (64 − 长度)。 */
+      .ring-a .front .comet { animation: comet-a-tail 3.4s linear infinite; }
+      .ring-a .front .comet.mid { animation-name: comet-a-mid; }
+      .ring-a .front .comet.head { animation-name: comet-a-head; }
+      .ring-a .back .comet { animation: comet-a-tail 3.4s linear infinite; animation-delay: -1.7s; }
+      .ring-a .back .comet.mid { animation-name: comet-a-mid; }
+      .ring-a .back .comet.head { animation-name: comet-a-head; }
+      /* B 环逆时针、更慢：前进方向是弧的起点，三层的头都落在起点，偏移量相同。 */
+      .ring-b .front .comet { animation: comet-b 5.6s linear infinite; }
+      .ring-b .back .comet { animation: comet-b 5.6s linear infinite; animation-delay: -2.8s; }
+
+      /* 几颗小星，像徽标里那几颗一样眨。 */
+      .spark {
+        position: absolute;
+        z-index: 3;
+        width: 14px;
+        height: 14px;
+        overflow: visible;
+        color: var(--star);
+        animation: twinkle 2.8s ease-in-out infinite;
+      }
+      .spark path { fill: currentColor; }
+      .spark-a { left: -56px; top: 14px; animation-delay: -0.6s; }
+      .spark-b { left: 118px; top: -36px; width: 18px; height: 18px; animation-delay: -1.7s; }
+      .spark-c { left: 142px; top: 80px; width: 10px; height: 10px; animation-delay: -2.3s; }
 
       @keyframes float {
         0%, 100% { transform: translateY(0); }
-        50% { transform: translateY(-5px); }
+        50% { transform: translateY(-6px); }
       }
-      @keyframes orbit {
-        to { transform: rotate(360deg); }
+      @keyframes breathe {
+        0%, 100% { opacity: 0.26; transform: scale(1); }
+        50% { opacity: 0.4; transform: scale(1.05); }
       }
-      @keyframes blink {
-        0%, 100% { opacity: 0.25; }
-        50% { opacity: 1; }
+      /* 一圈 400：前半弧是 0→200，后半弧是 200→400，所以后半弧的偏移整体加 200。 */
+      @keyframes comet-a-tail { from { stroke-dashoffset: 0; } to { stroke-dashoffset: -400; } }
+      @keyframes comet-a-mid { from { stroke-dashoffset: -24; } to { stroke-dashoffset: -424; } }
+      @keyframes comet-a-head { from { stroke-dashoffset: -52; } to { stroke-dashoffset: -452; } }
+      @keyframes comet-b { from { stroke-dashoffset: 0; } to { stroke-dashoffset: 400; } }
+      @keyframes twinkle {
+        0%, 100% { opacity: 0.25; transform: scale(0.7); }
+        50% { opacity: 1; transform: scale(1); }
       }
+
       @media (prefers-reduced-motion: reduce) {
-        .mark .logo,
-        .mark .orbit,
-        .status i::before {
+        .scene,
+        .halo,
+        .comet,
+        .spark {
           animation: none;
         }
-        .stage {
-          transition: opacity 180ms linear;
-        }
-        html.is-leaving .stage {
-          transform: none;
-        }
+        .spark { opacity: 0.8; }
+        .stage { transition: opacity 180ms linear; }
+        html.is-leaving .stage { transform: none; }
       }
     </style>
   </head>
   <body>
     <div class="stage" aria-hidden="true">
-      <div class="piece">
-        <div class="mark">
-          <img class="halo" src="/orbit-mark.png" alt="" draggable="false" />
-          <span class="orbit"></span>
-          <img class="logo" src="/orbit-mark.png" alt="" draggable="false" />
-        </div>
-        <div class="wordmark">Orbit</div>
-        <div class="status">正在启动<i></i><i></i><i></i></div>
+      <div class="scene">
+        <img class="halo" src="/orbit-mark.png" alt="" draggable="false" />
+
+        <svg class="rings back" viewBox="-148 -112 296 224" aria-hidden="true">
+          <g class="ring ring-a" transform="rotate(-14)">
+            <path class="orbit-line" d="M -92 0 A 92 32 0 0 1 92 0" />
+            <path class="comet" pathLength="200" d="M -92 0 A 92 32 0 0 1 92 0" />
+            <path class="comet mid" pathLength="200" d="M -92 0 A 92 32 0 0 1 92 0" />
+            <path class="comet head" pathLength="200" d="M -92 0 A 92 32 0 0 1 92 0" />
+          </g>
+          <g class="ring ring-b" transform="rotate(11)">
+            <path class="orbit-line" d="M -126 0 A 126 48 0 0 1 126 0" />
+            <path class="comet" pathLength="200" d="M -126 0 A 126 48 0 0 1 126 0" />
+            <path class="comet mid" pathLength="200" d="M -126 0 A 126 48 0 0 1 126 0" />
+            <path class="comet head" pathLength="200" d="M -126 0 A 126 48 0 0 1 126 0" />
+          </g>
+        </svg>
+
+        <img class="logo" src="/orbit-mark.png" alt="" draggable="false" />
+
+        <svg class="rings front" viewBox="-148 -112 296 224" aria-hidden="true">
+          <g class="ring ring-a" transform="rotate(-14)">
+            <path class="orbit-line" d="M 92 0 A 92 32 0 0 1 -92 0" />
+            <path class="comet" pathLength="200" d="M 92 0 A 92 32 0 0 1 -92 0" />
+            <path class="comet mid" pathLength="200" d="M 92 0 A 92 32 0 0 1 -92 0" />
+            <path class="comet head" pathLength="200" d="M 92 0 A 92 32 0 0 1 -92 0" />
+          </g>
+          <g class="ring ring-b" transform="rotate(11)">
+            <path class="orbit-line" d="M 126 0 A 126 48 0 0 1 -126 0" />
+            <path class="comet" pathLength="200" d="M 126 0 A 126 48 0 0 1 -126 0" />
+            <path class="comet mid" pathLength="200" d="M 126 0 A 126 48 0 0 1 -126 0" />
+            <path class="comet head" pathLength="200" d="M 126 0 A 126 48 0 0 1 -126 0" />
+          </g>
+        </svg>
+
+        <svg class="spark spark-a" viewBox="-7 -7 14 14"><path d="M0 -6 C1 -1.5 1.5 -1 6 0 C1.5 1 1 1.5 0 6 C-1 1.5 -1.5 1 -6 0 C-1.5 -1 -1 -1.5 0 -6 Z" /></svg>
+        <svg class="spark spark-b" viewBox="-7 -7 14 14"><path d="M0 -6 C1 -1.5 1.5 -1 6 0 C1.5 1 1 1.5 0 6 C-1 1.5 -1.5 1 -6 0 C-1.5 -1 -1 -1.5 0 -6 Z" /></svg>
+        <svg class="spark spark-c" viewBox="-7 -7 14 14"><path d="M0 -6 C1 -1.5 1.5 -1 6 0 C1.5 1 1 1.5 0 6 C-1 1.5 -1.5 1 -6 0 C-1.5 -1 -1 -1.5 0 -6 Z" /></svg>
       </div>
     </div>
     <script>
