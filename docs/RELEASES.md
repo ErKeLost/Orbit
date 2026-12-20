@@ -6,6 +6,16 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.174
+
+- **桌面操控（Desktop Companion）实现与 Freefall `67d3757` 的全栈 1:1 完整对齐**：
+  - **官方 MIT Rust 核心与安全门控（[`crates/freefall-pycompat`](crates/freefall-pycompat)、[`crates/freefall-lines`](crates/freefall-lines)、[`crates/freefall-gate`](crates/freefall-gate)、[`desktop_safety.rs`](src-tauri/src/desktop_safety.rs)）**：完整引入 Freefall 命令解析与安全规则 crate（通过全码位 Python parity 测试），修复 macOS `Cmd+R`/`Cmd+S` 误拦，补齐持久化按键状态、11 语 + 同形异字反混淆 `local_risk`、`TypedLineTracker` 续行与超长行升级确认、跨平台 `ActingLock`、`StreamGuard`、SSRF `egress` 与密钥 `redact`。
+  - **全部 6 大快速裁判、完整 DSL、记忆、历史 6 时钟瀑布流与多模型支持（[`desktop_decider.rs`](src-tauri/src/desktop_decider.rs)、[`desktop_agent.rs`](src-tauri/src/desktop_agent.rs)、[`desktop_memory.rs`](src-tauri/src/desktop_memory.rs)）**：支持 `openai-decision` / `jev` / `jev-openrouter` / `gemini-decision`（5 分钟冷却）/ `nemotron` / `structured` / `local` 全部裁判；补全 `hold`/`release`、`task`、`point`（含 Dexter）、IANA TLD 校验、无密钥本地模型（Ollama / LM Studio / vLLM）、OpenRouter / DeepSeek / 离线 `fake:demo` 演练与 `gemini-computer-use`；新增持久化用户记忆（`~/.orbit/memory.json`）、200 条历史与 6 时钟计时瀑布流（`~/.orbit/runs/` JSONL + TSV 导出）、原生例程回放（界面变化无缝交接规划器）与脱敏诊断报告。
+  - **实时多模态 Live、原生音频设备选择与离线语音模型（[`desktop_live.rs`](src-tauri/src/desktop_live.rs)、[`desktop_audio.rs`](src-tauri/src/desktop_audio.rs)、[`speech.rs`](src-tauri/src/speech.rs)）**：修复 `draw` 绕过安全门控、Live 批处理单次持锁、持帧拒执行、跨平台 `MicStallWatch`（含 12s 自动停止）、`live-vad` 句中周期部分转写与 3 级 PTT 兜底；新增 CoreAudio 麦克风选择、OpenAI `gpt-4o-mini-tts` 24kHz PCM 流式播报、Groq / DeepSeek STT、严格字面回环 `local-whisper` 及离线语音模型管理。
+  - **三平台底层栈、macOS 真双层浮层与桌面控制 MCP（[`desktop_capture.rs`](src-tauri/src/desktop_capture.rs)、[`desktop_input.rs`](src-tauri/src/desktop_input.rs)、[`fast_ax.rs`](src-tauri/src/fast_ax.rs)、[`killswitch.rs`](src-tauri/src/killswitch.rs)、[`native_overlay.rs`](src-tauri/src/native_overlay.rs)、[`desktop_mcp.rs`](src-tauri/src/desktop_mcp.rs)）**：补齐 macOS 4 层 iframe 密码探测、`--exclude-app`、Carbon TIS 键盘映射、`AXManualAccessibility` 还原、Windows 后台 `PrintWindow`/COM UIA/`PostMessageW` 与 Linux X11/AT-SPI2/XTest/XInput2；实现 macOS 双层独立隔离浮层（`draw_panel` level 999 / `panel` level 1000 联动 SCK 过滤）、Catmull-Rom 绘图、Markdown 富文本 AnswerCard（复制/插入）、菜单栏实时披露标识；新增 `127.0.0.1` Streamable HTTP 桌面控制 MCP 服务（Bearer Token 鉴权，9 个 `freefall_*` 工具）。
+  - **前端 UI 全面对齐（[`DesktopCompanionPage.tsx`](src/features/desktop-companion/DesktopCompanionPage.tsx)、[`CompanionPanels.tsx`](src/features/desktop-companion/CompanionPanels.tsx)、[`controller.ts`](src/features/desktop-companion/controller.ts)）**：新增首次发帧披露同意门禁、可续接 5 步上手向导、独立「历史与计时」标签页、浮窗指令框与 3 组全局快捷键（38 项系统冲突拦截）、麦克风选择、离线语音模型管理、MCP 服务面板、双层可见性独立开关与排除应用编辑器。
+- **启动屏几何对齐与聊天排队条精简（[`splash.rs`](src-tauri/src/splash.rs)、[`splash.html`](splash.html)、[`MessageQueueView.tsx`](src/features/chat/MessageQueueView.tsx)）**：启动屏建窗前按当前屏幕可用区计算逻辑与物理几何避免 macOS 首帧错位，精简聊天输入框上方排队消息展示。
+
 ## v1.0.173
 
 - **彻底修复点击旧版 Shadow Git V3 历史会话或失效工作目录会话时出现「幽灵哈希项目 + 连续两条工作目录不可用报错」的问题**：
