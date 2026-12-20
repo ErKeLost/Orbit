@@ -91,9 +91,122 @@ impl MouseBtn {
 pub enum PostTarget {
     /// System HID event stream (Drive mode).
     System,
-    /// Single process delivery via `CGEventPostToPid` (Background / Private Drive).
+    /// Single process delivery via `CGEventPostToPid` / `PostMessageW` (Background / Private Drive).
     #[allow(dead_code)]
     Process(i32),
+}
+
+/// Freefall `ProcessIdentity` (`Capture.swift`, `win/owner.rs`, `linux/proc.rs`):
+/// binds a target PID with its kernel creation timestamp so PID reuse can never hijack
+/// Private capture or Background input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: i32,
+    pub start_stamp: u64,
+}
+
+#[cfg(target_os = "macos")]
+pub fn process_identity(pid: i32) -> Option<ProcessIdentity> {
+    if pid <= 0 {
+        return None;
+    }
+    #[repr(C)]
+    struct ProcBsdShortInfo {
+        pbsi_pid: u32,
+        pbsi_ppid: u32,
+        pbsi_pgid: u32,
+        pbsi_status: u32,
+        pbsi_comm: [u8; 16],
+        pbsi_flags: u32,
+        pbsi_uid: u32,
+        pbsi_gid: u32,
+        pbsi_ruid: u32,
+        pbsi_rgid: u32,
+        pbsi_svuid: u32,
+        pbsi_svgid: u32,
+        pbsi_rfu: u32,
+    }
+    // Use `sysctl` KERN_PROC_PID to read `kp_proc.p_starttime` (tv_sec, tv_usec).
+    // On Darwin arm64/x86_64, `kinfo_proc` is 648 bytes with `p_starttime` at offset 0 (tv_sec i64, tv_usec i32).
+    let mut mib = [1i32 /* CTL_KERN */, 14i32 /* KERN_PROC */, 1i32 /* KERN_PROC_PID */, pid];
+    let mut buf = [0u8; 648];
+    let mut len = buf.len();
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len < 16 {
+        return None;
+    }
+    let tv_sec = i64::from_ne_bytes(buf[0..8].try_into().ok()?);
+    let tv_usec = i32::from_ne_bytes(buf[8..12].try_into().ok()?);
+    let _ = std::mem::size_of::<ProcBsdShortInfo>();
+    let stamp = ((tv_sec as u64).wrapping_mul(1_000_000)).wrapping_add(tv_usec as u64);
+    Some(ProcessIdentity {
+        pid,
+        start_stamp: stamp.max(1),
+    })
+}
+
+#[cfg(target_os = "windows")]
+pub fn process_identity(pid: i32) -> Option<ProcessIdentity> {
+    if pid <= 0 {
+        return None;
+    }
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        if h.is_null() {
+            return None;
+        }
+        let mut created = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut exit_t = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut kernel_t = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let mut user_t = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let ok = GetProcessTimes(h, &mut created, &mut exit_t, &mut kernel_t, &mut user_t);
+        CloseHandle(h);
+        if ok == 0 {
+            return None;
+        }
+        let stamp = ((created.dwHighDateTime as u64) << 32) | (created.dwLowDateTime as u64);
+        Some(ProcessIdentity {
+            pid,
+            start_stamp: stamp.max(1),
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn process_identity(pid: i32) -> Option<ProcessIdentity> {
+    if pid <= 0 {
+        return None;
+    }
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    // Field 22 in /proc/pid/stat is index 19 after `)` (field 3 is index 0).
+    let start_ticks: u64 = after_comm.split_whitespace().nth(19)?.parse().ok()?;
+    Some(ProcessIdentity {
+        pid,
+        start_stamp: start_ticks.max(1),
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub fn process_identity(pid: i32) -> Option<ProcessIdentity> {
+    (pid > 0).then_some(ProcessIdentity { pid, start_stamp: 1 })
+}
+
+pub fn process_alive_as(ident: ProcessIdentity) -> bool {
+    process_identity(ident.pid) == Some(ident)
 }
 
 #[derive(Default)]
@@ -586,7 +699,8 @@ mod macos {
         }
 
         // Split on newlines so `\n` sends a real Return key event; chunk UTF-16
-        // into <= 20 code units (Quartz's per-event limit) and check abort between chunks.
+        // into <= 20 code units (Quartz's per-event limit) and check abort + Private Drive
+        // focus guard between chunks (`Executor.swift:343, 377`).
         let mut lines = text.split('\n').peekable();
         while let Some(seg) = lines.next() {
             let units: Vec<u16> = seg.encode_utf16().collect();
@@ -608,6 +722,167 @@ mod macos {
             }
         }
         Ok(())
+    }
+
+    fn mouse_types(btn: MouseBtn) -> (u32, u32, u32) {
+        match btn {
+            MouseBtn::Left => (EV_LEFT_MOUSE_DOWN, EV_LEFT_MOUSE_UP, BTN_LEFT),
+            MouseBtn::Right => (EV_RIGHT_MOUSE_DOWN, EV_RIGHT_MOUSE_UP, BTN_RIGHT),
+            MouseBtn::Middle => (EV_OTHER_MOUSE_DOWN, EV_OTHER_MOUSE_UP, BTN_CENTER),
+        }
+    }
+
+    /// Freefall Private Drive click-occlusion guard (`Executor.swift:80-131`):
+    /// returns `true` when another app's on-screen layer-0 window covers `(x, y)` above `target_pid`
+    /// (never leaks the covering app's name).
+    pub fn is_point_occluded_for_pid(target_pid: i32, x: f64, y: f64) -> bool {
+        let own_pid = std::process::id() as i32;
+        unsafe {
+            let list = CGWindowListCopyWindowInfo(K_CG_WINDOW_LIST_OPT, 0);
+            if list.is_null() {
+                return false;
+            }
+            let make_cf = |s: &str| {
+                CFStringCreateWithBytes(
+                    std::ptr::null(),
+                    s.as_ptr(),
+                    s.len() as CFIndex,
+                    K_CF_STRING_ENCODING_UTF8,
+                    false,
+                )
+            };
+            let k_pid = make_cf("kCGWindowOwnerPID");
+            let k_layer = make_cf("kCGWindowLayer");
+            let k_bounds = make_cf("kCGWindowBounds");
+            let k_x = make_cf("X");
+            let k_y = make_cf("Y");
+            let k_w = make_cf("Width");
+            let k_h = make_cf("Height");
+            let count = CFArrayGetCount(list);
+            let mut occluded = false;
+            for i in 0..count {
+                let dict = CFArrayGetValueAtIndex(list, i);
+                if dict.is_null() {
+                    continue;
+                }
+                let mut layer = 0i32;
+                let lv = CFDictionaryGetValue(dict, k_layer);
+                if !lv.is_null() {
+                    let _ = CFNumberGetValue(lv, K_CF_NUMBER_SINT32_TYPE, (&mut layer as *mut i32).cast());
+                }
+                if layer != 0 {
+                    continue;
+                }
+                let mut owner_pid = 0i32;
+                let pv = CFDictionaryGetValue(dict, k_pid);
+                if pv.is_null()
+                    || !CFNumberGetValue(pv, K_CF_NUMBER_SINT32_TYPE, (&mut owner_pid as *mut i32).cast())
+                {
+                    continue;
+                }
+                if owner_pid == own_pid {
+                    continue;
+                }
+                let bv = CFDictionaryGetValue(dict, k_bounds);
+                if bv.is_null() {
+                    continue;
+                }
+                let (mut wx, mut wy, mut ww, mut wh) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+                let rx = CFDictionaryGetValue(bv, k_x);
+                let ry = CFDictionaryGetValue(bv, k_y);
+                let rw = CFDictionaryGetValue(bv, k_w);
+                let rh = CFDictionaryGetValue(bv, k_h);
+                if rx.is_null() || ry.is_null() || rw.is_null() || rh.is_null() {
+                    continue;
+                }
+                let _ = CFNumberGetValue(rx, K_CF_NUMBER_FLOAT64_TYPE, (&mut wx as *mut f64).cast());
+                let _ = CFNumberGetValue(ry, K_CF_NUMBER_FLOAT64_TYPE, (&mut wy as *mut f64).cast());
+                let _ = CFNumberGetValue(rw, K_CF_NUMBER_FLOAT64_TYPE, (&mut ww as *mut f64).cast());
+                let _ = CFNumberGetValue(rh, K_CF_NUMBER_FLOAT64_TYPE, (&mut wh as *mut f64).cast());
+                if ww <= 1.0 || wh <= 1.0 {
+                    continue;
+                }
+                if x >= wx && x <= wx + ww && y >= wy && y <= wy + wh {
+                    occluded = owner_pid != target_pid;
+                    break;
+                }
+            }
+            for k in [k_pid, k_layer, k_bounds, k_x, k_y, k_w, k_h] {
+                if !k.is_null() {
+                    CFRelease(k);
+                }
+            }
+            CFRelease(list);
+            occluded
+        }
+    }
+
+    /// Hold a single key down until `release_key` or `release_all_held` (Freefall `hold KEY`).
+    pub fn hold_key(key: &str, target: PostTarget) -> Result<(), String> {
+        let _guard = PostingGuard::enter();
+        let src = TaggedSource::new()?;
+        let tok = key.trim().to_ascii_lowercase();
+        let (code, flag) = if let Some((f, c)) = modifier_key(&tok) {
+            (c, f)
+        } else {
+            resolve_macos_keycode(&tok).ok_or_else(|| format!("不支持的按键：{key}"))?
+        };
+        if let Ok(mut h) = held_inputs().lock() {
+            if !h.keys.iter().any(|&(c, _)| c == code) {
+                h.keys.push((code, target));
+            }
+        }
+        post_key(&src, code, true, flag, target)
+    }
+
+    /// Release a held key (or `"all"` to release all held keys & mouse).
+    pub fn release_key(key: &str, target: PostTarget) -> Result<(), String> {
+        if key.trim().eq_ignore_ascii_case("all") {
+            release_all_held();
+            return Ok(());
+        }
+        let _guard = PostingGuard::enter();
+        let src = TaggedSource::new()?;
+        let tok = key.trim().to_ascii_lowercase();
+        let (code, _) = if let Some((_, c)) = modifier_key(&tok) {
+            (c, 0)
+        } else {
+            resolve_macos_keycode(&tok).ok_or_else(|| format!("不支持的按键：{key}"))?
+        };
+        if let Ok(mut h) = held_inputs().lock() {
+            h.keys.retain(|&(c, _)| c != code);
+        }
+        post_key(&src, code, false, 0, target)
+    }
+
+    /// Press and hold a mouse button at current pointer (Freefall `hold mouse [left|right|middle]`).
+    pub fn hold_mouse(btn: MouseBtn, target: PostTarget) -> Result<(), String> {
+        let _guard = PostingGuard::enter();
+        let src = TaggedSource::new()?;
+        let (x, y) = current_pointer();
+        if let Ok(mut h) = held_inputs().lock() {
+            h.mouse = Some((x, y, btn, target));
+        }
+        let (down_ty, _, cg_btn) = mouse_types(btn);
+        post_mouse_event(&src, down_ty, x, y, cg_btn, Some(1), target)
+    }
+
+    /// Release a held mouse button at current pointer (or `release_all_held` safely at origin on abort).
+    pub fn release_mouse(target: PostTarget) -> Result<(), String> {
+        let held = held_inputs().lock().ok().and_then(|mut h| h.mouse.take());
+        let Some((_, _, btn, orig_target)) = held else {
+            return Ok(());
+        };
+        let _guard = PostingGuard::enter();
+        let src = TaggedSource::new()?;
+        let (x, y) = current_pointer();
+        let (_, up_ty, cg_btn) = mouse_types(btn);
+        let deliver_target = if matches!(target, PostTarget::Process(_)) {
+            target
+        } else {
+            orig_target
+        };
+        post_mouse_event(&src, up_ty, x, y, cg_btn, Some(1), deliver_target)
     }
 
     pub fn press_chord(spec: &str, target: PostTarget) -> Result<(), String> {
@@ -740,8 +1015,115 @@ mod macos {
         out
     }
 
-    /// macOS ANSI virtual keycode table + shift-derived symbols (`+`, `*`, `_`, etc.).
+    /// Resolve a single-char key dynamically against the active macOS Carbon TIS keyboard
+    /// layout (AZERTY, QWERTZ, ISO, etc.) via `UCKeyTranslate`, falling back to the ASCII-capable
+    /// layout for non-Latin input sources (1:1 port of Freefall `KeyboardLayout.swift`).
+    fn resolve_tis_char_keycode(ch: char) -> Option<(u16, u64)> {
+        #[link(name = "Carbon", kind = "framework")]
+        extern "C" {
+            fn TISCopyCurrentKeyboardLayoutInputSource() -> *const c_void;
+            fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> *const c_void;
+            fn TISGetInputSourceProperty(source: *const c_void, key: *const c_void) -> *const c_void;
+            static kTISPropertyUnicodeKeyLayoutData: *const c_void;
+            fn LMGetKbdType() -> u8;
+            fn UCKeyTranslate(
+                key_layout_ptr: *const c_void,
+                virtual_key_code: u16,
+                key_action: u16,
+                modifier_key_state: u32,
+                keyboard_type: u32,
+                key_translate_options: u32,
+                dead_key_state: *mut u32,
+                max_string_length: usize,
+                actual_string_length: *mut usize,
+                unicode_string: *mut u16,
+            ) -> i32;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFDataGetBytePtr(the_data: *const c_void) -> *const u8;
+        }
+
+        const K_UC_KEY_ACTION_DOWN: u16 = 0;
+        const K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_BIT: u32 = 1;
+        const MOD_NONE: u32 = 0;
+        const MOD_SHIFT: u32 = 2; // (shiftKey >> 8) & 0xFF == 0x02
+
+        let target_low = ch.to_lowercase().next().unwrap_or(ch);
+        let probe_layout = |source: *const c_void| -> Option<(u16, u64)> {
+            if source.is_null() {
+                return None;
+            }
+            let data = unsafe { TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) };
+            if data.is_null() {
+                return None;
+            }
+            let layout_ptr = unsafe { CFDataGetBytePtr(data) as *const c_void };
+            if layout_ptr.is_null() {
+                return None;
+            }
+            let kbd_type = unsafe { LMGetKbdType() } as u32;
+            for (mod_state, flag) in [(MOD_NONE, 0u64), (MOD_SHIFT, FLAG_SHIFT)] {
+                for vk in 0u16..128 {
+                    let mut dead_state: u32 = 0;
+                    let mut actual_len: usize = 0;
+                    let mut buf = [0u16; 4];
+                    let rc = unsafe {
+                        UCKeyTranslate(
+                            layout_ptr,
+                            vk,
+                            K_UC_KEY_ACTION_DOWN,
+                            mod_state,
+                            kbd_type,
+                            K_UC_KEY_TRANSLATE_NO_DEAD_KEYS_BIT,
+                            &mut dead_state,
+                            buf.len(),
+                            &mut actual_len,
+                            buf.as_mut_ptr(),
+                        )
+                    };
+                    if rc == 0 && actual_len == 1 {
+                        if let Some(got) = char::from_u32(buf[0] as u32) {
+                            if got == ch || (mod_state == MOD_NONE && got.to_lowercase().next() == Some(target_low)) {
+                                return Some((vk, flag));
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        unsafe {
+            let cur = TISCopyCurrentKeyboardLayoutInputSource();
+            let hit = probe_layout(cur);
+            if !cur.is_null() {
+                CFRelease(cur);
+            }
+            if hit.is_some() {
+                return hit;
+            }
+            let ascii = TISCopyCurrentASCIICapableKeyboardLayoutInputSource();
+            let hit2 = probe_layout(ascii);
+            if !ascii.is_null() {
+                CFRelease(ascii);
+            }
+            hit2
+        }
+    }
+
+    /// macOS dynamic TIS keyboard layout + ANSI virtual keycode fallback.
     pub(super) fn resolve_macos_keycode(tok: &str) -> Option<(u16, u64)> {
+        // For single printable ASCII letters/punctuation (except space/special names),
+        // consult active Carbon TIS layout first so AZERTY/QWERTZ/ISO layouts work 1:1.
+        let mut chars = tok.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next()) {
+            if ch.is_ascii_graphic() {
+                if let Some(hit) = resolve_tis_char_keycode(ch) {
+                    return Some(hit);
+                }
+            }
+        }
         Some(match tok {
             "a" => (0, 0),
             "s" => (1, 0),
@@ -833,7 +1215,10 @@ mod macos {
 }
 
 #[cfg(target_os = "macos")]
-pub use macos::{click, current_pointer, drag, move_to, press_chord, release_all_held, scroll, type_text};
+pub use macos::{
+    click, current_pointer, drag, hold_key, hold_mouse, is_point_occluded_for_pid, move_to,
+    press_chord, release_all_held, release_key, release_mouse, scroll, type_text,
+};
 
 #[cfg(target_os = "windows")]
 #[allow(clashing_extern_declarations, clippy::upper_case_acronyms)]
@@ -1020,7 +1405,149 @@ mod win32 {
         (640.0, 400.0)
     }
 
-    pub fn move_to(x: f64, y: f64, _target: PostTarget) -> Result<(), String> {
+    const WM_LBUTTONDOWN: u32 = 0x0201;
+    const WM_LBUTTONUP: u32 = 0x0202;
+    const WM_RBUTTONDOWN: u32 = 0x0204;
+    const WM_RBUTTONUP: u32 = 0x0205;
+    const WM_MBUTTONDOWN: u32 = 0x0207;
+    const WM_MBUTTONUP: u32 = 0x0208;
+    const WM_MOUSEWHEEL: u32 = 0x020A;
+    const WM_KEYDOWN: u32 = 0x0100;
+    const WM_KEYUP: u32 = 0x0101;
+    const WM_CHAR: u32 = 0x0102;
+    const MK_LBUTTON: usize = 0x0001;
+    const MK_RBUTTON: usize = 0x0002;
+    const MK_MBUTTON: usize = 0x0010;
+    const WINDOWS_DRIVE_TYPE_CHARS: usize = 1_000;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct RectWin {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
+        fn EnumWindows(
+            callback: unsafe extern "system" fn(*mut c_void, isize) -> i32,
+            lparam: isize,
+        ) -> i32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+        fn GetWindowRect(hwnd: *mut c_void, rect: *mut RectWin) -> i32;
+        fn ScreenToClient(hwnd: *mut c_void, pt: *mut PointWin) -> i32;
+        fn ChildWindowFromPointEx(hwnd: *mut c_void, pt: PointWin, flags: u32) -> *mut c_void;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
+        fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
+    }
+
+    /// Freefall `modifier_guard` (`clients/windows/src/keys.rs`): refuse Drive input while
+    /// the human is physically holding Shift / Ctrl / Alt / Win.
+    fn user_holding_modifier() -> bool {
+        const MOD_VKS: &[i32] = &[0x10, 0x11, 0x12, 0x5B, 0x5C]; // Shift, Ctrl, Alt, LWin, RWin
+        unsafe { MOD_VKS.iter().any(|&vk| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0) }
+    }
+
+    /// Find the topmost visible window of `pid` (preferring one containing `(x, y)`),
+    /// for Freefall Windows Background `PostMessageW` delivery (`clients/windows/src/background.rs`).
+    fn find_window_for_pid(pid: i32, pt: Option<(f64, f64)>) -> Option<*mut c_void> {
+        struct Search {
+            pid: u32,
+            pt: Option<(i32, i32)>,
+            exact: *mut c_void,
+            fallback: *mut c_void,
+        }
+        unsafe extern "system" fn enum_cb(hwnd: *mut c_void, lparam: isize) -> i32 {
+            let st = &mut *(lparam as *mut Search);
+            if IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let mut owner: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut owner);
+            if owner != st.pid {
+                return 1;
+            }
+            if st.fallback.is_null() {
+                st.fallback = hwnd;
+            }
+            if let Some((px, py)) = st.pt {
+                let mut r = RectWin { left: 0, top: 0, right: 0, bottom: 0 };
+                if GetWindowRect(hwnd, &mut r) != 0
+                    && px >= r.left
+                    && px < r.right
+                    && py >= r.top
+                    && py < r.bottom
+                {
+                    st.exact = hwnd;
+                    return 0;
+                }
+            }
+            1
+        }
+        let mut st = Search {
+            pid: pid as u32,
+            pt: pt.map(|(x, y)| (x.round() as i32, y.round() as i32)),
+            exact: std::ptr::null_mut(),
+            fallback: std::ptr::null_mut(),
+        };
+        unsafe {
+            EnumWindows(enum_cb, (&mut st as *mut Search) as isize);
+        }
+        if !st.exact.is_null() {
+            Some(st.exact)
+        } else if !st.fallback.is_null() {
+            Some(st.fallback)
+        } else {
+            None
+        }
+    }
+
+    fn resolve_child_client_pt(top_hwnd: *mut c_void, x: f64, y: f64) -> (*mut c_void, isize) {
+        let mut pt = PointWin { x: x.round() as i32, y: y.round() as i32 };
+        unsafe {
+            ScreenToClient(top_hwnd, &mut pt);
+            let child = ChildWindowFromPointEx(top_hwnd, pt, 0x0001 | 0x0002 /* CWP_SKIPINVISIBLE | CWP_SKIPDISABLED */);
+            let target = if !child.is_null() && child != top_hwnd {
+                let mut cpt = PointWin { x: x.round() as i32, y: y.round() as i32 };
+                ScreenToClient(child, &mut cpt);
+                pt = cpt;
+                child
+            } else {
+                top_hwnd
+            };
+            let lp = (((pt.y as i16) as u16 as usize) << 16) | ((pt.x as i16) as u16 as usize);
+            (target, lp as isize)
+        }
+    }
+
+    pub fn is_point_occluded_for_pid(target_pid: i32, x: f64, y: f64) -> bool {
+        // Check whether foreground window at (x, y) belongs to target_pid
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return false;
+            }
+            let mut fg_pid: u32 = 0;
+            GetWindowThreadProcessId(fg, &mut fg_pid);
+            let mut r = RectWin { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetWindowRect(fg, &mut r) != 0 {
+                let xi = x.round() as i32;
+                let yi = y.round() as i32;
+                if xi >= r.left && xi < r.right && yi >= r.top && yi < r.bottom {
+                    return fg_pid != target_pid as u32;
+                }
+            }
+            false
+        }
+    }
+
+    pub fn move_to(x: f64, y: f64, target: PostTarget) -> Result<(), String> {
+        if matches!(target, PostTarget::Process(_)) {
+            return Ok(()); // Background mode never moves the physical pointer!
+        }
         let _guard = PostingGuard::enter();
         let (ox, oy, w, h) = virtual_screen();
         let ax = to_abs_coord(x, ox, w);
@@ -1034,6 +1561,33 @@ mod win32 {
     }
 
     pub fn click(x: f64, y: f64, btn: MouseBtn, clicks: u32, target: PostTarget) -> Result<(), String> {
+        // True Windows Background mode via PostMessageW (`clients/windows/src/background.rs`):
+        // never steals foreground focus and never moves the user's pointer.
+        if let PostTarget::Process(pid) = target {
+            let hwnd = find_window_for_pid(pid, Some((x, y)))
+                .ok_or_else(|| format!("后台目标窗口不可用 (pid={pid})"))?;
+            let (dest, lparam) = resolve_child_client_pt(hwnd, x, y);
+            let (down_msg, up_msg, mk) = match btn {
+                MouseBtn::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
+                MouseBtn::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
+                MouseBtn::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
+            };
+            let count = clicks.clamp(1, 3);
+            for idx in 0..count {
+                unsafe {
+                    PostMessageW(dest, down_msg, mk, lparam);
+                    std::thread::sleep(Duration::from_millis(16));
+                    PostMessageW(dest, up_msg, 0, lparam);
+                }
+                if idx + 1 < count {
+                    std::thread::sleep(Duration::from_millis(35));
+                }
+            }
+            return Ok(());
+        }
+        if user_holding_modifier() {
+            return Err("用户正在按住修饰键，已暂停点击".into());
+        }
         let _guard = PostingGuard::enter();
         let (ox, oy, w, h) = virtual_screen();
         let ax = to_abs_coord(x, ox, w);
@@ -1114,7 +1668,24 @@ mod win32 {
         Ok(())
     }
 
-    pub fn scroll(x: f64, y: f64, dx_px: i32, dy_px: i32, _target: PostTarget) -> Result<(), String> {
+    pub fn scroll(x: f64, y: f64, dx_px: i32, dy_px: i32, target: PostTarget) -> Result<(), String> {
+        // Freefall convention: positive `dy_px` = scroll DOWN.
+        // Windows `MOUSEEVENTF_WHEEL` / `WM_MOUSEWHEEL`: positive delta = scroll UP, negative = DOWN!
+        if let PostTarget::Process(pid) = target {
+            let hwnd = find_window_for_pid(pid, Some((x, y)))
+                .ok_or_else(|| format!("后台目标窗口不可用 (pid={pid})"))?;
+            if dy_px != 0 {
+                let delta = (-dy_px).clamp(-2400, 2400);
+                let delta = if delta.abs() < 60 { delta.signum() * 120 } else { delta };
+                let wp = (((delta as i16) as u16 as usize) << 16);
+                let lp = (((y.round() as i16) as u16 as usize) << 16)
+                    | ((x.round() as i16) as u16 as usize);
+                unsafe {
+                    PostMessageW(hwnd, WM_MOUSEWHEEL, wp, lp as isize);
+                }
+            }
+            return Ok(());
+        }
         let _guard = PostingGuard::enter();
         let (ox, oy, w, h) = virtual_screen();
         let ax = to_abs_coord(x, ox, w);
@@ -1127,30 +1698,71 @@ mod win32 {
         )])?;
         std::thread::sleep(Duration::from_millis(10));
 
-        // 120 WHEEL_DELTA units = 1 notch (~120 px). Negative dy scrolls down on Windows too.
+        // 120 WHEEL_DELTA units = 1 notch. Negate dy_px so positive dy_px scrolls DOWN (fixed bug!).
         let mut batch = Vec::new();
         if dy_px != 0 {
-            let delta = (dy_px.clamp(-2400, 2400) as f64 * 1.0).round() as i32;
+            let delta = ((-dy_px).clamp(-2400, 2400) as f64 * 1.0).round() as i32;
             let delta = if delta.abs() < 60 { delta.signum() * 120 } else { delta };
             batch.push(make_mouse(0, 0, delta, MOUSEEVENTF_WHEEL));
         }
         if dx_px != 0 {
             let delta = (dx_px.clamp(-2400, 2400) as f64 * 1.0).round() as i32;
             let delta = if delta.abs() < 60 { delta.signum() * 120 } else { delta };
-            batch.push(make_mouse(0, 0, -delta, MOUSEEVENTF_HWHEEL));
+            batch.push(make_mouse(0, 0, delta, MOUSEEVENTF_HWHEEL));
         }
         send_inputs(&batch)
     }
 
-    /// Freefall #939 Windows 11 Notepad-safe paced UTF-16 Unicode typing (15 ms/char).
+    /// Freefall #939 Windows 11 Notepad-safe paced UTF-16 Unicode typing (15 ms/char) +
+    /// `PostMessageW` WM_CHAR Background typing + full `TypingWatch` (`modifier_guard`,
+    /// foreground-window guard, 1000-char Drive cap).
     pub fn type_text<F: Fn() -> bool>(
         text: &str,
-        _target: PostTarget,
+        target: PostTarget,
         _calculator_mode: bool,
         should_abort: F,
     ) -> Result<(), String> {
-        let _guard = PostingGuard::enter();
         let normalized = text.replace("\r\n", "\n");
+        if let PostTarget::Process(pid) = target {
+            let hwnd = find_window_for_pid(pid, None)
+                .ok_or_else(|| format!("后台目标窗口不可用 (pid={pid})"))?;
+            let mut buf = [0u16; 2];
+            for (idx, ch) in normalized.chars().enumerate() {
+                if idx > 0 && should_abort() {
+                    return Err("文本输入已被用户中断".into());
+                }
+                match ch {
+                    '\n' | '\r' => unsafe {
+                        PostMessageW(hwnd, WM_KEYDOWN, VK_RETURN as usize, 1);
+                        PostMessageW(hwnd, WM_KEYUP, VK_RETURN as usize, 1);
+                    },
+                    '\t' => unsafe {
+                        PostMessageW(hwnd, WM_KEYDOWN, VK_TAB as usize, 1);
+                        PostMessageW(hwnd, WM_KEYUP, VK_TAB as usize, 1);
+                    },
+                    _ => {
+                        for &u in ch.encode_utf16(&mut buf).iter() {
+                            unsafe {
+                                PostMessageW(hwnd, WM_CHAR, u as usize, 1);
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            return Ok(());
+        }
+
+        if normalized.chars().count() > WINDOWS_DRIVE_TYPE_CHARS {
+            return Err(format!(
+                "Windows Drive 单次输入超过上限 {WINDOWS_DRIVE_TYPE_CHARS} 字符，请拆分输入"
+            ));
+        }
+        if user_holding_modifier() {
+            return Err("用户正在按住修饰键，已暂停输入".into());
+        }
+        let initial_fg = unsafe { GetForegroundWindow() };
+        let _guard = PostingGuard::enter();
         let mut buf = [0u16; 2];
         for (idx, ch) in normalized.chars().enumerate() {
             if idx > 0 {
@@ -1158,18 +1770,27 @@ mod win32 {
                 if should_abort() {
                     return Err("文本输入已被用户中断".into());
                 }
+                if user_holding_modifier() {
+                    return Err("检测到用户按住修饰键，已中断输入".into());
+                }
+                let cur_fg = unsafe { GetForegroundWindow() };
+                if !initial_fg.is_null() && cur_fg != initial_fg {
+                    return Err("target_changed: 前台窗口在输入期间切换，已中断输入".into());
+                }
             }
             match ch {
                 '\n' | '\r' => {
+                    let scan = unsafe { MapVirtualKeyW(VK_RETURN as u32, 0) } as u16;
                     send_inputs(&[
-                        make_key(VK_RETURN, 0, 0),
-                        make_key(VK_RETURN, 0, KEYEVENTF_KEYUP),
+                        make_key(VK_RETURN, scan, 0),
+                        make_key(VK_RETURN, scan, KEYEVENTF_KEYUP),
                     ])?;
                 }
                 '\t' => {
+                    let scan = unsafe { MapVirtualKeyW(VK_TAB as u32, 0) } as u16;
                     send_inputs(&[
-                        make_key(VK_TAB, 0, 0),
-                        make_key(VK_TAB, 0, KEYEVENTF_KEYUP),
+                        make_key(VK_TAB, scan, 0),
+                        make_key(VK_TAB, scan, KEYEVENTF_KEYUP),
                     ])?;
                 }
                 _ => {
@@ -1302,6 +1923,24 @@ mod win32 {
         let key_name = main_tok.ok_or_else(|| format!("快捷键缺少主键：{spec}"))?;
         let (main_vk, main_ext, needs_shift) =
             resolve_vk(&key_name).ok_or_else(|| format!("不支持的 Windows 按键：{key_name}"))?;
+        // Windows Background mode (`clients/windows/src/background.rs`):
+        // single unmodified keys go via PostMessageW; modifier chords cannot safely post to background.
+        if let PostTarget::Process(pid) = target {
+            if !mods.is_empty() || needs_shift {
+                return Err(format!("background_chord_unsupported: Windows 后台模式不支持组合快捷键 {spec}"));
+            }
+            let hwnd = find_window_for_pid(pid, None)
+                .ok_or_else(|| format!("后台目标窗口不可用 (pid={pid})"))?;
+            unsafe {
+                PostMessageW(hwnd, WM_KEYDOWN, main_vk as usize, 1);
+                std::thread::sleep(Duration::from_millis(14));
+                PostMessageW(hwnd, WM_KEYUP, main_vk as usize, 1);
+            }
+            return Ok(());
+        }
+        if user_holding_modifier() {
+            return Err("用户正在按住修饰键，已暂停按键".into());
+        }
         if needs_shift && !mods.iter().any(|(v, _)| *v == VK_LSHIFT) {
             mods.push((VK_LSHIFT, false));
         }
@@ -1309,9 +1948,15 @@ mod win32 {
         let mut down_batch = Vec::new();
         for &(vk, ext) in &mods {
             let f = if ext { KEYEVENTF_EXTENDEDKEY } else { 0 };
-            down_batch.push(make_key(vk, 0, f));
+            let scan = unsafe { MapVirtualKeyW(vk as u32, 0) } as u16;
+            down_batch.push(make_key(vk, scan, f));
         }
-        down_batch.push(make_key(main_vk, 0, if main_ext { KEYEVENTF_EXTENDEDKEY } else { 0 }));
+        let main_scan = unsafe { MapVirtualKeyW(main_vk as u32, 0) } as u16;
+        down_batch.push(make_key(
+            main_vk,
+            main_scan,
+            if main_ext { KEYEVENTF_EXTENDEDKEY } else { 0 },
+        ));
 
         if let Ok(mut held) = held_inputs().lock() {
             for &(vk, _) in &mods {
@@ -1369,27 +2014,416 @@ mod win32 {
         }
         let _ = send_inputs(&batch);
     }
+
+    pub fn hold_key(key: &str, target: PostTarget) -> Result<(), String> {
+        let _guard = PostingGuard::enter();
+        let tok = key.trim().to_ascii_lowercase();
+        let (vk, ext) = match tok.as_str() {
+            "cmd" | "command" | "super" | "meta" | "win" => (VK_LWIN, true),
+            "ctrl" | "control" => (VK_LCONTROL, false),
+            "alt" | "option" | "opt" => (VK_LMENU, false),
+            "shift" => (VK_LSHIFT, false),
+            _ => {
+                let (v, e, _) = resolve_vk(&tok)
+                    .ok_or_else(|| format!("不支持的 Windows 按键：{key}"))?;
+                (v, e)
+            }
+        };
+        if let Ok(mut held) = held_inputs().lock() {
+            held.keys.push((vk, target));
+        }
+        let scan = unsafe { MapVirtualKeyW(vk as u32, 0) } as u16;
+        send_inputs(&[make_key(vk, scan, if ext { KEYEVENTF_EXTENDEDKEY } else { 0 })])
+    }
+
+    pub fn release_key(key: &str, _target: PostTarget) -> Result<(), String> {
+        if key.trim().eq_ignore_ascii_case("all") {
+            release_all_held();
+            return Ok(());
+        }
+        let _guard = PostingGuard::enter();
+        let tok = key.trim().to_ascii_lowercase();
+        let (vk, ext) = match tok.as_str() {
+            "cmd" | "command" | "super" | "meta" | "win" => (VK_LWIN, true),
+            "ctrl" | "control" => (VK_LCONTROL, false),
+            "alt" | "option" | "opt" => (VK_LMENU, false),
+            "shift" => (VK_LSHIFT, false),
+            _ => {
+                let (v, e, _) = resolve_vk(&tok)
+                    .ok_or_else(|| format!("不支持的 Windows 按键：{key}"))?;
+                (v, e)
+            }
+        };
+        if let Ok(mut held) = held_inputs().lock() {
+            held.keys.retain(|&(v, _)| v != vk);
+        }
+        let scan = unsafe { MapVirtualKeyW(vk as u32, 0) } as u16;
+        send_inputs(&[make_key(
+            vk,
+            scan,
+            KEYEVENTF_KEYUP | if ext { KEYEVENTF_EXTENDEDKEY } else { 0 },
+        )])
+    }
+
+    pub fn hold_mouse(btn: MouseBtn, target: PostTarget) -> Result<(), String> {
+        let _guard = PostingGuard::enter();
+        let (x, y) = current_pointer();
+        let (ox, oy, w, h) = virtual_screen();
+        let ax = to_abs_coord(x, ox, w);
+        let ay = to_abs_coord(y, oy, h);
+        let (down_f, _) = btn_flags(btn);
+        if let Ok(mut held) = held_inputs().lock() {
+            held.mouse = Some((x, y, btn, target));
+        }
+        send_inputs(&[make_mouse(
+            ax,
+            ay,
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | down_f,
+        )])
+    }
+
+    pub fn release_mouse(_target: PostTarget) -> Result<(), String> {
+        let held = held_inputs().lock().ok().and_then(|mut h| h.mouse.take());
+        let Some((_, _, btn, _)) = held else {
+            return Ok(());
+        };
+        let _guard = PostingGuard::enter();
+        let (x, y) = current_pointer();
+        let (ox, oy, w, h) = virtual_screen();
+        let ax = to_abs_coord(x, ox, w);
+        let ay = to_abs_coord(y, oy, h);
+        let (_, up_f) = btn_flags(btn);
+        send_inputs(&[make_mouse(
+            ax,
+            ay,
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | up_f,
+        )])
+    }
 }
 
 #[cfg(target_os = "windows")]
-pub use win32::{click, current_pointer, drag, move_to, press_chord, release_all_held, scroll, type_text};
+pub use win32::{
+    click, current_pointer, drag, hold_key, hold_mouse, is_point_occluded_for_pid, move_to,
+    press_chord, release_all_held, release_key, release_mouse, scroll, type_text,
+};
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+mod linux_x11 {
+    use super::*;
+    use std::time::Duration;
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+    use x11rb::protocol::xtest::ConnectionExt as _;
+
+    fn connect() -> Result<(x11rb::rust_connection::RustConnection, usize), String> {
+        x11rb::connect(None).map_err(|e| format!("无法连接 X11 Display（Wayland 请使用 XWayland 或启用 Portal）：{e}"))
+    }
+
+    pub fn current_pointer() -> (f64, f64) {
+        let Ok((conn, screen_num)) = connect() else {
+            return (640.0, 400.0);
+        };
+        let root = conn.setup().roots[screen_num].root;
+        if let Ok(cookie) = conn.query_pointer(root) {
+            if let Ok(reply) = cookie.reply() {
+                return (reply.root_x as f64, reply.root_y as f64);
+            }
+        }
+        (640.0, 400.0)
+    }
+
+    pub fn is_point_occluded_for_pid(_target_pid: i32, _x: f64, _y: f64) -> bool {
+        false
+    }
+
+    pub fn move_to(x: f64, y: f64, _target: PostTarget) -> Result<(), String> {
+        let (conn, screen_num) = connect()?;
+        let root = conn.setup().roots[screen_num].root;
+        conn.xtest_fake_input(6 /* MotionNotify */, 0, 0, root, x.round() as i16, y.round() as i16, 0)
+            .map_err(|e| e.to_string())?;
+        conn.flush().map_err(|e| e.to_string())
+    }
+
+    pub fn click(x: f64, y: f64, btn: MouseBtn, clicks: u32, _target: PostTarget) -> Result<(), String> {
+        let (conn, screen_num) = connect()?;
+        let root = conn.setup().roots[screen_num].root;
+        let detail = match btn {
+            MouseBtn::Left => 1u8,
+            MouseBtn::Middle => 2u8,
+            MouseBtn::Right => 3u8,
+        };
+        conn.xtest_fake_input(6, 0, 0, root, x.round() as i16, y.round() as i16, 0)
+            .map_err(|e| e.to_string())?;
+        for idx in 0..clicks.clamp(1, 3) {
+            conn.xtest_fake_input(4 /* ButtonPress */, detail, 0, root, 0, 0, 0)
+                .map_err(|e| e.to_string())?;
+            conn.flush().map_err(|e| e.to_string())?;
+            std::thread::sleep(Duration::from_millis(16));
+            conn.xtest_fake_input(5 /* ButtonRelease */, detail, 0, root, 0, 0, 0)
+                .map_err(|e| e.to_string())?;
+            conn.flush().map_err(|e| e.to_string())?;
+            if idx + 1 < clicks {
+                std::thread::sleep(Duration::from_millis(35));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn drag<F: Fn() -> bool>(
+        x1: f64,
+        y1: f64,
+        x2: f64,
+        y2: f64,
+        btn: MouseBtn,
+        _target: PostTarget,
+        should_abort: F,
+    ) -> Result<(), String> {
+        let (conn, screen_num) = connect()?;
+        let root = conn.setup().roots[screen_num].root;
+        let detail = match btn {
+            MouseBtn::Left => 1u8,
+            MouseBtn::Middle => 2u8,
+            MouseBtn::Right => 3u8,
+        };
+        conn.xtest_fake_input(6, 0, 0, root, x1.round() as i16, y1.round() as i16, 0)
+            .map_err(|e| e.to_string())?;
+        conn.xtest_fake_input(4, detail, 0, root, 0, 0, 0)
+            .map_err(|e| e.to_string())?;
+        conn.flush().map_err(|e| e.to_string())?;
+        let steps = ((x2 - x1).hypot(y2 - y1) / 22.0).ceil().clamp(6.0, 28.0) as usize;
+        for i in 1..=steps {
+            if should_abort() {
+                let _ = conn.xtest_fake_input(6, 0, 0, root, x1.round() as i16, y1.round() as i16, 0);
+                let _ = conn.xtest_fake_input(5, detail, 0, root, 0, 0, 0);
+                let _ = conn.flush();
+                return Err("拖拽已被中断，已在起点安全松开".into());
+            }
+            let t = i as f64 / steps as f64;
+            let px = x1 + (x2 - x1) * t;
+            let py = y1 + (y2 - y1) * t;
+            let _ = conn.xtest_fake_input(6, 0, 0, root, px.round() as i16, py.round() as i16, 0);
+            let _ = conn.flush();
+            std::thread::sleep(Duration::from_millis(12));
+        }
+        conn.xtest_fake_input(5, detail, 0, root, 0, 0, 0)
+            .map_err(|e| e.to_string())?;
+        conn.flush().map_err(|e| e.to_string())
+    }
+
+    pub fn scroll(x: f64, y: f64, dx_px: i32, dy_px: i32, _target: PostTarget) -> Result<(), String> {
+        let (conn, screen_num) = connect()?;
+        let root = conn.setup().roots[screen_num].root;
+        let _ = conn.xtest_fake_input(6, 0, 0, root, x.round() as i16, y.round() as i16, 0);
+        let notches_y = (dy_px.abs() / 60).clamp(1, 15);
+        if dy_px != 0 {
+            let btn = if dy_px > 0 { 5u8 /* down */ } else { 4u8 /* up */ };
+            for _ in 0..notches_y {
+                let _ = conn.xtest_fake_input(4, btn, 0, root, 0, 0, 0);
+                let _ = conn.xtest_fake_input(5, btn, 0, root, 0, 0, 0);
+            }
+        }
+        if dx_px != 0 {
+            let btn = if dx_px > 0 { 7u8 } else { 6u8 };
+            for _ in 0..(dx_px.abs() / 60).clamp(1, 15) {
+                let _ = conn.xtest_fake_input(4, btn, 0, root, 0, 0, 0);
+                let _ = conn.xtest_fake_input(5, btn, 0, root, 0, 0, 0);
+            }
+        }
+        conn.flush().map_err(|e| e.to_string())
+    }
+
+    fn keysym_for_token(tok: &str) -> Option<u32> {
+        Some(match tok {
+            "return" | "enter" => 0xFF0D,
+            "tab" => 0xFF09,
+            "escape" | "esc" => 0xFF1B,
+            "backspace" | "delete" => 0xFF08,
+            "forwarddelete" | "del" => 0xFFFF,
+            "space" => 0x0020,
+            "left" => 0xFF51,
+            "up" => 0xFF52,
+            "right" => 0xFF53,
+            "down" => 0xFF54,
+            "home" => 0xFF50,
+            "end" => 0xFF57,
+            "pageup" => 0xFF55,
+            "pagedown" => 0xFF56,
+            "ctrl" | "control" => 0xFFE3,
+            "shift" => 0xFFE1,
+            "alt" | "option" => 0xFFE9,
+            "cmd" | "super" | "meta" | "win" => 0xFFEB,
+            "f1" => 0xFFBE,
+            "f2" => 0xFFBF,
+            "f3" => 0xFFC0,
+            "f4" => 0xFFC1,
+            "f5" => 0xFFC2,
+            "f6" => 0xFFC3,
+            "f7" => 0xFFC4,
+            "f8" => 0xFFC5,
+            "f9" => 0xFFC6,
+            "f10" => 0xFFC7,
+            "f11" => 0xFFC8,
+            "f12" => 0xFFC9,
+            other if other.chars().count() == 1 => {
+                let c = other.chars().next().unwrap();
+                if (c as u32) < 0x100 { c as u32 } else { 0x0100_0000 | (c as u32) }
+            }
+            _ => return None,
+        })
+    }
+
+    fn keycode_for_keysym(conn: &x11rb::rust_connection::RustConnection, keysym: u32) -> Option<(u8, bool)> {
+        let min_kc = conn.setup().min_keycode;
+        let max_kc = conn.setup().max_keycode;
+        let count = max_kc.saturating_sub(min_kc).saturating_add(1);
+        let reply = conn.get_keyboard_mapping(min_kc, count).ok()?.reply().ok()?;
+        let per = reply.keysyms_per_keycode as usize;
+        if per == 0 {
+            return None;
+        }
+        for (i, chunk) in reply.keysyms.chunks(per).enumerate() {
+            if chunk.first().copied() == Some(keysym) {
+                return Some((min_kc + i as u8, false));
+            }
+            if chunk.get(1).copied() == Some(keysym) {
+                return Some((min_kc + i as u8, true));
+            }
+        }
+        None
+    }
+
+    pub fn type_text<F: Fn() -> bool>(
+        text: &str,
+        _target: PostTarget,
+        _calculator_mode: bool,
+        should_abort: F,
+    ) -> Result<(), String> {
+        let (conn, screen_num) = connect()?;
+        let root = conn.setup().roots[screen_num].root;
+        let shift_kc = keycode_for_keysym(&conn, 0xFFE1).map(|(kc, _)| kc);
+        for ch in text.chars() {
+            if should_abort() {
+                return Err("输入已中断".into());
+            }
+            let ks = match ch {
+                '\n' | '\r' => 0xFF0D,
+                '\t' => 0xFF09,
+                c if (c as u32) < 0x100 => c as u32,
+                c => 0x0100_0000 | (c as u32),
+            };
+            if let Some((kc, needs_shift)) = keycode_for_keysym(&conn, ks) {
+                if needs_shift {
+                    if let Some(sk) = shift_kc {
+                        let _ = conn.xtest_fake_input(2 /* KeyPress */, sk, 0, root, 0, 0, 0);
+                    }
+                }
+                let _ = conn.xtest_fake_input(2, kc, 0, root, 0, 0, 0);
+                let _ = conn.xtest_fake_input(3 /* KeyRelease */, kc, 0, root, 0, 0, 0);
+                if needs_shift {
+                    if let Some(sk) = shift_kc {
+                        let _ = conn.xtest_fake_input(3, sk, 0, root, 0, 0, 0);
+                    }
+                }
+                let _ = conn.flush();
+                std::thread::sleep(Duration::from_millis(8));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn press_chord(spec: &str, _target: PostTarget) -> Result<(), String> {
+        let (conn, screen_num) = connect()?;
+        let root = conn.setup().roots[screen_num].root;
+        let mut codes = Vec::new();
+        for tok in spec.split('+').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) {
+            let ks = keysym_for_token(&tok).ok_or_else(|| format!("不支持的 Linux 按键：{tok}"))?;
+            let (kc, _) = keycode_for_keysym(&conn, ks).ok_or_else(|| format!("当前 X11 键盘映射中未找到：{tok}"))?;
+            codes.push(kc);
+        }
+        for &kc in &codes {
+            let _ = conn.xtest_fake_input(2, kc, 0, root, 0, 0, 0);
+        }
+        let _ = conn.flush();
+        std::thread::sleep(Duration::from_millis(16));
+        for &kc in codes.iter().rev() {
+            let _ = conn.xtest_fake_input(3, kc, 0, root, 0, 0, 0);
+        }
+        conn.flush().map_err(|e| e.to_string())
+    }
+
+    pub fn hold_key(key: &str, _target: PostTarget) -> Result<(), String> {
+        let (conn, screen_num) = connect()?;
+        let root = conn.setup().roots[screen_num].root;
+        let ks = keysym_for_token(&key.trim().to_ascii_lowercase())
+            .ok_or_else(|| format!("不支持的 Linux 按键：{key}"))?;
+        let (kc, _) = keycode_for_keysym(&conn, ks)
+            .ok_or_else(|| format!("X11 键盘映射未找到：{key}"))?;
+        conn.xtest_fake_input(2, kc, 0, root, 0, 0, 0).map_err(|e| e.to_string())?;
+        conn.flush().map_err(|e| e.to_string())
+    }
+
+    pub fn release_key(key: &str, _target: PostTarget) -> Result<(), String> {
+        let (conn, screen_num) = connect()?;
+        let root = conn.setup().roots[screen_num].root;
+        let ks = keysym_for_token(&key.trim().to_ascii_lowercase())
+            .ok_or_else(|| format!("不支持的 Linux 按键：{key}"))?;
+        let (kc, _) = keycode_for_keysym(&conn, ks)
+            .ok_or_else(|| format!("X11 键盘映射未找到：{key}"))?;
+        conn.xtest_fake_input(3, kc, 0, root, 0, 0, 0).map_err(|e| e.to_string())?;
+        conn.flush().map_err(|e| e.to_string())
+    }
+
+    pub fn hold_mouse(btn: MouseBtn, _target: PostTarget) -> Result<(), String> {
+        let (conn, screen_num) = connect()?;
+        let root = conn.setup().roots[screen_num].root;
+        let detail = match btn { MouseBtn::Left => 1, MouseBtn::Middle => 2, MouseBtn::Right => 3 };
+        conn.xtest_fake_input(4, detail, 0, root, 0, 0, 0).map_err(|e| e.to_string())?;
+        conn.flush().map_err(|e| e.to_string())
+    }
+
+    pub fn release_mouse(_target: PostTarget) -> Result<(), String> {
+        let (conn, screen_num) = connect()?;
+        let root = conn.setup().roots[screen_num].root;
+        for d in [1u8, 2, 3] {
+            let _ = conn.xtest_fake_input(5, d, 0, root, 0, 0, 0);
+        }
+        conn.flush().map_err(|e| e.to_string())
+    }
+
+    pub fn release_all_held() {
+        let _ = release_mouse(PostTarget::System);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_x11::{
+    click, current_pointer, drag, hold_key, hold_mouse, is_point_occluded_for_pid, move_to,
+    press_chord, release_all_held, release_key, release_mouse, scroll, type_text,
+};
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn current_pointer() -> (f64, f64) {
     (640.0, 400.0)
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub fn is_point_occluded_for_pid(_target_pid: i32, _x: f64, _y: f64) -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn move_to(_x: f64, _y: f64, _target: PostTarget) -> Result<(), String> {
-    Err("原生键鼠执行目前支持 macOS 与 Windows".into())
+    Err("当前平台不支持桌面键鼠执行".into())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn click(_x: f64, _y: f64, _btn: MouseBtn, _clicks: u32, _target: PostTarget) -> Result<(), String> {
-    Err("原生键鼠执行目前支持 macOS 与 Windows".into())
+    Err("当前平台不支持桌面键鼠执行".into())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn drag<F: Fn() -> bool>(
     _x1: f64,
     _y1: f64,
@@ -1399,30 +2433,50 @@ pub fn drag<F: Fn() -> bool>(
     _target: PostTarget,
     _should_abort: F,
 ) -> Result<(), String> {
-    Err("原生键鼠执行目前支持 macOS 与 Windows".into())
+    Err("当前平台不支持桌面键鼠执行".into())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn scroll(_x: f64, _y: f64, _dx_px: i32, _dy_px: i32, _target: PostTarget) -> Result<(), String> {
-    Err("原生键鼠执行目前支持 macOS 与 Windows".into())
+    Err("当前平台不支持桌面键鼠执行".into())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn type_text<F: Fn() -> bool>(
     _text: &str,
     _target: PostTarget,
     _calculator_mode: bool,
     _should_abort: F,
 ) -> Result<(), String> {
-    Err("原生键鼠执行目前支持 macOS 与 Windows".into())
+    Err("当前平台不支持桌面键鼠执行".into())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn press_chord(_spec: &str, _target: PostTarget) -> Result<(), String> {
-    Err("原生键鼠执行目前支持 macOS 与 Windows".into())
+    Err("当前平台不支持桌面键鼠执行".into())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub fn hold_key(_key: &str, _target: PostTarget) -> Result<(), String> {
+    Err("当前平台不支持桌面键鼠执行".into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub fn release_key(_key: &str, _target: PostTarget) -> Result<(), String> {
+    Err("当前平台不支持桌面键鼠执行".into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub fn hold_mouse(_btn: MouseBtn, _target: PostTarget) -> Result<(), String> {
+    Err("当前平台不支持桌面键鼠执行".into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub fn release_mouse(_target: PostTarget) -> Result<(), String> {
+    Err("当前平台不支持桌面键鼠执行".into())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn release_all_held() {}
 
 #[cfg(test)]

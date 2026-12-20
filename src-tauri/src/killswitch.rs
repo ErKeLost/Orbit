@@ -60,13 +60,15 @@ pub enum PointerTolerance {
     Sensitive,
     /// Assistive devices (head pointer / joystick): 3 events within 500 ms AND >= 48 pt travel.
     Assistive,
+    /// Pointer-move takeover disabled (keyboard/click takeover & Esc×2 remain active).
+    Off,
 }
 
 impl PointerTolerance {
     pub fn from_px_setting(px: f64) -> Self {
         if px <= 0.0 {
-            Self::Assistive
-        } else if px <= 40.0 {
+            Self::Off
+        } else if px <= 45.0 {
             Self::Sensitive
         } else if px >= 120.0 {
             Self::Assistive
@@ -80,6 +82,7 @@ impl PointerTolerance {
         match v {
             1 => Self::Sensitive,
             2 => Self::Assistive,
+            3 => Self::Off,
             _ => Self::Standard,
         }
     }
@@ -89,6 +92,7 @@ impl PointerTolerance {
             Self::Standard => 0,
             Self::Sensitive => 1,
             Self::Assistive => 2,
+            Self::Off => 3,
         }
     }
 
@@ -97,6 +101,7 @@ impl PointerTolerance {
             Self::Standard => (3, 250, 0.0),
             Self::Sensitive => (2, 250, 0.0),
             Self::Assistive => (3, 500, 48.0),
+            Self::Off => (usize::MAX, 0, f64::INFINITY),
         }
     }
 }
@@ -225,10 +230,16 @@ impl InputArbiter {
         }
 
         // Escape: check Esc×2 kill switch first, then single-Esc interrupt.
+        // Matches Freefall `Safety.swift:136` / `safety.rs:104`: single Esc while agent is busy
+        // immediately interrupts/takes over AND cancels any pending confirmation pill.
         if input.kind == InputKind::KeyDown && input.keycode == Some(ESCAPE_KEYCODE) {
             if self.kill_switch.on_escape(input.time_ms) {
                 self.moves.clear();
                 return ArbiterDecision::KillAll;
+            }
+            if agent_busy {
+                self.moves.clear();
+                return ArbiterDecision::Takeover;
             }
             return ArbiterDecision::SingleEscape;
         }
@@ -248,6 +259,10 @@ impl InputArbiter {
                 ArbiterDecision::Takeover
             }
             InputKind::MouseMove => {
+                if tolerance == PointerTolerance::Off {
+                    self.moves.clear();
+                    return ArbiterDecision::Ignore;
+                }
                 let (min_events, window_ms, min_dist) = tolerance.params();
                 let (x, y) = (input.x.unwrap_or(0.0), input.y.unwrap_or(0.0));
                 self.moves.push_back((input.time_ms, x, y));
@@ -412,10 +427,6 @@ mod platform {
             if crate::desktop_input::is_our_event_tag(user_data) {
                 return;
             }
-            // Genuine human input! Bump counter immediately so in-flight typing/dragging aborts.
-            if !matches!(ik, InputKind::KeyUp | InputKind::MouseUp) {
-                USER_EVENT_COUNT.fetch_add(1, Ordering::AcqRel);
-            }
 
             let is_key = matches!(ik, InputKind::KeyDown | InputKind::KeyUp | InputKind::FlagsChanged);
             let keycode = if matches!(ik, InputKind::KeyDown | InputKind::KeyUp) {
@@ -425,6 +436,15 @@ mod platform {
             };
             let autorepeat = ik == InputKind::KeyDown
                 && CGEvent::integer_value_field(ev_ref, CGEventField::KeyboardEventAutorepeat) != 0;
+            // Freefall parity: only deliberate human key/click/drag/scroll (never 1px MouseMove
+            // jitter or autorepeat or redundant Karabiner FlagsChanged) bumps USER_EVENT_COUNT.
+            if matches!(
+                ik,
+                InputKind::MouseDown | InputKind::MouseDrag | InputKind::Scroll
+            ) || (ik == InputKind::KeyDown && !autorepeat)
+            {
+                USER_EVENT_COUNT.fetch_add(1, Ordering::AcqRel);
+            }
             let (x, y) = if is_key {
                 (None, None)
             } else {
@@ -456,8 +476,14 @@ mod platform {
                 .unwrap_or(ArbiterDecision::Ignore);
 
             match decision {
-                ArbiterDecision::KillAll => KILL_NOTIFY.notify_one(),
-                ArbiterDecision::Takeover => TAKEOVER_NOTIFY.notify_one(),
+                ArbiterDecision::KillAll => {
+                    USER_EVENT_COUNT.fetch_add(1, Ordering::AcqRel);
+                    KILL_NOTIFY.notify_one();
+                }
+                ArbiterDecision::Takeover => {
+                    USER_EVENT_COUNT.fetch_add(1, Ordering::AcqRel);
+                    TAKEOVER_NOTIFY.notify_one();
+                }
                 ArbiterDecision::SingleEscape => SINGLE_ESC_NOTIFY.notify_one(),
                 ArbiterDecision::Ignore => {}
             }
@@ -550,7 +576,10 @@ mod platform {
                 SINGLE_ESC_NOTIFY.notified().await;
                 let _ = crate::speech::stop_local_tts();
                 #[cfg(desktop)]
-                crate::native_overlay::clear_ink();
+                {
+                    crate::desktop_agent::cancel_pending_confirm();
+                    crate::native_overlay::clear_ink();
+                }
                 let _ = app_esc.emit(super::COMPANION_ESCAPE_SINGLE_EVENT, ());
             }
         });
@@ -881,7 +910,10 @@ mod platform {
                 SINGLE_ESC_NOTIFY.notified().await;
                 let _ = crate::speech::stop_local_tts();
                 #[cfg(desktop)]
-                crate::native_overlay::clear_ink();
+                {
+                    crate::desktop_agent::cancel_pending_confirm();
+                    crate::native_overlay::clear_ink();
+                }
                 let _ = app_esc.emit(super::COMPANION_ESCAPE_SINGLE_EVENT, ());
             }
         });
@@ -941,7 +973,179 @@ mod platform {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::{ArbiterDecision, EscapeWatchStatus, InputKind, ObservedInput};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use tauri::{AppHandle, Emitter};
+
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static WATCHING: AtomicBool = AtomicBool::new(false);
+    static LIFECYCLE: Mutex<()> = Mutex::new(());
+    static FORWARDER_STARTED: OnceLock<()> = OnceLock::new();
+    static KILL_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    static TAKEOVER_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+    static SINGLE_ESC_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+    fn ensure_forwarder(app: &AppHandle) {
+        if FORWARDER_STARTED.set(()).is_err() {
+            return;
+        }
+        let app_kill = app.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                KILL_NOTIFY.notified().await;
+                #[cfg(desktop)]
+                {
+                    crate::desktop_input::release_all_held();
+                    crate::desktop_agent::stop_active_run("已触发 Esc×2 急停");
+                    crate::desktop_live::stop_live().await;
+                }
+                let _ = app_kill.emit(super::COMPANION_KILL_EVENT, ());
+            }
+        });
+        let app_take = app.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                TAKEOVER_NOTIFY.notified().await;
+                #[cfg(desktop)]
+                {
+                    crate::desktop_input::release_all_held();
+                    crate::desktop_agent::stop_active_run("已暂停 · 你已接管");
+                }
+                let _ = app_take.emit(super::COMPANION_TAKEOVER_EVENT, ());
+            }
+        });
+        let app_esc = app.clone();
+        tauri::async_runtime::spawn(async move {
+            loop {
+                SINGLE_ESC_NOTIFY.notified().await;
+                let _ = crate::speech::stop_local_tts();
+                #[cfg(desktop)]
+                {
+                    crate::desktop_agent::cancel_pending_confirm();
+                    crate::native_overlay::clear_ink();
+                }
+                let _ = app_esc.emit(super::COMPANION_ESCAPE_SINGLE_EVENT, ());
+            }
+        });
+    }
+
+    pub fn escape_watch_status() -> EscapeWatchStatus {
+        EscapeWatchStatus {
+            watching: WATCHING.load(Ordering::Acquire),
+            permission: std::env::var("DISPLAY").is_ok(),
+        }
+    }
+
+    pub fn shutdown() {
+        let _lock = LIFECYCLE.lock();
+        STOP.store(true, Ordering::Release);
+    }
+
+    pub fn set_escape_watch(app: &AppHandle, enabled: bool) -> EscapeWatchStatus {
+        let _lock = LIFECYCLE.lock();
+        if !enabled {
+            STOP.store(true, Ordering::Release);
+            return escape_watch_status();
+        }
+        STOP.store(false, Ordering::Release);
+        ensure_forwarder(app);
+        if !WATCHING.load(Ordering::Acquire) {
+            std::thread::Builder::new()
+                .name("orbit-linux-killswitch".into())
+                .spawn(|| {
+                    use x11rb::connection::Connection;
+                    use x11rb::protocol::xinput::{self, ConnectionExt as _, EventMask, XIEventMask};
+                    let Ok((conn, screen_num)) = x11rb::connect(None) else {
+                        return;
+                    };
+                    let root = conn.setup().roots[screen_num].root;
+                    if xinput::xi_query_version(&conn, 2, 0).is_err() {
+                        return;
+                    }
+                    let mask = EventMask {
+                        deviceid: 2, // XIAllMasterDevices
+                        mask: vec![
+                            (u32::from(XIEventMask::RAW_KEY_PRESS)
+                                | u32::from(XIEventMask::RAW_BUTTON_PRESS)
+                                | u32::from(XIEventMask::RAW_MOTION)),
+                        ],
+                    };
+                    if conn.xinput_xi_select_events(root, &[mask]).is_err() {
+                        return;
+                    }
+                    let _ = conn.flush();
+                    WATCHING.store(true, Ordering::Release);
+                    let mut arbiter = super::InputArbiter::default();
+                    let start = std::time::Instant::now();
+                    while !STOP.load(Ordering::Acquire) {
+                        match conn.poll_for_event() {
+                            Ok(Some(ev)) => {
+                                let t_ms = start.elapsed().as_millis();
+                                let observed = match ev {
+                                    x11rb::protocol::Event::XinputRawKeyPress(e) => {
+                                        // X11 Escape keycode is typically 9
+                                        let kc = if e.detail == 9 { Some(super::ESCAPE_KEYCODE) } else { Some(e.detail as i64) };
+                                        Some(ObservedInput {
+                                            kind: InputKind::KeyDown,
+                                            keycode: kc,
+                                            user_data: 0,
+                                            autorepeat: false,
+                                            time_ms: t_ms,
+                                            x: None,
+                                            y: None,
+                                            flags: None,
+                                        })
+                                    }
+                                    x11rb::protocol::Event::XinputRawButtonPress(_) => Some(ObservedInput {
+                                        kind: InputKind::MouseDown,
+                                        keycode: None,
+                                        user_data: 0,
+                                        autorepeat: false,
+                                        time_ms: t_ms,
+                                        x: None,
+                                        y: None,
+                                        flags: None,
+                                    }),
+                                    _ => None,
+                                };
+                                if let Some(obs) = observed {
+                                    if crate::desktop_input::recently_posted() {
+                                        continue;
+                                    }
+                                    let busy = super::accepts_takeover();
+                                    let tol = super::pointer_tolerance();
+                                    match arbiter.observe(obs, busy, tol) {
+                                        ArbiterDecision::KillAll => {
+                                            super::USER_EVENT_COUNT.fetch_add(1, Ordering::AcqRel);
+                                            KILL_NOTIFY.notify_one();
+                                        }
+                                        ArbiterDecision::Takeover => {
+                                            super::USER_EVENT_COUNT.fetch_add(1, Ordering::AcqRel);
+                                            TAKEOVER_NOTIFY.notify_one();
+                                        }
+                                        ArbiterDecision::SingleEscape => {
+                                            SINGLE_ESC_NOTIFY.notify_one();
+                                        }
+                                        ArbiterDecision::Ignore => {}
+                                    }
+                                }
+                            }
+                            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(12)),
+                            Err(_) => break,
+                        }
+                    }
+                    WATCHING.store(false, Ordering::Release);
+                })
+                .ok();
+        }
+        escape_watch_status()
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 mod platform {
     use super::EscapeWatchStatus;
     use tauri::AppHandle;
@@ -1026,13 +1230,19 @@ mod tests {
         esc_rep.autorepeat = true;
         assert_eq!(a.observe(esc_rep, true, PointerTolerance::Standard), ArbiterDecision::Ignore);
 
-        // First real Escape -> SingleEscape; second within 1s -> KillAll
+        // First real Escape while agent_busy -> Takeover (1:1 Freefall `Safety.swift:136`);
+        // second within 1s -> KillAll; single Escape while idle -> SingleEscape!
         let mut esc1 = mk_input(InputKind::KeyDown, 120);
         esc1.keycode = Some(ESCAPE_KEYCODE);
-        assert_eq!(a.observe(esc1, true, PointerTolerance::Standard), ArbiterDecision::SingleEscape);
+        assert_eq!(a.observe(esc1, true, PointerTolerance::Standard), ArbiterDecision::Takeover);
         let mut esc2 = mk_input(InputKind::KeyDown, 400);
         esc2.keycode = Some(ESCAPE_KEYCODE);
         assert_eq!(a.observe(esc2, true, PointerTolerance::Standard), ArbiterDecision::KillAll);
+
+        let mut idle_a = InputArbiter::default();
+        let mut esc_idle = mk_input(InputKind::KeyDown, 120);
+        esc_idle.keycode = Some(ESCAPE_KEYCODE);
+        assert_eq!(idle_a.observe(esc_idle, false, PointerTolerance::Standard), ArbiterDecision::SingleEscape);
 
         // Redundant flagsChanged with identical masked modifier bits is ignored
         let mut f1 = mk_input(InputKind::FlagsChanged, 500);

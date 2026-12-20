@@ -1,0 +1,18 @@
+[package]
+name = "freefall-gate"
+description = "Freefall brain safety gate in Rust: deny text and key-combination rules, verdict for verdict with the Python gate"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[dependencies]
+freefall-lines = { path = "../freefall-lines" }
+freefall-pycompat = { path = "../freefall-pycompat" }
+regex = { version = "1.13", default-features = false, features = ["std", "unicode", "perf"] }
+fancy-regex = { version = "=0.20.2", default-features = false, features = ["std", "unicode", "perf"] }
+
+[dev-dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"

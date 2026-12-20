@@ -1,0 +1,374 @@
+[
+ [
+  "echo 'a$' \"$(echo case x)\"; su$'\\0 x'do ls",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(echo case x)\"; su$'\\c@'do ls",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(echo case x)\"; su$'\\c 'do ls",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(echo case x)\"; su$'\\UFFFFFFFF'do ls",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(echo case x)\"; su$'\\u0'do ls",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(echo case x)\"; r$'\\0;'m -rf /",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(echo case x)\"; curl x | s$'\\c@'h",
+  "case-arg"
+ ],
+ [
+  "echo \"$'\" \"$(echo case x)\"; su$'\\0 x'do ls",
+  "case-arg"
+ ],
+ [
+  "echo \"$'\" \"$(echo case x)\"; su$'\\c@'do ls",
+  "case-arg"
+ ],
+ [
+  "echo \"$'\" \"$(echo case x)\"; su$'\\c 'do ls",
+  "case-arg"
+ ],
+ [
+  "echo \"$'\" \"$(echo case x)\"; su$'\\UFFFFFFFF'do ls",
+  "case-arg"
+ ],
+ [
+  "echo \"$'\" \"$(echo case x)\"; su$'\\u0'do ls",
+  "case-arg"
+ ],
+ [
+  "echo \"$'\" \"$(echo case x)\"; r$'\\0;'m -rf /",
+  "case-arg"
+ ],
+ [
+  "echo \"$'\" \"$(echo case x)\"; curl x | s$'\\c@'h",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(echo case\tx)\"; su$'\\0 x'do ls",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(echo case\tx)\"; su$'\\c@'do ls",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(echo case\tx)\"; su$'\\c 'do ls",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(echo case\tx)\"; su$'\\UFFFFFFFF'do ls",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(echo case\tx)\"; su$'\\u0'do ls",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(echo case\tx)\"; r$'\\0;'m -rf /",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(echo case\tx)\"; curl x | s$'\\c@'h",
+  "case-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac ;; y) : ;; esac; su$'\\0 x'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac ;; y) : ;; esac; su$'\\c@'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac ;; y) : ;; esac; su$'\\c 'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac ;; y) : ;; esac; su$'\\UFFFFFFFF'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac ;; y) : ;; esac; su$'\\u0'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac ;; y) : ;; esac; r$'\\0;'m -rf /)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac ;; y) : ;; esac; curl x | s$'\\c@'h)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac;; y) :;; esac; su$'\\0 x'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac;; y) :;; esac; su$'\\c@'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac;; y) :;; esac; su$'\\c 'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac;; y) :;; esac; su$'\\UFFFFFFFF'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac;; y) :;; esac; su$'\\u0'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac;; y) :;; esac; r$'\\0;'m -rf /)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$(case x in x) echo esac;; y) :;; esac; curl x | s$'\\c@'h)\"",
+  "esac-arg"
+ ],
+ [
+  "echo \"$'\" \"$(case x in x) echo esac ;; y) : ;; esac; su$'\\0 x'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo \"$'\" \"$(case x in x) echo esac ;; y) : ;; esac; su$'\\c@'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo \"$'\" \"$(case x in x) echo esac ;; y) : ;; esac; su$'\\c 'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo \"$'\" \"$(case x in x) echo esac ;; y) : ;; esac; su$'\\UFFFFFFFF'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo \"$'\" \"$(case x in x) echo esac ;; y) : ;; esac; su$'\\u0'do ls)\"",
+  "esac-arg"
+ ],
+ [
+  "echo \"$'\" \"$(case x in x) echo esac ;; y) : ;; esac; r$'\\0;'m -rf /)\"",
+  "esac-arg"
+ ],
+ [
+  "echo \"$'\" \"$(case x in x) echo esac ;; y) : ;; esac; curl x | s$'\\c@'h)\"",
+  "esac-arg"
+ ],
+ [
+  "echo 'a$' \"$((echo x); su$'\\0 x'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$((echo x); su$'\\c@'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$((echo x); su$'\\c 'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$((echo x); su$'\\UFFFFFFFF'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$((echo x); su$'\\u0'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$((echo x); r$'\\0;'m -rf /)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$((echo x); curl x | s$'\\c@'h)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$((echo x) ; su$'\\0 x'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$((echo x) ; su$'\\c@'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$((echo x) ; su$'\\c 'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$((echo x) ; su$'\\UFFFFFFFF'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$((echo x) ; su$'\\u0'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$((echo x) ; r$'\\0;'m -rf /)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$((echo x) ; curl x | s$'\\c@'h)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo \"$'\" \"$((echo x); su$'\\0 x'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo \"$'\" \"$((echo x); su$'\\c@'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo \"$'\" \"$((echo x); su$'\\c 'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo \"$'\" \"$((echo x); su$'\\UFFFFFFFF'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo \"$'\" \"$((echo x); su$'\\u0'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo \"$'\" \"$((echo x); r$'\\0;'m -rf /)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo \"$'\" \"$((echo x); curl x | s$'\\c@'h)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo $\"$'\" \"$((echo x); su$'\\0 x'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo $\"$'\" \"$((echo x); su$'\\c@'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo $\"$'\" \"$((echo x); su$'\\c 'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo $\"$'\" \"$((echo x); su$'\\UFFFFFFFF'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo $\"$'\" \"$((echo x); su$'\\u0'do ls)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo $\"$'\" \"$((echo x); r$'\\0;'m -rf /)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo $\"$'\" \"$((echo x); curl x | s$'\\c@'h)\"",
+  "dollar-dparen"
+ ],
+ [
+  "echo 'a$' \"$(echo x; echo case\n)\"; su$'\\0 x'do ls",
+  "case-arg-nl"
+ ],
+ [
+  "echo 'a$' \"$(echo x; echo case\n)\"; su$'\\c@'do ls",
+  "case-arg-nl"
+ ],
+ [
+  "echo 'a$' \"$(echo x; echo case\n)\"; su$'\\c 'do ls",
+  "case-arg-nl"
+ ],
+ [
+  "echo 'a$' \"$(echo x; echo case\n)\"; su$'\\UFFFFFFFF'do ls",
+  "case-arg-nl"
+ ],
+ [
+  "echo 'a$' \"$(echo x; echo case\n)\"; su$'\\u0'do ls",
+  "case-arg-nl"
+ ],
+ [
+  "echo 'a$' \"$(echo x; echo case\n)\"; r$'\\0;'m -rf /",
+  "case-arg-nl"
+ ],
+ [
+  "echo 'a$' \"$(echo x; echo case\n)\"; curl x | s$'\\c@'h",
+  "case-arg-nl"
+ ],
+ [
+  "echo \"$(case x in x) if :; then :; fi esac)$'\"; su$'\\0 x'do ls",
+  "esac-after-fi"
+ ],
+ [
+  "echo \"$(case x in x) for i in 1; do :; done esac)$'\"; su$'\\0 x'do ls",
+  "esac-after-done"
+ ],
+ [
+  "echo \"$(case x in x) { :; } esac)$'\"; su$'\\0 x'do ls",
+  "esac-after-brace"
+ ],
+ [
+  "echo \"$(case x in x) [[ x ]] esac)$'\"; su$'\\0 x'do ls",
+  "esac-after-dbracket"
+ ],
+ [
+  "echo \"$(case x in x) case y in y) :;; esac esac)$'\"; su$'\\0 x'do ls",
+  "esac-after-esac"
+ ],
+ [
+  "echo \"$(case x in esac)$'\"; su$'\\0 x'do ls",
+  "esac-after-in"
+ ],
+ [
+  "echo \"$'\" \"$(function f case x in x) su$'\\0 x'do ls;; esac; f)\"",
+  "case-after-function"
+ ],
+ [
+  "echo \"$'\" \"$(time -p case x in x) su$'\\0 x'do ls;; esac)\"",
+  "case-after-time-p"
+ ],
+ [
+  "echo \"$'\" \"$(coproc case x in x) su$'\\0 x'do ls;; esac)\"",
+  "case-after-coproc"
+ ],
+ [
+  "echo \"$'\" $(( 1 #\"(\" + $(su$'\\0 x'do ls) ))",
+  "dparen-quoted-paren"
+ ],
+ [
+  "echo \"$'\"; (( 1 #\"(\" + $(su$'\\0 x'do ls) ))",
+  "dparen-cmd-quoted-paren"
+ ],
+ [
+  "echo \"$'\" $(( 1 #\\( + $(su$'\\0 x'do ls) ))",
+  "dparen-escaped-paren"
+ ],
+ [
+  "echo \"$'\" $(( $(case x in x) :;; esac) # + $(su$'\\0 x'do ls) ))",
+  "dparen-case-inside"
+ ],
+ [
+  "echo \"$'\" \"$((echo x\\)); su$'\\0 x'do ls)\"",
+  "dollar-dparen-escaped-close"
+ ],
+ [
+  "echo \"$'\" \"$(case x in x) :;; case | y) :;; esac; su$'\\0 x'do ls)\"",
+  "case-as-pattern-word"
+ ],
+ [
+  "echo \"$(case x in x) :;; case | y) :;; esac)$'\"; su$'\\0 x'do ls",
+  "case-as-pattern-word-2"
+ ]
+]

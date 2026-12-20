@@ -82,6 +82,11 @@ libc = "=0.2.189"
 # can connect over a trusted LAN. These are desktop-only; mobile builds use
 # the shared TypeScript client and do not bundle a server.
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+freefall-pycompat = { path = "../crates/freefall-pycompat" }
+freefall-lines = { path = "../crates/freefall-lines" }
+freefall-gate = { path = "../crates/freefall-gate" }
+fancy-regex = { version = "=0.20.2", default-features = false, features = ["std", "unicode", "perf"] }
+unicode-normalization = "=0.1.24"
 aes-gcm = "=0.10.3"
 # Keep task worktree paths usable by both Git and Pi on Windows.
 dunce = "=1.0.5"
@@ -123,7 +128,7 @@ tokio-openssl = "=0.6.5"
 [target.'cfg(target_os = "macos")'.dependencies]
 xa11y = "=0.15.0"
 objc2-app-kit = { version = "=0.3.2", features = ["NSApplication", "NSAttributedString", "NSBezierPath", "NSColor", "NSEvent", "NSFont", "NSGraphics", "NSGraphicsContext", "NSImage", "NSPanel", "NSParagraphStyle", "NSResponder", "NSRunningApplication", "NSScreen", "NSStringDrawing", "NSUserInterfaceItemIdentification", "NSView", "NSWindow", "NSWorkspace"] }
-objc2-foundation = { version = "=0.3.2", features = ["NSArray", "NSAttributedString", "NSData", "NSDictionary", "NSGeometry", "NSRunLoop", "NSString", "NSTimer", "NSURL", "NSValue"] }
+objc2-foundation = { version = "=0.3.2", features = ["NSArray", "NSAttributedString", "NSBundle", "NSData", "NSDictionary", "NSGeometry", "NSRunLoop", "NSString", "NSTimer", "NSURL", "NSValue"] }
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["CALayer", "CAShapeLayer", "CATransaction"] }
 block2 = "=0.6.2"
 # Screen channel (docs/SCREEN.md): ScreenCaptureKit capture, CoreMedia/CoreVideo
@@ -160,10 +165,49 @@ cef = { version = "=151.8.1", default-features = false }
 tauri-runtime-cef = { git = "https://github.com/tauri-apps/tauri", rev = "9d1a5b176e337c8395362a4e7c99bac99b36a1d1", features = ["unstable", "macos-private-api", "devtools"] }
 tauri-runtime-wry = { git = "https://github.com/tauri-apps/tauri", rev = "9d1a5b176e337c8395362a4e7c99bac99b36a1d1", features = ["macos-private-api"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Native Linux Desktop Companion stack (matching Freefall clients/linux):
+# X11 (window list, root & Composite capture, Damage, XTest, XInput2) + AT-SPI2 / Portal over D-Bus.
+x11rb = { version = "=0.13.2", default-features = false, features = ["composite", "damage", "randr", "xinput", "xtest"] }
+zbus = { version = "=5.13.2", default-features = false, features = ["blocking-api", "async-io"] }
+jpeg-encoder = "=0.6.1"
+
 [target.'cfg(windows)'.dependencies]
 # ConPTY child management for the terminal: children join a job object so a
 # crashed host never leaves orphaned shells, and console windows stay hidden.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Threading", "Win32_System_Time", "Win32_UI_Shell"] }
+# Official Windows API projection for WGC (per-window Private capture), D3D11, WIC JPEG,
+# COM IUIAutomation, HiDPI and Background input — matching Freefall clients/windows.
+windows = { version = "=0.62.2", features = [
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_Accessibility",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 
 # Release: the shipped binary. Thin LTO (`lto = "thin"`) is designed to run in
@@ -173,6 +217,15 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 # `lto = "thin"`, and `strip = "debuginfo"` so binaries stay fast, small, and
 # symbolicable while compiling in parallel. `panic` stays `unwind` so reader,
 # relay and channel threads never abort the whole process on a thread panic.
+[profile.dev.package.fancy-regex]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "thin"

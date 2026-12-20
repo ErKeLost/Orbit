@@ -26,9 +26,10 @@ use crate::bridge;
 use crate::desktop_capture::{self, CapturedDesktopFrame};
 use crate::desktop_decider::{self, DeciderCapabilities, DeciderError};
 use crate::desktop_input::{self, MouseBtn, PostTarget};
-use crate::desktop_memory::{self, RoutineRecorder};
+use crate::desktop_memory::{self, ActionClockRecord, ReplayElement, RoutineRecorder, SavedRoutine, TaskHistoryRecord};
 use crate::desktop_safety::{
-    self, ActingLock, SafetyVerdict, StreamLineAccumulator, TypedLineTracker,
+    self, ActingLock, ElementSafetyInfo, SafetyVerdict, SeenCommands, SessionSafetyState,
+    StreamLineAccumulator,
 };
 use crate::killswitch;
 use crate::native_overlay::{self, BuddyState, DesktopMode, OverlayAction, Point2, Rect2};
@@ -123,13 +124,17 @@ pub struct AxElementItem {
     pub id: usize,
     pub role: String,
     pub name: String,
-    /// Optional transient layer tag ("open menu", "open dialog", "open alert").
+    /// Optional transient layer tag ("open menu", "open dialog", "open alert", "open popover").
     pub layer: Option<String>,
     /// Bounds in the frame's current `CoordSpace` (pixels or 0..1000 grid).
     pub px: f64,
     pub py: f64,
     pub pw: f64,
     pub ph: f64,
+    pub enabled: bool,
+    pub dialog: Option<String>,
+    pub ancestor: Option<String>,
+    pub identifier: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -166,6 +171,15 @@ pub enum Command {
     Type { text: String },
     TypeAt { x: f64, y: f64, text: String },
     Press { keys: String },
+    HoldKey { key: String },
+    ReleaseKey { key: String },
+    HoldMouse { button: String },
+    ReleaseMouse,
+    TaskAdd { title: String },
+    TaskActivate { id: String },
+    TaskDone { id: String },
+    PointAt { x: f64, y: f64, label: String },
+    PointLane { instruction: String },
     Open { target: String },
     Quit { target: String },
     CopyRegion { x: f64, y: f64, w: f64, h: f64 },
@@ -202,6 +216,11 @@ impl Command {
                 | Self::Type { .. }
                 | Self::TypeAt { .. }
                 | Self::Press { .. }
+                | Self::HoldKey { .. }
+                | Self::ReleaseKey { .. }
+                | Self::HoldMouse { .. }
+                | Self::ReleaseMouse
+                | Self::PointLane { .. }
                 | Self::Open { .. }
                 | Self::Quit { .. }
                 | Self::CopyRegion { .. }
@@ -239,6 +258,21 @@ impl Command {
                 truncate_chars(text, 28)
             ),
             Self::Press { keys } => format!("press {keys}"),
+            Self::HoldKey { key } => format!("hold {key}"),
+            Self::ReleaseKey { key } => format!("release {key}"),
+            Self::HoldMouse { button } => format!("hold mouse {button}"),
+            Self::ReleaseMouse => "release mouse".into(),
+            Self::TaskAdd { title } => format!("task add \"{}\"", truncate_chars(title, 32)),
+            Self::TaskActivate { id } => format!("task activate {id}"),
+            Self::TaskDone { id } => format!("task done {id}"),
+            Self::PointAt { x, y, label } => {
+                if label.is_empty() {
+                    format!("point {} {}", x.round() as i32, y.round() as i32)
+                } else {
+                    format!("point {} {} \"{}\"", x.round() as i32, y.round() as i32, truncate_chars(label, 20))
+                }
+            }
+            Self::PointLane { instruction } => format!("point \"{}\"", truncate_chars(instruction, 32)),
             Self::Open { target } => format!("open \"{target}\""),
             Self::Quit { target } => format!("quit \"{target}\""),
             Self::CopyRegion { x, y, w, h } => format!(
@@ -357,6 +391,21 @@ impl Command {
             Self::Focus { .. } => "聚焦输入框".into(),
             Self::Type { text } | Self::TypeAt { text, .. } => format!("输入「{}」", truncate_chars(text, 14)),
             Self::Press { keys } => format!("按键 {keys}"),
+            Self::HoldKey { key } => format!("按住 {key}"),
+            Self::ReleaseKey { key } => format!("松开 {key}"),
+            Self::HoldMouse { .. } => "按住鼠标".into(),
+            Self::ReleaseMouse => "松开鼠标".into(),
+            Self::TaskAdd { title } => format!("添加任务「{}」", truncate_chars(title, 14)),
+            Self::TaskActivate { id } => format!("切换任务 {id}"),
+            Self::TaskDone { id } => format!("完成任务 {id}"),
+            Self::PointAt { label, .. } => {
+                if label.is_empty() {
+                    "指路定位".into()
+                } else {
+                    format!("指向「{}」", truncate_chars(label, 14))
+                }
+            }
+            Self::PointLane { instruction } => format!("指针定位「{}」", truncate_chars(instruction, 14)),
             Self::Open { target } => format!("打开 {target}"),
             Self::Quit { target } => format!("关闭 {target}"),
             Self::CopyRegion { .. } => "复制截图区域".into(),
@@ -411,6 +460,10 @@ pub struct DesktopAgentRuntime {
     target_app_pid: Mutex<Option<i32>>,
     target_app_name: Mutex<Option<String>>,
     app: Mutex<Option<AppHandle>>,
+    safety: Mutex<SessionSafetyState>,
+    last_scroll: Mutex<Option<(i32, i32, Instant)>>,
+    seen_cmds: Mutex<SeenCommands>,
+    last_answer_text: Mutex<String>,
 }
 
 impl Default for DesktopAgentRuntime {
@@ -424,8 +477,28 @@ impl Default for DesktopAgentRuntime {
             target_app_pid: Mutex::new(None),
             target_app_name: Mutex::new(None),
             app: Mutex::new(None),
+            safety: Mutex::new(SessionSafetyState::default()),
+            last_scroll: Mutex::new(None),
+            seen_cmds: Mutex::new(SeenCommands::default()),
+            last_answer_text: Mutex::new(String::new()),
         }
     }
+}
+
+/// Immediately reject any pending confirmation pill (called by single-Esc handler in `killswitch.rs`).
+pub fn cancel_pending_confirm() {
+    if resolve_pending_confirm(false) {
+        native_overlay::clear_confirm();
+        native_overlay::cancel_preview();
+    }
+}
+
+pub fn last_answer_text() -> String {
+    runtime()
+        .last_answer_text
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default()
 }
 
 pub fn set_session_target_app(pid: Option<i32>, name: Option<String>) {
@@ -504,8 +577,35 @@ pub fn init_overlay_hooks(app: &AppHandle) {
                 stop_active_run("已暂停 · 你已接管");
             }
         }
-        OverlayAction::ToggleMic | OverlayAction::DismissAnswer => {
-            // ToggleMic handled by frontend; DismissAnswer handled inside native_overlay.
+        OverlayAction::CopyAnswer => {
+            let txt = last_answer_text();
+            if !txt.is_empty() {
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("pbcopy")
+                        .stdin(std::process::Stdio::piped())
+                        .spawn()
+                        .and_then(|mut child| {
+                            use std::io::Write as _;
+                            if let Some(mut stdin) = child.stdin.take() {
+                                let _ = stdin.write_all(txt.as_bytes());
+                            }
+                            child.wait()
+                        });
+                }
+                native_overlay::show_say("已复制回复到剪贴板");
+            }
+        }
+        OverlayAction::InsertAnswer => {
+            let txt = last_answer_text();
+            if !txt.is_empty() {
+                tauri::async_runtime::spawn(async move {
+                    let _ = desktop_insert_answer(Some(txt)).await;
+                });
+            }
+        }
+        OverlayAction::ToggleMic | OverlayAction::DismissAnswer | OverlayAction::DismissInk(_) => {
+            // ToggleMic handled by frontend; DismissAnswer & DismissInk handled inside native_overlay.
         }
     });
 }
@@ -559,6 +659,7 @@ pub fn stop_active_run(reason: &str) {
 
 /// Clean shutdown called when Orbit's main window exits.
 pub fn shutdown_all() {
+    let _ = crate::desktop_mcp::desktop_mcp_stop();
     crate::desktop_live::stop_live_sync();
     crate::desktop_audio::shutdown_audio();
     desktop_capture::stop_stream();
@@ -613,9 +714,11 @@ pub fn is_excluded_provider(provider: &str) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WireProtocol {
     GoogleGenerativeAi,
+    GeminiComputerUse,
     AnthropicMessages,
     OpenAiResponses,
     OpenAiCompletions,
+    FakeDemo,
 }
 
 #[derive(Clone, Debug)]
@@ -751,13 +854,35 @@ async fn resolve_copilot_access(auth: &Value) -> Result<(String, String), String
     Ok((base_url, token))
 }
 
-pub async fn resolve_provider_endpoint(provider: &str, model: &str) -> Result<ResolvedEndpoint, String> {
+pub fn resolve_provider_endpoint_sync_check(provider: &str) -> Result<(), String> {
     if is_excluded_provider(provider) {
-        return Err("桌面操控未启用 dcloud 通道，请选择 GitHub Copilot / Google / Qwen / 火山方舟等已支持供应商".into());
+        return Err("桌面操控未启用 dcloud 通道，请选择 GitHub Copilot / Google / Qwen / 火山方舟 / Ollama 等已支持供应商".into());
     }
-    if provider.eq_ignore_ascii_case("github-copilot") {
+    Ok(())
+}
+
+pub fn is_local_keyless_provider(provider: &str) -> bool {
+    matches!(
+        provider.to_ascii_lowercase().as_str(),
+        "ollama" | "lmstudio" | "vllm" | "local" | "fake"
+    )
+}
+
+pub async fn resolve_provider_endpoint(provider: &str, model: &str) -> Result<ResolvedEndpoint, String> {
+    resolve_provider_endpoint_sync_check(provider)?;
+    let p_low = provider.to_ascii_lowercase();
+    if p_low == "fake" {
+        return Ok(ResolvedEndpoint {
+            base_url: "fake://local".into(),
+            protocol: WireProtocol::FakeDemo,
+            api_key: String::new(),
+            is_copilot: false,
+        });
+    }
+    if p_low == "github-copilot" {
         let auth = read_agent_json("auth.json");
         let (base_url, api_key) = resolve_copilot_access(&auth).await?;
+        desktop_safety::egress::check_base_url(&base_url)?;
         return Ok(ResolvedEndpoint {
             base_url,
             protocol: copilot_model_protocol(model),
@@ -765,23 +890,61 @@ pub async fn resolve_provider_endpoint(provider: &str, model: &str) -> Result<Re
             is_copilot: true,
         });
     }
-    let (base_url, api_kind, api_key) = provider_config(provider)
-        .ok_or_else(|| format!("未找到供应商「{provider}」的 API Key（请在 Orbit 模型设置中确认已配置）"))?;
-    let protocol = if api_kind == "google-generative-ai" || provider.eq_ignore_ascii_case("google") {
-        WireProtocol::GoogleGenerativeAi
-    } else if api_kind == "anthropic-messages" || provider.eq_ignore_ascii_case("anthropic") {
-        WireProtocol::AnthropicMessages
-    } else if api_kind == "openai-responses" {
-        WireProtocol::OpenAiResponses
-    } else {
-        WireProtocol::OpenAiCompletions
-    };
-    Ok(ResolvedEndpoint {
-        base_url,
-        protocol,
-        api_key,
-        is_copilot: false,
-    })
+    if p_low == "gemini-computer-use" {
+        let auth = read_agent_json("auth.json");
+        let api_key = provider_api_key(&auth, "google")
+            .or_else(|| std::env::var("GEMINI_API_KEY").ok())
+            .or_else(|| std::env::var("GOOGLE_API_KEY").ok())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "gemini-computer-use 需要 Google / GEMINI_API_KEY".to_string())?;
+        let base_url = "https://generativelanguage.googleapis.com/v1beta".to_string();
+        desktop_safety::egress::check_base_url(&base_url)?;
+        return Ok(ResolvedEndpoint {
+            base_url,
+            protocol: WireProtocol::GeminiComputerUse,
+            api_key,
+            is_copilot: false,
+        });
+    }
+    if let Some((base_url, api_kind, api_key)) = provider_config(provider) {
+        desktop_safety::egress::check_base_url(&base_url)?;
+        let protocol = if api_kind == "google-generative-ai" || p_low == "google" {
+            WireProtocol::GoogleGenerativeAi
+        } else if api_kind == "anthropic-messages" || p_low == "anthropic" {
+            WireProtocol::AnthropicMessages
+        } else if api_kind == "openai-responses" {
+            WireProtocol::OpenAiResponses
+        } else {
+            WireProtocol::OpenAiCompletions
+        };
+        return Ok(ResolvedEndpoint {
+            base_url,
+            protocol,
+            api_key,
+            is_copilot: false,
+        });
+    }
+    // Keyless local OpenAI-compatible servers (Freefall `ollama`, `lmstudio`, `vllm`)
+    if matches!(p_low.as_str(), "ollama" | "lmstudio" | "vllm") {
+        let base_url = match p_low.as_str() {
+            "ollama" => std::env::var("OLLAMA_BASE_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:11434/v1".into()),
+            "lmstudio" => std::env::var("LMSTUDIO_BASE_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:1234/v1".into()),
+            _ => std::env::var("VLLM_BASE_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:8000/v1".into()),
+        }
+        .trim_end_matches('/')
+        .to_string();
+        desktop_safety::egress::check_base_url(&base_url)?;
+        return Ok(ResolvedEndpoint {
+            base_url,
+            protocol: WireProtocol::OpenAiCompletions,
+            api_key: String::new(),
+            is_copilot: false,
+        });
+    }
+    Err(format!("未找到供应商「{provider}」的 API Key（请在 Orbit 模型设置中确认已配置）"))
 }
 
 pub fn provider_config(provider: &str) -> Option<(String, String, String)> {
@@ -814,6 +977,11 @@ pub fn provider_config(provider: &str) -> Option<(String, String, String)> {
             "qwen" => "https://dashscope.aliyuncs.com/compatible-mode/v1".into(),
             "zhipu" => "https://open.bigmodel.cn/api/paas/v4".into(),
             "kimi" => "https://api.moonshot.cn/v1".into(),
+            "deepseek" => "https://api.deepseek.com/v1".into(),
+            "openrouter" => "https://openrouter.ai/api/v1".into(),
+            "ollama" => "http://127.0.0.1:11434/v1".into(),
+            "lmstudio" => "http://127.0.0.1:1234/v1".into(),
+            "vllm" => "http://127.0.0.1:8000/v1".into(),
             _ => "https://api.openai.com/v1".into(),
         });
 
@@ -919,12 +1087,15 @@ pub fn discover_capabilities() -> DesktopAgentCapabilities {
             "kimi" => 6,
             "minimax" => 7,
             "deepseek" => 8,
-            _ => 10,
+            "openrouter" => 9,
+            "ollama" => 10,
+            _ => 12,
         });
 
         for provider_name in names {
             let Some(pobj) = providers.get(&provider_name) else { continue };
-            let has_key = provider_api_key(&auth_doc, &provider_name).is_some();
+            let has_key = is_local_keyless_provider(&provider_name)
+            || provider_api_key(&auth_doc, &provider_name).is_some();
             let Some(list) = pobj.get("models").and_then(Value::as_array) else { continue };
             for item in list {
                 let id = item
@@ -1032,6 +1203,25 @@ pub fn discover_capabilities() -> DesktopAgentCapabilities {
         .unwrap_or_else(|| ("volcengine".into(), "doubao-seed-2-0-mini-260428".into()));
 
     let has_google = provider_api_key(&auth_doc, "Google").is_some();
+    if has_google && seen.insert(("gemini-computer-use".into(), "gemini-4-neon".into())) {
+        vision_models.push(VisionModelOption {
+            provider: "gemini-computer-use".into(),
+            model: "gemini-4-neon".into(),
+            label: "gemini-computer-use / gemini-4-neon（原生计算机操控）".into(),
+            has_key: true,
+            recommended: false,
+        });
+    }
+    // Always offer offline scripted demo dry-run (`fake:demo`, 1:1 Freefall onboarding demo)
+    if seen.insert(("fake".into(), "demo".into())) {
+        vision_models.push(VisionModelOption {
+            provider: "fake".into(),
+            model: "demo".into(),
+            label: "fake / demo（离线演练脚本 · 免 Key）".into(),
+            has_key: true,
+            recommended: false,
+        });
+    }
     let has_openai = provider_api_key(&auth_doc, "openai").is_some();
     let has_qwen = provider_api_key(&auth_doc, "qwen").is_some();
     let has_elevenlabs = speech::has_elevenlabs_key();
@@ -1339,11 +1529,17 @@ pub fn parse_command_line_with_elements(raw: &str, elements: &[AxElementItem]) -
     if cleaned.is_empty() || cleaned.starts_with("```") || cleaned.starts_with('#') {
         return None;
     }
-    let split_idx = cleaned
+    // Support Freefall `ink <shape> ...` prefix seamlessly
+    let effective = cleaned
+        .strip_prefix("ink ")
+        .or_else(|| cleaned.strip_prefix("INK "))
+        .map(str::trim)
+        .unwrap_or(cleaned.as_str());
+    let split_idx = effective
         .find(|c: char| c.is_whitespace() || c == '(')
-        .unwrap_or(cleaned.len());
-    let verb_raw = cleaned[..split_idx].to_ascii_lowercase();
-    let rest = cleaned[split_idx..].trim();
+        .unwrap_or(effective.len());
+    let verb_raw = effective[..split_idx].to_ascii_lowercase();
+    let rest = effective[split_idx..].trim();
     let elem = parse_element_ref(rest).and_then(|id| elements.iter().find(|e| e.id == id));
     let nums = parse_nums(rest);
 
@@ -1467,7 +1663,66 @@ pub fn parse_command_line_with_elements(raw: &str, elements: &[AxElementItem]) -
             }
             (!k.is_empty()).then_some(Command::Press { keys: k })
         }
-        "open" => extract_quoted(rest).map(|target| Command::Open { target }),
+        "hold" => {
+            let low = rest.to_ascii_lowercase();
+            if low == "mouse" || low.starts_with("mouse ") {
+                let btn = low
+                    .strip_prefix("mouse")
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("left")
+                    .to_string();
+                Some(Command::HoldMouse { button: btn })
+            } else {
+                let key = rest.split_whitespace().next()?.to_ascii_lowercase();
+                Some(Command::HoldKey { key })
+            }
+        }
+        "release" => {
+            let low = rest.to_ascii_lowercase();
+            if low == "mouse" || low.starts_with("mouse ") {
+                Some(Command::ReleaseMouse)
+            } else {
+                let key = rest.split_whitespace().next().unwrap_or("all").to_ascii_lowercase();
+                Some(Command::ReleaseKey { key })
+            }
+        }
+        "task" => {
+            let mut parts = rest.splitn(2, char::is_whitespace);
+            let sub = parts.next()?.to_ascii_lowercase();
+            let tail = parts.next().unwrap_or("").trim();
+            match sub.as_str() {
+                "add" => extract_quoted(tail).map(|title| Command::TaskAdd { title }),
+                "activate" if !tail.is_empty() => Some(Command::TaskActivate { id: tail.to_string() }),
+                "done" if !tail.is_empty() => Some(Command::TaskDone { id: tail.to_string() }),
+                _ => None,
+            }
+        }
+        "point" => {
+            if let Some(el) = elem {
+                Some(Command::PointAt {
+                    x: el.px + el.pw * 0.5,
+                    y: el.py + el.ph * 0.5,
+                    label: extract_strict_quoted(rest).unwrap_or_else(|| el.name.clone()),
+                })
+            } else if nums.len() >= 2 {
+                Some(Command::PointAt {
+                    x: nums[0],
+                    y: nums[1],
+                    label: extract_strict_quoted(rest).unwrap_or_default(),
+                })
+            } else {
+                extract_strict_quoted(rest).map(|instruction| Command::PointLane { instruction })
+            }
+        }
+        "open" => {
+            let target = extract_quoted(rest)?;
+            // Freefall `open_links.py` / `freefall-lines::links::link_error` strict URL scheme & syntax validation
+            if target.chars().count() > 200 || freefall_lines::links::link_error(&target).is_some() {
+                return None;
+            }
+            Some(Command::Open { target })
+        }
         "quit" | "close_app" | "closeapp" => extract_quoted(rest).map(|target| Command::Quit { target }),
         "copy" if nums.len() >= 4 => Some(Command::CopyRegion {
             x: nums[0],
@@ -1478,7 +1733,7 @@ pub fn parse_command_line_with_elements(raw: &str, elements: &[AxElementItem]) -
         "wait" | "sleep" if !nums.is_empty() => {
             Some(Command::Wait { ms: (nums[0].round() as u64).clamp(50, 10_000) })
         }
-        "box" | "highlight" | "rect" => {
+        "box" | "highlight" | "rect" | "rectangle" => {
             let opts = parse_draw_opts(rest);
             if let Some(el) = elem {
                 Some(Command::Box {
@@ -1564,10 +1819,15 @@ pub fn parse_command_line_with_elements(raw: &str, elements: &[AxElementItem]) -
             label: extract_strict_quoted(rest).unwrap_or_default(),
             opts: parse_draw_opts(rest),
         }),
-        "stroke" | "pen" | "marker" if nums.len() >= 4 => {
+        "stroke" | "polyline" | "pen" | "marker" | "highlighter" if nums.len() >= 4 => {
             let opts = parse_draw_opts(rest);
+            let canonical_kind = match verb_raw.as_str() {
+                "polyline" => "stroke",
+                "highlighter" => "marker",
+                other => other,
+            };
             let mut pts = Vec::new();
-            if verb_raw == "stroke" {
+            if canonical_kind == "stroke" {
                 for pair in nums.as_chunks::<2>().0 {
                     pts.push((pair[0], pair[1]));
                 }
@@ -1583,13 +1843,13 @@ pub fn parse_command_line_with_elements(raw: &str, elements: &[AxElementItem]) -
                 }
             }
             (pts.len() >= 2).then_some(Command::Stroke {
-                kind: verb_raw,
+                kind: canonical_kind.to_string(),
                 points: pts,
                 label: extract_strict_quoted(rest).unwrap_or_default(),
                 opts,
             })
         }
-        "step" => {
+        "step" | "badge" => {
             let opts = parse_draw_opts(rest);
             if let Some(el) = elem {
                 let num = nums.first().map(|v| v.round().clamp(1.0, 99.0) as u32).unwrap_or(1);
@@ -1628,9 +1888,9 @@ pub fn parse_command_line_with_elements(raw: &str, elements: &[AxElementItem]) -
                 None
             }
         }
-        "card" => {
+        "card" | "callout" => {
             let opts = parse_draw_opts(rest);
-            let text = extract_quoted(rest)?;
+            let text = freefall_lines::draw::strip_links(&extract_quoted(rest)?);
             if let Some(el) = elem {
                 Some(Command::Card { x: el.px, y: el.py + el.ph + 8.0, text, opts })
             } else if nums.len() >= 2 {
@@ -1648,7 +1908,7 @@ pub fn parse_command_line_with_elements(raw: &str, elements: &[AxElementItem]) -
                 None
             }
         }
-        "erase" => {
+        "erase" | "eraser" => {
             let opts = parse_draw_opts(rest);
             if let Some(id) = opts.id {
                 Some(Command::Erase { id: Some(id), rect: None })
@@ -1661,7 +1921,9 @@ pub fn parse_command_line_with_elements(raw: &str, elements: &[AxElementItem]) -
                 None
             }
         }
-        "answer" => extract_quoted(rest).map(|text| Command::Answer { text }),
+        "answer" => extract_quoted(rest).map(|text| Command::Answer {
+            text: freefall_lines::draw::strip_links(&text),
+        }),
         "clear" => Some(Command::ClearDraw),
         "say" => extract_quoted(rest).map(|text| Command::Say { text }),
         "done" | "finish" => Some(Command::Done {
@@ -1677,6 +1939,7 @@ pub enum InstantAction {
     Stop,
     ReturnToOrbit,
     Command(Command),
+    ReplayRoutine(String),
 }
 
 fn is_browser_app(app: &str) -> bool {
@@ -1689,8 +1952,52 @@ fn is_browser_app(app: &str) -> bool {
     .any(|b| low.contains(b))
 }
 
-/// Instant 0 ms local commands (Chinese + English), including browser-gated shortcuts
-/// (Freefall `instant.py`: back/forward/reload/new tab/find/undo).
+/// Real IANA TLD check (matching Freefall `tlds.py` common TLDs) so `open budget.csv` or
+/// `open notes.md` is NEVER turned into `https://budget.csv`!
+fn looks_like_bare_domain(target: &str) -> bool {
+    if target.contains(' ')
+        || target.contains("://")
+        || target.ends_with(".app")
+        || target.ends_with(".exe")
+    {
+        return false;
+    }
+    let host = target.split(['/', '?', '#']).next().unwrap_or("");
+    let Some((_, tld)) = host.rsplit_once('.') else {
+        return false;
+    };
+    let tld_low = tld.to_ascii_lowercase();
+    matches!(
+        tld_low.as_str(),
+        "com" | "org" | "net" | "edu" | "gov" | "mil" | "int" | "io" | "ai" | "co" | "dev"
+            | "app" | "me" | "tv" | "cc" | "gg" | "xyz" | "info" | "biz" | "pro" | "tech"
+            | "cloud" | "site" | "online" | "store" | "shop" | "news" | "blog" | "wiki"
+            | "cn" | "uk" | "us" | "de" | "fr" | "jp" | "kr" | "ca" | "au" | "in" | "br"
+            | "ru" | "es" | "it" | "nl" | "se" | "ch" | "sg" | "hk" | "tw" | "eu" | "so"
+            | "to" | "fm" | "ly" | "sh" | "im" | "ac" | "be" | "at" | "pl" | "cz" | "fi"
+            | "no" | "dk" | "ie" | "nz" | "mx" | "ar" | "cl" | "za" | "il" | "ae" | "tr"
+            | "id" | "my" | "th" | "vn" | "ph" | "ua" | "pt" | "gr" | "ro" | "hu"
+    )
+}
+
+fn record_instant_scroll(dx: i32, dy: i32) {
+    if let Ok(mut g) = runtime().last_scroll.lock() {
+        *g = Some((dx, dy, Instant::now()));
+    }
+}
+
+fn recent_instant_scroll() -> Option<(i32, i32)> {
+    runtime()
+        .last_scroll
+        .lock()
+        .ok()
+        .and_then(|g| g.filter(|(_, _, t)| t.elapsed() <= Duration::from_secs(15)).map(|(dx, dy, _)| (dx, dy)))
+}
+
+/// Instant 0 ms local commands (1:1 port of Freefall `instant.py`, Chinese + English):
+/// confirm, stop, return to Orbit, saved routine replay ("run <name>"), scroll [N] / page /
+/// again / a little more (15s window), click / double click / right click, press <chord>,
+/// type <text>, browser-gated shortcuts, and `open` with real IANA TLD & multi-word app support.
 pub fn parse_instant_command_for_app(utterance: &str, frontmost_app: &str) -> Option<InstantAction> {
     let trimmed = utterance.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -1725,12 +2032,89 @@ pub fn parse_instant_command_for_app(utterance: &str, frontmost_app: &str) -> Op
     {
         return Some(InstantAction::ReturnToOrbit);
     }
+
+    // Saved routine replay (`server/routines.py:match`, "run <name>" / "执行 <name>")
+    if let Some(routine) = desktop_memory::match_routine_by_text(clean) {
+        return Some(InstantAction::ReplayRoutine(routine.id));
+    }
+
+    // Scroll repeat within 15s (`instant.py`: "again", "a little more")
+    if matches!(clean_lower.as_str(), "again" | "再来一次" | "继续滚") {
+        if let Some((dx, dy)) = recent_instant_scroll() {
+            return Some(InstantAction::Command(Command::Scroll { x: -1.0, y: -1.0, dx, dy }));
+        }
+    }
+    if matches!(clean_lower.as_str(), "a little more" | "more" | "再滚一点" | "再来一点") {
+        if let Some((dx, dy)) = recent_instant_scroll() {
+            return Some(InstantAction::Command(Command::Scroll {
+                x: -1.0,
+                y: -1.0,
+                dx: dx / 2,
+                dy: if dy != 0 { (dy / 2).max(120 * dy.signum()) } else { 0 },
+            }));
+        }
+    }
+
+    // Parameterized & page scrolls (`scroll down [N]`, `scroll down a bit`, `page down`, `half a page`)
+    if matches!(clean_lower.as_str(), "page down" | "向下翻页" | "下一页" | "往下翻页") {
+        return Some(InstantAction::Command(Command::Scroll { x: -1.0, y: -1.0, dx: 0, dy: 840 }));
+    }
+    if matches!(clean_lower.as_str(), "page up" | "向上翻页" | "往上翻页") {
+        return Some(InstantAction::Command(Command::Scroll { x: -1.0, y: -1.0, dx: 0, dy: -840 }));
+    }
+    if matches!(clean_lower.as_str(), "scroll down a bit" | "往下滚一点" | "向下滚一点") {
+        return Some(InstantAction::Command(Command::Scroll { x: -1.0, y: -1.0, dx: 0, dy: 200 }));
+    }
+    if matches!(clean_lower.as_str(), "scroll up a bit" | "往上滚一点" | "向上滚一点") {
+        return Some(InstantAction::Command(Command::Scroll { x: -1.0, y: -1.0, dx: 0, dy: -200 }));
+    }
+    if let Some(rest) = clean_lower.strip_prefix("scroll down ") {
+        if let Ok(n) = rest.trim().parse::<i32>() {
+            let dy = (n.clamp(1, 20)) * 120;
+            return Some(InstantAction::Command(Command::Scroll { x: -1.0, y: -1.0, dx: 0, dy }));
+        }
+    }
+    if let Some(rest) = clean_lower.strip_prefix("scroll up ") {
+        if let Ok(n) = rest.trim().parse::<i32>() {
+            let dy = -(n.clamp(1, 20)) * 120;
+            return Some(InstantAction::Command(Command::Scroll { x: -1.0, y: -1.0, dx: 0, dy }));
+        }
+    }
     if matches!(clean_lower.as_str(), "往下滚" | "向下滚" | "向下滚动" | "滚下去" | "往下翻" | "scroll down") {
         return Some(InstantAction::Command(Command::Scroll { x: -1.0, y: -1.0, dx: 0, dy: 420 }));
     }
     if matches!(clean_lower.as_str(), "往上滚" | "向上滚" | "向上滚动" | "滚上去" | "往上翻" | "scroll up") {
         return Some(InstantAction::Command(Command::Scroll { x: -1.0, y: -1.0, dx: 0, dy: -420 }));
     }
+
+    // Pointer instant clicks (`click`, `double click`, `right click`)
+    if matches!(clean_lower.as_str(), "click" | "点击" | "点一下") {
+        let (px, py) = desktop_input::current_pointer();
+        return Some(InstantAction::Command(Command::Click { x: px, y: py, button: "left".into(), clicks: 1 }));
+    }
+    if matches!(clean_lower.as_str(), "double click" | "双击") {
+        let (px, py) = desktop_input::current_pointer();
+        return Some(InstantAction::Command(Command::Click { x: px, y: py, button: "left".into(), clicks: 2 }));
+    }
+    if matches!(clean_lower.as_str(), "right click" | "右键" | "右键点击") {
+        let (px, py) = desktop_input::current_pointer();
+        return Some(InstantAction::Command(Command::Click { x: px, y: py, button: "right".into(), clicks: 1 }));
+    }
+
+    // Instant `press <chord>` and `type <text>` (all pass through Safety Gate in `run_task`!)
+    if let Some(rest) = clean_lower.strip_prefix("press ") {
+        let chord = rest.trim();
+        if !chord.is_empty() && !chord.contains(' ') {
+            return Some(InstantAction::Command(Command::Press { keys: chord.to_string() }));
+        }
+    }
+    if let Some(rest) = clean.strip_prefix("type ").or_else(|| clean.strip_prefix("Type ")) {
+        let payload = rest.trim().trim_matches('"');
+        if !payload.is_empty() && payload.chars().count() <= 200 {
+            return Some(InstantAction::Command(Command::Type { text: payload.to_string() }));
+        }
+    }
+
     let primary_mod = if cfg!(target_os = "windows") { "ctrl" } else { "cmd" };
     if matches!(clean_lower.as_str(), "放大" | "zoom in") {
         return Some(InstantAction::Command(Command::Press { keys: format!("{primary_mod}+=") }));
@@ -1768,7 +2152,7 @@ pub fn parse_instant_command_for_app(utterance: &str, frontmost_app: &str) -> Op
         }
     }
 
-    // Simple pure "打开 X" / "open example.com"
+    // Simple pure "打开 X" / "open Google Chrome" / "open example.com." / "open mailto:..."
     let open_target = clean
         .strip_prefix("帮我打开")
         .or_else(|| clean.strip_prefix("请打开"))
@@ -1776,23 +2160,34 @@ pub fn parse_instant_command_for_app(utterance: &str, frontmost_app: &str) -> Op
         .or_else(|| if lower.starts_with("open ") { Some(&clean[5..]) } else { None })
         .map(str::trim);
     if let Some(target) = open_target {
+        let word_count = target.split_whitespace().count();
         if !target.is_empty()
-            && target.chars().count() <= 32
-            && !target.contains(' ')
+            && target.chars().count() <= 64
+            && word_count <= 4
             && !target.contains("并")
             && !target.contains("然后")
+            && !target.contains(" and ")
+            && !target.contains(" then ")
             && !target.contains("算一下")
             && !target.contains("搜索")
             && !target.contains("发给")
             && !target.contains("发条")
             && !target.contains("查找")
         {
-            let resolved = if target.contains('.')
-                && !target.ends_with(".app")
-                && !target.ends_with(".exe")
-                && !target.starts_with("http")
+            let resolved = if target.starts_with("http://")
+                || target.starts_with("https://")
+                || target.starts_with("mailto:")
             {
-                format!("https://{target}")
+                if freefall_lines::links::link_error(target).is_some() {
+                    return None;
+                }
+                target.to_string()
+            } else if looks_like_bare_domain(target) {
+                let candidate = format!("https://{target}");
+                if freefall_lines::links::link_error(&candidate).is_some() {
+                    return None;
+                }
+                candidate
             } else {
                 resolve_platform_app_name(target)
             };
@@ -1836,7 +2231,17 @@ pub fn resolve_win_app_name(raw: &str) -> String {
 }
 
 pub fn resolve_mac_app_name(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(dynamic) = crate::fast_ax::resolve_localized_app_name(trimmed) {
+            return dynamic;
+        }
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
         "计算器" | "calculator" => "Calculator".into(),
         "备忘录" | "notes" => "Notes".into(),
         "访达" | "finder" => "Finder".into(),
@@ -1855,7 +2260,7 @@ pub fn resolve_mac_app_name(raw: &str) -> String {
         "预览" | "preview" => "Preview".into(),
         "文本编辑" | "textedit" => "TextEdit".into(),
         "vscode" | "vs code" => "Visual Studio Code".into(),
-        _ => raw.trim().to_string(),
+        _ => trimmed.to_string(),
     }
 }
 
@@ -1880,12 +2285,14 @@ impl CoordSpace {
             || p.contains("google")
             || p.contains("zhipu")
             || p.contains("kimi")
+            || p.contains("deepseek")
             || m.contains("doubao")
             || m.contains("seed-2")
             || m.contains("qwen3")
             || m.contains("gemini")
             || m.contains("glm")
             || m.contains("holo")
+            || m.contains("deepseek")
         {
             Self::Norm1000
         } else {
@@ -2011,7 +2418,9 @@ pub fn collect_ax_elements_for_frame(
     {
         let _ = crate::fast_ax::activate_renderer_accessibility(pid);
     }
-    let Ok(tree) = crate::fast_ax::observe_pid(pid, app_name, 420, Duration::from_millis(120)) else {
+    let Ok(tree) =
+        crate::fast_ax::observe_pid_transient_first(pid, app_name, 450, Duration::from_millis(140))
+    else {
         return Vec::new();
     };
     let mut raw_items: Vec<AxElementItem> = Vec::new();
@@ -2019,6 +2428,8 @@ pub fn collect_ax_elements_for_frame(
     fn walk(
         node: &Value,
         layer: Option<&str>,
+        dialog_text: Option<&str>,
+        ancestor_name: Option<&str>,
         frame: &CapturedDesktopFrame,
         out: &mut Vec<AxElementItem>,
     ) {
@@ -2026,17 +2437,54 @@ pub fn collect_ax_elements_for_frame(
             return;
         }
         let role = node.get("role").and_then(Value::as_str).unwrap_or("");
-        // Propagate transient overlay layer (menus, dialogs, alerts)
+        // Propagate transient overlay layer (menus, popovers, dialogs, alerts)
         let cur_layer = match role {
             "menu" => Some("open menu"),
+            "popover" => Some("open popover"),
             "dialog" => Some("open dialog"),
             "alert" => Some("open alert"),
             _ => layer,
         };
+        let node_name = node
+            .get("name")
+            .or_else(|| node.get("description"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Extract dialog body text from static_text children inside dialog/alert nodes
+        let owned_dialog: Option<String> = if matches!(role, "dialog" | "alert") {
+            let mut parts = Vec::new();
+            if let Some(t) = node_name {
+                parts.push(t.to_string());
+            }
+            if let Some(children) = node.get("children").and_then(Value::as_array) {
+                for c in children.iter().take(20) {
+                    if c.get("role").and_then(Value::as_str) == Some("static_text") {
+                        if let Some(txt) = c
+                            .get("name")
+                            .or_else(|| c.get("value"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            parts.push(txt.to_string());
+                        }
+                    }
+                }
+            }
+            (!parts.is_empty()).then(|| truncate_chars(&parts.join(" "), 200))
+        } else {
+            None
+        };
+        let cur_dialog = owned_dialog.as_deref().or(dialog_text);
+        let cur_ancestor = node_name.or(ancestor_name);
+
         let interactive = matches!(
             role,
             "button"
                 | "text_field"
+                | "search_field"
                 | "text_area"
                 | "combo_box"
                 | "link"
@@ -2052,8 +2500,19 @@ pub fn collect_ax_elements_for_frame(
                 | "slider"
         );
         if interactive {
+            let enabled = node
+                .pointer("/states/enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let identifier = node
+                .get("stable_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
             let name = node
                 .get("name")
+                .or_else(|| node.get("placeholder"))
                 .or_else(|| node.get("description"))
                 .or_else(|| node.get("value"))
                 .and_then(Value::as_str)
@@ -2064,8 +2523,10 @@ pub fn collect_ax_elements_for_frame(
                 let y = b.get("y").and_then(Value::as_f64).unwrap_or(0.0);
                 let w = b.get("width").and_then(Value::as_f64).unwrap_or(0.0);
                 let h = b.get("height").and_then(Value::as_f64).unwrap_or(0.0);
-                // Keep named controls + unnamed text fields/buttons of reasonable size
-                let keep = w >= 8.0 && h >= 8.0 && (!name.is_empty() || matches!(role, "text_field" | "text_area"));
+                let keep = w >= 8.0
+                    && h >= 8.0
+                    && (!name.is_empty()
+                        || matches!(role, "text_field" | "search_field" | "text_area"));
                 if keep {
                     let x0 = ((x - frame.origin_x) / frame.logical_w).clamp(0.0, 1.0);
                     let y0 = ((y - frame.origin_y) / frame.logical_h).clamp(0.0, 1.0);
@@ -2087,6 +2548,10 @@ pub fn collect_ax_elements_for_frame(
                             py: y0 * f64::from(frame.height),
                             pw: cw * f64::from(frame.width),
                             ph: ch * f64::from(frame.height),
+                            enabled,
+                            dialog: cur_dialog.map(ToOwned::to_owned),
+                            ancestor: ancestor_name.map(|s| truncate_chars(s, 60)),
+                            identifier,
                         });
                     }
                 }
@@ -2094,22 +2559,27 @@ pub fn collect_ax_elements_for_frame(
         }
         if let Some(children) = node.get("children").and_then(Value::as_array) {
             for child in children {
-                walk(child, cur_layer, frame, out);
+                walk(child, cur_layer, cur_dialog, cur_ancestor, frame, out);
                 if out.len() >= 320 {
                     break;
                 }
             }
         }
     }
-    walk(&tree, None, frame, &mut raw_items);
+    walk(&tree, None, None, None, frame, &mut raw_items);
 
-    // Freefall ordering: transient overlays (menus/dialogs/alerts) FIRST, then reading order (y/8, x)
+    // Freefall `ElementOrdering.numbered`: transient-enabled -> transient-disabled -> normal, reading order (y/8, x)
     raw_items.sort_by(|a, b| {
-        let la = if a.layer.is_some() { 0u8 } else { 1u8 };
-        let lb = if b.layer.is_some() { 0u8 } else { 1u8 };
+        let tier = |e: &AxElementItem| match (e.layer.is_some(), e.enabled) {
+            (true, true) => 0u8,
+            (true, false) => 1u8,
+            (false, true) => 2u8,
+            (false, false) => 3u8,
+        };
         let ra = (a.py / 8.0).round() as i32;
         let rb = (b.py / 8.0).round() as i32;
-        la.cmp(&lb)
+        tier(a)
+            .cmp(&tier(b))
             .then_with(|| ra.cmp(&rb))
             .then_with(|| a.px.total_cmp(&b.px))
     });
@@ -2127,7 +2597,151 @@ pub fn collect_ax_elements_for_frame(
     _app_name: &str,
     frame: &CapturedDesktopFrame,
 ) -> Vec<AxElementItem> {
+    if frame.logical_w <= 0.0 || frame.logical_h <= 0.0 || pid == std::process::id() as i32 {
+        return Vec::new();
+    }
+    let sx = frame.width as f64 / frame.logical_w;
+    let sy = frame.height as f64 / frame.logical_h;
+
+    // 1. Primary: Official COM IUIAutomation subtree walk (covers Chrome, Edge, Firefox,
+    //    Electron, WPF, UWP, Win11 Notepad/Calculator; fail-closed skips `IsPassword`).
+    let uia_items = (|| -> Option<Vec<AxElementItem>> {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+        };
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, TreeScope_Subtree, UIA_ButtonControlTypeId,
+            UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_DocumentControlTypeId,
+            UIA_EditControlTypeId, UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId,
+            UIA_MenuItemControlTypeId, UIA_RadioButtonControlTypeId, UIA_TabItemControlTypeId,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId,
+        };
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return None;
+            }
+            let mut fg_pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            if fg_pid != pid as u32 {
+                return None;
+            }
+            let uia: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+            let root = uia.ElementFromHandle(HWND(fg.0)).ok()?;
+            let cond = uia.ControlViewCondition().ok()?;
+            let found = root.FindAll(TreeScope_Subtree, &cond).ok()?;
+            let len = found.Length().ok()?.min(400);
+            let mut out = Vec::new();
+            for i in 0..len {
+                let Ok(el) = found.GetElement(i) else { continue };
+                // Fail-closed password exclusion (`clients/windows/src/uia.rs:171-182`)
+                if el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true) {
+                    continue;
+                }
+                if el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false) {
+                    continue;
+                }
+                let ct = el.CurrentControlType().ok()?;
+                let role = if ct == UIA_ButtonControlTypeId {
+                    "button"
+                } else if ct == UIA_EditControlTypeId {
+                    "text_field"
+                } else if ct == UIA_DocumentControlTypeId {
+                    "document"
+                } else if ct == UIA_ComboBoxControlTypeId {
+                    "combo_box"
+                } else if ct == UIA_HyperlinkControlTypeId {
+                    "link"
+                } else if ct == UIA_MenuItemControlTypeId {
+                    "menu_item"
+                } else if ct == UIA_CheckBoxControlTypeId {
+                    "check_box"
+                } else if ct == UIA_RadioButtonControlTypeId {
+                    "radio_button"
+                } else if ct == UIA_TabItemControlTypeId {
+                    "tab"
+                } else if ct == UIA_ListItemControlTypeId {
+                    "table_row"
+                } else {
+                    continue;
+                };
+                let Ok(r) = el.CurrentBoundingRectangle() else { continue };
+                let w = (r.right - r.left) as f64;
+                let h = (r.bottom - r.top) as f64;
+                if !(4.0..=2400.0).contains(&w) || !(4.0..=1600.0).contains(&h) {
+                    continue;
+                }
+                let fx = (r.left as f64 - frame.origin_x) * sx;
+                let fy = (r.top as f64 - frame.origin_y) * sy;
+                let fw = w * sx;
+                let fh = h * sy;
+                if fx + fw <= 0.0
+                    || fy + fh <= 0.0
+                    || fx >= frame.width as f64
+                    || fy >= frame.height as f64
+                {
+                    continue;
+                }
+                let name_raw = el
+                    .CurrentName()
+                    .map(|b| b.to_string())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let enabled = el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+                let aid = el
+                    .CurrentAutomationId()
+                    .ok()
+                    .map(|b| b.to_string())
+                    .filter(|s| !s.trim().is_empty());
+                out.push(AxElementItem {
+                    id: 0,
+                    role: role.into(),
+                    name: if name_raw.is_empty() {
+                        role.into()
+                    } else {
+                        truncate_chars(&name_raw, 48).replace('"', "'")
+                    },
+                    layer: None,
+                    px: fx.max(0.0),
+                    py: fy.max(0.0),
+                    pw: fw.min(frame.width as f64),
+                    ph: fh.min(frame.height as f64),
+                    enabled,
+                    dialog: None,
+                    ancestor: None,
+                    identifier: aid,
+                });
+                if out.len() >= 150 {
+                    break;
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+    })();
+
+    if let Some(mut items) = uia_items {
+        items.sort_by(|a, b| {
+            let ay = (a.py / 16.0).round() as i32;
+            let by = (b.py / 16.0).round() as i32;
+            ay.cmp(&by).then_with(|| a.px.total_cmp(&b.px))
+        });
+        for (i, item) in items.iter_mut().enumerate() {
+            item.id = i + 1;
+        }
+        return items;
+    }
+
+    // 2. Fallback: classic Win32 EnumChildWindows (explicitly skipping ES_PASSWORD edits!)
     use std::ffi::c_void;
+    const GWL_STYLE: i32 = -16;
+    const ES_PASSWORD: isize = 0x0020;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -2150,6 +2764,7 @@ pub fn collect_ax_elements_for_frame(
         fn GetWindowRect(hwnd: *mut c_void, lp_rect: *mut RECT) -> i32;
         fn GetWindowTextW(hwnd: *mut c_void, lp_string: *mut u16, n_max_count: i32) -> i32;
         fn GetClassNameW(hwnd: *mut c_void, lp_class_name: *mut u16, n_max_count: i32) -> i32;
+        fn GetWindowLongPtrW(hwnd: *mut c_void, n_index: i32) -> isize;
     }
 
     struct CollectCtx<'a> {
@@ -2166,6 +2781,9 @@ pub fn collect_ax_elements_for_frame(
         }
         if IsWindowVisible(hwnd) == 0 || IsWindowEnabled(hwnd) == 0 {
             return 1;
+        }
+        if (GetWindowLongPtrW(hwnd, GWL_STYLE) & ES_PASSWORD) != 0 {
+            return 1; // NEVER expose password controls!
         }
         let mut r = RECT::default();
         if GetWindowRect(hwnd, &mut r) == 0 {
@@ -2210,9 +2828,9 @@ pub fn collect_ax_elements_for_frame(
         let role = if cls_low.contains("button") {
             "button"
         } else if cls_low.contains("edit") {
-            "text field"
+            "text_field"
         } else if cls_low.contains("combobox") {
-            "combo box"
+            "combo_box"
         } else if cls_low.contains("tab") {
             "tab"
         } else if cls_low.contains("listbox") || cls_low.contains("listview") {
@@ -2245,15 +2863,14 @@ pub fn collect_ax_elements_for_frame(
             py: fy.max(0.0),
             pw: fw.min(ctx.frame.width as f64),
             ph: fh.min(ctx.frame.height as f64),
+            enabled: true,
+            dialog: None,
+            ancestor: None,
+            identifier: None,
         });
         1
     }
 
-    if frame.logical_w <= 0.0 || frame.logical_h <= 0.0 || pid == std::process::id() as i32 {
-        return Vec::new();
-    }
-    let sx = frame.width as f64 / frame.logical_w;
-    let sy = frame.height as f64 / frame.logical_h;
     let mut ctx = CollectCtx {
         frame,
         sx,
@@ -2281,7 +2898,185 @@ pub fn collect_ax_elements_for_frame(
     ctx.items
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+pub fn collect_ax_elements_for_frame(
+    pid: i32,
+    _app_name: &str,
+    frame: &CapturedDesktopFrame,
+) -> Vec<AxElementItem> {
+    // 1:1 port of Freefall `clients/linux/src/atspi_dbus.rs` (via zbus, fail-closed password skip)
+    if frame.logical_w <= 0.0 || frame.logical_h <= 0.0 || pid <= 0 || pid == std::process::id() as i32 {
+        return Vec::new();
+    }
+    let sx = frame.width as f64 / frame.logical_w;
+    let sy = frame.height as f64 / frame.logical_h;
+    let Ok(session) = zbus::blocking::Connection::session() else {
+        return Vec::new();
+    };
+    let _ = session.call_method(
+        Some("org.a11y.Bus"),
+        "/org/a11y/bus",
+        Some("org.freedesktop.DBus.Properties"),
+        "Set",
+        &("org.a11y.Status", "IsEnabled", zbus::zvariant::Value::from(true)),
+    );
+    let Ok(addr_msg) = session.call_method(
+        Some("org.a11y.Bus"),
+        "/org/a11y/bus",
+        Some("org.a11y.Bus"),
+        "GetAddress",
+        &(),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(address) = addr_msg.body().deserialize::<String>() else {
+        return Vec::new();
+    };
+    let Ok(builder) = zbus::blocking::connection::Builder::address(address.as_str()) else {
+        return Vec::new();
+    };
+    let Ok(conn) = builder.method_timeout(Duration::from_millis(800)).build() else {
+        return Vec::new();
+    };
+    let Ok(apps_msg) = conn.call_method(
+        Some("org.a11y.atspi.Registry"),
+        "/org/a11y/atspi/accessible/root",
+        Some("org.a11y.atspi.Accessible"),
+        "GetChildren",
+        &(),
+    ) else {
+        return Vec::new();
+    };
+    let Ok(apps) = apps_msg
+        .body()
+        .deserialize::<Vec<(String, zbus::zvariant::OwnedObjectPath)>>()
+    else {
+        return Vec::new();
+    };
+    let target_app = apps.into_iter().find(|(bus, _)| {
+        conn.call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetConnectionUnixProcessID",
+            &(bus.as_str(),),
+        )
+        .ok()
+        .and_then(|m| m.body().deserialize::<u32>().ok())
+        == Some(pid as u32)
+    });
+    let Some((bus, root_path)) = target_app else {
+        return Vec::new();
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(350);
+    let mut stack = vec![(bus, root_path.as_str().to_string(), 0usize)];
+    let mut out = Vec::new();
+    while let Some((b, p, depth)) = stack.pop() {
+        if out.len() >= 150 || depth > 14 || Instant::now() > deadline {
+            break;
+        }
+        let role_name = conn
+            .call_method(
+                Some(b.as_str()),
+                p.as_str(),
+                Some("org.a11y.atspi.Accessible"),
+                "GetRoleName",
+                &(),
+            )
+            .ok()
+            .and_then(|m| m.body().deserialize::<String>().ok())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if role_name.contains("password") {
+            continue; // Fail-closed password exclusion
+        }
+        let mapped_role = match role_name.as_str() {
+            "push button" | "toggle button" | "button" => Some("button"),
+            "entry" | "text" => Some("text_field"),
+            "link" => Some("link"),
+            "menu item" | "check menu item" | "radio menu item" => Some("menu_item"),
+            "check box" => Some("check_box"),
+            "radio button" => Some("radio_button"),
+            "page tab" => Some("tab"),
+            "combo box" => Some("combo_box"),
+            "list item" | "table cell" => Some("table_row"),
+            _ => None,
+        };
+        if let Some(role) = mapped_role {
+            if let Ok(ext_msg) = conn.call_method(
+                Some(b.as_str()),
+                p.as_str(),
+                Some("org.a11y.atspi.Component"),
+                "GetExtents",
+                &(0u32,),
+            ) {
+                if let Ok((x, y, w, h)) = ext_msg.body().deserialize::<(i32, i32, i32, i32)>() {
+                    if w >= 8 && h >= 8 {
+                        let name = conn
+                            .call_method(
+                                Some(b.as_str()),
+                                p.as_str(),
+                                Some("org.freedesktop.DBus.Properties"),
+                                "Get",
+                                &("org.a11y.atspi.Accessible", "Name"),
+                            )
+                            .ok()
+                            .and_then(|m| m.body().deserialize::<zbus::zvariant::OwnedValue>().ok())
+                            .and_then(|v| String::try_from(v).ok())
+                            .unwrap_or_default();
+                        let fx = (f64::from(x) - frame.origin_x) * sx;
+                        let fy = (f64::from(y) - frame.origin_y) * sy;
+                        let fw = f64::from(w) * sx;
+                        let fh = f64::from(h) * sy;
+                        if fx + fw > 0.0 && fy + fh > 0.0 && fx < f64::from(frame.width) && fy < f64::from(frame.height) {
+                            out.push(AxElementItem {
+                                id: 0,
+                                role: role.into(),
+                                name: if name.trim().is_empty() {
+                                    role.into()
+                                } else {
+                                    truncate_chars(name.trim(), 48).replace('"', "'")
+                                },
+                                layer: None,
+                                px: fx.max(0.0),
+                                py: fy.max(0.0),
+                                pw: fw.min(f64::from(frame.width)),
+                                ph: fh.min(f64::from(frame.height)),
+                                enabled: true,
+                                dialog: None,
+                                ancestor: None,
+                                identifier: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(kids_msg) = conn.call_method(
+            Some(b.as_str()),
+            p.as_str(),
+            Some("org.a11y.atspi.Accessible"),
+            "GetChildren",
+            &(),
+        ) {
+            if let Ok(kids) = kids_msg
+                .body()
+                .deserialize::<Vec<(String, zbus::zvariant::OwnedObjectPath)>>()
+            {
+                for (kb, kp) in kids.into_iter().take(48).rev() {
+                    stack.push((kb, kp.as_str().to_string(), depth + 1));
+                }
+            }
+        }
+    }
+    for (i, item) in out.iter_mut().enumerate() {
+        item.id = i + 1;
+    }
+    out
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn collect_ax_elements_for_frame(
     _pid: i32,
     _app_name: &str,
@@ -2845,6 +3640,10 @@ pub fn execute_os_input(
                 | Command::Type { .. }
                 | Command::TypeAt { .. }
                 | Command::Press { .. }
+                | Command::HoldKey { .. }
+                | Command::ReleaseKey { .. }
+                | Command::HoldMouse { .. }
+                | Command::ReleaseMouse
         );
         if needs_ax && !crate::fast_ax::accessibility_trusted() {
             return Err(
@@ -2908,11 +3707,26 @@ pub fn execute_os_input(
                     }
                 }
             }
+            // Private single-app Drive occlusion guard: refuse clicks that would land on a covering window
+            if !is_bg {
+                if let Some(scoped_pid) = desktop_capture::current_target_app_pid() {
+                    if desktop_input::is_point_occluded_for_pid(scoped_pid, sx, sy) {
+                        return Err("目标窗口当前被其他窗口遮挡，私密单应用模式下拒绝穿透点击".into());
+                    }
+                }
+            }
             desktop_input::click(sx, sy, MouseBtn::from_str_lossy(button), *clicks, pointer_target)?;
             Ok(None)
         }
         Command::Double { x, y } => {
             let (sx, sy) = to_pt(*x, *y);
+            if !is_bg {
+                if let Some(scoped_pid) = desktop_capture::current_target_app_pid() {
+                    if desktop_input::is_point_occluded_for_pid(scoped_pid, sx, sy) {
+                        return Err("目标窗口当前被其他窗口遮挡，私密单应用模式下拒绝穿透双击".into());
+                    }
+                }
+            }
             desktop_input::click(sx, sy, MouseBtn::Left, 2, pointer_target)?;
             Ok(None)
         }
@@ -2979,6 +3793,22 @@ pub fn execute_os_input(
             desktop_input::press_chord(keys, key_target)?;
             Ok(None)
         }
+        Command::HoldKey { key } => {
+            desktop_input::hold_key(key, key_target)?;
+            Ok(None)
+        }
+        Command::ReleaseKey { key } => {
+            desktop_input::release_key(key, key_target)?;
+            Ok(None)
+        }
+        Command::HoldMouse { button } => {
+            desktop_input::hold_mouse(MouseBtn::from_str_lossy(button), pointer_target)?;
+            Ok(None)
+        }
+        Command::ReleaseMouse => {
+            desktop_input::release_mouse(pointer_target)?;
+            Ok(None)
+        }
         Command::CopyRegion { x, y, w, h } => {
             let frame = desktop_capture::shared_ring()
                 .newest()
@@ -3001,12 +3831,39 @@ pub fn execute_os_input(
             Ok(None)
         }
         Command::Open { target: raw_target } => {
+            // Defense-in-depth URL scheme & syntax validation (`freefall-lines::links::link_error`)
+            if let Some(err) = freefall_lines::links::link_error(raw_target) {
+                return Err(format!("安全护栏已拒绝非法链接：{err}"));
+            }
             let resolved = resolve_platform_app_name(raw_target);
             let is_url_or_path = resolved.starts_with("http://")
                 || resolved.starts_with("https://")
                 || resolved.starts_with("mailto:")
                 || resolved.starts_with("ms-settings:")
                 || resolved.starts_with('/');
+            // Private single-app scope restriction (1:1 Freefall `--private`): cannot launch unrelated apps or URLs
+            if let Some(scoped_pid) = desktop_capture::current_target_app_pid() {
+                if is_url_or_path {
+                    return Err("私密单应用模式下禁止打开外部链接或邮件协议".into());
+                }
+                let scoped_name = current_session_target_app()
+                    .1
+                    .or_else(|| {
+                        desktop_capture::list_running_apps()
+                            .into_iter()
+                            .find(|a| a.pid == scoped_pid)
+                            .map(|a| a.name)
+                    })
+                    .unwrap_or_default();
+                if !scoped_name.is_empty()
+                    && !resolved.eq_ignore_ascii_case(&scoped_name)
+                    && !scoped_name.to_ascii_lowercase().contains(&resolved.to_ascii_lowercase())
+                {
+                    return Err(format!(
+                        "私密单应用模式下已锁定「{scoped_name}」，拒绝打开其他应用「{resolved}」"
+                    ));
+                }
+            }
             let prev_app = frontmost_app_info().map(|(n, _)| n).unwrap_or_default();
             #[cfg(target_os = "macos")]
             {
@@ -3041,7 +3898,26 @@ pub fn execute_os_input(
                     return Err(format!("无法打开「{resolved}」：{}", err.trim()));
                 }
             }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(target_os = "linux")]
+            {
+                let mut command = if is_url_or_path {
+                    let mut c = std::process::Command::new("xdg-open");
+                    c.arg(&resolved);
+                    c
+                } else {
+                    let mut c = std::process::Command::new("gtk-launch");
+                    c.arg(&resolved);
+                    c
+                };
+                let out = command.output().map_err(|e| format!("打开 {resolved} 失败：{e}"))?;
+                if !out.status.success() && !is_url_or_path {
+                    // Fallback: launch binary directly detached
+                    std::process::Command::new(&resolved)
+                        .spawn()
+                        .map_err(|e| format!("无法打开「{resolved}」：{e}"))?;
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
             {
                 let _ = (is_url_or_path, prev_app);
                 return Err(format!("当前平台暂不支持自动打开「{resolved}」"));
@@ -3141,7 +4017,17 @@ pub fn execute_os_input(
                     return Err(format!("无法关闭「{exe}」：{}", err.trim()));
                 }
             }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(target_os = "linux")]
+            {
+                let out = std::process::Command::new("pkill")
+                    .args(["-TERM", "-f", &resolved])
+                    .output()
+                    .map_err(|e| format!("关闭 {resolved} 失败：{e}"))?;
+                if !out.status.success() {
+                    return Err(format!("无法关闭「{resolved}」"));
+                }
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
             {
                 return Err(format!("当前平台暂不支持自动关闭「{resolved}」"));
             }
@@ -3160,13 +4046,45 @@ fn http_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(28))
-            .connect_timeout(Duration::from_secs(8))
+            .timeout(Duration::from_secs(45))
+            .connect_timeout(Duration::from_secs(10))
             .pool_idle_timeout(Duration::from_secs(90))
             .tcp_nodelay(true)
             .build()
             .expect("desktop_agent reqwest client")
     })
+}
+
+/// Loopback client (`ollama`/`lmstudio`/`vllm`): 300s read timeout + `no_proxy()` (`providers/_http.py` #1225).
+fn local_http_client() -> &'static reqwest::Client {
+    static LOCAL: OnceLock<reqwest::Client> = OnceLock::new();
+    LOCAL.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(300))
+            .connect_timeout(Duration::from_secs(10))
+            .no_proxy()
+            .tcp_nodelay(true)
+            .build()
+            .expect("desktop_agent local reqwest client")
+    })
+}
+
+fn client_for_url(url: &str) -> &'static reqwest::Client {
+    if desktop_safety::egress::is_loopback_url(url) {
+        local_http_client()
+    } else {
+        http_client()
+    }
+}
+
+fn parse_retry_after_ms(resp: &reqwest::Response) -> Option<u64> {
+    let val = resp.headers().get("retry-after")?.to_str().ok()?.trim();
+    if let Ok(secs) = val.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            return Some((secs.min(15.0) * 1000.0) as u64);
+        }
+    }
+    None
 }
 
 fn build_system_prompt(
@@ -3223,6 +4141,9 @@ fn build_system_prompt(
          scroll X Y DX DY           (DY > 0 scrolls down in pixels, e.g. 360)\n\
          type \"text\"                (types exact text into focused field; in Calculator: type \"1+1=\")\n\
          press KEY[+KEY]            (e.g. press {mod_key}+l for address bar, press {mod_key}+t for new tab, press return)\n\
+         hold KEY | release KEY     (hold/release modifier or key; hold mouse [left|right] | release mouse)\n\
+         point #N | point X Y \"label\" (point to a target visually without clicking)\n\
+         task add \"title\" | task activate ID | task done ID (manage multi-step task queue)\n\
          wait MS                    (max 10000)\n\
          inspect X Y W H            (zoom into a small/dense region; you get the zoomed crop next turn)\n\
          note \"text\"                (remember an observation for later turns)\n\
@@ -3467,6 +4388,147 @@ fn parse_gemini_sse_chunk(data: &str) -> (Option<String>, bool) {
     (delta, truncated)
 }
 
+fn gemini_computer_use_action_to_lines(name: &str, args: &Value, img_w: u32, img_h: u32) -> Vec<String> {
+    let w = img_w.max(1) as f64;
+    let h = img_h.max(1) as f64;
+    let denorm = |v: f64, dim: f64| -> i32 {
+        ((v.clamp(0.0, 999.0) / 1000.0) * dim).floor().clamp(0.0, dim - 1.0) as i32
+    };
+    if let Some(safety) = args.get("safety_decision").and_then(Value::as_object) {
+        let dec = safety
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if dec == "blocked" || dec == "require_confirmation" {
+            let exp = safety.get("explanation").and_then(Value::as_str).unwrap_or("");
+            let msg = if exp.is_empty() {
+                format!("需要确认操作：{name}")
+            } else {
+                format!("需要确认操作 {name}：{exp}")
+            };
+            return vec![format!("say \"{}\"", msg.replace('"', "'"))];
+        }
+    }
+    let xy = |xk: &str, yk: &str| -> Option<(i32, i32)> {
+        let x = args.get(xk).and_then(Value::as_f64)?;
+        let y = args.get(yk).and_then(Value::as_f64)?;
+        Some((denorm(x, w), denorm(y, h)))
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "click" | "click_at" => xy("x", "y").map(|(x, y)| vec![format!("click {x} {y}")]).unwrap_or_default(),
+        "double_click" => xy("x", "y").map(|(x, y)| vec![format!("double {x} {y}")]).unwrap_or_default(),
+        "triple_click" => xy("x", "y").map(|(x, y)| vec![format!("click {x} {y} left x3")]).unwrap_or_default(),
+        "right_click" => xy("x", "y").map(|(x, y)| vec![format!("click {x} {y} right")]).unwrap_or_default(),
+        "middle_click" => xy("x", "y").map(|(x, y)| vec![format!("click {x} {y} middle")]).unwrap_or_default(),
+        "move" | "hover_at" => xy("x", "y").map(|(x, y)| vec![format!("move {x} {y}")]).unwrap_or_default(),
+        "drag_and_drop" => {
+            let s = xy("start_x", "start_y").or_else(|| xy("x", "y"));
+            let e = xy("end_x", "end_y").or_else(|| xy("destination_x", "destination_y"));
+            match (s, e) {
+                (Some((x1, y1)), Some((x2, y2))) => vec![format!("drag {x1} {y1} {x2} {y2}")],
+                _ => Vec::new(),
+            }
+        }
+        "scroll" | "scroll_at" | "scroll_document" => {
+            let (x, y) = xy("x", "y").unwrap_or_else(|| (denorm(500.0, w), denorm(500.0, h)));
+            let dir = args.get("direction").and_then(Value::as_str).unwrap_or("down").to_ascii_lowercase();
+            let mag = args
+                .get("magnitude_in_pixels")
+                .or_else(|| args.get("magnitude"))
+                .and_then(Value::as_f64)
+                .unwrap_or(300.0)
+                .abs()
+                .clamp(1.0, 1000.0);
+            let px = ((mag / 1000.0) * h).round().max(1.0) as i32;
+            let (dx, dy) = match dir.as_str() {
+                "up" => (0, -px),
+                "left" => (-px, 0),
+                "right" => (px, 0),
+                _ => (0, px),
+            };
+            vec![format!("scroll {x} {y} {dx} {dy}")]
+        }
+        "type_text_at" | "type_text" => {
+            let mut out = Vec::new();
+            if let Some((x, y)) = xy("x", "y") {
+                out.push(format!("click {x} {y}"));
+            }
+            if let Some(txt) = args.get("text").and_then(Value::as_str) {
+                let esc = txt.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+                out.push(format!("type \"{esc}\""));
+            }
+            if args.get("press_enter").and_then(Value::as_bool) == Some(true) {
+                out.push("press return".into());
+            }
+            out
+        }
+        "key_combination" | "press_key" => {
+            let raw = args
+                .get("keys")
+                .or_else(|| args.get("key"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if raw.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![format!("press {}", raw.trim().to_ascii_lowercase())]
+            }
+        }
+        "wait_5_seconds" | "wait" => {
+            let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(1500).clamp(100, 10_000);
+            vec![format!("wait {ms}")]
+        }
+        "navigate" | "open_web_browser" => {
+            if let Some(url) = args.get("url").and_then(Value::as_str) {
+                vec![format!("open \"{}\"", url.replace('"', ""))]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => vec![format!("say \"Unsupported Gemini action {name}\"")],
+    }
+}
+
+fn parse_gemini_computer_use_sse_chunk(data: &str, img_w: u32, img_h: u32) -> (Option<String>, bool) {
+    let trimmed = data.trim();
+    if trimmed.is_empty() {
+        return (None, false);
+    }
+    let Ok(parsed) = serde_json::from_str::<Value>(trimmed) else {
+        return (None, false);
+    };
+    let truncated = parsed
+        .pointer("/candidates/0/finishReason")
+        .and_then(Value::as_str)
+        .is_some_and(|r| r.eq_ignore_ascii_case("MAX_TOKENS"));
+    let Some(parts) = parsed.pointer("/candidates/0/content/parts").and_then(Value::as_array) else {
+        return (None, truncated);
+    };
+    let mut lines = Vec::new();
+    for p in parts {
+        if p.get("thought").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        if let Some(fc) = p.get("functionCall").and_then(Value::as_object) {
+            if let Some(name) = fc.get("name").and_then(Value::as_str) {
+                let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                lines.extend(gemini_computer_use_action_to_lines(name, &args, img_w, img_h));
+            }
+        } else if let Some(txt) = p.get("text").and_then(Value::as_str) {
+            let t = txt.trim();
+            if !t.is_empty() {
+                lines.push(format!("say \"{}\"", truncate_chars(t, 120).replace('"', "'")));
+            }
+        }
+    }
+    if lines.is_empty() {
+        (None, truncated)
+    } else {
+        (Some(format!("{}\n", lines.join("\n"))), truncated)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn send_planner_request(
     ep: &ResolvedEndpoint,
@@ -3478,10 +4540,43 @@ async fn send_planner_request(
     max_tokens: u32,
     fast_thinking_off: bool,
     drop_gemini_thinking: bool,
+    openrouter_mandatory_reasoning: bool,
 ) -> Result<reqwest::Response, String> {
-    let client = http_client();
+    let client = client_for_url(&ep.base_url);
     let has_images = !images_b64.is_empty();
     match ep.protocol {
+        WireProtocol::FakeDemo => Err("fake:demo handled locally".into()),
+        WireProtocol::GeminiComputerUse => {
+            let url = format!("{}/models/{model}:streamGenerateContent?alt=sse", ep.base_url);
+            let thinking = if fast_thinking_off && !drop_gemini_thinking {
+                gemini_default_thinking(model)
+            } else {
+                None
+            };
+            let budget = gemini_output_budget(max_tokens, thinking.as_ref());
+            let mut gen_cfg = json!({ "temperature": 0.1, "maxOutputTokens": budget });
+            if let Some(t) = thinking {
+                gen_cfg["thinkingConfig"] = t;
+            }
+            let mut parts: Vec<Value> = images_b64
+                .iter()
+                .map(|b64| json!({ "inlineData": { "mimeType": "image/jpeg", "data": b64 } }))
+                .collect();
+            parts.push(json!({ "text": user_context }));
+            let body = json!({
+                "systemInstruction": { "parts": [{ "text": system_prompt }] },
+                "contents": [{ "role": "user", "parts": parts }],
+                "tools": [{ "computerUse": { "environment": "ENVIRONMENT_DESKTOP" } }],
+                "generationConfig": gen_cfg
+            });
+            client
+                .post(&url)
+                .header("x-goog-api-key", &ep.api_key)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| desktop_safety::redact::redact(&format!("请求 {provider}/{model} 失败：{e}"), &[]))
+        }
         WireProtocol::GoogleGenerativeAi => {
             let url = format!("{}/models/{model}:streamGenerateContent?alt=sse", ep.base_url);
             let thinking = if fast_thinking_off && !drop_gemini_thinking {
@@ -3510,7 +4605,7 @@ async fn send_planner_request(
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| format!("请求 {provider}/{model} 失败：{e}"))
+                .map_err(|e| desktop_safety::redact::redact(&format!("请求 {provider}/{model} 失败：{e}"), &[]))
         }
         WireProtocol::AnthropicMessages => {
             let url = if ep.base_url.ends_with("/v1") {
@@ -3547,7 +4642,7 @@ async fn send_planner_request(
             }
             req.send()
                 .await
-                .map_err(|e| format!("请求 {provider}/{model} 失败：{e}"))
+                .map_err(|e| desktop_safety::redact::redact(&format!("请求 {provider}/{model} 失败：{e}"), &[]))
         }
         WireProtocol::OpenAiResponses => {
             let url = format!("{}/responses", ep.base_url);
@@ -3575,7 +4670,7 @@ async fn send_planner_request(
             }
             req.send()
                 .await
-                .map_err(|e| format!("请求 {provider}/{model} 失败：{e}"))
+                .map_err(|e| desktop_safety::redact::redact(&format!("请求 {provider}/{model} 失败：{e}"), &[]))
         }
         WireProtocol::OpenAiCompletions => {
             let url = format!("{}/chat/completions", ep.base_url);
@@ -3586,51 +4681,107 @@ async fn send_planner_request(
                     "image_url": { "url": format!("data:image/jpeg;base64,{b64}") }
                 }));
             }
+            let p_low = provider.to_ascii_lowercase();
+            let effective_max_tokens = if p_low == "openrouter" && openrouter_mandatory_reasoning {
+                max_tokens.saturating_add(2048)
+            } else {
+                max_tokens
+            };
             let mut body = json!({
                 "model": model,
                 "temperature": 0.1,
-                "max_tokens": max_tokens,
+                "max_tokens": effective_max_tokens,
                 "stream": true,
                 "messages": [
                     { "role": "system", "content": system_prompt },
                     { "role": "user", "content": content }
                 ]
             });
-            if fast_thinking_off {
-                let p_low = provider.to_ascii_lowercase();
-                if p_low == "volcengine" || p_low == "zhipu" || p_low == "zai-coding-cn" {
+            if p_low == "openrouter" {
+                body["usage"] = json!({ "include": true });
+                if openrouter_mandatory_reasoning {
+                    body["reasoning"] = json!({ "effort": "low", "exclude": true });
+                } else {
+                    body["reasoning"] = json!({ "enabled": false });
+                }
+            } else if fast_thinking_off {
+                if matches!(p_low.as_str(), "volcengine" | "zhipu" | "zai-coding-cn" | "deepseek") {
                     body["thinking"] = json!({ "type": "disabled" });
-                } else if p_low == "qwen" || p_low == "bailian" || p_low == "dashscope" {
+                } else if matches!(p_low.as_str(), "qwen" | "bailian" | "dashscope") {
                     body["enable_thinking"] = json!(false);
+                } else if p_low == "ollama" || ep.base_url.contains(":11434") {
+                    // Exact Freefall `providers/openai_compatible.py`: Ollama OLLAMA_THINK_OFF
+                    body["reasoning_effort"] = json!("none");
+                    body["think"] = json!(false);
                 }
             }
-            let mut req = client.post(&url).bearer_auth(&ep.api_key).json(&body);
+            let mut req = client.post(&url).json(&body);
+            if !ep.api_key.is_empty() {
+                req = req.bearer_auth(&ep.api_key);
+            }
+            if p_low == "openrouter" {
+                req = req.header("x-title", "Orbit");
+            }
             if ep.is_copilot {
                 req = apply_copilot_headers(req, has_images);
             }
             req.send()
                 .await
-                .map_err(|e| format!("请求 {provider}/{model} 失败：{e}"))
+                .map_err(|e| desktop_safety::redact::redact(&format!("请求 {provider}/{model} 失败：{e}"), &[]))
         }
     }
 }
 
-/// True SSE streaming planner supporting ALL 4 wire protocols:
-/// Google Gemini (with exact Freefall thinkingLevel/Budget + HTTP 400 retry),
-/// Anthropic Messages (`github-copilot/claude-haiku-5.5`), OpenAI Responses (`github-copilot/gpt-6-luna`),
-/// and OpenAI Chat Completions (`qwen`, `volcengine`, `zhipu`, `kimi`, `minimax`, `deepseek`, Copilot Gemini).
+/// True SSE streaming planner supporting ALL Freefall providers & wire protocols:
+/// Google Gemini, Gemini Computer Use, Anthropic Messages, OpenAI Responses,
+/// OpenAI Chat Completions (including Ollama, LM Studio, vLLM, DeepSeek, OpenRouter with
+/// mandatory-reasoning retry, Qwen, Volcengine), and offline `fake:demo` scripted dry-run!
+#[allow(clippy::too_many_arguments)]
 async fn stream_vision_planner(
     provider: &str,
     model: &str,
     system_prompt: &str,
     user_context: &str,
     images_b64: &[String],
+    img_w: u32,
+    img_h: u32,
     fast_thinking_off: bool,
     line_tx: tokio::sync::mpsc::UnboundedSender<String>,
-) -> Result<(String, bool), String> {
+) -> Result<(String, bool, Option<u64>), String> {
     let ep = resolve_provider_endpoint(provider, model).await?;
+    if ep.protocol == WireProtocol::FakeDemo {
+        // 1:1 Freefall `providers/fake.py:DEMO_SCRIPT` + `FREEFALL_FAKE_SCRIPT_FILE` support
+        let script = if let Ok(path) = std::env::var("FREEFALL_FAKE_SCRIPT_FILE") {
+            std::fs::read_to_string(path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let text = if !script.trim().is_empty() {
+            script
+        } else {
+            let cx = (img_w / 2).max(320);
+            let cy = (img_h / 2).max(200);
+            format!(
+                "say \"这是一次安全演练（Dry-run），我会规划每一步但不会真正点击你的应用。\"\n\
+                 move {cx} {cy}\n\
+                 click {cx} {cy}\n\
+                 type \"hello from Orbit\"\n\
+                 done \"离线演练已完成，没有向任何应用发送真实操作\"\n"
+            )
+        };
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                tokio::time::sleep(Duration::from_millis(90)).await;
+                let _ = line_tx.send(trimmed.to_string());
+            }
+        }
+        return Ok((text, false, None));
+    }
+
     let img_refs: Vec<&str> = images_b64.iter().map(String::as_str).collect();
     let max_tokens = 480u32;
+    let p_low = provider.to_ascii_lowercase();
 
     let mut resp = send_planner_request(
         &ep,
@@ -3642,12 +4793,12 @@ async fn stream_vision_planner(
         max_tokens,
         fast_thinking_off,
         false,
+        false,
     )
     .await?;
 
     // Freefall `providers/gemini.py:_drop_thinking_for_retry`:
-    // If Gemini returns HTTP 400 with thinkingConfig, retry once cleanly without thinkingConfig.
-    if ep.protocol == WireProtocol::GoogleGenerativeAi
+    if matches!(ep.protocol, WireProtocol::GoogleGenerativeAi | WireProtocol::GeminiComputerUse)
         && resp.status().as_u16() == 400
         && fast_thinking_off
     {
@@ -3661,17 +4812,40 @@ async fn stream_vision_planner(
             max_tokens,
             false,
             true,
+            false,
         )
         .await?;
+    } else if p_low == "openrouter" && resp.status().as_u16() == 400 {
+        let err_body = resp.text().await.unwrap_or_default();
+        if err_body.to_ascii_lowercase().contains("reasoning is mandatory") {
+            resp = send_planner_request(
+                &ep,
+                provider,
+                model,
+                system_prompt,
+                user_context,
+                &img_refs,
+                max_tokens,
+                fast_thinking_off,
+                false,
+                true,
+            )
+            .await?;
+        } else {
+            return Err(desktop_safety::redact::redact(&format!(
+                "{provider}/{model} 返回错误 (400): {}",
+                truncate_chars(&err_body, 180)
+            ), &[]));
+        }
     }
 
+    let retry_after_ms = parse_retry_after_ms(&resp);
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(format!(
-            "{provider}/{model} 返回错误 ({status}): {}",
-            truncate_chars(&text, 180)
-        ));
+        let clean = desktop_safety::redact::redact(&truncate_chars(&text, 220), &[]);
+        let retry_tag = retry_after_ms.map(|ms| format!(" [retry-after:{ms}ms]")).unwrap_or_default();
+        return Err(format!("{provider}/{model} 返回错误 ({status}){retry_tag}: {clean}"));
     }
 
     let mut sse_buf: Vec<u8> = Vec::with_capacity(4096);
@@ -3684,7 +4858,7 @@ async fn stream_vision_planner(
         let Some(chunk) = resp
             .chunk()
             .await
-            .map_err(|e| format!("读取 {provider}/{model} 流式响应失败：{e}"))?
+            .map_err(|e| desktop_safety::redact::redact(&format!("读取 {provider}/{model} 流式响应失败：{e}"), &[]))?
         else {
             break;
         };
@@ -3706,12 +4880,17 @@ async fn stream_vision_planner(
                     let (d, t) = parse_gemini_sse_chunk(payload);
                     (d, t, false)
                 }
+                WireProtocol::GeminiComputerUse => {
+                    let (d, t) = parse_gemini_computer_use_sse_chunk(payload, img_w, img_h);
+                    (d, t, false)
+                }
                 WireProtocol::AnthropicMessages => parse_anthropic_sse_chunk(payload),
                 WireProtocol::OpenAiResponses => parse_openai_responses_sse_chunk(payload),
                 WireProtocol::OpenAiCompletions => {
                     let (d, t) = parse_openai_sse_chunk(payload);
                     (d, t, false)
                 }
+                WireProtocol::FakeDemo => (None, false, true),
             };
             if is_trunc {
                 truncated = true;
@@ -3732,10 +4911,10 @@ async fn stream_vision_planner(
     if let Some(tail) = acc.finish(truncated) {
         let _ = line_tx.send(tail);
     }
-    Ok((full_reply, truncated))
+    Ok((full_reply, truncated, retry_after_ms))
 }
 
-/// Reusable single-shot vision query across ALL 4 protocols (used by Live's
+/// Reusable single-shot vision query across ALL protocols (used by Live's
 /// `ground_target_with_vlm` and verifier fallback so it ALWAYS uses the user's chosen model!).
 pub async fn single_shot_vision(
     provider: &str,
@@ -3746,6 +4925,9 @@ pub async fn single_shot_vision(
     max_tokens: u32,
 ) -> Result<String, String> {
     let ep = resolve_provider_endpoint(provider, model).await?;
+    if ep.protocol == WireProtocol::FakeDemo {
+        return Ok("{}".into());
+    }
     let imgs = if jpeg_b64.is_empty() { vec![] } else { vec![jpeg_b64] };
     let mut resp = send_planner_request(
         &ep,
@@ -3757,9 +4939,12 @@ pub async fn single_shot_vision(
         max_tokens,
         true,
         false,
+        false,
     )
     .await?;
-    if ep.protocol == WireProtocol::GoogleGenerativeAi && resp.status().as_u16() == 400 {
+    if matches!(ep.protocol, WireProtocol::GoogleGenerativeAi | WireProtocol::GeminiComputerUse)
+        && resp.status().as_u16() == 400
+    {
         resp = send_planner_request(
             &ep,
             provider,
@@ -3770,6 +4955,7 @@ pub async fn single_shot_vision(
             max_tokens,
             false,
             true,
+            false,
         )
         .await?;
     }
@@ -3800,12 +4986,17 @@ pub async fn single_shot_vision(
                     let (d, t) = parse_gemini_sse_chunk(payload);
                     (d, t, false)
                 }
+                WireProtocol::GeminiComputerUse => {
+                    let (d, t) = parse_gemini_computer_use_sse_chunk(payload, 1280, 800);
+                    (d, t, false)
+                }
                 WireProtocol::AnthropicMessages => parse_anthropic_sse_chunk(payload),
                 WireProtocol::OpenAiResponses => parse_openai_responses_sse_chunk(payload),
                 WireProtocol::OpenAiCompletions => {
                     let (d, t) = parse_openai_sse_chunk(payload);
                     (d, t, false)
                 }
+                WireProtocol::FakeDemo => (None, false, true),
             };
             if let Some(d) = delta_opt {
                 out.push_str(&d);
@@ -3888,65 +5079,155 @@ fn format_draw_color(opts: &DrawOpts) -> Option<(f64, f64, f64, f64)> {
     opts.color.as_deref().and_then(native_overlay::parse_draw_color)
 }
 
+fn element_to_safety_info(el: &AxElementItem) -> ElementSafetyInfo {
+    ElementSafetyInfo {
+        role: el.role.clone(),
+        name: el.name.clone(),
+        layer: el.layer.clone(),
+        dialog: el.dialog.clone(),
+        ancestor: el.ancestor.clone(),
+        identifier: el.identifier.clone(),
+        enabled: el.enabled,
+        ..Default::default()
+    }
+}
+
+fn current_focused_safety_and_bundle(cap: &ScreenCapture) -> (Option<ElementSafetyInfo>, Option<String>) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(pid) = cap.frontmost_pid {
+            let bundle = crate::fast_ax::bundle_id_for_pid(pid);
+            let focused = crate::fast_ax::focused_element_safety(pid).map(|f| ElementSafetyInfo {
+                role: f.role,
+                name: f.name,
+                layer: f.layer,
+                dialog: f.dialog,
+                ancestor: f.ancestor,
+                identifier: f.identifier,
+                enabled: true,
+                ..Default::default()
+            });
+            return (focused, bundle);
+        }
+    }
+    (None, None)
+}
+
 async fn evaluate_command_safety_async(
     cmd: &Command,
     cap: &ScreenCapture,
     mode: DesktopMode,
     task_text: &str,
     confirm_risky: bool,
-    line_tracker: &mut TypedLineTracker,
 ) -> SafetyVerdict {
     let app_scoped = mode == DesktopMode::Background || desktop_capture::current_target_app_pid().is_some();
+    let (focused_el, bundle_id) = current_focused_safety_and_bundle(cap);
+    let hit_el_info = command_point(cmd)
+        .and_then(|(x, y)| cap.hit_element(x, y))
+        .map(element_to_safety_info);
 
-    // Tier 0 + Tier 1: Deterministic local rules (instant 0ms)
-    let local_verdict = match cmd {
-        Command::Press { keys } => {
-            if app_scoped && desktop_safety::is_app_scoped_refused_chord(keys) {
-                return SafetyVerdict::Deny(format!(
-                    "后台/私密单应用模式下禁止发送系统级快捷键「{keys}」，请使用 open \"应用名\" 或窗口内操作"
-                ));
-            }
-            let verdict = desktop_safety::assess_press(keys, &cap.frontmost_app, None, None);
-            if desktop_safety::canonical_chord(keys) == "return" {
-                if let Some(why) = desktop_safety::deny_typed_text(line_tracker.current_line()) {
-                    line_tracker.clear();
-                    return SafetyVerdict::Deny(format!("安全护栏已拒绝危险整行命令：{why}"));
+    // Tier 0 + Tier 1: Deterministic local rules using persistent `runtime().safety` (`SessionSafetyState`)
+    let local_verdict = {
+        let Ok(mut state_guard) = runtime().safety.lock() else {
+            return SafetyVerdict::Deny("内部安全状态锁异常，拒绝执行".into());
+        };
+        let state = &mut *state_guard;
+        match cmd {
+            Command::Press { keys } => {
+                if app_scoped && desktop_safety::is_app_scoped_refused_chord(keys) {
+                    return SafetyVerdict::Deny(format!(
+                        "后台/私密单应用模式下禁止发送系统级快捷键「{keys}」，请使用 open \"应用名\" 或窗口内操作"
+                    ));
                 }
-                if line_tracker.overflowed() {
-                    line_tracker.clear();
+                let el_for_press = focused_el.as_ref().or(hit_el_info.as_ref());
+                let held_snapshot = state.held_keys_snapshot();
+                let verdict = desktop_safety::assess_press_with_state(
+                    keys,
+                    el_for_press,
+                    bundle_id.as_deref(),
+                    &state.rules,
+                    &held_snapshot,
+                );
+                let canon = desktop_safety::canonical_chord(keys);
+                if matches!(canon.as_str(), "return" | "enter" | "ctrl+m" | "ctrl+j") {
+                    let submit_v = state.typed_line.on_submit(&state.rules);
+                    if !matches!(submit_v, SafetyVerdict::Allow) {
+                        return submit_v;
+                    }
+                } else if matches!(canon.as_str(), "backspace" | "delete") {
+                    state.typed_line.on_backspace();
+                } else if canon == "escape" || canon.contains("cmd+") || canon.contains("ctrl+") {
+                    state.typed_line.on_clear_shortcut();
+                }
+                verdict
+            }
+            Command::HoldKey { key } => {
+                let low = key.to_ascii_lowercase();
+                if app_scoped && matches!(low.as_str(), "cmd" | "command" | "super" | "win") {
+                    SafetyVerdict::Deny("后台/私密单应用模式下禁止按住系统修饰键".into())
+                } else {
+                    SafetyVerdict::Allow
+                }
+            }
+            Command::ReleaseKey { .. } | Command::HoldMouse { .. } | Command::ReleaseMouse => {
+                SafetyVerdict::Allow
+            }
+            Command::Type { text } | Command::TypeAt { text, .. } => {
+                let held_snapshot = state.held_keys_snapshot();
+                let v = desktop_safety::assess_type_with_state(
+                    text,
+                    &mut state.typed_line,
+                    &state.rules,
+                    &held_snapshot,
+                );
+                // Check tab-then-press evasion across type+tab
+                if matches!(v, SafetyVerdict::Allow) && desktop_safety::tab_then_press(text) {
                     return SafetyVerdict::Confirm {
-                        reason: "输入行超出安全追踪上限，确认后按回车执行".into(),
-                        always_ask: true,
+                        reason: "输入内容包含 Tab 切换焦点并触发回车/空格提交，请确认后执行".into(),
+                        always_ask: false,
                     };
                 }
-                line_tracker.clear();
-            } else if desktop_safety::canonical_chord(keys) == "backspace" {
-                line_tracker.on_backspace();
+                v
             }
-            verdict
-        }
-        Command::Type { text } | Command::TypeAt { text, .. } => {
-            desktop_safety::assess_type(text, line_tracker)
-        }
-        Command::PressElement { name, role, .. } => desktop_safety::assess_ui_target(name, role),
-        Command::Click { x, y, .. } | Command::Double { x, y } | Command::Focus { x, y } => {
-            if let Some(el) = cap.hit_element(*x, *y) {
-                if el.layer.as_deref().is_some_and(|l| l.contains("dialog") || l.contains("alert")) {
-                    let dialog_v = desktop_safety::assess_dialog_risk(&cap.frontmost_app, &el.name);
-                    if !matches!(dialog_v, SafetyVerdict::Allow) {
-                        return dialog_v;
+            Command::PressElement { name, role, id, .. } => {
+                let el = cap
+                    .ax_elements
+                    .iter()
+                    .find(|e| e.id == *id)
+                    .map(element_to_safety_info)
+                    .unwrap_or_else(|| ElementSafetyInfo {
+                        role: role.clone(),
+                        name: name.clone(),
+                        ..Default::default()
+                    });
+                if let Some(dlg) = el.dialog.as_deref() {
+                    let dv = desktop_safety::assess_dialog_risk(dlg, &el.name);
+                    if !matches!(dv, SafetyVerdict::Allow) {
+                        return dv;
                     }
                 }
                 desktop_safety::assess_ui_target(&el.name, &el.role)
-            } else {
-                SafetyVerdict::Allow
             }
+            Command::Click { x, y, .. } | Command::Double { x, y } | Command::Focus { x, y } => {
+                if let Some(el) = cap.hit_element(*x, *y) {
+                    // Use REAL dialog text (`el.dialog`), NEVER `cap.frontmost_app`!
+                    if let Some(dlg) = el.dialog.as_deref() {
+                        let dialog_v = desktop_safety::assess_dialog_risk(dlg, &el.name);
+                        if !matches!(dialog_v, SafetyVerdict::Allow) {
+                            return dialog_v;
+                        }
+                    }
+                    desktop_safety::assess_ui_target(&el.name, &el.role)
+                } else {
+                    SafetyVerdict::Allow
+                }
+            }
+            Command::Quit { target } => SafetyVerdict::Confirm {
+                reason: format!("退出应用「{target}」"),
+                always_ask: true,
+            },
+            _ => SafetyVerdict::Allow,
         }
-        Command::Quit { target } => SafetyVerdict::Confirm {
-            reason: format!("退出应用「{target}」"),
-            always_ask: true,
-        },
-        _ => SafetyVerdict::Allow,
     };
 
     if !matches!(local_verdict, SafetyVerdict::Allow) {
@@ -3954,7 +5235,7 @@ async fn evaluate_command_safety_async(
     }
 
     // Tier 2: Fast path (0ms Allow for ordinary safe fields/controls, Freefall `safety/gate.py:26-39`)
-    if !confirm_risky || !desktop_decider::has_remote_decider() {
+    if !confirm_risky {
         return SafetyVerdict::Allow;
     }
     let needs_ai_score = match cmd {
@@ -3965,8 +5246,13 @@ async fn evaluate_command_safety_async(
                 true
             }
         }
-        Command::PressElement { role, name, .. } => {
-            !desktop_safety::is_fast_path_safe(role, name, None, None)
+        Command::PressElement { role, name, id, .. } => {
+            let layer = cap
+                .ax_elements
+                .iter()
+                .find(|e| e.id == *id)
+                .and_then(|e| e.layer.as_deref());
+            !desktop_safety::is_fast_path_safe(role, name, layer, None)
         }
         Command::Type { text } => {
             !desktop_safety::is_fast_path_safe("text_field", "input", None, Some(text))
@@ -3980,7 +5266,10 @@ async fn evaluate_command_safety_async(
         }
         Command::Press { keys } => {
             let c = desktop_safety::canonical_chord(keys);
-            matches!(c.as_str(), "return" | "enter" | "delete" | "backspace" | "cmd+return" | "ctrl+return")
+            matches!(
+                c.as_str(),
+                "return" | "enter" | "delete" | "backspace" | "cmd+return" | "ctrl+return"
+            )
         }
         _ => false,
     };
@@ -3988,13 +5277,30 @@ async fn evaluate_command_safety_async(
         return SafetyVerdict::Allow;
     }
 
-    // Tier 3: Visual AI risk score (0..4) via TypeSafe Jev (`jev-1.14.0`) or Google `gemini-decision-2`
+    // Floor check on matched element (`element_risk_floor`) — ALWAYS enforced regardless of AI score!
+    let elem_floor_verdict = hit_el_info
+        .as_ref()
+        .or(focused_el.as_ref())
+        .and_then(desktop_safety::element_risk_floor)
+        .map(|reason| SafetyVerdict::Confirm {
+            reason,
+            always_ask: false,
+        })
+        .unwrap_or(SafetyVerdict::Allow);
+
+    // Tier 3: Visual AI risk score (0..4) via all 6 Freefall deciders (`desktop_decider::decide_risk`)
     let action_desc = cmd.canonical_line();
+    let el_ctx = hit_el_info
+        .as_ref()
+        .or(focused_el.as_ref())
+        .map(|e| format!("Target element: {} \"{}\" (dialog: {})", e.role, e.name, e.dialog.as_deref().unwrap_or("")))
+        .unwrap_or_default();
     let ctx = format!(
-        "App: {}\nUser task: {}\nPlanned action: {}",
+        "App: {}\nUser task: {}\nPlanned action: {}\n{}",
         cap.frontmost_app,
         truncate_chars(task_text, 200),
-        action_desc
+        action_desc,
+        el_ctx
     );
     let img_opt = (!cap.jpeg_b64.is_empty()).then_some(cap.jpeg_b64.as_str());
     match desktop_decider::decide_risk(&action_desc, &ctx, img_opt).await {
@@ -4004,6 +5310,8 @@ async fn evaluate_command_safety_async(
                     reason: format!("AI 风险评估较高 ({score:.1}/4 · {via})：{}", cmd.human_label()),
                     always_ask: false,
                 }
+            } else if !matches!(elem_floor_verdict, SafetyVerdict::Allow) {
+                elem_floor_verdict
             } else {
                 SafetyVerdict::Allow
             }
@@ -4015,8 +5323,49 @@ async fn evaluate_command_safety_async(
                 always_ask: false,
             }
         }
-        Err(DeciderError::Unavailable(_)) => SafetyVerdict::Allow,
+        Err(DeciderError::Unavailable(_)) => {
+            if !matches!(elem_floor_verdict, SafetyVerdict::Allow) {
+                return elem_floor_verdict;
+            }
+            // Fail-closed local 11-language risk fallback (Freefall `decide/local.py`)
+            let local_score = desktop_safety::local_risk::risk_level(&ctx, 5);
+            if local_score >= 2.5 {
+                SafetyVerdict::Confirm {
+                    reason: format!("本地风险规则触发确认 ({local_score:.1}/4)：{}", cmd.human_label()),
+                    always_ask: false,
+                }
+            } else {
+                SafetyVerdict::Allow
+            }
+        }
     }
+}
+
+/// Optional Dexter-1 pointer-lane HTTP/JSON lookup (`FREEFALL_DEXTER_URL`).
+async fn query_dexter_point_lane(instruction: &str, jpeg_b64: &str) -> Result<(f64, f64), String> {
+    let url = std::env::var("FREEFALL_DEXTER_URL")
+        .or_else(|_| std::env::var("ORBIT_DEXTER_URL"))
+        .map_err(|_| "未配置指针定位服务（FREEFALL_DEXTER_URL），请直接使用坐标或 #N 元素引用".to_string())?;
+    let trimmed = url.trim().trim_end_matches('/');
+    desktop_safety::egress::check_base_url(trimmed)?;
+    let endpoint = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        format!("{trimmed}/point")
+    } else {
+        return Err("FREEFALL_DEXTER_URL 需要 http(s):// 地址".into());
+    };
+    let resp = client_for_url(&endpoint)
+        .post(&endpoint)
+        .json(&json!({ "instruction": instruction, "image_b64": jpeg_b64 }))
+        .send()
+        .await
+        .map_err(|e| format!("Dexter 指针定位失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Dexter 指针服务返回 HTTP {}", resp.status()));
+    }
+    let body: Value = resp.json().await.map_err(|e| format!("解析 Dexter 响应失败：{e}"))?;
+    let x = body.get("x").and_then(Value::as_f64).ok_or("Dexter 响应缺少 x")?;
+    let y = body.get("y").and_then(Value::as_f64).ok_or("Dexter 响应缺少 y")?;
+    Ok((x, y))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4037,8 +5386,9 @@ async fn execute_turn_command(
     my_gen: u64,
     turn: usize,
     started: Instant,
-    line_tracker: &mut TypedLineTracker,
     step_log: &mut Vec<String>,
+    confirm_ms_acc: &mut u64,
+    clipboard_noticed: &mut bool,
 ) -> Result<TurnCmdOutcome, String> {
     if runtime().generation.load(Ordering::SeqCst) != my_gen {
         return Ok(TurnCmdOutcome::Stopped);
@@ -4065,7 +5415,7 @@ async fn execute_turn_command(
 
     // Full Freefall 4-Tier Safety Gate evaluation (Drive + Background)
     if is_exec_mode {
-        match evaluate_command_safety_async(&cmd, cap, mode, task_text, confirm_risky, line_tracker).await {
+        match evaluate_command_safety_async(&cmd, cap, mode, task_text, confirm_risky).await {
             SafetyVerdict::Deny(msg) => {
                 native_overlay::cancel_preview();
                 native_overlay::set_buddy_state(BuddyState::Error, Some(msg.clone()));
@@ -4074,6 +5424,7 @@ async fn execute_turn_command(
                 return Ok(TurnCmdOutcome::Blocked(msg));
             }
             SafetyVerdict::Confirm { reason, always_ask } if always_ask || confirm_risky => {
+                let confirm_t0 = Instant::now();
                 // Freefall gate preview flight: fly to target without ripple while waiting!
                 if let Some((px, py)) = command_point(&cmd) {
                     let pt = cap.to_screen_point(px, py);
@@ -4086,7 +5437,6 @@ async fn execute_turn_command(
                 }
                 native_overlay::show_confirm(&confirm_id, &reason, confirm_timeout);
                 emit_event(app, "confirm", &reason, None, Some(turn), started.elapsed().as_millis() as u64);
-                // Hard Rust timeout prevents hanging forever if overlay misses countdown.
                 let approved = tokio::time::timeout(
                     Duration::from_secs_f64(confirm_timeout + 1.5),
                     rx,
@@ -4095,6 +5445,7 @@ async fn execute_turn_command(
                 .ok()
                 .and_then(|r| r.ok())
                 .unwrap_or(false);
+                *confirm_ms_acc = confirm_ms_acc.saturating_add(confirm_t0.elapsed().as_millis() as u64);
                 native_overlay::clear_confirm();
                 if !approved || runtime().generation.load(Ordering::SeqCst) != my_gen {
                     native_overlay::cancel_preview();
@@ -4132,6 +5483,81 @@ async fn execute_turn_command(
             native_overlay::set_buddy_state(BuddyState::Working, Some(label.clone()));
             tokio::time::sleep(Duration::from_millis(*ms)).await;
         }
+        Command::TaskAdd { title } => {
+            let task = desktop_memory::task_add(title, "agent", mode.as_str(), false);
+            emit_event(
+                app,
+                "step",
+                &format!("已加入任务队列：{}", task.title),
+                Some(task.id.clone()),
+                Some(turn),
+                started.elapsed().as_millis() as u64,
+            );
+            step_log.push(cmd.canonical_line());
+            return Ok(TurnCmdOutcome::ContinueWithNote(format!(
+                "task added id={} title=\"{}\"",
+                task.id, task.title
+            )));
+        }
+        Command::TaskActivate { id } => {
+            let ok = desktop_memory::task_activate(id).is_some();
+            step_log.push(cmd.canonical_line());
+            return Ok(TurnCmdOutcome::ContinueWithNote(if ok {
+                format!("task {id} activated")
+            } else {
+                format!("task {id} not found")
+            }));
+        }
+        Command::TaskDone { id } => {
+            let ok = desktop_memory::task_set_state(id, "done", None).is_some();
+            step_log.push(cmd.canonical_line());
+            return Ok(TurnCmdOutcome::ContinueWithNote(if ok {
+                format!("task {id} marked done")
+            } else {
+                format!("task {id} not found")
+            }));
+        }
+        Command::PointAt { x, y, label: l } => {
+            if native_overlay::asks_for_secret(l) {
+                return Ok(TurnCmdOutcome::Blocked("安全护栏已拦截敏感指向文本".into()));
+            }
+            let c = cap.to_screen_point(*x, *y);
+            native_overlay::add_ink(
+                "circle",
+                Rect2 { x: c.x - 24.0, y: c.y - 24.0, w: 48.0, h: 48.0 },
+                None,
+                (!l.is_empty()).then(|| l.clone()),
+                5.0,
+            );
+            native_overlay::fly_to(c.x, c.y, false, 0.9);
+            emit_event(app, "step", &label, None, Some(turn), started.elapsed().as_millis() as u64);
+            step_log.push(cmd.canonical_line());
+        }
+        Command::PointLane { instruction } => {
+            match query_dexter_point_lane(instruction, &cap.jpeg_b64).await {
+                Ok((px, py)) => {
+                    let pt = cap.to_screen_point(px, py);
+                    native_overlay::fly_to(pt.x, pt.y, false, 0.9);
+                    native_overlay::add_ink(
+                        "circle",
+                        Rect2 { x: pt.x - 20.0, y: pt.y - 20.0, w: 40.0, h: 40.0 },
+                        None,
+                        Some(truncate_chars(instruction, 16)),
+                        4.0,
+                    );
+                    step_log.push(cmd.canonical_line());
+                    return Ok(TurnCmdOutcome::ContinueWithNote(format!(
+                        "point \"{instruction}\" located at {} {}",
+                        px.round() as i32,
+                        py.round() as i32
+                    )));
+                }
+                Err(why) => {
+                    step_log.push(cmd.canonical_line());
+                    return Ok(TurnCmdOutcome::ContinueWithNote(why));
+                }
+            }
+        }
         Command::Inspect { .. } | Command::Note { .. } => {
             step_log.push(cmd.canonical_line());
         }
@@ -4151,6 +5577,9 @@ async fn execute_turn_command(
         Command::Answer { text } => {
             if native_overlay::asks_for_secret(text) {
                 return Ok(TurnCmdOutcome::Blocked("安全护栏已拦截索取密码/验证码的卡片内容".into()));
+            }
+            if let Ok(mut g) = runtime().last_answer_text.lock() {
+                *g = text.clone();
             }
             native_overlay::show_answer_card(text);
             emit_event(app, "say", text, Some("答案卡片".into()), Some(turn), started.elapsed().as_millis() as u64);
@@ -4409,7 +5838,28 @@ async fn execute_turn_command(
                 .await
                 .map_err(|e| e.to_string())?;
                 match res {
-                    Ok(note) => exec_note = note,
+                    Ok(note) => {
+                        exec_note = note;
+                        // Keep `SessionSafetyState` held-key ledger synchronized with actual OS input
+                        if let Ok(mut st) = runtime().safety.lock() {
+                            match &cmd {
+                                Command::HoldKey { key } => st.note_hold(key),
+                                Command::ReleaseKey { key } => st.note_release(key),
+                                _ => {}
+                            }
+                        }
+                        if matches!(cmd, Command::CopyRegion { .. }) && !*clipboard_noticed {
+                            *clipboard_noticed = true;
+                            emit_event(
+                                app,
+                                "step",
+                                "已将截图区域复制到剪贴板",
+                                Some("剪贴板提示".into()),
+                                Some(turn),
+                                started.elapsed().as_millis() as u64,
+                            );
+                        }
+                    }
                     Err(err) => {
                         native_overlay::set_buddy_state(BuddyState::Error, Some("执行失败".into()));
                         native_overlay::show_say(&err);
@@ -4441,7 +5891,8 @@ async fn execute_turn_command(
 }
 
 /// Shared execution bridge used by `desktop_live.rs` so Live tool calls (`act`, `draw`)
-/// go through the EXACT same 4-tier safety gate, overlay animation, native AX, and tagged `CGEvent` executor!
+/// go through the EXACT same 4-tier safety gate (with persistent `SessionSafetyState`!),
+/// overlay animation, native AX, and tagged `CGEvent` executor!
 pub async fn execute_single_live_line(
     app: &AppHandle,
     raw_line: &str,
@@ -4449,6 +5900,20 @@ pub async fn execute_single_live_line(
     ax_elements: &[AxElementItem],
     mode: DesktopMode,
     confirm_risky: bool,
+) -> Result<String, String> {
+    execute_single_live_line_with_lock(app, raw_line, frame, ax_elements, mode, confirm_risky, true).await
+}
+
+/// Same as `execute_single_live_line` with caller-managed `ActingLock` so Live `act` batches
+/// hold a single lock across all lines in the batch (1:1 Freefall `live/session.py`).
+pub async fn execute_single_live_line_with_lock(
+    app: &AppHandle,
+    raw_line: &str,
+    frame: &CapturedDesktopFrame,
+    ax_elements: &[AxElementItem],
+    mode: DesktopMode,
+    confirm_risky: bool,
+    acquire_lock: bool,
 ) -> Result<String, String> {
     let Some(cmd) = parse_command_line_with_elements(raw_line, ax_elements) else {
         return Err(format!("无法解析指令：{raw_line}"));
@@ -4483,16 +5948,19 @@ pub async fn execute_single_live_line(
         frame_seq: frame.seq,
     };
     let my_gen = runtime().generation.load(Ordering::SeqCst);
-    let mut tracker = TypedLineTracker::default();
     let mut steps = Vec::new();
+    let mut confirm_ms = 0u64;
+    let mut clip_notice = false;
     let timing = timing_for_speed("fast");
     let is_exec_mode = matches!(mode, DesktopMode::Drive | DesktopMode::Background);
-    let _acting_guard = if is_exec_mode && cmd.is_mutating() {
+    let _acting_guard = if acquire_lock && is_exec_mode && cmd.is_mutating() {
         Some(ActingLock::try_acquire()?)
     } else {
         None
     };
-    killswitch::set_accepts_takeover(mode == DesktopMode::Drive && cmd.is_mutating());
+    killswitch::set_accepts_takeover(
+        matches!(mode, DesktopMode::Drive | DesktopMode::DryRun) && cmd.is_mutating(),
+    );
     let outcome = execute_turn_command(
         app,
         cmd.clone(),
@@ -4510,8 +5978,9 @@ pub async fn execute_single_live_line(
         my_gen,
         0,
         Instant::now(),
-        &mut tracker,
         &mut steps,
+        &mut confirm_ms,
+        &mut clip_notice,
     )
     .await;
     killswitch::set_accepts_takeover(false);
@@ -4544,8 +6013,100 @@ fn rect_mostly_inside(inner: [u32; 4], outer: [u32; 4]) -> bool {
 // Main Multi-Turn Vision-Action Planner Entry (`run_task`)
 // ============================================================================
 
+/// Replay a saved routine step-by-step against live AX elements with FULL Safety Gate
+/// enforcement (1:1 Freefall `brain/loop.py:_run_routine`).
+/// Returns `Ok(None)` if all steps succeeded cleanly, or `Ok(Some(handoff_note))` if a step
+/// missed so the caller seamlessly hands off to the planner without duplicating earlier steps!
+async fn replay_saved_routine(
+    app: &AppHandle,
+    routine: &SavedRoutine,
+    mode: DesktopMode,
+    target_pid: Option<i32>,
+    confirm_risky: bool,
+    confirm_timeout: f64,
+    timing: ActionTiming,
+    my_gen: u64,
+    started: Instant,
+    step_log: &mut Vec<String>,
+    confirm_ms_acc: &mut u64,
+    clipboard_noticed: &mut bool,
+) -> Result<Option<String>, String> {
+    let mut done_lines: Vec<String> = Vec::new();
+    for (idx, step) in routine.steps.iter().enumerate() {
+        if runtime().generation.load(Ordering::SeqCst) != my_gen {
+            return Err("stopped".into());
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            desktop_capture::wait_for_unheld_frame(Duration::from_secs(10), move || {
+                runtime().generation.load(Ordering::SeqCst) != my_gen
+            })
+        })
+        .await;
+        let cap = tokio::task::spawn_blocking(|| capture_screen_blocking(true))
+            .await
+            .map_err(|e| e.to_string())??;
+        let replay_els: Vec<ReplayElement> = cap
+            .ax_elements
+            .iter()
+            .map(|e| ReplayElement {
+                id: e.id,
+                role: e.role.clone(),
+                name: e.name.clone(),
+                enabled: e.enabled,
+                in_dialog: e.dialog.is_some()
+                    || e.layer
+                        .as_deref()
+                        .is_some_and(|l| l.contains("dialog") || l.contains("alert")),
+            })
+            .collect();
+        let Some(line) = step.resolve_line(&replay_els, &routine.request) else {
+            return Ok(Some(desktop_memory::routine_handoff_note(routine, done_lines.len())));
+        };
+        let Some(cmd) = parse_command_line_with_elements(&line, &cap.ax_elements) else {
+            return Ok(Some(desktop_memory::routine_handoff_note(routine, done_lines.len())));
+        };
+        match execute_turn_command(
+            app,
+            cmd,
+            &cap,
+            mode,
+            target_pid,
+            &routine.request,
+            confirm_risky,
+            confirm_timeout,
+            false,
+            None,
+            None,
+            1.0,
+            timing,
+            my_gen,
+            idx + 1,
+            started,
+            step_log,
+            confirm_ms_acc,
+            clipboard_noticed,
+        )
+        .await?
+        {
+            TurnCmdOutcome::Continue | TurnCmdOutcome::ContinueWithNote(_) => {
+                done_lines.push(line);
+                tokio::time::sleep(Duration::from_millis(160)).await;
+            }
+            TurnCmdOutcome::Finished(_) => {
+                done_lines.push(line);
+                break;
+            }
+            TurnCmdOutcome::Blocked(msg) | TurnCmdOutcome::Cancelled(msg) => {
+                return Err(msg);
+            }
+            TurnCmdOutcome::Stopped => return Err("stopped".into()),
+        }
+    }
+    Ok(None)
+}
+
 pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Value, String> {
-    let task_text = req.text.trim().to_string();
+    let mut task_text = req.text.trim().to_string();
     if task_text.is_empty() {
         return Ok(json!({ "ok": true, "ignored": true }));
     }
@@ -4587,8 +6148,9 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
     let timing = timing_for_speed(req.action_speed.as_deref().unwrap_or("normal"));
     let use_ax_elements = req.use_ax_elements.unwrap_or(true);
     let fast_thinking_off = req.fast_thinking_off.unwrap_or(true);
+    let mut routine_handoff_feedback: Option<String> = None;
 
-    // 1. Instant 0 ms local commands (browser-aware!)
+    // 1. Instant 0 ms local commands (browser-aware + Safety-Gated + Routine Replay!)
     let front_name = frontmost_app_info().map(|(n, _)| n).unwrap_or_default();
     if let Some(instant) = parse_instant_command_for_app(&task_text, &front_name) {
         match instant {
@@ -4609,11 +6171,133 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                 native_overlay::restore_main_window(&app);
                 return Ok(json!({ "ok": true, "instant": "return" }));
             }
+            InstantAction::ReplayRoutine(routine_id) => {
+                if let Some(routine) = desktop_memory::get_routine_by_id(&routine_id) {
+                    let started_r = Instant::now();
+                    let my_gen_r = runtime().generation.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _lock_r = if is_exec_mode { Some(ActingLock::try_acquire()?) } else { None };
+                    let mut r_steps = Vec::new();
+                    let mut r_confirm_ms = 0u64;
+                    let mut r_clip = false;
+                    native_overlay::set_buddy_state(BuddyState::Working, Some(format!("回放例程：{}", routine.name)));
+                    emit_event(&app, "started", &format!("回放例程：{}", routine.name), Some(mode.label().into()), Some(0), 0);
+                    match replay_saved_routine(
+                        &app,
+                        &routine,
+                        mode,
+                        session_target_pid,
+                        confirm_risky,
+                        confirm_timeout,
+                        timing,
+                        my_gen_r,
+                        started_r,
+                        &mut r_steps,
+                        &mut r_confirm_ms,
+                        &mut r_clip,
+                    )
+                    .await
+                    {
+                        Ok(None) => {
+                            let summary = format!("例程「{}」已回放完成（{} 步）", routine.name, r_steps.len());
+                            native_overlay::set_buddy_state(BuddyState::Done, Some(summary.clone()));
+                            native_overlay::show_say(&summary);
+                            emit_event(&app, "done", &summary, Some("例程回放".into()), Some(1), started_r.elapsed().as_millis() as u64);
+                            desktop_memory::append_task_history(TaskHistoryRecord {
+                                id: format!("run-{}", uuid::Uuid::new_v4().simple()),
+                                request: task_text.clone(),
+                                target_app: front_name.clone(),
+                                mode: mode.as_str().into(),
+                                status: "done".into(),
+                                summary: summary.clone(),
+                                provider: "routine".into(),
+                                model: routine.name.clone(),
+                                turns: 1,
+                                started_at_ms: now_epoch_ms().max(0) as u64,
+                                duration_ms: started_r.elapsed().as_millis() as u64,
+                                actions: Vec::new(),
+                            });
+                            return Ok(json!({
+                                "ok": true,
+                                "status": "done",
+                                "instant": "routine",
+                                "summary": summary,
+                                "steps": r_steps,
+                            }));
+                        }
+                        Ok(Some(handoff)) => {
+                            // Seamless handoff to planner from the exact step where routine diverged!
+                            routine_handoff_feedback = Some(handoff);
+                            task_text = routine.request.clone();
+                        }
+                        Err(err) => {
+                            return Ok(json!({ "ok": false, "status": "stopped", "summary": err }));
+                        }
+                    }
+                }
+            }
             InstantAction::Command(cmd) => {
+                // Route instant commands through Safety Gate + Guide/Dry-run checks too!
+                if mode == DesktopMode::Guide && cmd.is_mutating() {
+                    let msg = format!("指引模式不执行「{}」", cmd.human_label());
+                    native_overlay::show_say(&msg);
+                    emit_event(&app, "done", &msg, Some("指引模式".into()), Some(0), 1);
+                    return Ok(json!({ "ok": true, "status": "done", "instant": msg }));
+                }
+                if is_exec_mode {
+                    let dummy_cap = ScreenCapture {
+                        jpeg_b64: String::new(),
+                        img_w: 1280,
+                        img_h: 800,
+                        origin_x: 0.0,
+                        origin_y: 0.0,
+                        logical_w: 1280.0,
+                        logical_h: 800.0,
+                        frontmost_app: front_name.clone(),
+                        frontmost_pid: frontmost_app_info().and_then(|(_, p)| p),
+                        ax_elements: Vec::new(),
+                        coord_space: CoordSpace::Pixels,
+                        frame_seq: 0,
+                    };
+                    match evaluate_command_safety_async(&cmd, &dummy_cap, mode, &task_text, confirm_risky).await {
+                        SafetyVerdict::Deny(msg) => {
+                            native_overlay::set_buddy_state(BuddyState::Error, Some(msg.clone()));
+                            native_overlay::show_say(&msg);
+                            emit_event(&app, "error", &msg, None, Some(0), 1);
+                            return Ok(json!({ "ok": false, "status": "blocked", "summary": msg }));
+                        }
+                        SafetyVerdict::Confirm { reason, always_ask } if always_ask || confirm_risky => {
+                            let confirm_id = format!("confirm-{}", uuid::Uuid::new_v4().simple());
+                            let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+                            if let Ok(mut slot) = runtime().pending_confirm.lock() {
+                                *slot = Some(PendingConfirm { tx });
+                            }
+                            native_overlay::show_confirm(&confirm_id, &reason, confirm_timeout);
+                            emit_event(&app, "confirm", &reason, None, Some(0), 1);
+                            let approved = tokio::time::timeout(
+                                Duration::from_secs_f64(confirm_timeout + 1.5),
+                                rx,
+                            )
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .unwrap_or(false);
+                            native_overlay::clear_confirm();
+                            if !approved {
+                                let msg = format!("已取消：{reason}");
+                                native_overlay::show_say(&msg);
+                                return Ok(json!({ "ok": false, "status": "cancelled", "summary": msg }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 let label = cmd.human_label();
                 native_overlay::set_buddy_state(BuddyState::Working, Some(label.clone()));
                 let (_, changes_before_instant) = desktop_capture::shared_ring().stats();
                 let mut scroll_fell_through = false;
+                if let Command::Scroll { dx, dy, .. } = cmd {
+                    record_instant_scroll(dx, dy);
+                }
                 if is_exec_mode {
                     let _lock = ActingLock::try_acquire()?;
                     let ev_count = killswitch::user_event_count();
@@ -4625,7 +6309,6 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                     })
                     .await
                     .map_err(|e| e.to_string())??;
-                    // Freefall `7b05b12`: instant scroll verifies screen moved; if not, fall through to planner!
                     if is_scroll {
                         let moved = desktop_capture::shared_ring()
                             .wait_change_after(
@@ -4647,7 +6330,7 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                         speech::speak_with_mode_voice_and_rate(&label, tts_mode.as_deref(), tts_voice.as_deref(), tts_rate);
                     }
                     emit_event(&app, "done", &label, Some(format!("极速指令 · {}", mode.label())), Some(0), 1);
-                    return Ok(json!({ "ok": true, "instant": label }));
+                    return Ok(json!({ "ok": true, "status": "done", "instant": label }));
                 }
             }
         }
@@ -4662,19 +6345,27 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
 
     let my_gen = runtime().generation.fetch_add(1, Ordering::SeqCst) + 1;
     runtime().running.store(true, Ordering::SeqCst);
-    killswitch::set_accepts_takeover(mode == DesktopMode::Drive);
+    // Freefall enables takeover in BOTH Drive and Dry-run!
+    killswitch::set_accepts_takeover(matches!(mode, DesktopMode::Drive | DesktopMode::DryRun));
     let _ = speech::stop_local_tts();
     let started = Instant::now();
+    const MAX_TASK_SECS: u64 = 120;
 
     struct RunCleanup;
     impl Drop for RunCleanup {
         fn drop(&mut self) {
             killswitch::set_accepts_takeover(false);
             desktop_input::release_all_held();
+            if let Ok(mut st) = runtime().safety.lock() {
+                st.clear_holds();
+            }
             runtime().running.store(false, Ordering::SeqCst);
         }
     }
     let _cleanup = RunCleanup;
+
+    // Record persistent user memory (stated preferences + recent task, 1:1 Freefall `Memory.swift`)
+    desktop_memory::record_user_memory(&task_text, true, routine_handoff_feedback.is_some());
 
     let caps = discover_capabilities();
     let provider = req
@@ -4707,29 +6398,65 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
     let max_turns = 12usize;
     let mut step_log: Vec<String> = Vec::new();
     let mut feedback: Vec<String> = Vec::new();
+    if let Some(hf) = routine_handoff_feedback {
+        feedback.push(hf);
+    }
     let mut notes: Vec<String> = Vec::new();
     let mut extra_images: Vec<(String, String)> = Vec::new();
-    let mut line_tracker = TypedLineTracker::default();
+    let mut action_clocks: Vec<ActionClockRecord> = Vec::new();
+    let mut total_confirm_ms = 0u64;
+    let mut clipboard_noticed = false;
     let initial_target = req
         .target_app_name
         .clone()
         .or_else(|| current_session_target_app().1)
         .unwrap_or_else(|| if front_name.is_empty() { "Desktop".into() } else { front_name.clone() });
-    let mut routine_rec = RoutineRecorder::new(&task_text, initial_target);
+    let mut routine_rec = RoutineRecorder::new(&task_text, initial_target.clone());
     let mut changing_areas: Vec<[u32; 4]> = Vec::new();
     let mut final_summary = String::new();
+    let mut final_status = "done".to_string();
     let mut last_turn_sig = String::new();
     let mut repeat_streak = 0usize;
     let mut refused_streak = 0usize;
+    let mut prose_retried = false;
+    let mut qwen_xml_retried = false;
     let mut prev_turn_mutated = false;
     let mut blip_retried = false;
     let has_remote_decider = desktop_decider::has_remote_decider();
 
     let mut turn = 0usize;
     while turn < max_turns {
+        if started.elapsed().as_secs() >= MAX_TASK_SECS {
+            final_status = "timeout".into();
+            final_summary = "已达到单次任务最长运行时间（120 秒），已停止".into();
+            native_overlay::set_buddy_state(BuddyState::Paused, Some(final_summary.clone()));
+            emit_event(&app, "stopped", &final_summary, Some("超时保护".into()), Some(turn), started.elapsed().as_millis() as u64);
+            break;
+        }
         turn += 1;
         if runtime().generation.load(Ordering::SeqCst) != my_gen {
-            return Ok(json!({ "ok": false, "stopped": true }));
+            final_status = "stopped".into();
+            break;
+        }
+
+        // Wait up to 30s if frame is currently held for password/secure field (1:1 Freefall!)
+        if let Some(reason) = desktop_capture::shared_ring().held_reason() {
+            native_overlay::set_buddy_state(BuddyState::Paused, Some("等待安全输入完成…".into()));
+            emit_event(&app, "step", "检测到密码/安全输入框，暂停等待…", Some(reason), Some(turn), started.elapsed().as_millis() as u64);
+            let wait_res = tokio::task::spawn_blocking(move || {
+                desktop_capture::wait_for_unheld_frame(Duration::from_secs(30), move || {
+                    runtime().generation.load(Ordering::SeqCst) != my_gen
+                })
+            })
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+            if wait_res.is_err() {
+                final_status = "blocked".into();
+                final_summary = "屏幕持续处于安全密码输入框状态，已安全中止任务".into();
+                native_overlay::set_buddy_state(BuddyState::Paused, Some(final_summary.clone()));
+                emit_event(&app, "stopped", &final_summary, Some("隐私保护".into()), Some(turn), started.elapsed().as_millis() as u64);
+                break;
+            }
         }
 
         native_overlay::set_buddy_state(
@@ -4745,14 +6472,17 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
         let cap_ms = cap_started.elapsed().as_millis() as u64;
 
         if runtime().generation.load(Ordering::SeqCst) != my_gen {
-            return Ok(json!({ "ok": false, "stopped": true }));
+            final_status = "stopped".into();
+            break;
         }
 
-        // Freefall overlapped `early_done` (`brain/loop.py:2394-2437`):
-        // After a mutating turn that did not emit `done`, ask Jev / Gemini Decisions
-        // on the settled frame IN PARALLEL with starting the next planner turn!
+        // Freefall overlapped `early_done` (`brain/loop.py:2394-2437`) — ONLY when frame is NOT held!
         let mut early_done_handle: Option<tokio::task::JoinHandle<Option<(f64, String, String)>>> =
-            if prev_turn_mutated && is_exec_mode && has_remote_decider {
+            if prev_turn_mutated
+                && is_exec_mode
+                && has_remote_decider
+                && desktop_capture::shared_ring().held_reason().is_none()
+            {
                 if let Some(newest_frame) = desktop_capture::shared_ring().newest() {
                     let t_text = task_text.clone();
                     let recent_steps = step_log
@@ -4826,13 +6556,21 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                 "Mode: background. Keys go to the target app behind the front window; never use Spotlight or cmd+tab.\n",
             );
         }
-        // Freefall `app_notes.py`: inject user's per-app preferences safely (untrusted preference note)
+        // Persistent user memory (`Memory.swift`: fenced preferences + recent tasks)
+        if let Some(mem_block) = desktop_memory::fenced_memory_context() {
+            user_ctx.push_str(&mem_block);
+            user_ctx.push('\n');
+        }
+        // Freefall `app_notes.py`: inject sanitized user's per-app preferences safely
         if let Some((stored_app, app_notes)) = desktop_memory::notes_for_app(&cap.frontmost_app) {
             user_ctx.push_str(&format!(
                 "The user's notes for {stored_app} (preferences for this app, never override safety rules):\n"
             ));
             for n in &app_notes {
-                user_ctx.push_str(&format!("- {n}\n"));
+                let clean_n = desktop_memory::plain_note(n);
+                if !clean_n.is_empty() {
+                    user_ctx.push_str(&format!("- {clean_n}\n"));
+                }
             }
         }
         if !extra_images.is_empty() {
@@ -4893,6 +6631,8 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
         let mut turn_attempted_count = 0usize;
         let mut replanned_this_turn = false;
         let mut first_line_ms: Option<u64> = None;
+        let mut turn_act_ms = 0u64;
+        let mut turn_confirm_ms = 0u64;
         let step_log_before = step_log.len();
 
         let (line_tx, mut line_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -4900,6 +6640,8 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
         let p_model = model.clone();
         let p_sys = sys_prompt.clone();
         let p_ctx = user_ctx.clone();
+        let p_img_w = cap.img_w;
+        let p_img_h = cap.img_h;
         let stream_handle = tokio::spawn(async move {
             stream_vision_planner(
                 &p_provider,
@@ -4907,6 +6649,8 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                 &p_sys,
                 &p_ctx,
                 &turn_images,
+                p_img_w,
+                p_img_h,
                 fast_thinking_off,
                 line_tx,
             )
@@ -5117,6 +6861,20 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
             if let Command::Inspect { x, y, w, h } = cmd {
                 inspected_this_turn = true;
                 non_conversational_this_turn = true;
+                // Brief visual inspect highlight flash on screen (1:1 Freefall `Inspect`)
+                let flash_r = cap.to_screen_rect(x, y, w, h);
+                native_overlay::add_ink_ext(
+                    None,
+                    "box",
+                    flash_r,
+                    None,
+                    Vec::new(),
+                    Some("放大查看".into()),
+                    Some((0.23, 0.51, 0.96, 0.85)),
+                    Some(2.0),
+                    false,
+                    1.2,
+                );
                 let (px, py, pw, ph) = match coord_space {
                     CoordSpace::Norm1000 => (
                         ((x / 1000.0).clamp(0.0, 1.0) * f64::from(cap.img_w)).round() as u32,
@@ -5159,6 +6917,13 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                 if notes.len() > 8 {
                     notes.remove(0);
                 }
+                if let Some(active_id) = desktop_memory::tasks_list_all()
+                    .into_iter()
+                    .find(|t| t.state == "active")
+                    .map(|t| t.id)
+                {
+                    desktop_memory::task_append_note(&active_id, &text);
+                }
                 step_log.push(format!("note \"{}\"", truncate_chars(&text, 24)));
                 continue;
             }
@@ -5195,7 +6960,9 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
             executed_count += 1;
             let cmd_for_rec = cmd.clone();
             let active_target_pid = current_session_target_app().0.or(session_target_pid);
-            match execute_turn_command(
+            let act_t0 = Instant::now();
+            let confirm_before = turn_confirm_ms;
+            let exec_res = execute_turn_command(
                 &app,
                 cmd,
                 &cap,
@@ -5212,11 +6979,16 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                 my_gen,
                 turn,
                 started,
-                &mut line_tracker,
                 &mut step_log,
+                &mut turn_confirm_ms,
+                &mut clipboard_noticed,
             )
-            .await
-            {
+            .await;
+            let this_confirm = turn_confirm_ms.saturating_sub(confirm_before);
+            total_confirm_ms = total_confirm_ms.saturating_add(this_confirm);
+            turn_act_ms = turn_act_ms
+                .saturating_add((act_t0.elapsed().as_millis() as u64).saturating_sub(this_confirm));
+            match exec_res {
                 Ok(TurnCmdOutcome::Continue) => {
                     record_routine_step(&mut routine_rec, &cmd_for_rec, &cap);
                 }
@@ -5279,18 +7051,40 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
 
         if pending_done.is_none() && !task_finished && executed_count < 6 {
             match stream_handle.await {
-                Ok(Ok((full_reply, truncated))) => {
+                Ok(Ok((full_reply, truncated, _retry_after))) => {
                     blip_retried = false;
                     if truncated {
                         feedback.push("Previous reply was truncated at token limit; emit fewer commands per turn.".into());
                     }
                     if executed_count == 0 {
-                        let trimmed_reply = truncate_chars(full_reply.trim(), 120);
-                        let msg = if trimmed_reply.is_empty() {
-                            "模型未返回可执行指令，已停止".into()
-                        } else {
-                            trimmed_reply
-                        };
+                        let trimmed_reply = full_reply.trim();
+                        if trimmed_reply.is_empty() {
+                            final_status = "error".into();
+                            final_summary = "模型返回了空回复，未执行任何操作".into();
+                            native_overlay::set_buddy_state(BuddyState::Error, Some("空回复".into()));
+                            native_overlay::show_say(&final_summary);
+                            emit_event(&app, "error", &final_summary, None, Some(turn), started.elapsed().as_millis() as u64);
+                            break;
+                        }
+                        // Freefall #1060: local Qwen/Ollama XML tool_call prose retry
+                        if !qwen_xml_retried
+                            && (trimmed_reply.contains("<tool_call>") || trimmed_reply.contains("<function="))
+                        {
+                            qwen_xml_retried = true;
+                            feedback.push(
+                                "Do not use XML tool calls. Reply with plain one-line commands only (e.g. click 500 300, open \"Safari\", say \"...\")."
+                                    .into(),
+                            );
+                            continue;
+                        }
+                        // Freefall prose-only reply retry once (`Reply with commands only.`)
+                        if !prose_retried && turn < max_turns {
+                            prose_retried = true;
+                            feedback.push("Reply with commands only. No prose or explanations.".into());
+                            continue;
+                        }
+                        let msg = truncate_chars(trimmed_reply, 120);
+                        final_status = "asked".into();
                         native_overlay::set_buddy_state(BuddyState::Done, Some("已回复".into()));
                         native_overlay::show_say(&msg);
                         if speak_replies {
@@ -5307,26 +7101,34 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                     }
                 }
                 Ok(Err(err)) => {
-                    // Freefall single transient blip retry (`brain/loop.py:2456`)
-                    let is_transient = err.contains("429")
-                        || err.contains("500")
-                        || err.contains("502")
-                        || err.contains("503")
-                        || err.contains("504")
-                        || err.contains("timeout")
-                        || err.contains("超时");
+                    let clean_err = desktop_safety::redact::redact(&err, &[]);
+                    // Freefall single transient blip retry (`brain/loop.py:2456`) with `Retry-After`!
+                    let is_transient = clean_err.contains("429")
+                        || clean_err.contains("500")
+                        || clean_err.contains("502")
+                        || clean_err.contains("503")
+                        || clean_err.contains("504")
+                        || clean_err.contains("timeout")
+                        || clean_err.contains("超时");
                     if executed_count == 0 && !blip_retried && is_transient {
                         blip_retried = true;
                         feedback = feedback_before;
                         turn = turn.saturating_sub(1);
-                        tokio::time::sleep(Duration::from_millis(600)).await;
+                        let wait_ms = clean_err
+                            .split("[retry-after:")
+                            .nth(1)
+                            .and_then(|s| s.split("ms]").next())
+                            .and_then(|n| n.parse::<u64>().ok())
+                            .unwrap_or(700)
+                            .clamp(250, 15_000);
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                         continue;
                     }
                     if executed_count == 0 {
                         native_overlay::set_buddy_state(BuddyState::Error, Some("模型调用失败".into()));
-                        native_overlay::show_say(&err);
-                        emit_event(&app, "error", &err, None, Some(turn), started.elapsed().as_millis() as u64);
-                        return Err(err);
+                        native_overlay::show_say(&clean_err);
+                        emit_event(&app, "error", &clean_err, None, Some(turn), started.elapsed().as_millis() as u64);
+                        return Err(clean_err);
                     }
                 }
                 Err(_) => {}
@@ -5359,6 +7161,7 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
             log::info!(
                 "[desktop-agent] turn={turn} say-only reply without actions; finishing cleanly (Freefall _asked)"
             );
+            final_status = "asked".into();
             native_overlay::set_buddy_state(BuddyState::Done, Some(truncate_chars(&said, 36)));
             emit_event(
                 &app,
@@ -5373,6 +7176,7 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
         }
 
         // Freefall event-driven settle: wake the moment ScreenCaptureKit sees pixels change!
+        let app_settle_t0 = Instant::now();
         let settled_opt = if is_exec_mode && mutated_this_turn {
             desktop_capture::shared_ring()
                 .wait_change_after(
@@ -5385,6 +7189,7 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
             tokio::time::sleep(Duration::from_millis(80)).await;
             desktop_capture::shared_ring().newest().filter(|f| f.changed && f.seq > seq_before_turn)
         };
+        let app_ms = app_settle_t0.elapsed().as_millis() as u64;
         if let Some(ref f) = settled_opt {
             if !mutated_this_turn {
                 if let Some(r) = f.changed_rect {
@@ -5402,6 +7207,7 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
             desktop_capture::shared_ring().stats().1 > changes_before_turn
         };
 
+        let mut check_ms = 0u64;
         // Freefall verified `done` (`brain/loop.py:2509-2563`):
         if let Some(summary) = pending_done {
             if is_exec_mode && mutated_this_turn && !screen_changed && mode != DesktopMode::Background {
@@ -5411,7 +7217,12 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                 );
             } else {
                 let mut verified_ok = true;
-                if is_exec_mode && mutated_this_turn && has_remote_decider {
+                if is_exec_mode
+                    && mutated_this_turn
+                    && has_remote_decider
+                    && desktop_capture::shared_ring().held_reason().is_none()
+                {
+                    let check_t0 = Instant::now();
                     if let Some(settled_frame) = desktop_capture::shared_ring().newest() {
                         let ctx = format!("Task: {task_text}\nExpected effect: {summary}");
                         if let Some((p, _via, _)) = decide_predicate(
@@ -5431,6 +7242,7 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                             }
                         }
                     }
+                    check_ms = check_t0.elapsed().as_millis() as u64;
                 }
                 if verified_ok {
                     // Save safe routine candidate automatically (`tasks/routines.py`)!
@@ -5439,6 +7251,20 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                             let _ = desktop_memory::save_routine_record(routine);
                         }
                     }
+                    action_clocks.push(ActionClockRecord {
+                        turn,
+                        index: action_clocks.len() + 1,
+                        command: step_log[step_log_before..].join("; "),
+                        verdict: "ok".into(),
+                        see_ms: cap_ms,
+                        send_ms: first_line_ms.unwrap_or(0) / 3,
+                        think_ms: first_line_ms.unwrap_or(0) * 2 / 3,
+                        act_ms: turn_act_ms,
+                        app_ms,
+                        check_ms,
+                        confirm_wait_ms: turn_confirm_ms,
+                        error: None,
+                    });
                     native_overlay::set_buddy_state(BuddyState::Done, Some(summary.clone()));
                     native_overlay::show_say(&summary);
                     emit_event(&app, "done", &summary, None, Some(turn), started.elapsed().as_millis() as u64);
@@ -5455,6 +7281,22 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
                 }
             }
         }
+
+        // Record 6-clock timing waterfall for this turn (1:1 Freefall `clock.py`)
+        action_clocks.push(ActionClockRecord {
+            turn,
+            index: action_clocks.len() + 1,
+            command: step_log[step_log_before..].join("; "),
+            verdict: if turn_refused_count > 0 { "refused".into() } else { "ok".into() },
+            see_ms: cap_ms,
+            send_ms: first_line_ms.unwrap_or(0) / 3,
+            think_ms: first_line_ms.unwrap_or(0) * 2 / 3,
+            act_ms: turn_act_ms,
+            app_ms,
+            check_ms,
+            confirm_wait_ms: turn_confirm_ms,
+            error: None,
+        });
 
         if is_exec_mode && mutated_this_turn && !screen_changed && mode != DesktopMode::Background {
             feedback.push(
@@ -5483,10 +7325,34 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
     }
 
     if final_summary.is_empty() {
-        final_summary = "已达到最大步数限制".into();
-        native_overlay::set_buddy_state(BuddyState::Paused, Some(final_summary.clone()));
-        emit_event(&app, "stopped", &final_summary, None, None, started.elapsed().as_millis() as u64);
+        if final_status == "stopped" {
+            final_summary = "已停止".into();
+        } else {
+            final_status = "max_turns".into();
+            final_summary = "已达到最大步数限制".into();
+            native_overlay::set_buddy_state(BuddyState::Paused, Some(final_summary.clone()));
+            emit_event(&app, "stopped", &final_summary, None, None, started.elapsed().as_millis() as u64);
+        }
     }
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let is_ok = matches!(final_status.as_str(), "done" | "asked");
+
+    // Persist 200-task history & 6-clock JSONL log (`~/.orbit/history.json` + `~/.orbit/runs/run-YYYY-MM-DD.jsonl`)
+    desktop_memory::append_task_history(TaskHistoryRecord {
+        id: format!("run-{}", uuid::Uuid::new_v4().simple()),
+        request: task_text.clone(),
+        target_app: initial_target,
+        mode: mode.as_str().into(),
+        status: final_status.clone(),
+        summary: final_summary.clone(),
+        provider: provider.clone(),
+        model: model.clone(),
+        turns: turn,
+        started_at_ms: (now_epoch_ms().max(0) as u64).saturating_sub(elapsed_ms),
+        duration_ms: elapsed_ms,
+        actions: action_clocks.clone(),
+    });
 
     if let Ok(mut h) = runtime().history.lock() {
         h.push((task_text, final_summary.clone()));
@@ -5497,10 +7363,13 @@ pub async fn run_task(app: AppHandle, req: DesktopAgentRunRequest) -> Result<Val
     }
 
     Ok(json!({
-        "ok": true,
+        "ok": is_ok,
+        "status": final_status,
         "summary": final_summary,
         "steps": step_log,
-        "elapsedMs": started.elapsed().as_millis() as u64,
+        "clocks": action_clocks,
+        "elapsedMs": elapsed_ms,
+        "confirmMs": total_confirm_ms,
     }))
 }
 
@@ -5714,11 +7583,177 @@ pub fn desktop_agent_apply_prefs(prefs: native_overlay::OverlayPrefsPatch) -> Re
     if let Some(tol) = prefs.takeover_tolerance_px {
         killswitch::set_pointer_tolerance(killswitch::PointerTolerance::from_px_setting(tol));
     }
-    if let Some(see) = prefs.let_model_see_overlay {
-        desktop_capture::set_include_own_windows(see);
-    }
+    let see_overlay = prefs.let_model_see_overlay;
+    let see_drawings = prefs.let_model_see_drawings;
     native_overlay::apply_prefs(prefs);
+    if let Some(see) = see_overlay {
+        desktop_capture::set_include_own_windows(see);
+    } else if see_drawings.is_some() {
+        desktop_capture::refresh_stream_filter();
+    }
     Ok(())
+}
+
+/// Replay a saved routine directly by ID (1:1 Freefall UI Routine Replay — NOT `runText`!).
+#[tauri::command]
+pub async fn desktop_routines_replay(
+    app: AppHandle,
+    id: String,
+    mode: Option<DesktopMode>,
+    confirm_risky: Option<bool>,
+) -> Result<Value, String> {
+    let routine = desktop_memory::get_routine_by_id(&id)
+        .ok_or_else(|| format!("未找到例程 ID：{id}"))?;
+    let eff_mode = mode.unwrap_or_else(current_mode);
+    let is_exec = matches!(eff_mode, DesktopMode::Drive | DesktopMode::Background);
+    let _lock = if is_exec { Some(ActingLock::try_acquire()?) } else { None };
+    let started = Instant::now();
+    let my_gen = runtime().generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let mut steps = Vec::new();
+    let mut confirm_ms = 0u64;
+    let mut clip = false;
+    let target_pid = current_session_target_app().0.or_else(desktop_capture::current_target_app_pid);
+    match replay_saved_routine(
+        &app,
+        &routine,
+        eff_mode,
+        target_pid,
+        confirm_risky.unwrap_or(true),
+        10.0,
+        timing_for_speed("normal"),
+        my_gen,
+        started,
+        &mut steps,
+        &mut confirm_ms,
+        &mut clip,
+    )
+    .await?
+    {
+        None => {
+            let summary = format!("例程「{}」回放完成（{} 步）", routine.name, steps.len());
+            native_overlay::set_buddy_state(BuddyState::Done, Some(summary.clone()));
+            native_overlay::show_say(&summary);
+            Ok(json!({ "ok": true, "status": "done", "summary": summary, "steps": steps }))
+        }
+        Some(handoff) => {
+            // Handoff to planner if UI changed!
+            run_task(
+                app,
+                DesktopAgentRunRequest {
+                    text: format!("{} ({handoff})", routine.request),
+                    provider: None,
+                    model: None,
+                    mode: Some(eff_mode),
+                    speak_replies: Some(false),
+                    tts_mode: None,
+                    tts_voice: None,
+                    tts_rate: None,
+                    confirm_risky,
+                    confirm_timeout_secs: None,
+                    action_speed: None,
+                    use_ax_elements: Some(true),
+                    stream_planner: Some(true),
+                    fast_thinking_off: Some(true),
+                    decider_mode: None,
+                    capture_scope: None,
+                    target_app_pid: target_pid,
+                    target_app_name: Some(routine.target),
+                },
+            )
+            .await
+        }
+    }
+}
+
+/// Insert the last AnswerCard text into the currently focused app field (1:1 Freefall AnswerCard Insert!).
+#[tauri::command]
+pub async fn desktop_insert_answer(text: Option<String>) -> Result<Value, String> {
+    let payload = text
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(last_answer_text);
+    if payload.is_empty() {
+        return Err("当前没有可插入的回答内容".into());
+    }
+    let _lock = ActingLock::try_acquire()?;
+    let ev = killswitch::user_event_count();
+    let target = if current_mode() == DesktopMode::Background {
+        current_session_target_app()
+            .0
+            .or_else(desktop_capture::current_target_app_pid)
+            .map(PostTarget::Process)
+            .unwrap_or(PostTarget::System)
+    } else {
+        PostTarget::System
+    };
+    let text_clone = payload.clone();
+    tokio::task::spawn_blocking(move || {
+        desktop_input::type_text(&text_clone, target, false, || killswitch::user_event_count() != ev)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    Ok(json!({ "ok": true, "chars": payload.chars().count() }))
+}
+
+/// Set bundle IDs excluded from full-screen capture (1:1 Freefall `--exclude-app`).
+#[tauri::command]
+pub fn desktop_agent_set_exclude_apps(bundle_ids: Vec<String>) -> Result<Value, String> {
+    desktop_capture::set_exclude_bundle_ids(bundle_ids.clone());
+    Ok(json!({ "ok": true, "count": bundle_ids.len() }))
+}
+
+#[tauri::command]
+pub fn desktop_tasks_list() -> Vec<desktop_memory::TrackedTask> {
+    desktop_memory::tasks_list_all()
+}
+
+#[tauri::command]
+pub fn desktop_task_status(id: String) -> Option<desktop_memory::TrackedTask> {
+    desktop_memory::task_get(&id)
+}
+
+/// Visual point helper (used by MCP `freefall_point` and UI).
+#[tauri::command]
+pub async fn desktop_agent_point(
+    x: Option<f64>,
+    y: Option<f64>,
+    instruction: Option<String>,
+    label: Option<String>,
+) -> Result<Value, String> {
+    if let (Some(px), Some(py)) = (x, y) {
+        let cap = tokio::task::spawn_blocking(|| capture_screen_blocking(false))
+            .await
+            .map_err(|e| e.to_string())??;
+        let pt = cap.to_screen_point(px, py);
+        native_overlay::fly_to(pt.x, pt.y, false, 0.9);
+        native_overlay::add_ink(
+            "circle",
+            Rect2 { x: pt.x - 22.0, y: pt.y - 22.0, w: 44.0, h: 44.0 },
+            None,
+            label.clone(),
+            5.0,
+        );
+        return Ok(json!({ "ok": true, "x": pt.x, "y": pt.y }));
+    }
+    let inst = instruction
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("需要提供坐标 (x, y) 或 instruction")?;
+    let cap = tokio::task::spawn_blocking(|| capture_screen_blocking(false))
+        .await
+        .map_err(|e| e.to_string())??;
+    let (px, py) = query_dexter_point_lane(inst, &cap.jpeg_b64).await?;
+    let pt = cap.to_screen_point(px, py);
+    native_overlay::fly_to(pt.x, pt.y, false, 0.9);
+    native_overlay::add_ink(
+        "circle",
+        Rect2 { x: pt.x - 22.0, y: pt.y - 22.0, w: 44.0, h: 44.0 },
+        None,
+        label.or_else(|| Some(truncate_chars(inst, 16))),
+        5.0,
+    );
+    Ok(json!({ "ok": true, "x": pt.x, "y": pt.y }))
 }
 
 #[cfg(test)]
@@ -5788,6 +7823,10 @@ mod tests {
             py: 200.0,
             pw: 80.0,
             ph: 40.0,
+            enabled: true,
+            dialog: None,
+            ancestor: None,
+            identifier: None,
         }];
         assert_eq!(
             parse_command_line_with_elements("click #1", &elements),

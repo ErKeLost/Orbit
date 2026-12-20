@@ -75,6 +75,7 @@ extern "C" {
     fn CFArrayGetTypeID() -> usize;
     fn CFRetain(v: CFTypeRef) -> CFTypeRef;
     fn CFRelease(v: CFTypeRef);
+    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> u8;
 }
 
 /// Owned, retained CF object that is released on drop. AX elements are safe
@@ -138,9 +139,10 @@ unsafe fn to_pair(value: CFTypeRef, kind: u32) -> Option<(f64, f64)> {
     AXValueGetValue(value, kind, out.as_mut_ptr() as *mut c_void).then_some((out[0], out[1]))
 }
 
-const ATTRS: [&str; 15] = [
+const ATTRS: [&str; 16] = [
     "AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXHelp", "AXValue", "AXEnabled", "AXFocused",
     "AXSelected", "AXHidden", "AXExpanded", "AXPosition", "AXSize", "AXIdentifier", "AXChildren",
+    "AXPlaceholderValue",
 ];
 const ROLE: usize = 0;
 const SUBROLE: usize = 1;
@@ -157,6 +159,7 @@ const POSITION: usize = 11;
 const SIZE: usize = 12;
 const IDENTIFIER: usize = 13;
 const CHILDREN: usize = 14;
+const PLACEHOLDER: usize = 15;
 
 struct Walk {
     attrs: Owned,
@@ -200,12 +203,18 @@ fn read(walk: &Walk, element: &Owned, path: Vec<usize>, depth: usize, window: Op
     };
     let ax_role = unsafe { to_string(at(ROLE)) }.unwrap_or_default();
     let subrole = unsafe { to_string(at(SUBROLE)) };
+    // Freefall `AX.swift:169-178` / `Elements.swift:7-9`: NEVER read values from or emit
+    // password / secure text fields or their subtrees into any AX tree sent to an LLM!
+    if ax_role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField") {
+        return None;
+    }
     let role = normalize_role(&ax_role, subrole.as_deref());
     // Keep xa11y's exact name semantics (an empty AXTitle stays `""`): action
     // dispatch re-reads the live element through xa11y and compares names.
     let title = unsafe { to_string(at(TITLE)) };
     let ax_description = unsafe { to_string(at(DESCRIPTION)) };
     let help = unsafe { to_string(at(HELP)) };
+    let placeholder = unsafe { to_string(at(PLACEHOLDER)) };
     let raw_value = at(VALUE);
     let value_text = unsafe { to_string(raw_value) }.or_else(|| unsafe { to_number(raw_value) }.map(|n| n.to_string()));
     let name = title.or_else(|| if role == "static_text" { value_text.clone() } else { ax_description.clone() });
@@ -302,7 +311,9 @@ fn read(walk: &Walk, element: &Owned, path: Vec<usize>, depth: usize, window: Op
         "target": target,
         "ref_id": target.to_string(),
         "role": role,
+        "ax_role": ax_role,
         "name": name,
+        "placeholder": placeholder,
         "description": description,
         "value": value,
         "bounds": bounds,
@@ -425,6 +436,7 @@ fn snake(ax: &str) -> String {
 fn normalize_role(role: &str, subrole: Option<&str>) -> &'static str {
     match subrole {
         Some("AXDialog") => return "dialog",
+        Some("AXSearchField") => return "search_field",
         Some("AXApplicationAlert" | "AXSystemAlert") => return "alert",
         Some("AXTabButton") => return "tab",
         Some("AXOutlineRow") => return "tree_item",
@@ -437,10 +449,12 @@ fn normalize_role(role: &str, subrole: Option<&str>) -> &'static str {
         "AXApplication" => "application",
         "AXWindow" | "AXDrawer" => "window",
         "AXSheet" | "AXDialog" => "dialog",
+        "AXPopover" => "popover",
         "AXButton" => if subrole == Some("AXDisclosureTriangle") { "tree_item" } else { "button" },
         "AXRadioButton" => "radio_button",
         "AXCheckBox" => "check_box",
-        "AXTextField" | "AXSecureTextField" => "text_field",
+        "AXSearchField" => "search_field",
+        "AXTextField" => "text_field",
         "AXTextArea" => "text_area",
         "AXStaticText" => "static_text",
         "AXComboBox" | "AXPopUpButton" => "combo_box",
@@ -458,7 +472,7 @@ fn normalize_role(role: &str, subrole: Option<&str>) -> &'static str {
         "AXSlider" => "slider",
         "AXImage" => "image",
         "AXLink" => "link",
-        "AXGroup" | "AXScrollArea" | "AXLayoutArea" | "AXRadioGroup" | "AXBrowser" | "AXColumn" | "AXPopover" => "group",
+        "AXGroup" | "AXScrollArea" | "AXLayoutArea" | "AXRadioGroup" | "AXBrowser" | "AXColumn" => "group",
         "AXProgressIndicator" | "AXBusyIndicator" | "AXLevelIndicator" => "progress_bar",
         "AXDisclosureTriangle" => "tree_item",
         "AXHeading" | "Heading" => "heading",
@@ -811,4 +825,442 @@ pub fn press_menu_path(pid: i32, path: &[String]) -> Result<Value, String> {
         }
     }
     Ok(json!({ "operation": "menu-press", "path": path }))
+}
+
+// ============================================================================
+// Freefall 1:1 Extensions: Transient-First AX Walk, Focused Element Safety,
+// Bundle ID Resolution & Localized `.app` InfoPlist.strings Discovery
+// ============================================================================
+
+fn push_unique_ax(list: &mut Vec<Owned>, elem: Owned) {
+    if elem.0.is_null() {
+        return;
+    }
+    if list.iter().any(|existing| unsafe { CFEqual(existing.0, elem.0) != 0 }) {
+        return;
+    }
+    list.push(elem);
+}
+
+fn ax_copy_attr_elem(parent: &Owned, name: &str) -> Option<Owned> {
+    let v = attr(parent, name);
+    if !v.0.is_null() && unsafe { CFGetTypeID(v.0) == AXUIElementGetTypeID() } {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Freefall `AXSearch.transientRoots` (`LiveSupport.swift:55-149`):
+/// Collect open menus (app-level `AXMenu`, selected `AXMenuBar` submenu, ancestor menu of focused),
+/// `AXPopover`, `AXSheet`, and `AXDialog` BEFORE normal windows so node/time budgets never
+/// starve open menus or dialogs. Also merges `AXFocusedWindow`, `AXMainWindow`, `focused.AXWindow`,
+/// and `AXWindows` (cross-Space coverage).
+pub fn observe_pid_transient_first(
+    pid: i32,
+    app_name: &str,
+    max_nodes: usize,
+    budget: Duration,
+) -> Result<Value, String> {
+    if !accessibility_trusted() {
+        return Err(
+            "AX_PERMISSION_DENIED: this process is not trusted for Accessibility.".into(),
+        );
+    }
+    let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
+    if app.0.is_null() {
+        return Err("target application has no observable AX window".into());
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app.0, PER_CALL_TIMEOUT_SECS) };
+
+    let mut roots: Vec<Owned> = Vec::new();
+
+    // 1. Open app-level transient menus / popovers / sheets / dialogs
+    for child in children_of(&app) {
+        let role = unsafe { to_string(attr(&child, "AXRole").0) }.unwrap_or_default();
+        let subrole = unsafe { to_string(attr(&child, "AXSubrole").0) }.unwrap_or_default();
+        if matches!(role.as_str(), "AXMenu" | "AXPopover" | "AXSheet" | "AXDialog")
+            || matches!(subrole.as_str(), "AXDialog" | "AXSystemDialog" | "AXApplicationAlert" | "AXSystemAlert")
+        {
+            push_unique_ax(&mut roots, child);
+        }
+    }
+
+    // 2. Open menubar submenu (`AXMenuBar` -> selected `AXMenuBarItem` -> `AXMenu`)
+    if let Some(bar) = ax_copy_attr_elem(&app, "AXMenuBar") {
+        for item in children_of(&bar) {
+            if unsafe { to_bool(attr(&item, "AXSelected").0) } == Some(true) {
+                for sub in children_of(&item) {
+                    let r = unsafe { to_string(attr(&sub, "AXRole").0) }.unwrap_or_default();
+                    if r == "AXMenu" {
+                        push_unique_ax(&mut roots, sub);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Focused element's menu/dialog ancestor & owning window
+    if let Some(focused) = ax_copy_attr_elem(&app, "AXFocusedUIElement") {
+        if let Some(win) = ax_copy_attr_elem(&focused, "AXWindow") {
+            push_unique_ax(&mut roots, win);
+        }
+        let mut cur = ax_copy_attr_elem(&focused, "AXParent");
+        for _ in 0..6 {
+            let Some(p) = cur else { break };
+            let r = unsafe { to_string(attr(&p, "AXRole").0) }.unwrap_or_default();
+            if matches!(r.as_str(), "AXMenu" | "AXPopover" | "AXSheet" | "AXDialog") {
+                push_unique_ax(&mut roots, p);
+                break;
+            }
+            cur = ax_copy_attr_elem(&p, "AXParent");
+        }
+    }
+
+    // 4. Focused window, main window, then all AXWindows
+    if let Some(fw) = ax_copy_attr_elem(&app, "AXFocusedWindow") {
+        push_unique_ax(&mut roots, fw);
+    }
+    if let Some(mw) = ax_copy_attr_elem(&app, "AXMainWindow") {
+        push_unique_ax(&mut roots, mw);
+    }
+    let key = cfstr("AXWindows");
+    let mut windows: CFTypeRef = std::ptr::null();
+    let error = unsafe { AXUIElementCopyAttributeValue(app.0, key.0, &mut windows) };
+    let windows = Owned(windows);
+    if error == AX_SUCCESS
+        && !windows.0.is_null()
+        && unsafe { CFGetTypeID(windows.0) == CFArrayGetTypeID() }
+    {
+        for i in 0..unsafe { CFArrayGetCount(windows.0) } {
+            let w = unsafe { CFArrayGetValueAtIndex(windows.0, i) };
+            if !w.is_null() && unsafe { CFGetTypeID(w) == AXUIElementGetTypeID() } {
+                push_unique_ax(&mut roots, Owned(unsafe { CFRetain(w) }));
+            }
+        }
+    }
+
+    if roots.is_empty() {
+        return Err("target application has no observable AX window".into());
+    }
+
+    let names: Vec<Owned> = ATTRS.iter().map(|name| cfstr(name)).collect();
+    let pointers: Vec<CFTypeRef> = names.iter().map(|name| name.0).collect();
+    let attrs = Owned(unsafe {
+        CFArrayCreate(
+            std::ptr::null(),
+            pointers.as_ptr(),
+            pointers.len() as CFIndex,
+            &kCFTypeArrayCallBacks as *const c_void,
+        )
+    });
+    let snapshot_id = format!("ax:{}", uuid::Uuid::new_v4().simple());
+    let limit = max_nodes.clamp(1, 5_000);
+    let walk = Walk {
+        attrs,
+        snapshot_id: snapshot_id.clone(),
+        pid: pid as i64,
+        remaining: AtomicUsize::new(limit.saturating_sub(1 + roots.len())),
+        deadline: Instant::now() + budget,
+        incomplete: AtomicBool::new(false),
+        max_depth: 32,
+    };
+
+    // Walk transient roots FIRST synchronously (small, fast, high-priority) so they never get
+    // starved by a giant browser DOM window, then walk remaining windows in parallel.
+    let mut children: Vec<Value> = Vec::with_capacity(roots.len());
+    let mut normal_roots: Vec<(usize, &Owned)> = Vec::new();
+    for (idx, root) in roots.iter().enumerate() {
+        let r = unsafe { to_string(attr(root, "AXRole").0) }.unwrap_or_default();
+        let sr = unsafe { to_string(attr(root, "AXSubrole").0) }.unwrap_or_default();
+        let is_transient = matches!(r.as_str(), "AXMenu" | "AXPopover" | "AXSheet" | "AXDialog")
+            || matches!(sr.as_str(), "AXDialog" | "AXSystemDialog" | "AXApplicationAlert" | "AXSystemAlert");
+        if is_transient {
+            if let Some(v) = read(&walk, root, vec![idx], 1, None, None) {
+                children.push(v);
+            }
+        } else {
+            normal_roots.push((idx, root));
+        }
+    }
+    let normal_children: Vec<Value> = std::thread::scope(|scope| {
+        let handles: Vec<_> = normal_roots
+            .into_iter()
+            .map(|(index, window)| {
+                let walk = &walk;
+                scope.spawn(move || read(walk, window, vec![index], 1, None, None))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok().flatten())
+            .collect()
+    });
+    children.extend(normal_children);
+
+    let complete = !walk.incomplete.load(Ordering::Relaxed);
+    let node_count = limit - walk.remaining.load(Ordering::Relaxed);
+    let body = json!({
+        "schema": "orbit.ax.v1",
+        "app": app_name,
+        "pid": pid,
+        "role": "application",
+        "name": app_name,
+        "children": children,
+        "node_count": node_count,
+        "window_count": children.len(),
+        "truncated": !complete,
+    });
+    Ok(json!({
+        "schema": "orbit.ax.snapshot.v1",
+        "snapshot_id": snapshot_id,
+        "app": app_name,
+        "window": { "id": format!("pid:{pid}"), "title": app_name },
+        "complete": complete,
+        "truncated": !complete,
+        "ref_count": node_count,
+        "tree": body,
+    }))
+}
+
+/// Read the macOS bundle identifier of a running PID via `NSRunningApplication`.
+pub fn bundle_id_for_pid(pid: i32) -> Option<String> {
+    use objc2_app_kit::NSRunningApplication;
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .and_then(|app| app.bundleIdentifier())
+        .map(|s| s.to_string())
+}
+
+/// Read the currently focused accessibility element of `pid` (including ancestor & dialog text)
+/// for Freefall's `return_may_send` / `search_or_address_field` / `editor_text_area` safety gate.
+/// Returns `None` if untrusted, unresponsive, or focused on an `AXSecureTextField`.
+pub fn focused_element_safety(pid: i32) -> Option<crate::desktop_safety::ElementSafetyInfo> {
+    if !accessibility_trusted() || pid <= 0 {
+        return None;
+    }
+    let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
+    if app.0.is_null() {
+        return None;
+    }
+    unsafe { AXUIElementSetMessagingTimeout(app.0, 0.12) };
+    let focused = ax_copy_attr_elem(&app, "AXFocusedUIElement")?;
+    let ax_role = unsafe { to_string(attr(&focused, "AXRole").0) }.unwrap_or_default();
+    let subrole = unsafe { to_string(attr(&focused, "AXSubrole").0) };
+    if ax_role == "AXSecureTextField" || subrole.as_deref() == Some("AXSecureTextField") {
+        // Secure field: report role as AXSecureTextField with empty name/value so safety gate asks,
+        // while NEVER reading AXValue!
+        return Some(crate::desktop_safety::ElementSafetyInfo {
+            role: "AXSecureTextField".into(),
+            name: String::new(),
+            enabled: true,
+            ..Default::default()
+        });
+    }
+    let role = if subrole.as_deref() == Some("AXSearchField") {
+        "AXSearchField".to_string()
+    } else if ax_role.is_empty() {
+        "unknown".to_string()
+    } else {
+        ax_role
+    };
+    let title = unsafe { to_string(attr(&focused, "AXTitle").0) }.unwrap_or_default();
+    let desc = unsafe { to_string(attr(&focused, "AXDescription").0) }.unwrap_or_default();
+    let name = if !title.trim().is_empty() { title } else { desc };
+    let identifier = unsafe { to_string(attr(&focused, "AXIdentifier").0) };
+    let placeholder = unsafe { to_string(attr(&focused, "AXPlaceholderValue").0) };
+    let help = unsafe { to_string(attr(&focused, "AXHelp").0) };
+    let enabled = unsafe { to_bool(attr(&focused, "AXEnabled").0) }.unwrap_or(true);
+
+    let mut ancestor: Option<String> = None;
+    let mut dialog: Option<String> = None;
+    let mut layer: Option<String> = None;
+    let mut cur = ax_copy_attr_elem(&focused, "AXParent");
+    for _ in 0..8 {
+        let Some(p) = cur else { break };
+        let pr = unsafe { to_string(attr(&p, "AXRole").0) }.unwrap_or_default();
+        let psr = unsafe { to_string(attr(&p, "AXSubrole").0) }.unwrap_or_default();
+        let pt = unsafe { to_string(attr(&p, "AXTitle").0) }
+            .or_else(|| unsafe { to_string(attr(&p, "AXDescription").0) });
+        if ancestor.is_none() {
+            if let Some(ref t) = pt {
+                if !t.trim().is_empty() {
+                    ancestor = Some(t.trim().to_string());
+                }
+            }
+        }
+        if matches!(pr.as_str(), "AXSheet" | "AXDialog" | "AXPopover" | "AXMenu")
+            || matches!(psr.as_str(), "AXDialog" | "AXSystemDialog" | "AXApplicationAlert" | "AXSystemAlert")
+        {
+            layer = Some(pr.clone());
+            if dialog.is_none() {
+                let mut texts = Vec::new();
+                if let Some(t) = pt.filter(|s| !s.trim().is_empty()) {
+                    texts.push(t);
+                }
+                for child in children_of(&p).into_iter().take(16) {
+                    let cr = unsafe { to_string(attr(&child, "AXRole").0) }.unwrap_or_default();
+                    if cr == "AXStaticText" {
+                        if let Some(tv) = unsafe { to_string(attr(&child, "AXValue").0) }
+                            .or_else(|| unsafe { to_string(attr(&child, "AXTitle").0) })
+                        {
+                            let t = tv.trim();
+                            if !t.is_empty() {
+                                texts.push(t.to_string());
+                            }
+                        }
+                    }
+                }
+                if !texts.is_empty() {
+                    let joined: String = texts.join(" ").chars().take(200).collect();
+                    dialog = Some(joined);
+                }
+            }
+        }
+        cur = ax_copy_attr_elem(&p, "AXParent");
+    }
+
+    Some(crate::desktop_safety::ElementSafetyInfo {
+        role,
+        name,
+        identifier,
+        placeholder,
+        help,
+        ancestor,
+        dialog,
+        layer,
+        context: None,
+        enabled,
+    })
+}
+
+/// 1:1 port of Freefall `ApplicationNames.swift` (`49a36d7`):
+/// Dynamically resolves a macOS application by filename, bundle identifier, `Info.plist`
+/// (`CFBundleDisplayName` / `CFBundleName`), or ANY locale's `*.lproj/InfoPlist.strings`.
+/// Identity matches always outrank localized names; ambiguous matches at the winning tier
+/// return `None` (fail-closed) rather than opening the wrong app.
+pub fn resolve_localized_app_name(query: &str) -> Option<String> {
+    use objc2_foundation::{NSBundle, NSDictionary, NSString, NSURL};
+
+    let wanted = query.trim().trim_end_matches(".app").trim();
+    if wanted.is_empty() {
+        return None;
+    }
+    let wanted_low = wanted.to_lowercase();
+
+    let mut dirs = vec![
+        std::path::PathBuf::from("/Applications"),
+        std::path::PathBuf::from("/System/Applications"),
+        std::path::PathBuf::from("/System/Applications/Utilities"),
+    ];
+    if let Ok(home) = crate::bridge::home_dir() {
+        dirs.push(home.join("Applications"));
+    }
+
+    let mut identity_hits: Vec<String> = Vec::new();
+    let mut localized_hits: Vec<String> = Vec::new();
+
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("app") {
+                continue;
+            }
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let path_str = path.to_string_lossy().to_string();
+
+            // Tier 1: exact filename match
+            if stem.to_lowercase() == wanted_low {
+                identity_hits.push(path_str);
+                continue;
+            }
+
+            let ns_path = NSString::from_str(&path_str);
+            let Some(bundle) = NSBundle::bundleWithPath(&ns_path) else {
+                continue;
+            };
+
+            let mut matched_identity = false;
+            if let Some(bid) = bundle.bundleIdentifier() {
+                if bid.to_string().to_lowercase() == wanted_low {
+                    matched_identity = true;
+                }
+            }
+            if !matched_identity {
+                if let Some(info) = bundle.infoDictionary() {
+                    for key in ["CFBundleDisplayName", "CFBundleName"] {
+                        let k = NSString::from_str(key);
+                        if let Some(v) = info.objectForKey(&k) {
+                            if let Ok(s) = v.downcast::<NSString>() {
+                                if s.to_string().to_lowercase() == wanted_low {
+                                    matched_identity = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if matched_identity {
+                identity_hits.push(path_str);
+                continue;
+            }
+
+            // Tier 2: any `.lproj/InfoPlist.strings` localized display name
+            let res_dir = path.join("Contents/Resources");
+            if let Ok(res_entries) = std::fs::read_dir(&res_dir) {
+                let mut matched_loc = false;
+                for re in res_entries.flatten() {
+                    let lp = re.path();
+                    if lp.extension().and_then(|e| e.to_str()) != Some("lproj") {
+                        continue;
+                    }
+                    let strings_path = lp.join("InfoPlist.strings");
+                    if !strings_path.is_file() {
+                        continue;
+                    }
+                    let ns_sp = NSString::from_str(&strings_path.to_string_lossy());
+                    let url = NSURL::fileURLWithPath(&ns_sp);
+                    let dict: Option<objc2::rc::Retained<NSDictionary<NSString, NSString>>> =
+                        unsafe { NSDictionary::dictionaryWithContentsOfURL_error(&url).ok() };
+                    if let Some(d) = dict {
+                        for key in ["CFBundleDisplayName", "CFBundleName"] {
+                            let k = NSString::from_str(key);
+                            if let Some(val) = d.objectForKey(&k) {
+                                if val.to_string().to_lowercase() == wanted_low {
+                                    matched_loc = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if matched_loc {
+                        break;
+                    }
+                }
+                if matched_loc {
+                    localized_hits.push(path_str);
+                }
+            }
+        }
+    }
+
+    identity_hits.sort();
+    identity_hits.dedup();
+    if identity_hits.len() == 1 {
+        return identity_hits.into_iter().next();
+    }
+    if identity_hits.len() > 1 {
+        return None; // ambiguous identity match -> refuse
+    }
+    localized_hits.sort();
+    localized_hits.dedup();
+    if localized_hits.len() == 1 {
+        return localized_hits.into_iter().next();
+    }
+    None
 }

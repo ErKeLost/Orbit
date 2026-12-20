@@ -125,28 +125,42 @@ pub fn encode_wav_pcm16(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     buf
 }
 
-/// Clean transcript and check if a whole utterance is a stop command (Freefall `utterance.py`).
+/// Clean transcript and check if a whole utterance is a stop command across 11 languages
+/// (1:1 Freefall `audio/utterance.py`: EN, ZH, ES, FR, DE, JA, KO, PT, IT, RU, AR).
 pub fn is_stop_utterance(text: &str) -> bool {
     let trimmed = text
         .trim()
-        .trim_matches(|c: char| matches!(c, '。' | '！' | '!' | '?' | '？' | '.' | '，' | ',' | ' ' | '\t'))
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '。' | '！' | '!' | '?' | '？' | '.' | '，' | ',' | ' ' | '\t' | '、' | '；' | ';'
+            )
+        })
         .to_ascii_lowercase();
     let stripped = trimmed
         .strip_prefix("hey ")
         .or_else(|| trimmed.strip_prefix("ok "))
+        .or_else(|| trimmed.strip_prefix("okay "))
         .or_else(|| trimmed.strip_prefix("please "))
+        .or_else(|| trimmed.strip_prefix("freefall "))
         .or_else(|| trimmed.strip_prefix("orbit "))
         .or_else(|| trimmed.strip_prefix("请"))
         .unwrap_or(&trimmed)
         .trim();
     matches!(
         stripped,
+        // English
         "stop"
             | "stop stop"
+            | "stop it"
             | "abort"
             | "halt"
             | "cancel"
             | "freeze"
+            | "quit"
+            | "never mind"
+            | "nevermind"
+            // Chinese
             | "停"
             | "停停"
             | "停止"
@@ -157,6 +171,55 @@ pub fn is_stop_utterance(text: &str) -> bool {
             | "算了"
             | "取消"
             | "暂停"
+            | "不要了"
+            // Spanish
+            | "para"
+            | "detente"
+            | "alto"
+            | "cancela"
+            | "cancelar"
+            // French
+            | "arrête"
+            | "arrete"
+            | "arrêtez"
+            | "arretez"
+            | "annule"
+            | "annuler"
+            // German
+            | "stopp"
+            | "halt an"
+            | "abbrechen"
+            | "hör auf"
+            | "hoer auf"
+            // Japanese
+            | "止めて"
+            | "やめて"
+            | "ストップ"
+            | "中止"
+            | "キャンセル"
+            // Korean
+            | "멈춰"
+            | "그만"
+            | "중지"
+            | "취소"
+            // Portuguese
+            | "pare"
+            | "parar"
+            // Italian
+            | "ferma"
+            | "fermati"
+            | "basta"
+            | "annulla"
+            // Russian
+            | "стоп"
+            | "стой"
+            | "остановись"
+            | "отмена"
+            // Arabic
+            | "توقف"
+            | "قف"
+            | "إلغاء"
+            | "الغاء"
     )
 }
 
@@ -384,27 +447,31 @@ impl EnergyVad {
     }
 }
 
-/// 2.0 s microphone audio arrival watchdog (Freefall `MicrophoneAudioWatch`).
+/// 2.0 s warning + 12.0 s auto-stop microphone audio arrival watchdog (Freefall `MicrophoneAudioWatch`).
 #[derive(Default)]
 pub struct MicStallWatch {
     started_at: Option<Instant>,
     last_pcm: Option<Instant>,
     warned: bool,
+    recovered_pending: bool,
 }
 
 impl MicStallWatch {
     pub const TIMEOUT: Duration = Duration::from_secs(2);
+    pub const AUTO_STOP_TIMEOUT: Duration = Duration::from_secs(12);
 
     pub fn start(&mut self) {
         self.started_at = Some(Instant::now());
         self.last_pcm = None;
         self.warned = false;
+        self.recovered_pending = false;
     }
 
     pub fn stop(&mut self) {
         self.started_at = None;
         self.last_pcm = None;
         self.warned = false;
+        self.recovered_pending = false;
     }
 
     pub fn on_pcm(&mut self) -> bool {
@@ -413,8 +480,17 @@ impl MicStallWatch {
         }
         self.last_pcm = Some(Instant::now());
         let recovered = self.warned;
+        if recovered {
+            self.recovered_pending = true;
+        }
         self.warned = false;
         recovered
+    }
+
+    pub fn take_recovered(&mut self) -> bool {
+        let r = self.recovered_pending;
+        self.recovered_pending = false;
+        r
     }
 
     pub fn check_stalled(&mut self) -> bool {
@@ -429,6 +505,38 @@ impl MicStallWatch {
         }
         false
     }
+
+    /// Returns `true` when mic has delivered zero PCM for `>= 12s` (Freefall auto-stop threshold).
+    pub fn check_auto_stop(&self) -> bool {
+        let Some(start) = self.started_at else { return false };
+        let ref_t = self.last_pcm.unwrap_or(start);
+        ref_t.elapsed() >= Self::AUTO_STOP_TIMEOUT
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioInputDevice {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+static SELECTED_INPUT_UID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn selected_input_slot() -> &'static Mutex<Option<String>> {
+    SELECTED_INPUT_UID.get_or_init(|| Mutex::new(None))
+}
+
+pub fn set_selected_input_device(uid: Option<String>) {
+    let clean = uid.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Ok(mut g) = selected_input_slot().lock() {
+        *g = clean;
+    }
+}
+
+pub fn selected_input_device() -> Option<String> {
+    selected_input_slot().lock().ok().and_then(|g| g.clone())
 }
 
 /// Shared mic stall watchdog across macOS CoreAudio and Windows winmm backends.
@@ -531,6 +639,250 @@ mod macos {
         fn AudioQueueStop(aq: AudioQueueRef, immediate: u8) -> OSStatus;
         fn AudioQueueReset(aq: AudioQueueRef) -> OSStatus;
         fn AudioQueueDispose(aq: AudioQueueRef, immediate: u8) -> OSStatus;
+        fn AudioQueueSetProperty(
+            aq: AudioQueueRef,
+            in_id: u32,
+            in_data: *const c_void,
+            in_data_size: u32,
+        ) -> OSStatus;
+    }
+
+    const K_AUDIO_QUEUE_PROP_CURRENT_DEVICE: u32 = u32::from_be_bytes(*b"aqcd");
+    const K_AUDIO_QUEUE_PROP_CHANNEL_ASSIGNMENTS: u32 = u32::from_be_bytes(*b"aqca");
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct AudioObjectPropertyAddress {
+        m_selector: u32,
+        m_scope: u32,
+        m_element: u32,
+    }
+
+    #[repr(C)]
+    struct AudioBuffer {
+        m_number_channels: u32,
+        m_data_byte_size: u32,
+        m_data: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct AudioBufferList {
+        m_number_buffers: u32,
+        m_buffers: [AudioBuffer; 1],
+    }
+
+    #[link(name = "CoreAudio", kind = "framework")]
+    extern "C" {
+        fn AudioObjectGetPropertyDataSize(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            out_data_size: *mut u32,
+        ) -> OSStatus;
+        fn AudioObjectGetPropertyData(
+            in_object_id: u32,
+            in_address: *const AudioObjectPropertyAddress,
+            in_qualifier_data_size: u32,
+            in_qualifier_data: *const c_void,
+            io_data_size: *mut u32,
+            out_data: *mut c_void,
+        ) -> OSStatus;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFRelease(cf: *const c_void);
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external: bool,
+        ) -> *const c_void;
+        fn CFStringGetLength(s: *const c_void) -> isize;
+        fn CFStringGetMaximumSizeForEncoding(len: isize, encoding: u32) -> isize;
+        fn CFStringGetCString(
+            s: *const c_void,
+            buf: *mut std::ffi::c_char,
+            buf_size: isize,
+            encoding: u32,
+        ) -> bool;
+    }
+
+    unsafe fn cf_to_string(cf: *const c_void) -> Option<String> {
+        if cf.is_null() {
+            return None;
+        }
+        const UTF8: u32 = 0x0800_0100;
+        let len = CFStringGetLength(cf);
+        let max_sz = CFStringGetMaximumSizeForEncoding(len, UTF8) + 1;
+        if max_sz <= 0 || max_sz > 4096 {
+            return None;
+        }
+        let mut buf = vec![0u8; max_sz as usize];
+        if !CFStringGetCString(cf, buf.as_mut_ptr().cast(), max_sz, UTF8) {
+            return None;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Some(String::from_utf8_lossy(&buf[..end]).into_owned())
+    }
+
+    /// Enumerate all CoreAudio input (microphone) devices on macOS (1:1 Freefall Mic Picker!).
+    pub fn list_input_devices() -> Vec<AudioInputDevice> {
+        const K_AUDIO_OBJECT_SYSTEM_OBJECT: u32 = 1;
+        const K_SCOPE_GLOBAL: u32 = u32::from_be_bytes(*b"glob");
+        const K_SCOPE_INPUT: u32 = u32::from_be_bytes(*b"inpt");
+        const K_PROP_DEVICES: u32 = u32::from_be_bytes(*b"dev#");
+        const K_PROP_DEFAULT_INPUT: u32 = u32::from_be_bytes(*b"dIn ");
+        const K_PROP_STREAM_CONFIG: u32 = u32::from_be_bytes(*b"slay");
+        const K_PROP_DEVICE_UID: u32 = u32::from_be_bytes(*b"uid ");
+        const K_PROP_NAME: u32 = u32::from_be_bytes(*b"lnam");
+
+        unsafe {
+            let mut default_id = 0u32;
+            let mut def_sz = std::mem::size_of::<u32>() as u32;
+            let def_addr = AudioObjectPropertyAddress {
+                m_selector: K_PROP_DEFAULT_INPUT,
+                m_scope: K_SCOPE_GLOBAL,
+                m_element: 0,
+            };
+            let _ = AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &def_addr,
+                0,
+                std::ptr::null(),
+                &mut def_sz,
+                (&mut default_id as *mut u32).cast(),
+            );
+
+            let dev_addr = AudioObjectPropertyAddress {
+                m_selector: K_PROP_DEVICES,
+                m_scope: K_SCOPE_GLOBAL,
+                m_element: 0,
+            };
+            let mut size = 0u32;
+            if AudioObjectGetPropertyDataSize(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &dev_addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+            ) != 0
+                || size == 0
+            {
+                return Vec::new();
+            }
+            let count = (size as usize) / std::mem::size_of::<u32>();
+            let mut ids = vec![0u32; count];
+            if AudioObjectGetPropertyData(
+                K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                &dev_addr,
+                0,
+                std::ptr::null(),
+                &mut size,
+                ids.as_mut_ptr().cast(),
+            ) != 0
+            {
+                return Vec::new();
+            }
+
+            let mut out = Vec::new();
+            for dev_id in ids {
+                // Check if device has >= 1 input channel
+                let cfg_addr = AudioObjectPropertyAddress {
+                    m_selector: K_PROP_STREAM_CONFIG,
+                    m_scope: K_SCOPE_INPUT,
+                    m_element: 0,
+                };
+                let mut cfg_sz = 0u32;
+                if AudioObjectGetPropertyDataSize(dev_id, &cfg_addr, 0, std::ptr::null(), &mut cfg_sz)
+                    != 0
+                    || cfg_sz < std::mem::size_of::<u32>() as u32
+                {
+                    continue;
+                }
+                let mut cfg_buf = vec![0u8; cfg_sz as usize];
+                if AudioObjectGetPropertyData(
+                    dev_id,
+                    &cfg_addr,
+                    0,
+                    std::ptr::null(),
+                    &mut cfg_sz,
+                    cfg_buf.as_mut_ptr().cast(),
+                ) != 0
+                {
+                    continue;
+                }
+                let list = &*(cfg_buf.as_ptr().cast::<AudioBufferList>());
+                let nbufs = list.m_number_buffers as usize;
+                let mut in_channels = 0u32;
+                let bufs_ptr = list.m_buffers.as_ptr();
+                for i in 0..nbufs {
+                    in_channels = in_channels.saturating_add((*bufs_ptr.add(i)).m_number_channels);
+                }
+                if in_channels == 0 {
+                    continue;
+                }
+
+                let mut uid_cf: *const c_void = std::ptr::null();
+                let mut uid_sz = std::mem::size_of::<*const c_void>() as u32;
+                let uid_addr = AudioObjectPropertyAddress {
+                    m_selector: K_PROP_DEVICE_UID,
+                    m_scope: K_SCOPE_GLOBAL,
+                    m_element: 0,
+                };
+                let uid = if AudioObjectGetPropertyData(
+                    dev_id,
+                    &uid_addr,
+                    0,
+                    std::ptr::null(),
+                    &mut uid_sz,
+                    (&mut uid_cf as *mut *const c_void).cast(),
+                ) == 0
+                    && !uid_cf.is_null()
+                {
+                    let s = cf_to_string(uid_cf);
+                    CFRelease(uid_cf);
+                    s
+                } else {
+                    None
+                };
+                let Some(uid) = uid else { continue };
+
+                let mut name_cf: *const c_void = std::ptr::null();
+                let mut name_sz = std::mem::size_of::<*const c_void>() as u32;
+                let name_addr = AudioObjectPropertyAddress {
+                    m_selector: K_PROP_NAME,
+                    m_scope: K_SCOPE_GLOBAL,
+                    m_element: 0,
+                };
+                let name = if AudioObjectGetPropertyData(
+                    dev_id,
+                    &name_addr,
+                    0,
+                    std::ptr::null(),
+                    &mut name_sz,
+                    (&mut name_cf as *mut *const c_void).cast(),
+                ) == 0
+                    && !name_cf.is_null()
+                {
+                    let s = cf_to_string(name_cf);
+                    CFRelease(name_cf);
+                    s
+                } else {
+                    None
+                }
+                .unwrap_or_else(|| uid.clone());
+
+                out.push(AudioInputDevice {
+                    id: uid,
+                    name,
+                    is_default: dev_id == default_id,
+                });
+            }
+            out
+        }
     }
 
     fn pcm24k_asbd() -> AudioStreamBasicDescription {
@@ -604,10 +956,16 @@ mod macos {
 
     impl ActiveMic {
         fn stop_and_dispose(&mut self) {
+            if !self.queue.is_null() {
+                unsafe {
+                    // Synchronous flush of the in-flight buffer before stopping so the
+                    // final syllable on PTT release is never clipped!
+                    let _ = AudioQueueStop(self.queue, 0);
+                }
+            }
             self.running.store(false, Ordering::Release);
             if !self.queue.is_null() {
                 unsafe {
-                    let _ = AudioQueueStop(self.queue, 1);
                     let _ = AudioQueueDispose(self.queue, 1);
                 }
                 self.queue = std::ptr::null_mut();
@@ -677,6 +1035,45 @@ mod macos {
         if status != 0 || queue.is_null() {
             unsafe { drop(Box::from_raw(ctx_ptr)) };
             return Err(format!("无法打开 macOS 麦克风 (CoreAudio OSStatus={status})，请检查麦克风权限"));
+        }
+
+        // Apply selected input device UID if configured (Freefall Audio.swift device picker!)
+        if let Some(uid) = selected_input_device() {
+            unsafe {
+                const UTF8: u32 = 0x0800_0100;
+                let uid_cf = CFStringCreateWithBytes(
+                    std::ptr::null(),
+                    uid.as_ptr(),
+                    uid.len() as isize,
+                    UTF8,
+                    false,
+                );
+                if !uid_cf.is_null() {
+                    let _ = AudioQueueSetProperty(
+                        queue,
+                        K_AUDIO_QUEUE_PROP_CURRENT_DEVICE,
+                        (&uid_cf as *const *const c_void).cast(),
+                        std::mem::size_of::<*const c_void>() as u32,
+                    );
+                    // Discrete multi-channel interface channel 0 mapping (`Audio.swift`: channelMap = [0])
+                    #[repr(C)]
+                    struct AudioQueueChannelAssignment {
+                        m_device_uid: *const c_void,
+                        m_channel_number: u32,
+                    }
+                    let assign = AudioQueueChannelAssignment {
+                        m_device_uid: uid_cf,
+                        m_channel_number: 1,
+                    };
+                    let _ = AudioQueueSetProperty(
+                        queue,
+                        K_AUDIO_QUEUE_PROP_CHANNEL_ASSIGNMENTS,
+                        (&assign as *const AudioQueueChannelAssignment).cast(),
+                        std::mem::size_of::<AudioQueueChannelAssignment>() as u32,
+                    );
+                    CFRelease(uid_cf);
+                }
+            }
         }
 
         for _ in 0..NUM_INPUT_BUFFERS {
@@ -892,7 +1289,8 @@ mod macos {
 
 #[cfg(target_os = "macos")]
 pub use macos::{
-    flush_player, is_player_playing, play_pcm24k, shutdown_audio, start_mic, stop_mic,
+    flush_player, is_player_playing, list_input_devices, play_pcm24k, shutdown_audio, start_mic,
+    stop_mic,
 };
 
 #[cfg(target_os = "windows")]
@@ -1324,6 +1722,32 @@ pub fn is_player_playing(_slack: Duration) -> bool {
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub fn shutdown_audio() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn list_input_devices() -> Vec<AudioInputDevice> {
+    vec![AudioInputDevice {
+        id: "default".into(),
+        name: "系统默认麦克风".into(),
+        is_default: true,
+    }]
+}
+
+#[tauri::command]
+pub fn desktop_audio_list_input_devices() -> serde_json::Value {
+    serde_json::json!({
+        "devices": list_input_devices(),
+        "selected": selected_input_device(),
+    })
+}
+
+#[tauri::command]
+pub fn desktop_audio_set_input_device(device_id: Option<String>) -> serde_json::Value {
+    set_selected_input_device(device_id);
+    serde_json::json!({
+        "ok": true,
+        "selected": selected_input_device(),
+    })
+}
 
 #[cfg(test)]
 mod tests {

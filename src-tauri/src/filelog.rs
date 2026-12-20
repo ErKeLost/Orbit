@@ -14,7 +14,15 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+static LOG_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn current_log_path() -> Option<PathBuf> {
+    let dir = LOG_DIR.get()?;
+    let (date, _) = local_stamp(SystemTime::now());
+    Some(dir.join(format!("orbit-{date}.log")))
+}
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::{LevelFilter, Log, Metadata, Record};
@@ -33,6 +41,7 @@ struct FileLogger {
 /// Install the logger into `dir`, creating it if missing. Safe to call once;
 /// a second call says so on stderr and leaves the first logger alone.
 pub fn install(dir: &Path) {
+    let _ = LOG_DIR.set(dir.to_owned());
     if let Err(error) = fs::create_dir_all(dir) {
         eprintln!(
             "[orbit] log directory {} unavailable: {error}; logging to stderr only",

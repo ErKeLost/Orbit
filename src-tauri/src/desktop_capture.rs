@@ -28,12 +28,45 @@ pub struct RunningDesktopApp {
 }
 
 static TARGET_APP_PID: AtomicI32 = AtomicI32::new(0);
+static TARGET_APP_IDENTITY: OnceLock<Mutex<Option<crate::desktop_input::ProcessIdentity>>> =
+    OnceLock::new();
+static EXCLUDE_BUNDLE_IDS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn target_identity_lock() -> &'static Mutex<Option<crate::desktop_input::ProcessIdentity>> {
+    TARGET_APP_IDENTITY.get_or_init(|| Mutex::new(None))
+}
+
+fn exclude_bundles_lock() -> &'static Mutex<Vec<String>> {
+    EXCLUDE_BUNDLE_IDS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Configure bundle IDs excluded from whole-screen capture (Freefall `--exclude-app`).
+pub fn set_exclude_bundle_ids(bundles: Vec<String>) {
+    if let Ok(mut g) = exclude_bundles_lock().lock() {
+        *g = bundles
+            .into_iter()
+            .map(|b| b.trim().to_ascii_lowercase())
+            .filter(|b| !b.is_empty())
+            .collect();
+    }
+}
+
+pub fn current_exclude_bundle_ids() -> Vec<String> {
+    exclude_bundles_lock()
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
 
 /// Restrict screen capture to a single app's windows (private app-scoped capture,
-/// Freefall `Capture.swift:227-234`). Pass `None` for full-display capture.
+/// Freefall `Capture.swift:227-234`), binding `ProcessIdentity` to prevent PID reuse.
 pub fn set_target_app_pid(pid: Option<i32>) {
     let val = pid.filter(|&p| p > 0).unwrap_or(0);
     let prev = TARGET_APP_PID.swap(val, AtomicOrdering::AcqRel);
+    let ident = (val > 0).then(|| crate::desktop_input::process_identity(val)).flatten();
+    if let Ok(mut g) = target_identity_lock().lock() {
+        *g = ident;
+    }
     if prev != val {
         shared_ring().clear();
     }
@@ -42,6 +75,29 @@ pub fn set_target_app_pid(pid: Option<i32>) {
 pub fn current_target_app_pid() -> Option<i32> {
     let v = TARGET_APP_PID.load(AtomicOrdering::Acquire);
     (v > 0).then_some(v)
+}
+
+pub fn current_target_app_identity() -> Option<crate::desktop_input::ProcessIdentity> {
+    target_identity_lock().lock().ok().and_then(|g| *g)
+}
+
+/// Wait up to `max_wait` (Freefall `frames_held_max_s = 30.0s`) for password/secure-field
+/// frame hold to clear, checking `should_abort` every 80 ms.
+pub fn wait_for_unheld_frame<F: Fn() -> bool>(
+    max_wait: Duration,
+    should_abort: F,
+) -> Result<(), String> {
+    let deadline = Instant::now() + max_wait;
+    while let Some(reason) = shared_ring().held_reason() {
+        if should_abort() {
+            return Err("已停止".into());
+        }
+        if Instant::now() >= deadline {
+            return Err(reason);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    Ok(())
 }
 
 /// Default capture ceiling and JPEG quality matching Freefall `CaptureOptions`.
@@ -74,12 +130,13 @@ pub struct CapturedDesktopFrame {
 }
 
 impl CapturedDesktopFrame {
-    /// Convert a frame-pixel coordinate `(px, py)` to Quartz global screen points.
+    /// Convert a frame-pixel coordinate `(px, py)` to Quartz global screen points
+    /// using pixel-center mapping `(px + 0.5)` matching Freefall `Mapping.swift:57` & `mapping.py:36`.
     pub fn pixel_to_screen(&self, px: f64, py: f64) -> (f64, f64) {
         let sx = self.origin_x
-            + (px / self.width.max(1) as f64).clamp(0.0, 1.0) * self.logical_w;
+            + ((px + 0.5) / self.width.max(1) as f64).clamp(0.0, 1.0) * self.logical_w;
         let sy = self.origin_y
-            + (py / self.height.max(1) as f64).clamp(0.0, 1.0) * self.logical_h;
+            + ((py + 0.5) / self.height.max(1) as f64).clamp(0.0, 1.0) * self.logical_h;
         (sx, sy)
     }
 
@@ -708,18 +765,215 @@ mod macos {
         }
     }
 
-    /// Check if the currently focused UI control is a password field (`AXSecureTextField`)
-    /// or macOS Secure Event Input is active. Fail-closed if a password field's bounds
-    /// cannot be determined so plaintext passwords never leave the machine.
+    static MANUAL_AX_LEDGER: OnceLock<Mutex<Vec<crate::desktop_input::ProcessIdentity>>> =
+        OnceLock::new();
+    static LAST_SECURE_RECTS: OnceLock<Mutex<(Instant, Vec<[f64; 4]>)>> = OnceLock::new();
+
+    fn manual_ax_ledger() -> &'static Mutex<Vec<crate::desktop_input::ProcessIdentity>> {
+        MANUAL_AX_LEDGER.get_or_init(|| Mutex::new(Vec::new()))
+    }
+
+    fn last_secure_rects_cache() -> &'static Mutex<(Instant, Vec<[f64; 4]>)> {
+        LAST_SECURE_RECTS.get_or_init(|| Mutex::new((Instant::now() - Duration::from_secs(10), Vec::new())))
+    }
+
+    /// Return currently known secure/password field rectangles in screen points
+    /// (used by `native_overlay` to refuse drawing ink over password fields, Freefall `draw_secure_field`).
+    pub fn current_secure_rects() -> Vec<[f64; 4]> {
+        match probe_secure_fields() {
+            MaskVerdict::Mask(rects) => rects,
+            MaskVerdict::Hold(_) => vec![[-1e6, -1e6, 2e6, 2e6]],
+        }
+    }
+
+    /// Enable ONLY `AXManualAccessibility` (never `AXEnhancedUserInterface`) on Chromium/Electron
+    /// apps with empty `AXWebArea`, recording `ProcessIdentity` so it is restored to `false` on stop.
+    unsafe fn ensure_manual_accessibility(app_ref: *const c_void, pid: i32) {
+        if pid <= 0 || pid == std::process::id() as i32 {
+            return; // Freefall #1280: never toggle manual AX on own process
+        }
+        #[link(name = "ApplicationServices", kind = "framework")]
+        extern "C" {
+            fn AXUIElementSetAttributeValue(
+                element: *const c_void,
+                attribute: *const c_void,
+                value: *const c_void,
+            ) -> i32;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            static kCFBooleanTrue: *const c_void;
+        }
+        let Some(ident) = crate::desktop_input::process_identity(pid) else {
+            return;
+        };
+        if let Ok(g) = manual_ax_ledger().lock() {
+            if g.contains(&ident) {
+                return;
+            }
+        }
+        let key = make_cfstr("AXManualAccessibility");
+        let rc = AXUIElementSetAttributeValue(app_ref, key, kCFBooleanTrue);
+        CFRelease(key);
+        if rc == 0 {
+            if let Ok(mut g) = manual_ax_ledger().lock() {
+                if !g.contains(&ident) {
+                    g.push(ident);
+                }
+            }
+        }
+    }
+
+    /// Restore `AXManualAccessibility = false` for every process we flipped (`ManualLedger.restore`).
+    pub fn restore_manual_accessibility() {
+        #[link(name = "ApplicationServices", kind = "framework")]
+        extern "C" {
+            fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
+            fn AXUIElementSetAttributeValue(
+                element: *const c_void,
+                attribute: *const c_void,
+                value: *const c_void,
+            ) -> i32;
+        }
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            static kCFBooleanFalse: *const c_void;
+        }
+        let items = manual_ax_ledger()
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+        for ident in items {
+            if !crate::desktop_input::process_alive_as(ident) {
+                continue;
+            }
+            unsafe {
+                let app = AXUIElementCreateApplication(ident.pid);
+                if !app.is_null() {
+                    let key = make_cfstr("AXManualAccessibility");
+                    let _ = AXUIElementSetAttributeValue(app, key, kCFBooleanFalse);
+                    CFRelease(key);
+                    CFRelease(app);
+                }
+            }
+        }
+    }
+
+    unsafe fn ax_role_and_subrole(elem: *const c_void) -> (Option<String>, Option<String>) {
+        let role = ax_attr(elem, "AXRole").and_then(|r| {
+            let s = cfstr_to_string(r);
+            CFRelease(r);
+            s
+        });
+        let subrole = ax_attr(elem, "AXSubrole").and_then(|r| {
+            let s = cfstr_to_string(r);
+            CFRelease(r);
+            s
+        });
+        (role, subrole)
+    }
+
+    unsafe fn is_elem_secure(elem: *const c_void) -> bool {
+        let (role, subrole) = ax_role_and_subrole(elem);
+        matches!(role.as_deref(), Some("AXSecureTextField"))
+            || matches!(subrole.as_deref(), Some("AXSecureTextField"))
+    }
+
+    /// Walk up to 600 visible nodes (budget 90 ms) under `root` to find unfocused `AXSecureTextField`
+    /// controls AND detect empty `AXWebArea` (hidden browser DOM requiring `AXManualAccessibility`).
+    unsafe fn scan_window_secure_fields(
+        root: *const c_void,
+        app_ref: *const c_void,
+        pid: i32,
+        out_rects: &mut Vec<[f64; 4]>,
+    ) -> Result<(), String> {
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFArrayGetCount(arr: *const c_void) -> isize;
+            fn CFArrayGetValueAtIndex(arr: *const c_void, idx: isize) -> *const c_void;
+            fn CFArrayGetTypeID() -> usize;
+            fn CFGetTypeID(v: *const c_void) -> usize;
+            fn CFRetain(v: *const c_void) -> *const c_void;
+        }
+        let deadline = Instant::now() + Duration::from_millis(90);
+        let mut stack: Vec<(*const c_void, usize)> = vec![(CFRetain(root), 0)];
+        let mut visited = 0usize;
+        while let Some((node, depth)) = stack.pop() {
+            visited += 1;
+            if visited > 600 || Instant::now() >= deadline {
+                CFRelease(node);
+                break;
+            }
+            let (role, subrole) = ax_role_and_subrole(node);
+            if matches!(role.as_deref(), Some("AXSecureTextField"))
+                || matches!(subrole.as_deref(), Some("AXSecureTextField"))
+            {
+                if let Some(rect) = ax_bounds(node) {
+                    out_rects.push(rect);
+                } else {
+                    CFRelease(node);
+                    for (rem, _) in stack {
+                        CFRelease(rem);
+                    }
+                    return Err("检测到密码框但无法确定遮罩边界，已暂停发送截屏".into());
+                }
+                CFRelease(node);
+                continue;
+            }
+            let children_ref = ax_attr(node, "AXChildren");
+            let child_count = if let Some(ch) = children_ref {
+                let n = if CFGetTypeID(ch) == CFArrayGetTypeID() {
+                    CFArrayGetCount(ch) as usize
+                } else {
+                    0
+                };
+                if role.as_deref() == Some("AXWebArea") && n == 0 {
+                    // Hidden browser page: enable AXManualAccessibility and fail-closed hold until populated!
+                    ensure_manual_accessibility(app_ref, pid);
+                    CFRelease(ch);
+                    CFRelease(node);
+                    for (rem, _) in stack {
+                        CFRelease(rem);
+                    }
+                    return Err("浏览器网页无障碍树尚未就绪（已自动启用 AXManualAccessibility，请稍候）".into());
+                }
+                if depth < 14 {
+                    // Prioritize AXWebArea / AXGroup / AXScrollArea children
+                    for i in (0..n.min(64)).rev() {
+                        let c = CFArrayGetValueAtIndex(ch, i as isize);
+                        if !c.is_null() {
+                            stack.push((CFRetain(c), depth + 1));
+                        }
+                    }
+                }
+                CFRelease(ch);
+                n
+            } else {
+                0
+            };
+            let _ = child_count;
+            CFRelease(node);
+        }
+        for (rem, _) in stack {
+            CFRelease(rem);
+        }
+        Ok(())
+    }
+
+    /// 1:1 port of Freefall `SecureFieldMask.swift`:
+    /// - Fail-closed if `!AXIsProcessTrusted()` (never streams unverified frames!);
+    /// - Checks `IsSecureEventInputEnabled()`, focused element + 3 ancestors + nested `AXWebArea`
+    ///   focus/iframe descent, plus cached (500 ms TTL) unfocused visible password-field scan;
+    /// - Protects against own-process main-thread AX deadlock (`#1280`).
     pub fn probe_secure_fields() -> MaskVerdict {
         unsafe {
             let secure_input = IsSecureEventInputEnabled() != 0;
             if AXIsProcessTrusted() == 0 {
-                return if secure_input {
-                    MaskVerdict::Hold("检测到密码安全输入且未授辅助功能权限，已暂停发送截屏".into())
-                } else {
-                    MaskVerdict::Mask(Vec::new())
-                };
+                // Freefall fail-closed contract: without Accessibility trust, password fields
+                // cannot be detected or masked, so frames MUST be held.
+                return MaskVerdict::Hold(
+                    "未授予辅助功能权限，无法检测密码框，已暂停发送截屏（请在系统设置开启辅助功能）".into(),
+                );
             }
             let sys = AXUIElementCreateSystemWide();
             if sys.is_null() {
@@ -738,39 +992,101 @@ mod macos {
                     MaskVerdict::Mask(Vec::new())
                 };
             };
-            AXUIElementSetMessagingTimeout(app_ref, 0.06);
-            let focused_ref = ax_attr(app_ref, "AXFocusedUIElement");
-            CFRelease(app_ref);
-            let Some(focused_ref) = focused_ref else {
+            #[link(name = "ApplicationServices", kind = "framework")]
+            extern "C" {
+                fn AXUIElementGetPid(element: *const c_void, pid: *mut i32) -> i32;
+            }
+            let mut focused_pid: i32 = 0;
+            let _ = AXUIElementGetPid(app_ref, &mut focused_pid);
+            let own_pid = std::process::id() as i32;
+            // Freefall #1280: never run blocking background AX walk on own process.
+            if focused_pid == own_pid {
+                CFRelease(app_ref);
                 return if secure_input {
                     MaskVerdict::Hold("检测到密码安全输入，已暂停发送截屏".into())
                 } else {
                     MaskVerdict::Mask(Vec::new())
                 };
-            };
-            AXUIElementSetMessagingTimeout(focused_ref, 0.06);
-            let role = ax_attr(focused_ref, "AXRole").and_then(|r| {
-                let s = cfstr_to_string(r);
-                CFRelease(r);
-                s
-            });
-            let subrole = ax_attr(focused_ref, "AXSubrole").and_then(|r| {
-                let s = cfstr_to_string(r);
-                CFRelease(r);
-                s
-            });
-            let is_secure = matches!(role.as_deref(), Some("AXSecureTextField"))
-                || matches!(subrole.as_deref(), Some("AXSecureTextField"));
-            if is_secure || secure_input {
-                let bounds = ax_bounds(focused_ref);
-                CFRelease(focused_ref);
-                if let Some(rect) = bounds {
-                    return MaskVerdict::Mask(vec![rect]);
-                }
-                return MaskVerdict::Hold("检测到密码框但无法确定遮罩边界，已暂停发送截屏".into());
             }
-            CFRelease(focused_ref);
-            MaskVerdict::Mask(Vec::new())
+
+            AXUIElementSetMessagingTimeout(app_ref, 0.08);
+            let mut rects: Vec<[f64; 4]> = Vec::new();
+
+            // 1. Check focused element, descend up to 4 nested AXWebArea frames, and check 3 ancestors
+            if let Some(mut cur) = ax_attr(app_ref, "AXFocusedUIElement") {
+                AXUIElementSetMessagingTimeout(cur, 0.06);
+                for _ in 0..4 {
+                    let (r, _) = ax_role_and_subrole(cur);
+                    if r.as_deref() == Some("AXWebArea") {
+                        if let Some(inner) = ax_attr(cur, "AXFocusedUIElement") {
+                            CFRelease(cur);
+                            cur = inner;
+                            AXUIElementSetMessagingTimeout(cur, 0.06);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                let mut found_secure = is_elem_secure(cur);
+                if !found_secure {
+                    // Walk up to 3 parents in case focus landed on an inner text/caret node inside a secure field
+                    let mut p_opt = ax_attr(cur, "AXParent");
+                    for _ in 0..3 {
+                        let Some(p) = p_opt else { break };
+                        if is_elem_secure(p) {
+                            found_secure = true;
+                            if let Some(b) = ax_bounds(p) {
+                                rects.push(b);
+                            }
+                            CFRelease(p);
+                            break;
+                        }
+                        p_opt = ax_attr(p, "AXParent");
+                        CFRelease(p);
+                    }
+                }
+                if found_secure || secure_input {
+                    if let Some(b) = ax_bounds(cur) {
+                        rects.push(b);
+                    } else if rects.is_empty() {
+                        CFRelease(cur);
+                        CFRelease(app_ref);
+                        return MaskVerdict::Hold(
+                            "检测到密码框但无法确定遮罩边界，已暂停发送截屏".into(),
+                        );
+                    }
+                }
+                CFRelease(cur);
+            } else if secure_input {
+                CFRelease(app_ref);
+                return MaskVerdict::Hold("检测到密码安全输入，已暂停发送截屏".into());
+            }
+
+            // 2. Unfocused visible password-field scan (cached 500 ms TTL, Freefall `scanSecure`)
+            let cached = last_secure_rects_cache()
+                .lock()
+                .ok()
+                .and_then(|g| (g.0.elapsed() < Duration::from_millis(500)).then(|| g.1.clone()));
+            if let Some(prev_rects) = cached {
+                rects.extend(prev_rects);
+            } else if let Some(win) = ax_attr(app_ref, "AXFocusedWindow")
+                .or_else(|| ax_attr(app_ref, "AXMainWindow"))
+            {
+                let mut scanned = Vec::new();
+                let res = scan_window_secure_fields(win, app_ref, focused_pid, &mut scanned);
+                CFRelease(win);
+                if let Err(hold_why) = res {
+                    CFRelease(app_ref);
+                    return MaskVerdict::Hold(hold_why);
+                }
+                if let Ok(mut g) = last_secure_rects_cache().lock() {
+                    *g = (Instant::now(), scanned.clone());
+                }
+                rects.extend(scanned);
+            }
+
+            CFRelease(app_ref);
+            MaskVerdict::Mask(rects)
         }
     }
 
@@ -1079,6 +1395,16 @@ mod macos {
             return;
         }
 
+        // Private-mode ProcessIdentity liveness guard (prevents PID reuse hijack!)
+        if let Some(ident) = current_target_app_identity() {
+            if !crate::desktop_input::process_alive_as(ident) {
+                CVPixelBufferUnlockBaseAddress(pb_ptr, 1);
+                shared.ring.set_held(Some("目标应用已退出，私密捕获已自动停止".into()));
+                shared.stopped.store(true, Ordering::Release);
+                return;
+            }
+        }
+
         // Fail-closed SecureFieldMask check before encoding JPEG
         let mask_rects = match probe_secure_fields() {
             MaskVerdict::Mask(rects) => rects,
@@ -1317,15 +1643,32 @@ mod macos {
                 );
                 (f, cx0, cy0, cw, ch, Some(src_rect), dw, dh)
             } else {
-                // Exclude Orbit's own windows explicitly (works on macOS 14 and macOS 15+)
+                // Exclude Orbit's own windows + any user-configured `exclude_bundle_ids` (`--exclude-app`)
+                // Dual-layer DrawPanel parity: keep `draw_panel` visible to the model when `let_model_see_drawings` is ON!
+                let excluded_bundles = current_exclude_bundle_ids();
+                let show_draw_panel = crate::native_overlay::let_model_see_drawings();
+                let draw_wids = if show_draw_panel {
+                    crate::native_overlay::draw_panel_window_ids()
+                } else {
+                    Vec::new()
+                };
                 let mut excluded: Vec<Retained<SCWindow>> = Vec::new();
-                if !include_own {
-                    for i in 0..windows.len() {
-                        let w = windows.objectAtIndex(i);
-                        let owner = unsafe { w.owningApplication().map(|a| a.processID()) };
-                        if owner == Some(own_pid) {
-                            excluded.push(w);
-                        }
+                for i in 0..windows.len() {
+                    let w = windows.objectAtIndex(i);
+                    let owner_app = unsafe { w.owningApplication() };
+                    let owner = owner_app.as_ref().map(|a| unsafe { a.processID() });
+                    let owner_bundle = owner_app
+                        .as_ref()
+                        .map(|a| unsafe { a.bundleIdentifier() }.to_string().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let wid = unsafe { w.windowID() };
+                    let is_visible_draw_panel =
+                        owner == Some(own_pid) && show_draw_panel && draw_wids.contains(&wid);
+                    let is_own = !include_own && owner == Some(own_pid) && !is_visible_draw_panel;
+                    let is_blocked_bundle = !owner_bundle.is_empty()
+                        && excluded_bundles.iter().any(|b| b == &owner_bundle);
+                    if is_own || is_blocked_bundle {
+                        excluded.push(w);
                     }
                 }
                 let excl_refs: Vec<&SCWindow> = excluded.iter().map(|w| &**w).collect();
@@ -1435,7 +1778,23 @@ mod macos {
                     if !WANT_RUNNING.load(Ordering::Acquire) {
                         break;
                     }
-                    if current_target_app_pid().is_some() {
+                    if let Some(pid) = current_target_app_pid() {
+                        // Private mode dynamic move/resize/cross-display follow (`Capture.swift:refreshRegionIfDue`):
+                        // check if the target window union moved/resized by > 8 pt or changed display.
+                        if let Some(ident) = current_target_app_identity() {
+                            if !crate::desktop_input::process_alive_as(ident) {
+                                shared_ring().set_held(Some("目标应用已退出，私密捕获已自动停止".into()));
+                                continue;
+                            }
+                        }
+                        if let Ok(guard) = active_slot().lock() {
+                            if let Some(cur) = guard.as_ref() {
+                                if cur.shared.stopped.load(Ordering::Acquire) {
+                                    drop(guard);
+                                    let _ = start_stream_for(INCLUDE_OWN.load(Ordering::Acquire), Some(pid));
+                                }
+                            }
+                        }
                         continue;
                     }
                     let stale = shared_ring()
@@ -1469,12 +1828,20 @@ mod macos {
                 cur.stop_sync();
             }
         }
+        restore_manual_accessibility();
     }
 
     pub fn set_include_own_windows(include_own: bool) {
         let prev = INCLUDE_OWN.swap(include_own, Ordering::AcqRel);
         if prev != include_own && WANT_RUNNING.load(Ordering::Acquire) {
             let _ = start_stream_for(include_own, current_target_app_pid());
+        }
+    }
+
+    pub fn refresh_stream_filter() {
+        if WANT_RUNNING.load(Ordering::Acquire) {
+            let inc = INCLUDE_OWN.load(Ordering::Acquire);
+            let _ = start_stream_for(inc, current_target_app_pid());
         }
     }
 
@@ -1579,8 +1946,8 @@ mod macos {
 #[cfg(target_os = "macos")]
 #[allow(unused_imports)]
 pub use macos::{
-    copy_jpeg_to_clipboard, grab_fresh_frame, list_running_apps, set_include_own_windows,
-    start_stream, start_stream_for, stop_stream,
+    copy_jpeg_to_clipboard, current_secure_rects, grab_fresh_frame, list_running_apps,
+    refresh_stream_filter, set_include_own_windows, start_stream, start_stream_for, stop_stream,
 };
 
 #[cfg(target_os = "windows")]
@@ -1899,18 +2266,21 @@ mod win32 {
         }
     }
 
-    fn target_window_rect(target_pid: i32) -> Option<RECT> {
+    /// Collect all visible top-level windows owned by `target_pid` + their union rect.
+    fn target_windows_for_pid(target_pid: i32) -> (Vec<(*mut c_void, RECT)>, Option<RECT>) {
         #[link(name = "user32")]
         extern "system" {
             fn EnumWindows(lp_enum_func: unsafe extern "system" fn(*mut c_void, isize) -> i32, lparam: isize) -> i32;
             fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+            fn IsIconic(hwnd: *mut c_void) -> i32;
         }
         struct Search {
             pid: u32,
-            best: Option<(i64, RECT)>,
+            wins: Vec<(*mut c_void, RECT)>,
+            union: Option<RECT>,
         }
         unsafe extern "system" fn cb(hwnd: *mut c_void, lparam: isize) -> i32 {
-            if IsWindowVisible(hwnd) == 0 {
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
                 return 1;
             }
             let mut wpid: u32 = 0;
@@ -1921,34 +2291,172 @@ mod win32 {
             }
             let mut r = RECT::default();
             if GetWindowRect(hwnd, &mut r) != 0 {
-                let w = (r.right - r.left) as i64;
-                let h = (r.bottom - r.top) as i64;
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
                 if w >= 64 && h >= 64 {
-                    let area = w * h;
-                    if ctx.best.map(|(a, _)| area > a).unwrap_or(true) {
-                        ctx.best = Some((area, r));
-                    }
+                    ctx.wins.push((hwnd, r));
+                    ctx.union = Some(match ctx.union {
+                        Some(u) => RECT {
+                            left: u.left.min(r.left),
+                            top: u.top.min(r.top),
+                            right: u.right.max(r.right),
+                            bottom: u.bottom.max(r.bottom),
+                        },
+                        None => r,
+                    });
                 }
             }
             1
         }
-        let mut search = Search { pid: target_pid as u32, best: None };
+        let mut search = Search {
+            pid: target_pid as u32,
+            wins: Vec::new(),
+            union: None,
+        };
         unsafe {
             EnumWindows(cb, (&mut search as *mut Search) as isize);
         }
-        search.best.map(|(_, r)| r)
+        (search.wins, search.union)
+    }
+
+    /// True occlusion-free Private single-app capture on Windows:
+    /// Renders ONLY the target PID's windows offscreen via `PrintWindow(PW_RENDERFULLCONTENT)`
+    /// composited onto pure black — NEVER calls desktop `GetDC(NULL)` `BitBlt`, so overlapping
+    /// windows (chat popups, password managers, notifications) NEVER leak into frames!
+    fn capture_private_pid_windows(target_pid: i32) -> Result<(Vec<u8>, usize, usize, RECT), String> {
+        #[link(name = "user32")]
+        extern "system" {
+            fn PrintWindow(hwnd: *mut c_void, hdc_blt: *mut c_void, flags: u32) -> i32;
+        }
+        const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+
+        if let Some(ident) = current_target_app_identity() {
+            if !crate::desktop_input::process_alive_as(ident) {
+                return Err("目标应用已退出，私密单应用捕获不会回退全屏".into());
+            }
+        }
+        let (mut wins, union_opt) = target_windows_for_pid(target_pid);
+        let union = union_opt
+            .ok_or_else(|| "目标应用当前没有可见窗口（隐私单应用模式不会回退全屏）".to_string())?;
+        let uw = (union.right - union.left).max(1) as usize;
+        let uh = (union.bottom - union.top).max(1) as usize;
+        // Pure black canvas (`B=0, G=0, R=0, A=255`)
+        let mut canvas = vec![0u8; uw * uh * 4];
+        for px in canvas.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+
+        // Paint back-to-front (EnumWindows returns front-to-back)
+        wins.reverse();
+        for (hwnd, r) in wins {
+            let ww = (r.right - r.left).max(1) as usize;
+            let wh = (r.bottom - r.top).max(1) as usize;
+            let mut win_buf = vec![0u8; ww * wh * 4];
+            let rendered = unsafe {
+                let screen_dc = GetDC(std::ptr::null_mut());
+                if screen_dc.is_null() {
+                    false
+                } else {
+                    let mem_dc = CreateCompatibleDC(screen_dc);
+                    let bmp = CreateCompatibleBitmap(screen_dc, ww as i32, wh as i32);
+                    let old = SelectObject(mem_dc, bmp);
+                    let ok = PrintWindow(hwnd, mem_dc, PW_RENDERFULLCONTENT) != 0;
+                    if ok {
+                        let mut bmi = BITMAPINFO::top_down_bgra(ww as i32, wh as i32);
+                        GetDIBits(
+                            mem_dc,
+                            bmp,
+                            0,
+                            wh as u32,
+                            win_buf.as_mut_ptr().cast(),
+                            &mut bmi,
+                            DIB_RGB_COLORS,
+                        );
+                    }
+                    SelectObject(mem_dc, old);
+                    DeleteObject(bmp);
+                    DeleteDC(mem_dc);
+                    ReleaseDC(std::ptr::null_mut(), screen_dc);
+                    ok
+                }
+            };
+            if !rendered {
+                continue;
+            }
+            let ox = (r.left - union.left).max(0) as usize;
+            let oy = (r.top - union.top).max(0) as usize;
+            for y in 0..wh {
+                let dy = oy + y;
+                if dy >= uh {
+                    break;
+                }
+                let copy_w = ww.min(uw.saturating_sub(ox));
+                let src_off = y * ww * 4;
+                let dst_off = (dy * uw + ox) * 4;
+                canvas[dst_off..dst_off + copy_w * 4]
+                    .copy_from_slice(&win_buf[src_off..src_off + copy_w * 4]);
+            }
+        }
+        Ok((canvas, uw, uh, union))
+    }
+
+    /// Check UIA `CurrentIsPassword()` across browsers/Electron/UWP/WPF + fallback Win32 `ES_PASSWORD`.
+    fn probe_uia_or_win32_password() -> MaskVerdict {
+        // 1. COM UI Automation `CurrentIsPassword` (catches Chrome/Edge/Firefox/Electron/WPF/UWP!)
+        let uia_res = (|| -> Option<MaskVerdict> {
+            use windows::Win32::System::Com::{
+                CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+            };
+            use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let uia: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+                let focused = uia.GetFocusedElement().ok()?;
+                let is_pw = focused.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(true);
+                if is_pw {
+                    if let Ok(rect) = focused.CurrentBoundingRectangle() {
+                        let w = (rect.right - rect.left) as f64;
+                        let h = (rect.bottom - rect.top) as f64;
+                        if w > 0.0 && h > 0.0 {
+                            return Some(MaskVerdict::Mask(vec![[
+                                rect.left as f64,
+                                rect.top as f64,
+                                w,
+                                h,
+                            ]]));
+                        }
+                    }
+                    return Some(MaskVerdict::Hold(
+                        "检测到密码框（UIA IsPassword）但无法确定遮罩边界，已暂停发送截屏".into(),
+                    ));
+                }
+                None
+            }
+        })();
+        if let Some(verdict) = uia_res {
+            return verdict;
+        }
+        probe_password_control()
+    }
+
+    pub fn current_secure_rects() -> Vec<[f64; 4]> {
+        match probe_uia_or_win32_password() {
+            MaskVerdict::Mask(rects) => rects,
+            MaskVerdict::Hold(_) => vec![[-1e6, -1e6, 2e6, 2e6]],
+        }
     }
 
     fn capture_one(gate: Option<&mut FrameGate>, last_emit: Option<&mut Instant>) -> Result<Option<CapturedDesktopFrame>, String> {
         let _include_own = INCLUDE_OWN.load(Ordering::Acquire);
-        let (disp_id, rect) = if let Some(pid) = current_target_app_pid() {
-            let win_rect = target_window_rect(pid)
-                .ok_or_else(|| "目标应用当前没有可见窗口（隐私单应用模式不会回退全屏）".to_string())?;
-            (pid as u32, win_rect)
+        let (disp_id, rect, raw, sw, sh) = if let Some(pid) = current_target_app_pid() {
+            let (canvas, w, h, union) = capture_private_pid_windows(pid)?;
+            (pid as u32, union, canvas, w, h)
         } else {
-            active_monitor_rect()
+            let (disp_id, rect) = active_monitor_rect();
+            let (raw, sw, sh) = capture_raw_monitor(rect)?;
+            (disp_id, rect, raw, sw, sh)
         };
-        let (raw, sw, sh) = capture_raw_monitor(rect)?;
         let (dw, dh) = scaled_frame_size(sw as u32, sh as u32, MAX_EDGE_PX);
         let mut scaled = downscale_bgra(&raw, sw, sh, dw as usize, dh as usize);
         let lw = (rect.right - rect.left).max(1) as f64;
@@ -1972,7 +2480,7 @@ mod win32 {
             Some([0, 0, dw, dh])
         };
 
-        match probe_password_control() {
+        match probe_uia_or_win32_password() {
             MaskVerdict::Hold(reason) => {
                 shared_ring().set_held(Some(reason));
                 return Ok(None);
@@ -2043,6 +2551,8 @@ mod win32 {
     pub fn set_include_own_windows(include_own: bool) {
         INCLUDE_OWN.store(include_own, Ordering::Release);
     }
+
+    pub fn refresh_stream_filter() {}
 
     pub fn start_stream_for(include_own: bool, target_pid: Option<i32>) -> Result<(), String> {
         set_target_app_pid(target_pid);
@@ -2115,7 +2625,10 @@ mod win32 {
         if let Some(reason) = shared_ring().held_reason() {
             return Err(reason);
         }
-        let (target_disp, _) = active_monitor_rect();
+        // Fix Private-mode display_id cache-key mismatch: compare against target PID in private mode!
+        let target_disp = current_target_app_pid()
+            .map(|p| p as u32)
+            .unwrap_or_else(|| active_monitor_rect().0);
         if let Some(f) = shared_ring().newest() {
             if f.display_id == target_disp && f.captured_at.elapsed() <= max_age {
                 return Ok(f);
@@ -2130,41 +2643,246 @@ mod win32 {
 #[cfg(target_os = "windows")]
 #[allow(unused_imports)]
 pub use win32::{
-    copy_jpeg_to_clipboard, grab_fresh_frame, list_running_apps, set_include_own_windows,
-    start_stream, start_stream_for, stop_stream,
+    copy_jpeg_to_clipboard, current_secure_rects, grab_fresh_frame, list_running_apps,
+    refresh_stream_filter, set_include_own_windows, start_stream, start_stream_for, stop_stream,
 };
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+mod linux_x11 {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat};
+
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static STREAM_GEN: AtomicU64 = AtomicU64::new(0);
+
+    fn encode_bgra_jpeg_linux(bgra: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for px in bgra.chunks_exact(4) {
+            rgb.push(px[2]);
+            rgb.push(px[1]);
+            rgb.push(px[0]);
+        }
+        let mut out = Vec::new();
+        let enc = jpeg_encoder::Encoder::new(&mut out, 75);
+        enc.encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+            .map_err(|e| format!("JPEG 编码失败：{e}"))?;
+        Ok(out)
+    }
+
+    fn capture_one_x11(
+        gate: Option<&mut FrameGate>,
+        last_emit: Option<&mut Instant>,
+    ) -> Result<Option<CapturedDesktopFrame>, String> {
+        let (conn, screen_num) = x11rb::connect(None)
+            .map_err(|e| format!("无法连接 X11 Display：{e}"))?;
+        let screen = &conn.setup().roots[screen_num];
+        let root = screen.root;
+        let sw = screen.width_in_pixels as usize;
+        let sh = screen.height_in_pixels as usize;
+        let img = conn
+            .get_image(ImageFormat::Z_PIXMAP, root, 0, 0, sw as u16, sh as u16, !0)
+            .map_err(|e| e.to_string())?
+            .reply()
+            .map_err(|e| e.to_string())?;
+        if img.data.len() < sw * sh * 4 {
+            return Err("X11 GetImage 返回像素格式非 32bpp".into());
+        }
+        let (dw, dh) = scaled_frame_size(sw as u32, sh as u32, MAX_EDGE_PX);
+        let mut scaled = vec![0u8; (dw * dh * 4) as usize];
+        for y in 0..dh as usize {
+            let sy = (y * sh) / (dh as usize).max(1);
+            for x in 0..dw as usize {
+                let sx = (x * sw) / (dw as usize).max(1);
+                let src = (sy * sw + sx) * 4;
+                let dst = (y * dw as usize + x) * 4;
+                scaled[dst..dst + 4].copy_from_slice(&img.data[src..src + 4]);
+            }
+        }
+        let sample = FrameGate::sample_bgra(&scaled, dw as usize, dh as usize, dw as usize * 4);
+        let changed_rect = if let Some(g) = gate {
+            let cr = g.feed(sample.clone(), dw, dh);
+            let hb = last_emit
+                .as_ref()
+                .map(|t| t.elapsed() >= Duration::from_secs(1))
+                .unwrap_or(true);
+            if cr.is_none() && !hb {
+                return Ok(None);
+            }
+            if let Some(t) = last_emit {
+                *t = Instant::now();
+            }
+            cr
+        } else {
+            Some([0, 0, dw, dh])
+        };
+        let jpeg = encode_bgra_jpeg_linux(&scaled, dw, dh)?;
+        Ok(Some(CapturedDesktopFrame {
+            seq: 0,
+            captured_at: Instant::now(),
+            jpeg,
+            luma_grid: sample.into(),
+            width: dw,
+            height: dh,
+            display_id: screen_num as u32,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            logical_w: sw as f64,
+            logical_h: sh as f64,
+            changed_rect,
+            changed: changed_rect.is_some(),
+        }))
+    }
+
+    pub fn current_secure_rects() -> Vec<[f64; 4]> {
+        Vec::new()
+    }
+
+    pub fn start_stream(_include_own: bool) -> Result<(), String> {
+        if RUNNING.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let my_gen = STREAM_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        std::thread::Builder::new()
+            .name("orbit-linux-x11-capture".into())
+            .spawn(move || {
+                let mut gate = FrameGate::new(FrameGate::DEFAULT_THRESHOLD);
+                let mut last_emit = Instant::now() - Duration::from_secs(2);
+                while RUNNING.load(Ordering::Acquire) && STREAM_GEN.load(Ordering::Acquire) == my_gen {
+                    if let Ok(Some(f)) = capture_one_x11(Some(&mut gate), Some(&mut last_emit)) {
+                        shared_ring().push(f);
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            })
+            .map_err(|e| format!("启动 Linux X11 捕获线程失败：{e}"))?;
+        Ok(())
+    }
+
+    pub fn start_stream_for(include_own: bool, target_pid: Option<i32>) -> Result<(), String> {
+        set_target_app_pid(target_pid);
+        start_stream(include_own)
+    }
+
+    pub fn stop_stream() {
+        RUNNING.store(false, Ordering::Release);
+        STREAM_GEN.fetch_add(1, Ordering::AcqRel);
+        shared_ring().clear();
+    }
+
+    pub fn set_include_own_windows(_include_own: bool) {}
+
+    pub fn refresh_stream_filter() {}
+
+    pub fn grab_fresh_frame(max_age: Duration) -> Result<Arc<CapturedDesktopFrame>, String> {
+        if let Some(reason) = shared_ring().held_reason() {
+            return Err(reason);
+        }
+        if let Some(f) = shared_ring().newest() {
+            if f.captured_at.elapsed() <= max_age {
+                return Ok(f);
+            }
+        }
+        let frame = capture_one_x11(None, None)?
+            .ok_or_else(|| "Linux 截屏暂未返回画面".to_string())?;
+        Ok(shared_ring().push(frame))
+    }
+
+    pub fn list_running_apps() -> Vec<RunningDesktopApp> {
+        let mut out = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else {
+                    continue;
+                };
+                if pid <= 1 || pid == std::process::id() as i32 {
+                    continue;
+                }
+                if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                    let name = comm.trim().to_string();
+                    if !name.is_empty() && !out.iter().any(|a: &RunningDesktopApp| a.pid == pid) {
+                        out.push(RunningDesktopApp {
+                            name,
+                            bundle_id: String::new(),
+                            pid,
+                        });
+                    }
+                }
+            }
+        }
+        out.sort_by_key(|a| a.name.to_lowercase());
+        out.truncate(80);
+        out
+    }
+
+    pub fn copy_jpeg_to_clipboard(jpeg_bytes: &[u8]) -> Result<(), String> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut child = Command::new("xclip")
+            .args(["-selection", "clipboard", "-t", "image/jpeg"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("调用 xclip 复制图片失败：{e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(jpeg_bytes).map_err(|e| e.to_string())?;
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("xclip 写入剪贴板失败".into())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(unused_imports)]
+pub use linux_x11::{
+    copy_jpeg_to_clipboard, current_secure_rects, grab_fresh_frame, list_running_apps,
+    refresh_stream_filter, set_include_own_windows, start_stream, start_stream_for, stop_stream,
+};
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+#[allow(dead_code)]
+pub fn current_secure_rects() -> Vec<[f64; 4]> {
+    Vec::new()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 #[allow(dead_code)]
 pub fn start_stream(_include_own: bool) -> Result<(), String> {
-    Err("桌面捕获目前支持 macOS 与 Windows".into())
+    Err("桌面捕获目前支持 macOS、Windows 与 Linux".into())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn start_stream_for(_include_own: bool, target_pid: Option<i32>) -> Result<(), String> {
     set_target_app_pid(target_pid);
-    Err("桌面捕获目前支持 macOS 与 Windows".into())
+    Err("桌面捕获目前支持 macOS、Windows 与 Linux".into())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn stop_stream() {}
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn set_include_own_windows(_include_own: bool) {}
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub fn refresh_stream_filter() {}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn grab_fresh_frame(_max_age: Duration) -> Result<Arc<CapturedDesktopFrame>, String> {
-    Err("桌面捕获目前支持 macOS 与 Windows".into())
+    Err("桌面捕获目前支持 macOS、Windows 与 Linux".into())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn list_running_apps() -> Vec<RunningDesktopApp> {
     Vec::new()
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn copy_jpeg_to_clipboard(_jpeg_bytes: &[u8]) -> Result<(), String> {
-    Err("剪贴板图片复制仅支持 macOS 与 Windows".into())
+    Err("剪贴板图片复制仅支持桌面平台".into())
 }
 
 /// Crop `[x, y, w, h]` from a captured JPEG and copy the resulting image to the OS clipboard

@@ -1,0 +1,15 @@
+[package]
+name = "freefall-lines"
+description = "Freefall brain command lines in Rust: the line grammar, key names, draw lines, element tables and input event plans, line for line with the Python brain"
+version = "0.3.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[dependencies]
+freefall-pycompat = { path = "../freefall-pycompat" }
+serde_json = "1.0"
+
+[dev-dependencies]
+serde_json = { version = "1.0", features = ["float_roundtrip"] }

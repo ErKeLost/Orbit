@@ -26,6 +26,7 @@ import {
   AppWindow,
   Bot,
   Check,
+  Clock,
   CursorMagicSelection,
   Keyboard,
   Lock,
@@ -36,6 +37,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  Terminal,
   Trash,
   Voice,
   type IconComponent,
@@ -50,7 +52,15 @@ import {
   type BuddyVisualState,
 } from "./OrbitBuddyAvatar";
 import {
+  ConsentModal,
+  FloatingCommandBox,
+  HistoryTabPanel,
+  McpServerGroup,
+  OnboardingWizardCard,
+} from "./CompanionPanels";
+import {
   desktopCompanion,
+  validateGlobalShortcut,
   type ActionSpeedPreset,
   type CaptureScope,
   type CursorSpeedPreset,
@@ -61,14 +71,15 @@ import {
   type TtsMode,
   type VoiceEngineMode,
 } from "./controller";
-import { Mic, MicOff, Radio, Send, Volume2 } from "lucide-react";
+import { Copy, Download, Mic, MicOff, Radio, Send, Volume2 } from "lucide-react";
 
-type SettingsTab = "general" | "voice" | "models" | "safety" | "shortcuts" | "privacy";
+type SettingsTab = "general" | "history" | "voice" | "models" | "safety" | "shortcuts" | "privacy";
 
 const NAV_TABS: Array<{ id: SettingsTab; label: string; icon: IconComponent }> = [
   { id: "general", label: "常规", icon: SlidersHorizontal },
+  { id: "history", label: "历史与计时", icon: Clock },
   { id: "voice", label: "语音与 Live", icon: Voice },
-  { id: "models", label: "模型", icon: Bot },
+  { id: "models", label: "模型与 MCP", icon: Bot },
   { id: "safety", label: "安全", icon: Shield },
   { id: "shortcuts", label: "快捷键", icon: Keyboard },
   { id: "privacy", label: "隐私与权限", icon: Lock },
@@ -86,11 +97,15 @@ const CAPTURE_SCOPE_OPTIONS: Array<{ value: CaptureScope; label: string }> = [
   { value: "app", label: "单应用私密" },
 ];
 
-const DECIDER_MODE_OPTIONS: Array<{ value: DeciderMode; label: string }> = [
-  { value: "auto", label: "自动优选" },
-  { value: "jev", label: "TypeSafe Jev" },
-  { value: "gemini-decision", label: "Gemini Decisions" },
-  { value: "local", label: "仅本地规则" },
+const DECIDER_MODE_OPTIONS: Array<{ value: DeciderMode; label: string; description: string }> = [
+  { value: "auto", label: "自动优选（Auto）", description: "Jev → OpenAI Decisions → Gemini Decisions → 本地 11 语启发式" },
+  { value: "openai-decision", label: "OpenAI Decisions (gpt-6-luna)", description: "Freefall 默认零输出 Token 裁判" },
+  { value: "jev", label: "TypeSafe Jev (System One)", description: "图文毫秒级极速裁判" },
+  { value: "jev-openrouter", label: "Jev via OpenRouter", description: "通过 OpenRouter 调用 typesafe/jev-1.14" },
+  { value: "gemini-decision", label: "Google Gemini Decisions", description: "gemini-decision-2（仅计输入 Token）" },
+  { value: "nemotron", label: "NVIDIA Nemotron 3.5", description: "自建文本极速决策服务（视觉动作自动叠加本地兜底）" },
+  { value: "structured", label: "Structured Vision LLM", description: "任意视觉模型严格 JSON 裁决" },
+  { value: "local", label: "仅本地 11 语启发式", description: "纯离线零上传，NFKC + 同形异字反混淆" },
 ];
 
 const VOICE_ENGINE_OPTIONS: Array<{ value: VoiceEngineMode; label: string }> = [
@@ -125,6 +140,7 @@ const STT_LANGUAGE_OPTIONS: Array<{ value: SttLanguage; label: string }> = [
 
 const TTS_MODE_OPTIONS: Array<{ value: TtsMode; label: string }> = [
   { value: "system", label: "系统原生" },
+  { value: "openai", label: "OpenAI" },
   { value: "elevenlabs", label: "ElevenLabs" },
   { value: "rime", label: "Rime" },
   { value: "volcengine", label: "豆包 TTS" },
@@ -217,6 +233,9 @@ function SttBrandMark({ id }: { id: string }) {
   if (id === "ark-audio") return <ProviderMark id="volcengine" name="Volcengine" />;
   if (id === "qwen-omni") return <ProviderMark id="qwen" name="Qwen" />;
   if (id === "gemini-audio") return <ProviderMark id="google" name="Google" />;
+  if (id === "openai-whisper") return <ProviderMark id="openai" name="OpenAI" />;
+  if (id === "deepseek-asr") return <ProviderMark id="deepseek" name="DeepSeek" />;
+  if (id === "groq-whisper") return <ProviderMark id="groq" name="Groq" />;
   return (
     <span className="grid size-[18px] shrink-0 place-items-center text-ink-2" aria-hidden="true">
       <Bot className="size-4" strokeWidth={1.75} />
@@ -289,41 +308,58 @@ export function DesktopCompanionPage() {
   const [testingTts, setTestingTts] = useState(false);
   const [volcKeyDraft, setVolcKeyDraft] = useState("");
   const [savingKey, setSavingKey] = useState(false);
-  const [recordingShortcut, setRecordingShortcut] = useState(false);
+  const [recordingSlot, setRecordingSlot] = useState<"talk" | "commandBox" | "stop" | null>(null);
   const [noteAppDraft, setNoteAppDraft] = useState("");
   const [noteLineDraft, setNoteLineDraft] = useState("");
   const [savingNote, setSavingNote] = useState(false);
+  const [confirmClearApp, setConfirmClearApp] = useState<string | null>(null);
+  const [excludeAppDraft, setExcludeAppDraft] = useState("");
+  const [copyingDiag, setCopyingDiag] = useState(false);
 
   useEffect(() => {
     void desktopCompanion.refreshCapabilities();
     void desktopCompanion.refreshPermissions();
     void desktopCompanion.refreshRunningApps();
     void desktopCompanion.refreshMemory();
+    void desktopCompanion.refreshInputDevices();
+    void desktopCompanion.refreshLocalSpeechModels();
+    void desktopCompanion.refreshMcpStatus();
+    void desktopCompanion.refreshConsent();
   }, []);
 
   useEffect(() => {
-    if (!recordingShortcut) return;
+    if (!recordingSlot) return;
     const onKeyDown = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
       if (e.key === "Escape" && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey) {
-        setRecordingShortcut(false);
+        setRecordingSlot(null);
         return;
       }
       const formatted = formatKeyEventToShortcut(e);
       if (!formatted) return;
-      setRecordingShortcut(false);
-      void desktopCompanion.setTalkShortcut(formatted).then((res) => {
+      const slot = recordingSlot;
+      setRecordingSlot(null);
+      const apply =
+        slot === "talk"
+          ? desktopCompanion.setTalkShortcut(formatted)
+          : slot === "commandBox"
+            ? desktopCompanion.setCommandBoxShortcut(formatted)
+            : desktopCompanion.setStopShortcut(formatted);
+      void apply.then((res) => {
         if (res.ok) {
-          toast.success("语音快捷键已更新", { description: formatted, showTimestamp: false });
+          toast.success("快捷键已更新", {
+            description: res.warning ? `${formatted} · ${res.warning}` : formatted,
+            showTimestamp: false,
+          });
         } else {
-          toast.error("快捷键设置失败", { description: res.error, showTimestamp: false });
+          toast.error("快捷键设置被阻止", { description: res.error, showTimestamp: false });
         }
       });
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [recordingShortcut]);
+  }, [recordingSlot]);
 
   const currentMeta = BUDDY_STATE_META.find((m) => m.state === previewState) ?? BUDDY_STATE_META[0];
   const visionModels = useMemo(() => snap.capabilities?.visionModels ?? [], [snap.capabilities]);
@@ -471,9 +507,36 @@ export function DesktopCompanionPage() {
     }
   };
 
+  const handleCopyDiagnosticReport = async () => {
+    if (copyingDiag) return;
+    setCopyingDiag(true);
+    try {
+      const res = await desktopCompanion.getDiagnosticReport();
+      if (!res.ok || !res.report) {
+        toast.error("生成诊断报告失败", { description: res.error, showTimestamp: false });
+        return;
+      }
+      await navigator.clipboard.writeText(res.report);
+      toast.success("已复制脱敏诊断报告到剪贴板", {
+        description: "已自动剔除密钥、Token 与本机路径隐私",
+        showTimestamp: false,
+      });
+    } catch (cause) {
+      toast.error("复制诊断报告失败", {
+        description: cause instanceof Error ? cause.message : String(cause),
+        showTimestamp: false,
+      });
+    } finally {
+      setCopyingDiag(false);
+    }
+  };
+
   return (
     <div className="mx-auto flex h-full w-full max-w-[1120px] flex-col gap-5 px-6 py-5">
       <style>{ORBIT_BUDDY_KEYFRAMES}</style>
+      <ConsentModal snap={snap} />
+      <FloatingCommandBox snap={snap} />
+      <OnboardingWizardCard snap={snap} isWindows={isWindows} />
 
       {/* ==================== TOP COMMAND STAGE ==================== */}
       <Card className="shrink-0">
@@ -532,6 +595,18 @@ export function DesktopCompanionPage() {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            <SecondaryButton
+              onClick={() => desktopCompanion.setCommandBoxOpen(true)}
+              title={`浮窗指令框 (${snap.commandBoxShortcut})`}
+            >
+              <Terminal className="size-3.5" strokeWidth={1.75} />
+              浮窗指令
+            </SecondaryButton>
+            {snap.onboardingCompleted ? (
+              <SecondaryButton onClick={() => desktopCompanion.setOnboardingCompleted(false)}>
+                上手向导
+              </SecondaryButton>
+            ) : null}
             {snap.active ? (
               <>
                 {snap.running ? (
@@ -884,6 +959,9 @@ export function DesktopCompanionPage() {
             </div>
           ) : null}
 
+          {/* ================= TAB: HISTORY & 6-CLOCK WATERFALL ================= */}
+          {tab === "history" ? <HistoryTabPanel snap={snap} /> : null}
+
           {/* ================= TAB: VOICE & LIVE ================= */}
           {tab === "voice" ? (
             <div>
@@ -922,6 +1000,32 @@ export function DesktopCompanionPage() {
                     disabled={snap.voiceEngine === "realtime-live"}
                     onChange={(v) => desktopCompanion.setEarlyTranscribe(v)}
                   />
+                </Row>
+                <Row
+                  label="麦克风输入设备"
+                  description="直接绑定底层 CoreAudio / 系统音频设备，多麦克风或耳机切换无需改系统默认。"
+                >
+                  <div className="flex items-center gap-2">
+                    <Select
+                      label="麦克风输入设备"
+                      value={snap.selectedInputDevice ?? "default"}
+                      options={[
+                        { value: "default", label: "系统默认麦克风" },
+                        ...snap.inputDevices
+                          .filter((d) => d.id !== "default")
+                          .map((d) => ({
+                            value: d.id,
+                            label: d.name,
+                            description: d.isDefault ? "系统当前默认" : d.id,
+                          })),
+                      ]}
+                      onChange={(v) => void desktopCompanion.setInputDevice(v === "default" ? null : v)}
+                      className="w-[220px]"
+                    />
+                    <SecondaryButton onClick={() => void desktopCompanion.refreshInputDevices()}>
+                      <RefreshCw className="size-3.5" strokeWidth={1.75} />
+                    </SecondaryButton>
+                  </div>
                 </Row>
                 <Row
                   label="原生麦克风通道"
@@ -1117,12 +1221,75 @@ export function DesktopCompanionPage() {
                 </Row>
               </Group>
 
+              <Group
+                title="本机离线语音模型（3 级无网兜底）"
+                description="与 Freefall 一致的本地语音模型管理（存放于 ~/.orbit/models/speech/），用于本地 Whisper 或断网时按住说话自动降级转写。"
+                action={
+                  <SecondaryButton onClick={() => void desktopCompanion.refreshLocalSpeechModels()}>
+                    <RefreshCw className="size-3.5" strokeWidth={1.75} />
+                    刷新状态
+                  </SecondaryButton>
+                }
+              >
+                {snap.localSpeechModels.length > 0 ? (
+                  <div className="divide-y divide-line">
+                    {snap.localSpeechModels.map((m) => (
+                      <div key={m.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-2">
+                            <span className="truncate text-xs font-medium text-ink-1">{m.label}</span>
+                            <span className="rounded border border-line bg-fill px-1.5 py-px font-mono text-[10px] text-ink-3">
+                              {m.sizeMb} MB
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate text-2xs text-ink-3">{m.languages}</div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <StatusMeta ok={m.installed} okText="已安装" offText="未下载" />
+                          {m.installed ? (
+                            <SecondaryButton
+                              danger
+                              onClick={() => {
+                                void desktopCompanion.removeLocalSpeechModel(m.id).then((r) => {
+                                  if (r.ok) toast.success("已删除离线语音模型", { description: m.label, showTimestamp: false });
+                                  else toast.error("删除失败", { description: r.error, showTimestamp: false });
+                                });
+                              }}
+                            >
+                              <Trash className="size-3" strokeWidth={1.75} />
+                              删除
+                            </SecondaryButton>
+                          ) : (
+                            <SecondaryButton
+                              disabled={snap.installingSpeechModelId !== null}
+                              onClick={() => {
+                                void desktopCompanion.installLocalSpeechModel(m.id).then((r) => {
+                                  if (r.ok) toast.success("离线语音模型下载完成", { description: m.label, showTimestamp: false });
+                                  else toast.error("下载失败", { description: r.error, showTimestamp: false });
+                                });
+                              }}
+                            >
+                              <Download className="size-3" strokeWidth={1.75} />
+                              {snap.installingSpeechModelId === m.id ? "下载中…" : "下载"}
+                            </SecondaryButton>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="px-4 py-3 text-xs text-ink-3">正在检测 ~/.orbit/models/speech/…</div>
+                )}
+              </Group>
+
               <Group title="语音播报（TTS）">
                 <Row
                   label="播报引擎"
                   description={
                     <span className="inline-flex items-center gap-1.5">
-                      {snap.ttsMode === "elevenlabs" ? (
+                      {snap.ttsMode === "openai" ? (
+                        <ProviderMark id="openai" name="OpenAI" />
+                      ) : snap.ttsMode === "elevenlabs" ? (
                         <ProviderMark id="elevenlabs" name="ElevenLabs" />
                       ) : snap.ttsMode === "rime" ? (
                         <ProviderMark id="rime" name="Rime" />
@@ -1132,15 +1299,17 @@ export function DesktopCompanionPage() {
                         <AppWindow className="size-3.5 text-ink-2" strokeWidth={1.75} />
                       ) : null}
                       <span>
-                        {snap.ttsMode === "elevenlabs"
-                          ? `ElevenLabs Flash v2.5（~75ms 首音 · 中英极佳）通过原生 ${isWindows ? "WinMM" : "CoreAudio"} 24kHz 流式直出。`
-                          : snap.ttsMode === "rime"
-                            ? `Rime Coda 通过原生 ${isWindows ? "WinMM" : "CoreAudio"} 24kHz PCM 流式直出，可毫秒级打断。`
-                            : snap.ttsMode === "volcengine"
-                              ? `火山 Seed-TTS 通过原生 ${isWindows ? "WinMM" : "CoreAudio"} 24kHz 流式直出，可毫秒级打断。`
-                              : snap.ttsMode === "system"
-                                ? `使用 ${osLabel} 系统原生机械音（零网络延迟）；想要超拟人角色声线请切换到 ElevenLabs（中英均佳）或 Rime（英语）。`
-                                : "仅在屏幕浮层气泡中展示文字回复。"}
+                        {snap.ttsMode === "openai"
+                          ? `OpenAI gpt-4o-mini-tts（24kHz PCM 流式直出，复用 Orbit OpenAI Key）。`
+                          : snap.ttsMode === "elevenlabs"
+                            ? `ElevenLabs Flash v2.5（~75ms 首音 · 中英极佳）通过原生 ${isWindows ? "WinMM" : "CoreAudio"} 24kHz 流式直出。`
+                            : snap.ttsMode === "rime"
+                              ? `Rime Coda 通过原生 ${isWindows ? "WinMM" : "CoreAudio"} 24kHz PCM 流式直出，可毫秒级打断。`
+                              : snap.ttsMode === "volcengine"
+                                ? `火山 Seed-TTS 通过原生 ${isWindows ? "WinMM" : "CoreAudio"} 24kHz 流式直出，可毫秒级打断。`
+                                : snap.ttsMode === "system"
+                                  ? `使用 ${osLabel} 系统原生机械音（零网络延迟）；想要超拟人角色声线请切换到 OpenAI / ElevenLabs / Rime。`
+                                  : "仅在屏幕浮层气泡中展示文字回复。"}
                       </span>
                     </span>
                   }
@@ -1153,7 +1322,8 @@ export function DesktopCompanionPage() {
                   />
                 </Row>
                 {snap.ttsVoices.length > 0 &&
-                (snap.ttsMode === "elevenlabs" ||
+                (snap.ttsMode === "openai" ||
+                  snap.ttsMode === "elevenlabs" ||
                   snap.ttsMode === "rime" ||
                   snap.ttsMode === "volcengine") ? (
                   <Row
@@ -1271,24 +1441,28 @@ export function DesktopCompanionPage() {
               </Group>
 
               <Group
-                title="快速裁判引擎（Jev / Gemini Decisions）"
-                description="与 Freefall 相同的零输出 token 快速裁判：负责旁人语音过滤、视觉安全风险评分、屏幕突发变化中途重规划、并行早停与 AX 语义选择。"
+                title="快速裁判引擎（6 大 Freefall 裁判后端 + 自动优选）"
+                description="与 Freefall 1:1 对齐的零输出 Token 快速裁判：负责旁人语音过滤、视觉安全风险评分、屏幕突发变化中途重规划、并行早停与 AX 语义选择。"
               >
                 <Row
                   label="裁判路由策略"
                   description={
-                    snap.capabilities?.decider?.jevReady
-                      ? `已检测到 TypeSafe Jev（${snap.capabilities.decider.jevModel}）${snap.capabilities.decider.geminiReady ? " 与 Google Gemini Decisions（gemini-decision-2）" : ""}，默认自动优选。`
-                      : snap.capabilities?.decider?.geminiReady
-                        ? "已检测到 Google Gemini Decisions（gemini-decision-2），零输出 token 毫秒级裁决。"
-                        : "当前未检测到 Jev / Google Key，将仅使用本地确定性规则与主规划模型。"
+                    snap.capabilities?.decider?.hasJev
+                      ? `已检测到 TypeSafe Jev（${snap.capabilities.decider.jevModel}）${snap.capabilities.decider.hasOpenaiDecision ? "、OpenAI Decisions" : ""}${snap.capabilities.decider.hasGeminiDecision ? "、Gemini Decisions" : ""}。`
+                      : snap.capabilities?.decider?.hasOpenaiDecision
+                        ? "已检测到 OpenAI Decisions (gpt-6-luna)，Freefall 默认零输出 Token 裁判。"
+                        : snap.capabilities?.decider?.hasGeminiDecision
+                          ? "已检测到 Google Gemini Decisions (gemini-decision-2)，零输出 Token 毫秒级裁决。"
+                          : "当前未检测到远端裁判 Key，将使用本地 11 语 + 同形异字离线启发式裁判。"
                   }
                 >
-                  <Segmented<DeciderMode>
+                  <Select
                     label="裁判路由策略"
                     value={snap.deciderMode}
                     options={DECIDER_MODE_OPTIONS}
-                    onChange={(v) => desktopCompanion.setDeciderMode(v)}
+                    width={320}
+                    className="w-64 max-w-full"
+                    onChange={(v) => desktopCompanion.setDeciderMode(v as DeciderMode)}
                   />
                 </Row>
                 {snap.capabilities?.decider?.options?.length ? (
@@ -1299,7 +1473,7 @@ export function DesktopCompanionPage() {
                           <div className="flex items-center gap-2">
                             <span className="truncate text-xs font-medium text-ink-1">{opt.label}</span>
                             <span className="rounded border border-line bg-fill px-1.5 py-px font-mono text-[10px] text-ink-3">
-                              {opt.model}
+                              {opt.id}
                             </span>
                           </div>
                           <div className="mt-0.5 truncate text-2xs text-ink-3">{opt.detail}</div>
@@ -1310,6 +1484,8 @@ export function DesktopCompanionPage() {
                   </div>
                 ) : null}
               </Group>
+
+              <McpServerGroup snap={snap} />
 
               <Group title="视觉与执行加速">
                 <Row
@@ -1358,7 +1534,7 @@ export function DesktopCompanionPage() {
               <Group title="操控模式与权限边界">
                 <div className="grid grid-cols-1 gap-2 border-b border-line p-4 sm:grid-cols-2">
                   {MODE_OPTIONS.map((opt) => {
-                    const locked = !snap.driveAllowed && (opt.id === "drive" || opt.id === "background");
+                    const locked = !snap.driveAllowed && opt.id === "drive";
                     const selected = snap.mode === opt.id;
                     return (
                       <button
@@ -1382,11 +1558,11 @@ export function DesktopCompanionPage() {
                   })}
                 </div>
                 <Row
-                  label="允许真实控制鼠标与键盘"
-                  description="关闭后锁定为安全观察模式，任何情况下都不发送键鼠事件。"
+                  label="允许全屏操控模式（Drive）"
+                  description="默认关闭以保持安全：开启后解锁「操控」模式（直接接管全局键鼠）；关闭时仍可使用「后台」「指路」与「演练」模式。"
                 >
                   <Toggle
-                    label="允许真实控制鼠标与键盘"
+                    label="允许全屏操控模式（Drive）"
                     on={snap.driveAllowed}
                     onChange={(v) => desktopCompanion.setDriveAllowed(v)}
                   />
@@ -1481,20 +1657,80 @@ export function DesktopCompanionPage() {
           {/* ================= TAB: SHORTCUTS ================= */}
           {tab === "shortcuts" ? (
             <div>
-              <Group title="语音触发快捷键">
+              <Group
+                title="自定义全局快捷键（3 组 · 内置 38 项系统冲突拦截）"
+                description="自动阻止占用 Cmd+C/V/Q/W/Tab/Space 等系统保留快捷键；若绑定 Ctrl+Space 会提示输入法冲突。"
+              >
                 <Row
-                  label="按住说话 / 实时打断"
+                  label="1. 按住说话 / 实时打断"
                   description={
-                    recordingShortcut
+                    recordingSlot === "talk"
                       ? "请按下包含修饰键（Ctrl / Option / Shift / Command）的组合键，按 Esc 取消。"
                       : "任意应用中按住说话；实时模式下按下可立即打断当前动作。"
                   }
                 >
-                  <Keycap>{recordingShortcut ? "等待按键…" : snap.talkShortcut}</Keycap>
-                  <SecondaryButton onClick={() => setRecordingShortcut((v) => !v)}>
-                    {recordingShortcut ? "取消" : "录制快捷键"}
+                  <Keycap>{recordingSlot === "talk" ? "等待按键…" : snap.talkShortcut}</Keycap>
+                  <SecondaryButton
+                    onClick={() => setRecordingSlot((v) => (v === "talk" ? null : "talk"))}
+                  >
+                    {recordingSlot === "talk" ? "取消" : "录制快捷键"}
                   </SecondaryButton>
                 </Row>
+                <Row
+                  label="2. 唤起浮窗指令框（Command Box）"
+                  description={
+                    recordingSlot === "commandBox"
+                      ? "请按下包含修饰键的组合键，按 Esc 取消。"
+                      : "全局呼出轻量化指令输入框，不说话也能随时打字下达桌面任务。"
+                  }
+                >
+                  <Keycap>
+                    {recordingSlot === "commandBox" ? "等待按键…" : snap.commandBoxShortcut}
+                  </Keycap>
+                  <SecondaryButton
+                    onClick={() =>
+                      setRecordingSlot((v) => (v === "commandBox" ? null : "commandBox"))
+                    }
+                  >
+                    {recordingSlot === "commandBox" ? "取消" : "录制快捷键"}
+                  </SecondaryButton>
+                </Row>
+                <Row
+                  label="3. 自定义急停快捷键（可选）"
+                  description={
+                    recordingSlot === "stop"
+                      ? "请按下包含修饰键的组合键，按 Esc 取消。"
+                      : "与内置 Esc × 2 及 Ctrl+Shift+Escape 并行生效的额外停止热键。"
+                  }
+                >
+                  <Keycap>
+                    {recordingSlot === "stop"
+                      ? "等待按键…"
+                      : snap.stopShortcut || "未设置（仅用默认急停）"}
+                  </Keycap>
+                  {snap.stopShortcut ? (
+                    <SecondaryButton
+                      onClick={() => {
+                        void desktopCompanion.setStopShortcut("");
+                        toast.success("已清除自定义急停快捷键", { showTimestamp: false });
+                      }}
+                    >
+                      清除
+                    </SecondaryButton>
+                  ) : null}
+                  <SecondaryButton
+                    onClick={() => setRecordingSlot((v) => (v === "stop" ? null : "stop"))}
+                  >
+                    {recordingSlot === "stop" ? "取消" : "录制快捷键"}
+                  </SecondaryButton>
+                </Row>
+                {[snap.talkShortcut, snap.commandBoxShortcut, snap.stopShortcut]
+                  .map((s) => (s ? validateGlobalShortcut(s).warning : undefined))
+                  .filter(Boolean)
+                  .slice(0, 1)
+                  .map((warn) => (
+                    <Notice key={warn}>{warn}</Notice>
+                  ))}
               </Group>
 
               <Group title="全局安全与导航快捷键">
@@ -1580,11 +1816,21 @@ export function DesktopCompanionPage() {
                   </Row>
                 ) : null}
                 <Row
-                  label="让视觉模型看到 Orbit 悬浮层"
+                  label="让视觉模型看到屏幕标注（DrawPanel）"
+                  description="默认开启（双层面板独立隔离）：模型可看到自己画出的方框/箭头/编号以校准位置，但看不到伙伴与弹窗。"
+                >
+                  <Toggle
+                    label="让视觉模型看到屏幕标注"
+                    on={snap.letModelSeeDrawings}
+                    onChange={(v) => desktopCompanion.setLetModelSeeDrawings(v)}
+                  />
+                </Row>
+                <Row
+                  label="让视觉模型看到 Orbit 悬浮层（伙伴/卡片）"
                   description={
                     isWindows
                       ? "默认关闭：Win32 悬浮窗口启用 WDA_EXCLUDEFROMCAPTURE 防截屏隔离，避免画面自干扰。"
-                      : "默认关闭：ScreenCaptureKit 窗口级过滤与系统防截屏双重隔离，避免画面自干扰。"
+                      : "默认关闭：HUD 面板（level 1000）使用 NSWindowSharingNone 独立防截屏隔离，避免画面自干扰。"
                   }
                 >
                   <Toggle
@@ -1592,6 +1838,104 @@ export function DesktopCompanionPage() {
                     on={snap.letModelSeeOverlay}
                     onChange={(v) => desktopCompanion.setLetModelSeeOverlay(v)}
                   />
+                </Row>
+                <Row
+                  label="全屏截屏排除敏感应用（--exclude-app）"
+                  description="加入列表的应用窗口会从 ScreenCaptureKit 全屏流中直接剔除（如密码管理器、聊天软件）。"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Select
+                      label="快速排除运行中的应用"
+                      value=""
+                      options={[
+                        { value: "", label: "从运行中应用添加…" },
+                        ...snap.runningApps
+                          .filter(
+                            (a) =>
+                              a.bundleId &&
+                              !snap.excludeBundleIds.includes(a.bundleId.toLowerCase()),
+                          )
+                          .map((a) => ({
+                            value: a.bundleId,
+                            label: a.name,
+                            description: a.bundleId,
+                          })),
+                      ]}
+                      onChange={(bid) => {
+                        if (!bid) return;
+                        desktopCompanion.setExcludeBundleIds([...snap.excludeBundleIds, bid]);
+                        toast.success("已排除应用窗口", { description: bid, showTimestamp: false });
+                      }}
+                      className="w-[190px]"
+                    />
+                    <Input
+                      value={excludeAppDraft}
+                      onChange={(e) => setExcludeAppDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && excludeAppDraft.trim()) {
+                          e.preventDefault();
+                          desktopCompanion.setExcludeBundleIds([
+                            ...snap.excludeBundleIds,
+                            excludeAppDraft.trim(),
+                          ]);
+                          setExcludeAppDraft("");
+                        }
+                      }}
+                      placeholder="输入 Bundle ID 回车"
+                      className="w-44 font-mono"
+                    />
+                  </div>
+                </Row>
+                {snap.excludeBundleIds.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5 border-t border-line px-4 py-2.5">
+                    {snap.excludeBundleIds.map((bid) => (
+                      <span
+                        key={bid}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-line bg-fill px-2 py-0.5 font-mono text-2xs text-ink-2"
+                      >
+                        <span>{bid}</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            desktopCompanion.setExcludeBundleIds(
+                              snap.excludeBundleIds.filter((x) => x !== bid),
+                            )
+                          }
+                          className="text-ink-3 hover:text-negative"
+                          aria-label={`移除 ${bid}`}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+                <Row
+                  label="首次发帧发送披露同意状态"
+                  description={
+                    snap.consentStatus?.accepted
+                      ? `已同意接收方：${snap.consentStatus.recipients.join("、")}`
+                      : `待确认接收方：${(snap.consentStatus?.missingRecipients ?? snap.consentStatus?.recipients ?? []).join("、") || "尚未检测"}`
+                  }
+                >
+                  <div className="flex items-center gap-2">
+                    <StatusMeta
+                      ok={Boolean(snap.consentStatus?.accepted)}
+                      okText="已授权"
+                      offText="待确认"
+                    />
+                    <SecondaryButton
+                      onClick={() => {
+                        void desktopCompanion.resetConsent();
+                        toast.success("已重置发送披露同意状态", {
+                          description: "下次开启或执行任务前将重新弹窗确认",
+                          showTimestamp: false,
+                        });
+                      }}
+                    >
+                      重置同意
+                    </SecondaryButton>
+                  </div>
                 </Row>
                 <Notice>
                   {isWindows
@@ -1654,15 +1998,101 @@ export function DesktopCompanionPage() {
               </Group>
 
               <Group
+                title="持久化用户记忆（~/.orbit/memory.json）"
+                description="自动提炼你的表达偏好与最近任务上下文（注入前用不可信围栏隔离，自动剔除密钥/Token，永不覆盖安全护栏）。"
+                action={
+                  snap.userMemory.preferences.length > 0 || snap.userMemory.tasks.length > 0 ? (
+                    <SecondaryButton
+                      danger
+                      onClick={() => {
+                        void desktopCompanion.clearUserMemory();
+                        toast.success("已清空桌面操控用户记忆", { showTimestamp: false });
+                      }}
+                    >
+                      <Trash className="size-3.5" strokeWidth={1.75} />
+                      清空记忆
+                    </SecondaryButton>
+                  ) : undefined
+                }
+              >
+                <Row
+                  label="启用跨会话记忆"
+                  description="关闭后不再写入新记忆，也不会将已保存偏好注入规划器。"
+                >
+                  <Toggle
+                    label="启用跨会话记忆"
+                    on={snap.userMemory.enabled}
+                    onChange={(v) => void desktopCompanion.setUserMemoryEnabled(v)}
+                  />
+                </Row>
+                {snap.userMemory.preferences.length > 0 || snap.userMemory.tasks.length > 0 ? (
+                  <div className="grid grid-cols-1 gap-3 border-t border-line px-4 py-3 sm:grid-cols-2">
+                    <div>
+                      <div className="mb-1.5 text-2xs font-medium text-ink-3">
+                        已学习偏好（{snap.userMemory.preferences.length}）
+                      </div>
+                      {snap.userMemory.preferences.length > 0 ? (
+                        <ul className="space-y-1 text-xs text-ink-2">
+                          {snap.userMemory.preferences.map((p, idx) => (
+                            <li key={`${p.at}-${idx}`} className="truncate">
+                              · {p.text}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <div className="text-2xs text-ink-3">暂无显式偏好</div>
+                      )}
+                    </div>
+                    <div>
+                      <div className="mb-1.5 text-2xs font-medium text-ink-3">
+                        最近任务记忆（{snap.userMemory.tasks.length}）
+                      </div>
+                      {snap.userMemory.tasks.length > 0 ? (
+                        <ul className="space-y-1 text-xs text-ink-2">
+                          {snap.userMemory.tasks.slice(0, 6).map((t, idx) => (
+                            <li key={`${t.at}-${idx}`} className="truncate">
+                              · {t.text}
+                            </li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <div className="text-2xs text-ink-3">暂无任务记忆</div>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="border-t border-line px-4 py-3 text-xs text-ink-3">
+                    暂无持久化用户记忆；说出「记住我平时用 Safari」或完成任务后将自动安全收录。
+                  </div>
+                )}
+              </Group>
+
+              <Group
                 title="应用专属笔记（App Notes）"
-                description="为特定应用保存短偏好（如「在邮件里默认落款 Best, Sam」），仅在操作该应用时注入规划器，永不绕过安全护栏。"
+                description="为特定应用保存短偏好（如「在邮件里默认落款 Best, Sam」），仅在操作该应用时注入规划器，自动过滤提示注入标记，永不绕过安全护栏。"
               >
                 <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+                  <Select
+                    label="从运行中的应用选择"
+                    value=""
+                    options={[
+                      { value: "", label: "运行中应用…" },
+                      ...snap.runningApps.map((a) => ({
+                        value: a.name,
+                        label: a.name,
+                        description: a.bundleId || undefined,
+                      })),
+                    ]}
+                    onChange={(name) => {
+                      if (name) setNoteAppDraft(name);
+                    }}
+                    className="w-36"
+                  />
                   <Input
                     value={noteAppDraft}
                     onChange={(e) => setNoteAppDraft(e.target.value)}
-                    placeholder="应用名，如 Safari / 微信"
-                    className="w-40"
+                    placeholder="或输入应用名"
+                    className="w-36"
                   />
                   <Input
                     value={noteLineDraft}
@@ -1689,13 +2119,36 @@ export function DesktopCompanionPage() {
                       <div key={entry.app} className="px-4 py-2.5">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-medium text-ink-1">{entry.app}</span>
-                          <button
-                            type="button"
-                            onClick={() => void desktopCompanion.removeAppNote(entry.app)}
-                            className="text-2xs text-ink-3 hover:text-negative"
-                          >
-                            清空此应用
-                          </button>
+                          {confirmClearApp === entry.app ? (
+                            <div className="flex items-center gap-2 text-2xs">
+                              <span className="text-warning">确认清空全部？</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmClearApp(null);
+                                  void desktopCompanion.removeAppNote(entry.app);
+                                }}
+                                className="font-medium text-negative hover:underline"
+                              >
+                                确认删除
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setConfirmClearApp(null)}
+                                className="text-ink-3 hover:text-ink-1"
+                              >
+                                取消
+                              </button>
+                            </div>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setConfirmClearApp(entry.app)}
+                              className="text-2xs text-ink-3 hover:text-negative"
+                            >
+                              清空此应用
+                            </button>
+                          )}
                         </div>
                         <ul className="mt-1.5 space-y-1">
                           {entry.lines.map((line) => (
@@ -1722,26 +2175,34 @@ export function DesktopCompanionPage() {
               </Group>
 
               <Group
-                title="已保存安全流程（Routines）"
-                description="任务验证完成后自动记录可复用的 AX 控件步骤（自动剔除密码、敏感输入与裸坐标）。"
+                title="已保存安全流程（Routines · 原生极速回放）"
+                description="任务验证完成后自动记录可复用的 AX 控件步骤（自动剔除密码、敏感输入与裸坐标）；点击回放直接走原生例程引擎，界面变化时无缝交接视觉规划器。"
               >
                 {snap.routines.length > 0 ? (
                   <div className="divide-y divide-line">
                     {snap.routines.map((rt) => (
                       <div key={rt.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-xs font-medium text-ink-1">{rt.request}</div>
+                          <div className="truncate text-xs font-medium text-ink-1">
+                            {rt.name || rt.request}
+                          </div>
                           <div className="mt-0.5 truncate text-2xs text-ink-3">
                             {rt.target} · {rt.steps.length} 步安全控件轨迹
                           </div>
                         </div>
                         <div className="flex shrink-0 items-center gap-1.5">
                           <SecondaryButton
-                            onClick={() => void desktopCompanion.runText(rt.request)}
+                            onClick={() => void desktopCompanion.replayRoutine(rt.id, "dry-run")}
+                            disabled={snap.running}
+                          >
+                            演练
+                          </SecondaryButton>
+                          <SecondaryButton
+                            onClick={() => void desktopCompanion.replayRoutine(rt.id)}
                             disabled={snap.running}
                           >
                             <Play className="size-3" strokeWidth={1.75} />
-                            执行
+                            回放
                           </SecondaryButton>
                           <SecondaryButton onClick={() => void desktopCompanion.deleteRoutine(rt.id)}>
                             <Trash className="size-3" strokeWidth={1.75} />
@@ -1757,7 +2218,19 @@ export function DesktopCompanionPage() {
                 )}
               </Group>
 
-              <Group title="重置">
+              <Group title="诊断报告与重置">
+                <Row
+                  label="复制脱敏诊断报告"
+                  description="汇总系统权限、模型/裁判状态与最近一次 6 时钟轨迹，自动剥离 API Key、Bearer Token 与个人目录名。"
+                >
+                  <SecondaryButton
+                    onClick={() => void handleCopyDiagnosticReport()}
+                    disabled={copyingDiag}
+                  >
+                    <Copy className="size-3.5" strokeWidth={1.75} />
+                    {copyingDiag ? "生成中…" : "复制诊断报告"}
+                  </SecondaryButton>
+                </Row>
                 <Row
                   label="恢复桌面操控默认偏好"
                   description="还原速度、模式、安全倒计时、快捷键与语音偏好，不影响 Orbit API Key。"

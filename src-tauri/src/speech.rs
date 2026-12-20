@@ -54,15 +54,21 @@ const DEFAULT_MODEL_NAME: &str = "bigmodel";
 const DEFAULT_OPENAI_MODEL: &str = "step-asr";
 const DEFAULT_ARK_PROVIDER: &str = "volcengine";
 
-const TRANSPORTS: [&str; 7] = [
+const TRANSPORTS: [&str; 9] = [
     "volcengine-speech",
     "elevenlabs-scribe",
     "ark-audio",
     "openai-compat",
     "qwen-omni",
     "gemini-audio",
+    "groq-whisper",
+    "deepseek-asr",
     "local-whisper",
 ];
+
+const OPENAI_TTS_URL: &str = "https://api.openai.com/v1/audio/speech";
+const GROQ_STT_BASE_URL: &str = "https://api.groq.com/openai/v1";
+const DEEPSEEK_STT_BASE_URL: &str = "https://api.deepseek.com/v1";
 
 const ELEVENLABS_STT_URL: &str = "https://api.elevenlabs.io/v1/speech-to-text";
 #[cfg(desktop)]
@@ -86,8 +92,24 @@ fn speech_http_client() -> &'static reqwest::Client {
             .expect("speech reqwest client")
     })
 }
+
+/// Hardened local-only client (`audio/stt.py:226`): NO redirects + NO HTTP proxy (`trust_env=False`).
+fn local_whisper_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(45))
+            .connect_timeout(Duration::from_secs(4))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .tcp_nodelay(true)
+            .build()
+            .expect("local whisper reqwest client")
+    })
+}
+
 const AUTH_MODES: [&str; 2] = ["api-key", "app-token"];
-const TTS_MODES: [&str; 5] = ["off", "system", "volcengine", "elevenlabs", "rime"];
+const TTS_MODES: [&str; 6] = ["off", "system", "volcengine", "elevenlabs", "rime", "openai"];
 
 const KNOWN_KEYS: [&str; 17] = [
     "transport",
@@ -132,6 +154,24 @@ fn http_url(value: &str) -> bool {
     }
 }
 
+/// Strict literal loopback IP check (`127.0.0.1` / `::1` ONLY — refuses `localhost` hostname
+/// to match Freefall `audio/stt.py:226` so `/etc/hosts` or DNS cannot redirect local audio off-device!).
+fn is_literal_loopback_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+        .unwrap_or("");
+    if rest.is_empty() {
+        return false;
+    }
+    let host = rest.split('/').next().unwrap_or("");
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.split(']').next())
+        .unwrap_or_else(|| host.split(':').next().unwrap_or(""));
+    matches!(bare, "127.0.0.1" | "::1")
+}
+
 fn is_loopback_url(url: &str) -> bool {
     let rest = url
         .strip_prefix("http://")
@@ -143,6 +183,18 @@ fn is_loopback_url(url: &str) -> bool {
         .and_then(|s| s.split(']').next())
         .unwrap_or_else(|| host.split(':').next().unwrap_or(""));
     matches!(bare, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// True when the active STT transport keeps audio strictly on-device (used by `stt_early = "auto"`).
+#[cfg(desktop)]
+pub fn is_local_stt_mode(mode_override: Option<&str>) -> bool {
+    let stored = read_stored();
+    let t = mode_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| stored.get("transport").and_then(Value::as_str))
+        .unwrap_or("");
+    t == "local-whisper" || t.starts_with("local:")
 }
 
 fn valid_provider_id(value: &str) -> bool {
@@ -564,15 +616,47 @@ pub async fn transcribe_audio(
         "elevenlabs-scribe" => transcribe_elevenlabs_scribe(client, &stored, audio_base64, mime, &format).await,
         "qwen-omni" => transcribe_qwen_omni(client, audio_base64, &format).await,
         "gemini-audio" => transcribe_gemini_audio(client, audio_base64, mime).await,
+        "groq-whisper" => {
+            let mut groq_stored = stored.clone();
+            if let Some(obj) = groq_stored.as_object_mut() {
+                obj.insert("provider".into(), json!("groq"));
+                obj.insert("baseUrl".into(), json!(GROQ_STT_BASE_URL));
+                obj.insert("model".into(), json!("whisper-large-v3-turbo"));
+            }
+            transcribe_openai_compat(client, &groq_stored, audio_base64, mime, &format).await
+        }
+        "deepseek-asr" => {
+            let mut ds_stored = stored.clone();
+            if let Some(obj) = ds_stored.as_object_mut() {
+                obj.insert("provider".into(), json!("deepseek"));
+                obj.insert("baseUrl".into(), json!(DEEPSEEK_STT_BASE_URL));
+                obj.entry("model").or_insert_with(|| json!("deepseek-asr"));
+            }
+            transcribe_openai_compat(client, &ds_stored, audio_base64, mime, &format).await
+        }
         "local-whisper" => {
+            // 1:1 Freefall `audio/stt.py:226`: literal 127.0.0.1 / ::1 ONLY (no localhost!),
+            // zero redirects, no_proxy!
+            let custom_url = stored
+                .get("baseUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let effective_url = match custom_url {
+                Some(u) if is_literal_loopback_url(u) => u.to_string(),
+                Some(u) => {
+                    return Err(format!(
+                        "本机离线 Whisper 仅允许直连 127.0.0.1 或 [::1]（安全护栏已拒绝非字面回环地址：{u}）"
+                    ));
+                }
+                None => "http://127.0.0.1:8178/v1".to_string(),
+            };
             let mut local_stored = stored.clone();
             if let Some(obj) = local_stored.as_object_mut() {
-                if obj.get("baseUrl").and_then(Value::as_str).map(|s| !is_loopback_url(s)).unwrap_or(true) {
-                    obj.insert("baseUrl".into(), json!("http://127.0.0.1:8178/v1"));
-                }
+                obj.insert("baseUrl".into(), json!(effective_url));
                 obj.entry("model").or_insert_with(|| json!("whisper-1"));
             }
-            transcribe_openai_compat(client, &local_stored, audio_base64, mime, &format).await
+            transcribe_openai_compat(local_whisper_http_client(), &local_stored, audio_base64, mime, &format).await
         }
         "openai-compat" => transcribe_openai_compat(client, &stored, audio_base64, mime, &format).await,
         "ark-audio" => transcribe_ark_audio(client, &stored, audio_base64, &format).await,
@@ -1860,6 +1944,7 @@ pub fn speak_with_mode_voice_and_rate(
                     stream_elevenlabs_tts_to_coreaudio(&sentence, voice_owned.as_deref(), rate, my_gen).await
                 }
                 "rime" => stream_rime_tts_to_coreaudio(&sentence, voice_owned.as_deref(), rate, my_gen).await,
+                "openai" => stream_openai_tts_to_coreaudio(&sentence, voice_owned.as_deref(), rate, my_gen).await,
                 _ => stream_volcengine_tts_to_coreaudio(&sentence, voice_owned.as_deref(), rate, my_gen).await,
             };
             if let Err(err) = res {
@@ -2107,6 +2192,229 @@ async fn stream_volcengine_tts_to_coreaudio(
         return Err("火山流式语音合成未返回 PCM 数据".into());
     }
     Ok(())
+}
+
+/// Stream OpenAI `gpt-4o-mini-tts` raw 24 kHz PCM straight into CoreAudio/WinMM (1:1 Freefall OpenAI TTS).
+#[cfg(desktop)]
+async fn stream_openai_tts_to_coreaudio(
+    sentence: &str,
+    voice_override: Option<&str>,
+    rate: f64,
+    my_gen: u64,
+) -> Result<(), String> {
+    let key = any_provider_key("openai")
+        .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| "未找到 OpenAI API Key".to_string())?;
+    let voice = voice_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("coral");
+    let body = json!({
+        "model": "gpt-4o-mini-tts",
+        "input": sentence,
+        "voice": voice,
+        "response_format": "pcm",
+        "speed": rate.clamp(0.5, 2.0),
+    });
+    let mut resp = speech_http_client()
+        .post(OPENAI_TTS_URL)
+        .bearer_auth(&key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("OpenAI TTS 请求失败：{e}"))?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let raw = resp.text().await.unwrap_or_default();
+        return Err(format!("OpenAI TTS 失败（{status}）：{}", truncate(&raw)));
+    }
+    let mut rem: Option<u8> = None;
+    let mut played_any = false;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if TTS_GEN.load(std::sync::atomic::Ordering::Acquire) != my_gen {
+            return Ok(());
+        }
+        let aligned = align_pcm16_chunk(&mut rem, &chunk);
+        if !aligned.is_empty() {
+            crate::desktop_audio::play_pcm24k(&aligned)?;
+            played_any = true;
+        }
+    }
+    if !played_any {
+        return Err("OpenAI TTS 未返回音频数据".into());
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Freefall Local Speech Model Manager (`parakeet:v3`, `canary:180m-flash`, `whisper:small`, `whisper:turbo`)
+// ============================================================================
+
+#[cfg(desktop)]
+#[derive(Clone, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalSpeechModelInfo {
+    pub id: String,
+    pub label: String,
+    pub size_mb: u32,
+    pub languages: String,
+    pub installed: bool,
+    pub path: String,
+    pub download_url: String,
+}
+
+#[cfg(desktop)]
+fn local_speech_models_dir() -> Result<PathBuf, String> {
+    let dir = bridge::home_dir()?.join(".orbit").join("models").join("speech");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建离线语音模型目录失败：{e}"))?;
+    Ok(dir)
+}
+
+#[cfg(desktop)]
+fn local_speech_catalog() -> Vec<(&'static str, &'static str, u32, &'static str, &'static str, &'static str)> {
+    vec![
+        (
+            "whisper:small",
+            "Whisper Small (GGML · 多语种均衡)",
+            466,
+            "中/英/日/韩等 99 语种",
+            "ggml-small.bin",
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
+        ),
+        (
+            "whisper:turbo",
+            "Whisper Large v3 Turbo Q5 (GGML · 高精度)",
+            547,
+            "中/英/日/韩等 99 语种",
+            "ggml-large-v3-turbo-q5_0.bin",
+            "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin",
+        ),
+        (
+            "parakeet:v3",
+            "NVIDIA Parakeet TDT 0.6B v3 (极速离线)",
+            640,
+            "25 欧洲语种 · 英文极速",
+            "parakeet-tdt-0.6b-v3.onnx",
+            "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/main/encoder-model.int8.onnx",
+        ),
+        (
+            "canary:180m-flash",
+            "NVIDIA Canary 180M Flash (轻量离线)",
+            195,
+            "英/德/法/西 · 轻量低延迟",
+            "canary-180m-flash.onnx",
+            "https://huggingface.co/istupakov/canary-180m-flash-onnx/resolve/main/encoder-model.int8.onnx",
+        ),
+    ]
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub fn desktop_speech_models_list() -> Result<Value, String> {
+    let dir = local_speech_models_dir()?;
+    let models: Vec<LocalSpeechModelInfo> = local_speech_catalog()
+        .into_iter()
+        .map(|(id, label, size_mb, langs, file, url)| {
+            let path = dir.join(file);
+            let installed = path.metadata().map(|m| m.len() > 1024).unwrap_or(false);
+            LocalSpeechModelInfo {
+                id: id.into(),
+                label: label.into(),
+                size_mb,
+                languages: langs.into(),
+                installed,
+                path: path.to_string_lossy().to_string(),
+                download_url: url.into(),
+            }
+        })
+        .collect();
+    Ok(json!({ "models": models }))
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub async fn desktop_speech_model_install(id: String) -> Result<Value, String> {
+    let dir = local_speech_models_dir()?;
+    let (_, _, _, _, file, url) = local_speech_catalog()
+        .into_iter()
+        .find(|(mid, ..)| *mid == id)
+        .ok_or_else(|| format!("未知离线语音模型：{id}"))?;
+    let dest = dir.join(file);
+    let tmp = dir.join(format!("{file}.part"));
+    let mut resp = speech_http_client()
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("下载离线语音模型失败：{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("下载失败（HTTP {}）", resp.status()));
+    }
+    let mut out = std::fs::File::create(&tmp).map_err(|e| format!("写入模型文件失败：{e}"))?;
+    let mut total: u64 = 0;
+    use std::io::Write as _;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("下载中断：{e}"))? {
+        out.write_all(&chunk).map_err(|e| format!("写入模型数据失败：{e}"))?;
+        total = total.saturating_add(chunk.len() as u64);
+    }
+    out.flush().map_err(|e| format!("刷新模型文件失败：{e}"))?;
+    drop(out);
+    std::fs::rename(&tmp, &dest).map_err(|e| format!("保存模型文件失败：{e}"))?;
+    Ok(json!({
+        "ok": true,
+        "id": id,
+        "bytes": total,
+        "path": dest.to_string_lossy().to_string(),
+    }))
+}
+
+#[cfg(desktop)]
+#[tauri::command]
+pub fn desktop_speech_model_remove(id: String) -> Result<Value, String> {
+    let dir = local_speech_models_dir()?;
+    let (_, _, _, _, file, _) = local_speech_catalog()
+        .into_iter()
+        .find(|(mid, ..)| *mid == id)
+        .ok_or_else(|| format!("未知离线语音模型：{id}"))?;
+    let dest = dir.join(file);
+    if dest.exists() {
+        std::fs::remove_file(&dest).map_err(|e| format!("删除模型失败：{e}"))?;
+    }
+    Ok(json!({ "ok": true, "id": id }))
+}
+
+/// Optional offline CLI transcription fallback (`whisper-cli` + installed local model)
+/// for Freefall 3-tier PTT fallback (configured STT -> local model -> OS fallback).
+#[cfg(desktop)]
+pub async fn try_transcribe_local_fallback(wav_bytes: &[u8]) -> Option<String> {
+    let dir = local_speech_models_dir().ok()?;
+    let model_path = ["ggml-large-v3-turbo-q5_0.bin", "ggml-small.bin"]
+        .iter()
+        .map(|f| dir.join(f))
+        .find(|p| p.metadata().map(|m| m.len() > 1024).unwrap_or(false))?;
+    let wav_tmp = std::env::temp_dir().join(format!("orbit-ptt-{}.wav", Uuid::new_v4().simple()));
+    std::fs::write(&wav_tmp, wav_bytes).ok()?;
+    let out = tokio::task::spawn_blocking(move || {
+        let res = std::process::Command::new("whisper-cli")
+            .args([
+                "-m",
+                &model_path.to_string_lossy(),
+                "-f",
+                &wav_tmp.to_string_lossy(),
+                "-nt",
+                "--no-prints",
+            ])
+            .output();
+        let _ = std::fs::remove_file(&wav_tmp);
+        res.ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    })
+    .await
+    .ok()
+    .flatten()?;
+    let clean = clean_stt_transcript(&out);
+    (!clean.is_empty()).then_some(clean)
 }
 
 #[tauri::command]

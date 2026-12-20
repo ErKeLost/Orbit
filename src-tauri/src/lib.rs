@@ -80,6 +80,8 @@ mod desktop_safety;
 mod desktop_agent;
 #[cfg(desktop)]
 mod desktop_live;
+#[cfg(desktop)]
+mod desktop_mcp;
 // 语音 Agent 的 STT/TTS 都建立在 tungstenite + openssl 上，那两个 crate 是桌面专属依赖
 // （见 Cargo.toml 的 `cfg(not(any(android, ios)))` 段）。这里跟着一起门控，否则 Android
 // 目标会在 `cargo check --target aarch64-linux-android` 上找不到 crate。
@@ -708,6 +710,12 @@ pub fn run() {
             #[cfg(desktop)]
             speech::speech_stream_cancel,
             #[cfg(desktop)]
+            speech::desktop_speech_models_list,
+            #[cfg(desktop)]
+            speech::desktop_speech_model_install,
+            #[cfg(desktop)]
+            speech::desktop_speech_model_remove,
+            #[cfg(desktop)]
             desktop_agent::desktop_agent_capabilities,
             #[cfg(desktop)]
             desktop_agent::desktop_agent_start,
@@ -726,7 +734,23 @@ pub fn run() {
             #[cfg(desktop)]
             desktop_agent::desktop_agent_apply_prefs,
             #[cfg(desktop)]
+            desktop_agent::desktop_routines_replay,
+            #[cfg(desktop)]
+            desktop_agent::desktop_insert_answer,
+            #[cfg(desktop)]
+            desktop_agent::desktop_agent_set_exclude_apps,
+            #[cfg(desktop)]
+            desktop_agent::desktop_tasks_list,
+            #[cfg(desktop)]
+            desktop_agent::desktop_task_status,
+            #[cfg(desktop)]
+            desktop_agent::desktop_agent_point,
+            #[cfg(desktop)]
             desktop_capture::desktop_list_running_apps,
+            #[cfg(desktop)]
+            desktop_audio::desktop_audio_list_input_devices,
+            #[cfg(desktop)]
+            desktop_audio::desktop_audio_set_input_device,
             #[cfg(desktop)]
             desktop_memory::desktop_app_notes_list,
             #[cfg(desktop)]
@@ -734,9 +758,33 @@ pub fn run() {
             #[cfg(desktop)]
             desktop_memory::desktop_app_notes_remove,
             #[cfg(desktop)]
+            desktop_memory::desktop_memory_get,
+            #[cfg(desktop)]
+            desktop_memory::desktop_memory_set_enabled,
+            #[cfg(desktop)]
+            desktop_memory::desktop_memory_clear,
+            #[cfg(desktop)]
             desktop_memory::desktop_routines_list,
             #[cfg(desktop)]
             desktop_memory::desktop_routines_delete,
+            #[cfg(desktop)]
+            desktop_memory::desktop_history_list,
+            #[cfg(desktop)]
+            desktop_memory::desktop_history_clear,
+            #[cfg(desktop)]
+            desktop_memory::desktop_history_export_tsv,
+            #[cfg(desktop)]
+            desktop_memory::desktop_consent_status,
+            #[cfg(desktop)]
+            desktop_memory::desktop_consent_accept,
+            #[cfg(desktop)]
+            desktop_memory::desktop_consent_reset,
+            #[cfg(desktop)]
+            desktop_memory::desktop_diagnostic_report,
+            #[cfg(desktop)]
+            native_overlay::desktop_overlay_set_disclosure,
+            #[cfg(desktop)]
+            native_overlay::desktop_command_box_toggle,
             #[cfg(desktop)]
             desktop_live::desktop_live_start,
             #[cfg(desktop)]
@@ -747,6 +795,12 @@ pub fn run() {
             desktop_live::desktop_native_ptt_finish,
             #[cfg(desktop)]
             desktop_live::desktop_native_voice_stop,
+            #[cfg(desktop)]
+            desktop_mcp::desktop_mcp_start,
+            #[cfg(desktop)]
+            desktop_mcp::desktop_mcp_stop,
+            #[cfg(desktop)]
+            desktop_mcp::desktop_mcp_status,
             #[cfg(desktop)]
             voice_gate::voice_classify,
             filelog::log_write,

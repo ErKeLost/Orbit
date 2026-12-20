@@ -1205,7 +1205,24 @@ fn resolve_live_endpoint(
         LiveProtocol::QwenRealtime => {
             let key = desktop_agent::provider_api_key(auth, "qwen")
                 .ok_or_else(|| "未找到通义千问 (qwen) API Key（请在 Orbit 模型设置中配置）".to_string())?;
-            let host = "dashscope.aliyuncs.com".to_string();
+            let models_doc = desktop_agent::read_agent_json("models.json");
+            let custom_base = models_doc
+                .pointer("/providers/qwen/baseUrl")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let host = if let Some(base) = custom_base {
+                let no_scheme = base
+                    .strip_prefix("https://")
+                    .or_else(|| base.strip_prefix("http://"))
+                    .or_else(|| base.strip_prefix("wss://"))
+                    .or_else(|| base.strip_prefix("ws://"))
+                    .unwrap_or(base);
+                let h = no_scheme.split('/').next().unwrap_or("dashscope.aliyuncs.com");
+                h.split(':').next().unwrap_or("dashscope.aliyuncs.com").to_string()
+            } else {
+                "dashscope.aliyuncs.com".to_string()
+            };
             let url = format!("wss://{host}/api-ws/v1/realtime?model={model}");
             Ok(LiveEndpoint {
                 host,
@@ -1239,6 +1256,10 @@ fn build_gemini_bidi_setup(
         "responseModalities": ["AUDIO"],
         "mediaResolution": "MEDIA_RESOLUTION_LOW"
     });
+    let low_model = model.to_ascii_lowercase();
+    if low_model.contains("gemini-live-1") || low_model.contains("gemini-4-live") {
+        gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "low" });
+    }
     if let Some(v) = voice.map(str::trim).filter(|s| !s.is_empty()) {
         gen_cfg["speechConfig"] = json!({
             "voiceConfig": {
@@ -1794,6 +1815,19 @@ struct ActiveLiveHandle {
 static LIVE_GEN: AtomicU64 = AtomicU64::new(0);
 static LIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LIVE_SLOT: OnceLock<tokio::sync::Mutex<Option<ActiveLiveHandle>>> = OnceLock::new();
+static DELEGATE_HANDLES: OnceLock<Mutex<Vec<tokio::task::AbortHandle>>> = OnceLock::new();
+
+fn delegate_handles() -> &'static Mutex<Vec<tokio::task::AbortHandle>> {
+    DELEGATE_HANDLES.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn abort_all_delegates() {
+    if let Ok(mut list) = delegate_handles().lock() {
+        for h in list.drain(..) {
+            h.abort();
+        }
+    }
+}
 
 fn live_slot() -> &'static tokio::sync::Mutex<Option<ActiveLiveHandle>> {
     LIVE_SLOT.get_or_init(|| tokio::sync::Mutex::new(None))
@@ -1816,6 +1850,7 @@ pub fn stop_live_sync() {
 pub async fn stop_live() {
     LIVE_GEN.fetch_add(1, Ordering::AcqRel);
     LIVE_ACTIVE.store(false, Ordering::Release);
+    abort_all_delegates();
     desktop_audio::stop_mic();
     desktop_audio::flush_player();
     if let Some(handle) = live_slot().lock().await.take() {
@@ -1873,6 +1908,14 @@ pub async fn desktop_live_start(
     native_overlay::show(&app)?;
     let _ = tokio::task::spawn_blocking(move || desktop_capture::start_stream_for(false, scoped_pid)).await;
     let _ = crate::killswitch::companion_escape_watch(app.clone(), true);
+
+    // Local-planner egress privacy lock (`safety/egress.py`): refuse connecting to remote Live
+    // endpoints when user's planner is restricted to local-only egress!
+    if let Some(pp) = request.planner_provider.as_deref() {
+        if desktop_agent::is_local_keyless_provider(pp) {
+            return Err("当前已启用本机离线规划器（安全隐私锁），已阻止将屏幕与语音发往云端 Live 服务".into());
+        }
+    }
 
     // Try chosen spec, then Freefall same-company fallbacks (`live/__init__.py:58-67`)
     let candidates = live_fallback_specs(&request.provider_spec);
@@ -1976,7 +2019,7 @@ pub async fn desktop_live_start(
         let refs: Arc<Mutex<HashMap<String, ResolvedTarget>>> = Arc::new(Mutex::new(HashMap::new()));
         let answered: Arc<Mutex<VecDeque<(String, Value)>>> =
             Arc::new(Mutex::new(VecDeque::with_capacity(64)));
-        let tool_handles: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>> =
+        let tool_handles: Arc<Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let cancelled_calls: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
         let barged_calls: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
@@ -2269,8 +2312,18 @@ pub async fn desktop_live_start(
         let mut duplex_said: HashMap<String, String> = HashMap::new();
         let mut prism_item_id = String::new();
         let mut user_stopped = false;
+        let mut resumption_handle_at: Option<Instant> = None;
+        let mut stall_tick = tokio::time::interval(Duration::from_millis(400));
 
         'session: loop {
+            // Freefall 2h Gemini session resumption handle TTL (`7200s`)
+            if resumption_handle_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(7_200)) {
+                resumption_handle = None;
+                resumption_handle_at = None;
+            }
+            if resumption_handle.is_some() && resumption_handle_at.is_none() {
+                resumption_handle_at = Some(Instant::now());
+            }
             // Drain any early events buffered during handshake/reconnect before reading socket
             if let Some(val) = pending_queue.pop_front() {
                 let outcome = handle_inbound_live_json(
@@ -2365,6 +2418,22 @@ pub async fn desktop_live_start(
             }
 
             tokio::select! {
+                _ = stall_tick.tick() => {
+                    if let Ok(mut w) = desktop_audio::mic_watch().lock() {
+                        if w.take_recovered() {
+                            native_overlay::show_say("麦克风音频已恢复");
+                            emit_live(&app_loop, "mic_recovered", true, Some(&provider_label), None, None, None, None);
+                        } else if w.check_stalled() {
+                            native_overlay::show_say("麦克风无音频输入，请检查系统麦克风权限或设备");
+                            emit_live(&app_loop, "mic_stall", true, Some(&provider_label), None, Some("麦克风无音频输入"), None, None);
+                        } else if w.check_auto_stop() && !desktop_agent::has_pending_confirm() {
+                            native_overlay::show_say("麦克风持续 12 秒无输入，已自动停止实时语音");
+                            emit_live(&app_loop, "error", false, Some(&provider_label), None, Some("麦克风持续无输入，已自动停止"), None, None);
+                            user_stopped = true;
+                            break 'session;
+                        }
+                    }
+                }
                 _ = cancel_rx.changed() => {
                     if *cancel_rx.borrow() {
                         user_stopped = true;
@@ -2568,7 +2637,7 @@ pub async fn desktop_live_start(
             .await;
         }
         if let Ok(mut map) = tool_handles.lock() {
-            for (_, h) in map.drain() {
+            for (_, (_, h)) in map.drain() {
                 h.abort();
             }
         }
@@ -2755,7 +2824,7 @@ fn handle_inbound_live_json(
     act_lock: &Arc<tokio::sync::Mutex<()>>,
     refs: &Arc<Mutex<HashMap<String, ResolvedTarget>>>,
     answered: &Arc<Mutex<VecDeque<(String, Value)>>>,
-    tool_handles: &Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    tool_handles: &Arc<Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>>,
     cancelled_calls: &Arc<Mutex<HashSet<String>>>,
     barged_calls: &Arc<Mutex<HashSet<String>>>,
     task_store: &Arc<Mutex<LiveTaskStore>>,
@@ -2996,7 +3065,7 @@ fn handle_inbound_live_json(
                             cc.insert(cid.to_string());
                         }
                         if let Ok(mut map) = tool_handles.lock() {
-                            if let Some(h) = map.remove(cid) {
+                            if let Some((_, h)) = map.remove(cid) {
                                 h.abort();
                             }
                         }
@@ -3672,9 +3741,11 @@ fn handle_inbound_live_json(
     InboundOutcome::Continue
 }
 
-fn cancel_all_running_tools(tool_handles: &Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>) {
+fn cancel_all_running_tools(
+    tool_handles: &Arc<Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>>,
+) {
     if let Ok(mut map) = tool_handles.lock() {
-        for (_, h) in map.drain() {
+        for (_, (_, h)) in map.drain() {
             h.abort();
         }
     }
@@ -3683,16 +3754,16 @@ fn cancel_all_running_tools(tool_handles: &Arc<Mutex<HashMap<String, tokio::task
 fn barge_in_running_tools(
     protocol: LiveProtocol,
     out_tx: &tokio::sync::mpsc::Sender<Message>,
-    tool_handles: &Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    tool_handles: &Arc<Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>>,
     barged_calls: &Arc<Mutex<HashSet<String>>>,
     answered: &Arc<Mutex<VecDeque<(String, Value)>>>,
 ) {
-    let drained: Vec<(String, tokio::task::AbortHandle)> = tool_handles
+    let drained: Vec<(String, (String, tokio::task::AbortHandle))> = tool_handles
         .lock()
         .ok()
         .map(|mut m| m.drain().collect())
         .unwrap_or_default();
-    for (cid, handle) in drained {
+    for (cid, (orig_name, handle)) in drained {
         handle.abort();
         if let Ok(mut b) = barged_calls.lock() {
             b.insert(cid.clone());
@@ -3709,7 +3780,7 @@ fn barge_in_running_tools(
             }
             let out_clone = out_tx.clone();
             tokio::spawn(async move {
-                send_live_tool_response(protocol, &out_clone, &cid, "act", &res).await;
+                send_live_tool_response(protocol, &out_clone, &cid, &orig_name, &res).await;
             });
         }
     }
@@ -3795,7 +3866,7 @@ fn dispatch_live_tool(
     act_lock: Arc<tokio::sync::Mutex<()>>,
     refs: Arc<Mutex<HashMap<String, ResolvedTarget>>>,
     answered: Arc<Mutex<VecDeque<(String, Value)>>>,
-    tool_handles: Arc<Mutex<HashMap<String, tokio::task::AbortHandle>>>,
+    tool_handles: Arc<Mutex<HashMap<String, (String, tokio::task::AbortHandle)>>>,
     cancelled_calls: Arc<Mutex<HashSet<String>>>,
     barged_calls: Arc<Mutex<HashSet<String>>>,
     task_store: Arc<Mutex<LiveTaskStore>>,
@@ -3823,6 +3894,7 @@ fn dispatch_live_tool(
     }
 
     let cid_key = call_id.clone();
+    let cid_key_name = name.clone();
     let handles_inner = tool_handles.clone();
     let active_inner = active_tools.clone();
     let join = tokio::spawn(async move {
@@ -3867,13 +3939,40 @@ fn dispatch_live_tool(
                         .collect(),
                     _ => Vec::new(),
                 };
+                // CRITICAL SECURITY FIX (1:1 Freefall): `draw(...)` MUST ONLY accept draw verbs!
+                let non_draw_line = if is_draw {
+                    lines.iter().find(|l| {
+                        let eff = l
+                            .strip_prefix("ink ")
+                            .or_else(|| l.strip_prefix("INK "))
+                            .unwrap_or(l)
+                            .trim();
+                        let verb = eff.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+                        !freefall_lines::draw::is_any_draw_verb(&verb)
+                            && !matches!(verb.as_str(), "clear" | "erase" | "answer" | "point")
+                    })
+                } else {
+                    None
+                };
                 if lines.is_empty() {
                     json!({ "ok": false, "error": "no lines" })
+                } else if let Some(bad) = non_draw_line {
+                    json!({
+                        "ok": false,
+                        "done": [],
+                        "error": format!("draw tool refuses non-drawing command: {bad}")
+                    })
                 } else if lines.len() > ACT_LINE_LIMIT {
                     json!({
                         "ok": false,
                         "done": [],
                         "error": format!("act accepts at most {ACT_LINE_LIMIT} lines. No lines ran.")
+                    })
+                } else if !is_draw && desktop_capture::shared_ring().held_reason().is_some() {
+                    json!({
+                        "ok": false,
+                        "done": [],
+                        "error": "screen is held for a password or secure field; refused act"
                     })
                 } else {
                     let snap_denials = denials.load(Ordering::Acquire);
@@ -3882,66 +3981,82 @@ fn dispatch_live_tool(
                         json!({ "ok": false, "done": [], "error": QUEUED_AFTER_DENY_ERR })
                     } else {
                         let mode = desktop_agent::current_mode();
-                        let mut done = Vec::new();
-                        let mut err_msg: Option<String> = None;
-                        for raw_line in lines {
-                            let (resolved, frame, ax_elems) = match resolve_semantic_line(
-                                &raw_line,
-                                &refs,
-                                planner_provider.as_deref(),
-                                planner_model.as_deref(),
-                                is_draw,
-                            )
-                            .await
-                            {
-                                Ok(r) => r,
-                                Err(e) => {
-                                    err_msg = Some(e);
-                                    break;
-                                }
-                            };
-                            emit_live(
-                                &app,
-                                "tool",
-                                true,
-                                None,
-                                None,
-                                Some(&raw_line),
-                                None,
-                                Some(if is_draw { "draw" } else { "act" }),
-                            );
-                            match desktop_agent::execute_single_live_line(
-                                &app,
-                                &resolved,
-                                &frame,
-                                &ax_elems,
-                                mode,
-                                confirm_risky,
-                            )
-                            .await
-                            {
-                                Ok(status) => {
-                                    done.push(status);
-                                    // Trigger 2.0 s post-action burst in the frame pump!
-                                    last_act_ms.store(
-                                        start_epoch.elapsed().as_millis() as u64,
-                                        Ordering::Release,
-                                    );
-                                }
-                                Err(e) => {
-                                    if e.starts_with("denied") {
-                                        denials.fetch_add(1, Ordering::AcqRel);
+                        let is_exec = matches!(mode, DesktopMode::Drive | DesktopMode::Background);
+                        // Hold ONE cross-process `ActingLock` across the entire `act` batch (1:1 Freefall)
+                        let batch_lock_res = if !is_draw && is_exec {
+                            crate::desktop_safety::ActingLock::try_acquire().map(Some)
+                        } else {
+                            Ok(None)
+                        };
+                        match batch_lock_res {
+                            Err(e) => json!({ "ok": false, "done": [], "error": e }),
+                            Ok(_batch_lock) => {
+                                let mut done = Vec::new();
+                                let mut err_msg: Option<String> = None;
+                                for raw_line in lines {
+                                    if heard_stop.load(Ordering::Acquire) {
+                                        err_msg = Some(HEARD_STOP_ERR.to_string());
+                                        break;
                                     }
-                                    err_msg = Some(e);
-                                    break;
+                                    let (resolved, frame, ax_elems) = match resolve_semantic_line(
+                                        &raw_line,
+                                        &refs,
+                                        planner_provider.as_deref(),
+                                        planner_model.as_deref(),
+                                        is_draw,
+                                    )
+                                    .await
+                                    {
+                                        Ok(r) => r,
+                                        Err(e) => {
+                                            err_msg = Some(e);
+                                            break;
+                                        }
+                                    };
+                                    emit_live(
+                                        &app,
+                                        "tool",
+                                        true,
+                                        None,
+                                        None,
+                                        Some(&raw_line),
+                                        None,
+                                        Some(if is_draw { "draw" } else { "act" }),
+                                    );
+                                    match desktop_agent::execute_single_live_line_with_lock(
+                                        &app,
+                                        &resolved,
+                                        &frame,
+                                        &ax_elems,
+                                        mode,
+                                        confirm_risky,
+                                        false,
+                                    )
+                                    .await
+                                    {
+                                        Ok(status) => {
+                                            done.push(status);
+                                            last_act_ms.store(
+                                                start_epoch.elapsed().as_millis() as u64,
+                                                Ordering::Release,
+                                            );
+                                        }
+                                        Err(e) => {
+                                            if e.starts_with("denied") {
+                                                denials.fetch_add(1, Ordering::AcqRel);
+                                            }
+                                            err_msg = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                                let fa = front_app();
+                                if let Some(e) = err_msg {
+                                    json!({ "ok": false, "done": done, "error": e, "frontmostApp": fa })
+                                } else {
+                                    json!({ "ok": true, "done": done, "frontmostApp": fa })
                                 }
                             }
-                        }
-                        let fa = front_app();
-                        if let Some(e) = err_msg {
-                            json!({ "ok": false, "done": done, "error": e, "frontmostApp": fa })
-                        } else {
-                            json!({ "ok": true, "done": done, "frontmostApp": fa })
                         }
                     }
                 }
@@ -4144,7 +4259,7 @@ fn dispatch_live_tool(
                             let app_bg = app.clone();
                             let out_bg = out_tx.clone();
                             let store_bg = task_store.clone();
-                            tokio::spawn(async move {
+                            let d_join = tokio::spawn(async move {
                                 let res = desktop_agent::run_task(
                                     app_bg,
                                     DesktopAgentRunRequest {
@@ -4224,6 +4339,9 @@ fn dispatch_live_tool(
                                     }
                                 }
                             });
+                            if let Ok(mut list) = delegate_handles().lock() {
+                                list.push(d_join.abort_handle());
+                            }
                             json!({
                                 "ok": true,
                                 "task_id": tid,
@@ -4305,7 +4423,7 @@ fn dispatch_live_tool(
 
     if !cid_key.is_empty() {
         if let Ok(mut map) = tool_handles.lock() {
-            map.insert(cid_key, join.abort_handle());
+            map.insert(cid_key, (cid_key_name, join.abort_handle()));
         }
     }
 }
@@ -4497,6 +4615,10 @@ pub async fn desktop_native_voice_start(
     let task = tokio::spawn(async move {
         let mut vad = EnergyVad::new(WIRE_SAMPLE_RATE);
         let mut early_task: Option<tokio::task::JoinHandle<Option<String>>> = None;
+        let mut partial_task: Option<tokio::task::JoinHandle<Option<(String, f64, f64)>>> = None;
+        let mut partial_pcm_buf: Vec<i16> = Vec::new();
+        let mut last_partial_probe = Instant::now();
+        let mut accept_partials = false;
         let mut stall_tick = tokio::time::interval(Duration::from_millis(300));
         loop {
             tokio::select! {
@@ -4504,11 +4626,63 @@ pub async fn desktop_native_voice_start(
                     if NATIVE_VOICE_GEN.load(Ordering::Acquire) != my_gen {
                         break;
                     }
-                    #[cfg(target_os = "macos")]
+                    // Cross-platform MicStallWatch (macOS + Windows) with recovery & 12s auto-stop
                     if let Ok(mut w) = desktop_audio::mic_watch().lock() {
-                        if w.check_stalled() {
+                        if w.take_recovered() {
+                            native_overlay::show_say("麦克风音频已恢复");
+                            emit_live(&app_loop, "mic_recovered", true, None, None, None, None, None);
+                        } else if w.check_stalled() {
                             native_overlay::show_say("麦克风无音频输入，请检查系统麦克风权限或设备");
                             emit_live(&app_loop, "mic_stall", true, None, None, Some("麦克风无音频输入"), None, None);
+                        } else if w.check_auto_stop() && !desktop_agent::has_pending_confirm() {
+                            native_overlay::show_say("麦克风持续无输入，已自动停止监听");
+                            desktop_audio::stop_mic();
+                            native_overlay::set_mic_status(false, false);
+                            break;
+                        }
+                    }
+                    // Mid-utterance periodic partial STT + `decide_partial_intent` (`VoicePipeline` parity!)
+                    if is_live_vad
+                        && accept_partials
+                        && partial_task.is_none()
+                        && partial_pcm_buf.len() >= (WIRE_SAMPLE_RATE as usize) * 6 / 10
+                        && last_partial_probe.elapsed() >= Duration::from_millis(750)
+                    {
+                        let cfg_snap = cfg_loop.lock().ok().map(|c| c.clone());
+                        let stt_mode = cfg_snap.as_ref().and_then(|c| c.stt_mode.clone());
+                        let allow_partial = cfg_snap
+                            .as_ref()
+                            .and_then(|c| c.early_transcribe)
+                            .unwrap_or_else(|| speech::is_local_stt_mode(stt_mode.as_deref()));
+                        if allow_partial && crate::desktop_decider::has_remote_decider() {
+                            last_partial_probe = Instant::now();
+                            let pcm_snap = partial_pcm_buf.clone();
+                            partial_task = Some(tokio::spawn(async move {
+                                let text = transcribe_pcm24k(&pcm_snap, stt_mode).await.ok()?;
+                                let clean = text.trim();
+                                if clean.is_empty() {
+                                    return None;
+                                }
+                                let (p_stop, p_complete, _) =
+                                    crate::desktop_decider::decide_partial_intent(clean).await?;
+                                Some((clean.to_string(), p_stop, p_complete))
+                            }));
+                        }
+                    }
+                    if let Some(pt) = partial_task.as_ref() {
+                        if pt.is_finished() {
+                            if let Some(pt_owned) = partial_task.take() {
+                                if let Ok(Some((partial_text, p_stop, _p_complete))) = pt_owned.await {
+                                    if accept_partials && (p_stop >= 0.70 || desktop_audio::is_stop_utterance(&partial_text)) {
+                                        accept_partials = false;
+                                        vad.reset();
+                                        partial_pcm_buf.clear();
+                                        let _ = speech::stop_local_tts();
+                                        desktop_audio::flush_player();
+                                        desktop_agent::stop_active_run("已提前识别停止意图");
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -4517,8 +4691,6 @@ pub async fn desktop_native_voice_start(
                     if NATIVE_VOICE_GEN.load(Ordering::Acquire) != my_gen {
                         break;
                     }
-                    // Acoustic echo gate: unless user enabled headphone barge-in, mute mic during
-                    // TTS playback + 550 ms room reverb tail to prevent speaker echo self-interruption.
                     let headphone_barge_in = cfg_loop
                         .lock()
                         .ok()
@@ -4526,17 +4698,31 @@ pub async fn desktop_native_voice_start(
                         .unwrap_or(false);
                     if !headphone_barge_in && speech::is_tts_busy(Duration::from_millis(550)) {
                         vad.reset();
+                        accept_partials = false;
+                        partial_pcm_buf.clear();
                         if let Some(t) = early_task.take() {
+                            t.abort();
+                        }
+                        if let Some(t) = partial_task.take() {
                             t.abort();
                         }
                         continue;
                     }
+                    if accept_partials && partial_pcm_buf.len() < (WIRE_SAMPLE_RATE as usize) * 8 {
+                        partial_pcm_buf.extend_from_slice(&chunk);
+                    }
                     for ev in vad.feed(&chunk) {
                         match ev {
-                            VadEvent::Start { .. } => {
+                            VadEvent::Start { pre_roll } => {
                                 if let Some(t) = early_task.take() {
                                     t.abort();
                                 }
+                                if let Some(t) = partial_task.take() {
+                                    t.abort();
+                                }
+                                accept_partials = true;
+                                partial_pcm_buf = pre_roll;
+                                last_partial_probe = Instant::now();
                                 if headphone_barge_in || !desktop_agent::is_running() {
                                     let _ = speech::stop_local_tts();
                                     desktop_audio::flush_player();
@@ -4550,19 +4736,33 @@ pub async fn desktop_native_voice_start(
                             }
                             VadEvent::Early { pcm } => {
                                 let cfg = cfg_loop.lock().ok().map(|c| c.clone());
-                                if cfg.as_ref().and_then(|c| c.early_transcribe).unwrap_or(true) {
-                                    let stt_mode = cfg.and_then(|c| c.stt_mode);
+                                let stt_mode = cfg.as_ref().and_then(|c| c.stt_mode.clone());
+                                let allow_early = cfg
+                                    .as_ref()
+                                    .and_then(|c| c.early_transcribe)
+                                    .unwrap_or_else(|| speech::is_local_stt_mode(stt_mode.as_deref()));
+                                if allow_early {
                                     early_task = Some(tokio::spawn(async move {
                                         transcribe_pcm24k(&pcm, stt_mode).await.ok().filter(|s| !s.is_empty())
                                     }));
                                 }
                             }
                             VadEvent::NoiseEscaped => {
+                                accept_partials = false;
+                                partial_pcm_buf.clear();
                                 if let Some(t) = early_task.take() {
+                                    t.abort();
+                                }
+                                if let Some(t) = partial_task.take() {
                                     t.abort();
                                 }
                             }
                             VadEvent::End { pcm } => {
+                                accept_partials = false;
+                                partial_pcm_buf.clear();
+                                if let Some(t) = partial_task.take() {
+                                    t.abort();
+                                }
                                 if pcm.len() < CHUNK_SAMPLES * 2 || !desktop_audio::heard_speech(&pcm, WIRE_SAMPLE_RATE) {
                                     if let Some(t) = early_task.take() {
                                         t.abort();
@@ -4651,13 +4851,29 @@ async fn transcribe_pcm24k(pcm24k: &[i16], stt_mode: Option<String>) -> Result<S
     let pcm16k = desktop_audio::resample_pcm16(pcm24k, WIRE_SAMPLE_RATE, 16_000);
     let wav = desktop_audio::encode_wav_pcm16(&pcm16k, 16_000);
     let b64 = base64::engine::general_purpose::STANDARD.encode(&wav);
-    let res = speech::transcribe_audio(b64, Some("audio/wav".into()), stt_mode).await?;
-    Ok(res
-        .get("text")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_string())
+    match speech::transcribe_audio(b64, Some("audio/wav".into()), stt_mode).await {
+        Ok(res) => {
+            let txt = res
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if !txt.is_empty() {
+                return Ok(txt);
+            }
+            if let Some(local) = speech::try_transcribe_local_fallback(&wav).await {
+                return Ok(local);
+            }
+            Ok(String::new())
+        }
+        Err(err) => {
+            if let Some(local) = speech::try_transcribe_local_fallback(&wav).await {
+                return Ok(local);
+            }
+            Err(err)
+        }
+    }
 }
 
 async fn handle_native_transcript(app: AppHandle, text: String, cfg: Option<NativeVoiceConfig>) {
@@ -4736,13 +4952,20 @@ async fn handle_native_transcript(app: AppHandle, text: String, cfg: Option<Nati
             return;
         }
         if crate::desktop_decider::has_remote_decider() {
-            if let Some((p, via)) = crate::desktop_decider::decide_addressed_to_agent(trimmed).await {
-                if p < 0.50 {
+            match crate::desktop_decider::decide_addressed_to_agent(trimmed).await {
+                Some((p, via)) if p < 0.50 => {
                     log::info!(
                         "[desktop-live] native-vad ignored bystander speech p={p:.2} via={via} text={trimmed:?}"
                     );
                     return;
                 }
+                None => {
+                    log::info!(
+                        "[desktop-live] native-vad bystander gate unavailable (fail-closed) text={trimmed:?}"
+                    );
+                    return;
+                }
+                _ => {}
             }
         }
     }
@@ -4796,6 +5019,10 @@ mod tests {
                 py: 500.0,
                 pw: 80.0,
                 ph: 30.0,
+                enabled: true,
+                dialog: None,
+                ancestor: None,
+                identifier: None,
             },
             AxElementItem {
                 id: 2,
@@ -4806,6 +5033,10 @@ mod tests {
                 py: 300.0,
                 pw: 80.0,
                 ph: 30.0,
+                enabled: true,
+                dialog: None,
+                ancestor: None,
+                identifier: None,
             },
             AxElementItem {
                 id: 3,
@@ -4816,6 +5047,10 @@ mod tests {
                 py: 120.0,
                 pw: 160.0,
                 ph: 20.0,
+                enabled: true,
+                dialog: None,
+                ancestor: None,
+                identifier: None,
             },
             AxElementItem {
                 id: 4,
@@ -4826,6 +5061,10 @@ mod tests {
                 py: 180.0,
                 pw: 160.0,
                 ph: 20.0,
+                enabled: true,
+                dialog: None,
+                ancestor: None,
+                identifier: None,
             },
         ];
         // Transient dialog button wins over background button with identical name!
@@ -4914,6 +5153,10 @@ mod tests {
                 py: 10.0,
                 pw: 50.0,
                 ph: 20.0,
+                enabled: true,
+                dialog: None,
+                ancestor: None,
+                identifier: None,
             }],
         );
         assert!(ctx.contains("Active app: Safari"));
