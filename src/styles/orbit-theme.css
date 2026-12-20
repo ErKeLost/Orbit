@@ -2039,45 +2039,6 @@ header[data-tauri-drag-region] button {
  * settled, so opening a long conversation does not replay every entrance.
  */
 
-/* Three quiet pulses beside Working / Working for Ns. */
-.agent-chat-typing {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: 3px;
-  padding-left: 1px;
-}
-
-.agent-chat-typing-dot {
-  width: 3px;
-  height: 3px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--color-content) 55%, transparent);
-  opacity: 0.55;
-  animation: orbit-typing-dot 1.2s ease-in-out infinite;
-}
-
-.agent-chat-typing-dot:nth-child(2) {
-  animation-delay: 160ms;
-}
-
-.agent-chat-typing-dot:nth-child(3) {
-  animation-delay: 320ms;
-}
-
-@keyframes orbit-typing-dot {
-  0%,
-  60%,
-  100% {
-    opacity: 0.3;
-    transform: translateY(0);
-  }
-  30% {
-    opacity: 1;
-    transform: translateY(-2px);
-  }
-}
-
 /* Work rows arrive with the run; a tool's spinner gives way to its icon softly. */
 @media (prefers-reduced-motion: no-preference) {
   .transcript-turn-live .zen-phase-group,
@@ -2157,7 +2118,6 @@ header[data-tauri-drag-region] button {
   .zen-phase-step[data-entering]::after,
   .zen-tool-spin,
   .zen-thinking-pulse,
-  .agent-chat-typing-dot,
   .orbit-expand-in,
   .orbit-settle-in,
   .orbit-code-settle {

@@ -50,6 +50,7 @@
       html,
       body {
         margin: 0;
+        width: 100%;
         height: 100%;
         background: var(--bg);
         color: var(--ink);
@@ -164,15 +165,15 @@
       .ring-b .comet.head { opacity: 0.8; }
 
       /* A 环顺时针：三层的头都落在前进方向的前端，所以偏移量依次差 (64 − 长度)。 */
-      .ring-a .front .comet { animation: comet-a-tail 3.4s linear infinite; }
-      .ring-a .front .comet.mid { animation-name: comet-a-mid; }
-      .ring-a .front .comet.head { animation-name: comet-a-head; }
-      .ring-a .back .comet { animation: comet-a-tail 3.4s linear infinite; animation-delay: -1.7s; }
-      .ring-a .back .comet.mid { animation-name: comet-a-mid; }
-      .ring-a .back .comet.head { animation-name: comet-a-head; }
+      .front .ring-a .comet { animation: comet-a-tail 3.4s linear infinite; }
+      .front .ring-a .comet.mid { animation-name: comet-a-mid; }
+      .front .ring-a .comet.head { animation-name: comet-a-head; }
+      .back .ring-a .comet { animation: comet-a-tail 3.4s linear infinite; animation-delay: -1.7s; }
+      .back .ring-a .comet.mid { animation-name: comet-a-mid; }
+      .back .ring-a .comet.head { animation-name: comet-a-head; }
       /* B 环逆时针、更慢：前进方向是弧的起点，三层的头都落在起点，偏移量相同。 */
-      .ring-b .front .comet { animation: comet-b 5.6s linear infinite; }
-      .ring-b .back .comet { animation: comet-b 5.6s linear infinite; animation-delay: -2.8s; }
+      .front .ring-b .comet { animation: comet-b 5.6s linear infinite; }
+      .back .ring-b .comet { animation: comet-b 5.6s linear infinite; animation-delay: -2.8s; }
 
       /* 几颗小星，像徽标里那几颗一样眨。 */
       .spark {

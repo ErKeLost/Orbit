@@ -416,7 +416,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
       ];
       // 空闲发送（含懒启动占位连接，0ms 上屏、无骨架屏）和 follow-up 话一发出就先在会话里出现
       // （pi 确认时原地替换；撤回或发送失败再消失）。steer 不画气泡：它要等当前工具调用结束才到
-      // 模型手里，在那之前它就是 composer 顶部排队条里那一行（「当前步骤结束后插入」+ 撤回），
+      // 模型手里，在那之前它就是 composer 顶部排队条里那一行（文字 + 撤回），
       // 画成气泡就和已经送达的没法区分。
       const showPreview = showsOptimisticPreview(running ? streamingBehavior : undefined, previewContent.length);
       if (showPreview) {
@@ -537,7 +537,6 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
             <MessageQueueView
               steering={queue.steering}
               followUp={queue.followUp}
-              running={running}
               shown={shownQueue}
               onSteer={(text) => void steerFollowUp(text, target).catch(report)}
               onClear={() => void recallQueue(target).catch(report)}

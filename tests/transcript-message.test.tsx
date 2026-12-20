@@ -313,8 +313,8 @@ describe("assistant turns", () => {
     // 默认收着；折行上也不再拼一句尾啜摘要。
     expect(html).toContain('aria-expanded="true"');
     expect(html).toContain("zen-fold-rail");
-    // 等待中的计时行带着三个呼吸点，停下来的回合不再有。
-    expect(html).toContain("agent-chat-typing-dot");
+    // 计时行不再带三个呼吸点：shimmer 已经说明它在跑，点只是多一层重绘。
+    expect(html).not.toContain("agent-chat-typing-dot");
     // 步骤（thinking + bash）在第二层默认收起：计时行下显示摘要行，细节要展开才看。
     expect(text(html)).toContain("正在运行命令");
     expect(html).toContain('aria-label="展开 正在运行命令 的步骤"');

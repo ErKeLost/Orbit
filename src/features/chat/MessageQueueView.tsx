@@ -9,32 +9,29 @@ import { pendingQueueRows } from "./composerModel";
  * This strip is only for messages that are **not** in the conversation yet.
  * A follow-up (and an idle prompt) is drawn as a bubble the moment it is sent,
  * so it is filtered out here (see `shown`). A steer is not: until pi hands it to
- * the model after the current tool call, this row — the words, 「当前步骤结束
- * 后插入」 and the recall — is the only thing on screen showing it. Beyond that,
- * what is left is what nothing else shows: messages queued from another device,
- * or by an extension that never went through this composer.
+ * the model after the current tool call, this row — the words and the recall —
+ * is the only thing on screen showing it. Beyond that, what is left is what
+ * nothing else shows: messages queued from another device, or by an extension
+ * that never went through this composer.
  *
  * "Steer" promotes a follow-up; the trash removes the whole queue back into the
  * draft (Pi has no per-item delete), so it is one control per row rather than a
  * fake per-item delete.
  *
- * `running` makes the wording honest: steering messages are only consumed by a
- * turn that is actually running. Once the turn has settled, the row is not
- * 「正在引导」 — it goes out at the start of the next turn, so say that instead
- * of showing progress that is not happening.
+ * The leading icon is all a row says about timing (a steer waits for the current
+ * tool call, a follow-up for the end of the turn). There is no 「当前步骤结束后
+ * 插入」 tail on the row — just the words and their controls.
  */
 
 export function MessageQueueView({
   steering,
   followUp,
-  running,
   shown,
   onSteer,
   onClear,
 }: {
   steering: string[];
   followUp: string[];
-  running?: boolean;
   /** 已经在会话里画出气泡的文字：它们不属于这一行。 */
   shown?: readonly string[];
   onSteer?: (text: string) => void;
@@ -42,7 +39,6 @@ export function MessageQueueView({
 }) {
   const rows = pendingQueueRows(steering, followUp, shown);
   if (rows.length === 0) return null;
-  const inFlight = running !== false;
   return (
     <div role="group" aria-label="排队中的消息" className="border-b border-line px-2 py-1" data-message-queue>
       <ul className="max-h-32 overflow-y-auto overscroll-contain">
@@ -57,7 +53,6 @@ export function MessageQueueView({
             <p className="min-w-0 flex-1 truncate text-sm leading-5 text-ink-2" title={row.text.length > 200 ? `${row.text.slice(0, 200)}…` : row.text}>
               {row.text.trim() || "附件"}
             </p>
-            <span className="shrink-0 text-2xs text-ink-3">{row.kind === "steer" ? (inFlight ? "当前步骤结束后插入" : "下一轮开始时插入") : "本轮结束后送出"}</span>
             {row.kind === "followUp" && onSteer ? (
               <button
                 type="button"

@@ -207,17 +207,6 @@ function TurnRow({ folded, children, contentClassName = "pb-1" }: { folded: bool
   );
 }
 
-/** Three quiet pulses that say "still working" beside an elapsed timer. */
-function TypingDots() {
-  return (
-    <span aria-hidden className="agent-chat-typing">
-      <span className="agent-chat-typing-dot" />
-      <span className="agent-chat-typing-dot" />
-      <span className="agent-chat-typing-dot" />
-    </span>
-  );
-}
-
 function useElapsed(startedAt: number | undefined, running: boolean) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -246,10 +235,7 @@ function WorkFoldLine({
   onToggle: () => void;
 }) {
   const label = live ? (
-    <span className="flex min-w-0 flex-1 items-center gap-1.5">
-      {title}
-      <TypingDots />
-    </span>
+    <span className="flex min-w-0 flex-1 items-center">{title}</span>
   ) : (
     <span className={`min-w-0 flex-1 truncate font-sans text-sm text-ink-3 transition-colors duration-200 group-hover:text-ink-1${settle ? " orbit-settle-in" : ""}`}>{title}</span>
   );
@@ -1485,7 +1471,6 @@ export function InitialWorking({ startedAt, compacting }: {
       <Shimmer className="min-w-0 truncate font-sans text-sm" duration={1.6}>
         {status}
       </Shimmer>
-      <TypingDots />
     </div>
   );
 }
