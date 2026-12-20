@@ -1,5 +1,5 @@
 import { readLocalState, writeLocalState } from "./local-state"
-import { owningProject } from "./worktree-projects"
+import { isLegacyShadowWorktreePath, owningProject } from "./worktree-projects"
 import { create } from "zustand"
 
 export type Project = {
@@ -189,6 +189,7 @@ export function mergeProjects(existing: Project[], paths: string[]): Project[] {
   }))
   for (const raw of paths) {
     const path = trimPath(raw)
+    if (!path || isLegacyShadowWorktreePath(path)) continue
     const key = normalizeProjectPath(path)
     if (!all.has(key)) all.set(key, normalizeProject({ path, name: pathFolderName(path) }))
   }
@@ -201,6 +202,7 @@ export function reconcileWorktreeProjects(projects: Project[]): Project[] {
   const resolved = new Map<string, Project>()
   for (const project of projects) {
     const owner = owningProject(project.path)
+    if (isLegacyShadowWorktreePath(owner)) continue
     const key = normalizeProjectPath(owner)
     if (resolved.has(key)) continue
     resolved.set(key, originals.get(key) ?? {
@@ -253,9 +255,12 @@ function load(): Project[] {
   try {
     const value = JSON.parse(readLocalState(PROJECTS_KEY) ?? readLocalState(LEGACY_PROJECTS_KEY) ?? "[]")
     if (!Array.isArray(value)) return []
-    return value
+    const parsed = value
       .filter((item): item is Project => Boolean(item && typeof item.path === "string" && typeof item.name === "string"))
       .map(normalizeProject)
+    const cleaned = parsed.filter(project => !isLegacyShadowWorktreePath(project.path))
+    if (cleaned.length !== parsed.length) persist(cleaned)
+    return cleaned
   } catch {
     return []
   }

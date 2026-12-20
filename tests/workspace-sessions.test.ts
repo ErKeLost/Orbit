@@ -28,6 +28,9 @@ type Model = {
   openGates: Array<() => void>
   /** 模拟进程起不来：真实实现里 `startConnection` 先登记连接、失败再摘掉并标 offline。 */
   failOpen: boolean
+  /** 只让特定 cwd 起不来（模拟不存在的旧目录）。 */
+  failCwd?: string
+  reported: unknown[]
   unreadableSession?: string
   emptySession?: string
   missingFile?: string
@@ -37,7 +40,7 @@ type Model = {
   closing: Map<string, Promise<void>>
 }
 
-const model: Model = { connections: new Map(), snapshots: new Map(), projectActive: new Map(), sessionOwners: new Map(), closed: [], opened: [], deferClose: false, releaseClose: null, deferOpen: false, openGates: [], failOpen: false, closing: new Map() }
+const model: Model = { connections: new Map(), snapshots: new Map(), projectActive: new Map(), sessionOwners: new Map(), closed: [], opened: [], deferClose: false, releaseClose: null, deferOpen: false, openGates: [], failOpen: false, reported: [], closing: new Map() }
 const fresh = (): Snap => ({ connection: "offline", transcript: { messages: [], running: false, compacting: false }, dialogs: [], state: null })
 const snap = (id: string) => model.snapshots.get(id) ?? fresh()
 const patch = (id: string, value: Partial<Snap>) => model.snapshots.set(id, { ...snap(id), ...value })
@@ -101,10 +104,10 @@ mock.module("../src/lib/rpc", () => ({
     model.connections.set(id, { cwd })
     model.opened.push(id)
     if (model.deferOpen) await new Promise<void>((resolve) => { model.openGates.push(resolve) })
-    if (model.failOpen) {
+    if (model.failOpen || model.failCwd === cwd) {
       model.connections.delete(id)
       patch(id, { connection: "offline" } as Partial<Snap>)
-      throw new Error("连接失败")
+      throw new Error(model.failCwd === cwd ? "工作目录不可用：No such file or directory (os error 2)" : "连接失败")
     }
     const s = snap(id)
     s.connection = "online"
@@ -154,7 +157,7 @@ mock.module("../src/lib/rpc", () => ({
     transcript?.messages.find(item => item.message.role === "user")?.message.content as string | undefined,
   workspaceConnectionIds: () => [...model.connections.keys()],
   transcriptOwner: (id: string) => model.unconfirmedPreview === id ? { pending: true } : undefined,
-  report() {},
+  report(error: unknown) { model.reported.push(error) },
   async connect() {},
   async syncConfiguredProjectRoots() {},
   mobileRuntime: () => false,
@@ -165,7 +168,7 @@ const { useShell, HOME_WORKSPACE_ID, newHomeWorkspace } = await import("../src/f
 
 function reset(cwd = "/p") {
   model.connections.clear(); model.snapshots.clear(); model.projectActive.clear(); model.sessionOwners.clear(); model.closing.clear(); model.closed.length = 0; model.opened.length = 0
-  model.deferClose = false; model.releaseClose = null; model.deferOpen = false; model.openGates = []; model.failOpen = false; model.returnHostId = false
+  model.deferClose = false; model.releaseClose = null; model.deferOpen = false; model.openGates = []; model.failOpen = false; model.failCwd = undefined; model.reported.length = 0; model.returnHostId = false
   model.unreadableSession = undefined; model.emptySession = undefined; model.missingFile = undefined; model.failPrompt = false; model.unconfirmedPreview = undefined
   currentCwd = cwd
   useShell.setState({
@@ -711,6 +714,33 @@ describe("多 session 后台运行", () => {
     expect(useShell.getState().activeWorkspaceId).toBe(aTabId)
     expect(useWorkspace.getState().connectionId).toBe(aConn)
     expect(alive()).toEqual([aConn])
+  })
+
+  test("openSession 遇到失效目录时回滚原项目范围，不留下幽灵项目也不重复报错", async () => {
+    const tabs = useWorkspaceTabs()
+    await tabs.show(HOME_WORKSPACE_ID)
+    model.opened.length = 0
+    model.failCwd = "/missing/ghost-project"
+
+    await expect(
+      tabs.openSession({ path: "/p/broken.jsonl", cwd: "/missing/ghost-project" }),
+    ).rejects.toThrow("工作目录不可用")
+
+    expect(useWorkspace.getState().cwd).toBe("/p")
+    expect(useShell.getState().activeWorkspaceId).toBe(HOME_WORKSPACE_ID)
+    expect(useShell.getState().workspaces.some(w => w.cwd === "/missing/ghost-project")).toBe(false)
+    // 只尝试过一次失效目录连接，回滚不会对失效目录再次起连接或重复 report。
+    expect(model.opened.filter(id => id.startsWith("/missing/ghost-project#"))).toHaveLength(1)
+    expect(model.reported).toEqual([])
+  })
+
+  test("openSession 遇到旧版 shadow-git 工作树路径时自动回落到当前项目", async () => {
+    const tabs = useWorkspaceTabs()
+    const legacy = "/Users/erkelost/Library/Application Support/ai.pi.gui/shadow-git/v3/worktrees/b2eb5776/90fc2570f2241936"
+    await tabs.openSession({ path: "/p/legacy.jsonl", cwd: legacy })
+
+    expect(useWorkspace.getState().cwd).toBe("/p")
+    expect(model.opened.every(id => id.startsWith("/p#"))).toBe(true)
   })
 
   test("openBackground 不把别的项目的连接写成这个项目的路由", async () => {

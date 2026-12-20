@@ -1,4 +1,4 @@
-import { owningProject, rememberWorktreeProjects } from "../lib/worktree-projects";
+import { isLegacyShadowWorktreePath, owningProject, rememberWorktreeProjects } from "../lib/worktree-projects";
 import { useCallback, useEffect, useRef, useState, type Dispatch, type SetStateAction } from "react";
 import { readKeepAwake, writeKeepAwake } from "../lib/desktop-integration";
 import { saveFileDraft } from "../lib/file-save";
@@ -65,7 +65,7 @@ function scopeFor(cwd: string, home: string): WorkspaceMode {
 /** `snapshot.connections` without the home scope: it is not a project. */
 function projectPaths(paths: readonly string[], home: string): string[] {
   const root = home ? normalizeProjectPath(home) : "";
-  return paths.filter(path => !root || normalizeProjectPath(path) !== root);
+  return paths.filter(path => !isLegacyShadowWorktreePath(path) && (!root || normalizeProjectPath(path) !== root));
 }
 
 export function useWorkspaceBootstrap() {
@@ -276,8 +276,9 @@ export function useWorkspaceBootstrap() {
       setDesktopScope(homeDir, "home");
       return;
     }
-    const storedPath = readLocalState("pi-gui.cwd");
-    const savedProjects = useProjects.getState().projects;
+    const rawStoredPath = readLocalState("pi-gui.cwd");
+    const storedPath = rawStoredPath && !isLegacyShadowWorktreePath(rawStoredPath) ? rawStoredPath : "";
+    const savedProjects = useProjects.getState().projects.filter(project => !isLegacyShadowWorktreePath(project.path));
     if (!storedPath && savedProjects.length === 0) {
       // 全新启动：没有项目也没有历史时，直接落在主目录对话（home 模式），
       // 不把用户挡在「还没有项目」的空状态前。主目录找不到时才保持空态。
@@ -288,7 +289,16 @@ export function useWorkspaceBootstrap() {
       useWorkspace.getState().set({ cwd: "", workspaceMode: "project" });
       return;
     }
-    const path = (storedPath ? normalizeProjectPath(storedPath) : "") || savedProjects[0]?.path || normalizeProjectPath(discovery.data.cwd);
+    const candidate = (storedPath ? normalizeProjectPath(storedPath) : "") || savedProjects[0]?.path || normalizeProjectPath(discovery.data.cwd);
+    const path = isLegacyShadowWorktreePath(candidate) ? (savedProjects[0]?.path || homeDir) : candidate;
+    if (!path) {
+      useWorkspace.getState().set({ cwd: "", workspaceMode: "project" });
+      return;
+    }
+    if (homeDir && normalizeProjectPath(path) === normalizeProjectPath(homeDir)) {
+      setDesktopScope(homeDir, "home");
+      return;
+    }
     useProjects.getState().add([owningProject(path)]);
     setDesktopScope(path, "project");
   }, [runtimeTarget, discovery.data]);

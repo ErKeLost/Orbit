@@ -4,7 +4,7 @@ import { useArchivedSessionPaths } from "../../../lib/session-archive";
 import { useWorkspace } from "../../../lib/store";
 import type { Session } from "../../../lib/protocol";
 import { report } from "../../../lib/rpc";
-import { owningProject, useWorktreeProjects } from "../../../lib/worktree-projects";
+import { isLegacyShadowWorktreePath, owningProject, useWorktreeProjects } from "../../../lib/worktree-projects";
 import { useWorkspaceTabs } from "../use-workspace-tabs";
 
 export type RailSession = { session: Session; project: string };
@@ -39,9 +39,12 @@ export function useRailSessions() {
 
   const tabs = useWorkspaceTabs();
   const openSession = useCallback((session: Session, scope = session.cwd) => {
-    const loose = homeDir && sessionPathKey(scope) === sessionPathKey(homeDir) && owningProject(session.cwd) === session.cwd;
-    void tabs.openSession({ path: session.path, cwd: loose ? homeDir : session.cwd || scope, worktree: session.worktree }).catch(report);
-  }, [homeDir, tabs]);
+    const sessionCwd = session.cwd && !isLegacyShadowWorktreePath(session.cwd) ? session.cwd : "";
+    const safeScope = scope && !isLegacyShadowWorktreePath(scope) ? scope : "";
+    const targetCwd = sessionCwd || safeScope || projectCwd || homeDir;
+    const loose = homeDir && sessionPathKey(safeScope || scope) === sessionPathKey(homeDir) && owningProject(targetCwd) === targetCwd;
+    void tabs.openSession({ path: session.path, cwd: loose ? homeDir : targetCwd, worktree: session.worktree }).catch(report);
+  }, [homeDir, projectCwd, tabs]);
 
   return { cwd, homeDir, owners, projectCwd, sessionRoots, railSessions, listedPaths, liveSessions, openSession };
 }

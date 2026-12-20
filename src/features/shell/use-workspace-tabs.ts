@@ -4,7 +4,7 @@ import { isQueuedPreview } from "../../lib/protocol/grouping";
 import { isSessionBusy, useWorkspace, type WorkspaceMode } from "../../lib/store";
 import { invoke } from "../../lib/native";
 import { normalizeProjectPath, sessionPathKey } from "../../lib/projects";
-import { isManagedWorktree, owningProject, rememberWorktreeProjects } from "../../lib/worktree-projects";
+import { isLegacyShadowWorktreePath, isManagedWorktree, owningProject, rememberWorktreeProjects } from "../../lib/worktree-projects";
 import { useArchivedSessionPaths } from "../../lib/session-archive";
 import {
   cachedPreviewTranscript,
@@ -756,9 +756,14 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string; 
     }
     return;
   }
-  const rawCwd = session.cwd ?? useWorkspace.getState().cwd;
+  const previousWorkspace = useWorkspace.getState();
+  const previousCwd = previousWorkspace.cwd;
+  const previousMode = previousWorkspace.workspaceMode;
+  const previousActiveId = shell.activeWorkspaceId;
+  const rawSessionCwd = session.cwd && !isLegacyShadowWorktreePath(session.cwd) ? session.cwd : "";
+  const rawCwd = rawSessionCwd || previousCwd;
   const cwd = rawCwd ? normalizeProjectPath(rawCwd) : "";
-  const homeDir = useWorkspace.getState().homeDir;
+  const homeDir = previousWorkspace.homeDir;
   const mode: WorkspaceMode = sameProject(cwd, homeDir) ? "home" : "project";
 
   // 首页同范围且会话没有活连接时，复用首页连接切过去，再升格成标签页。
@@ -813,8 +818,38 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string; 
     await tracked;
     if (await sessionOpenFellBack(connectionId, session.path)) throw new Error("无法打开原会话，请从侧栏重新选择。");
   } catch (error) {
-    const current = useShell.getState().workspaces.find(item => item.id === workspace.id);
-    if (current?.connectionId === connectionId) await close(workspace.id).catch(report);
+    const latestShell = useShell.getState();
+    const current = latestShell.workspaces.find(item => item.id === workspace.id);
+    if (current?.connectionId === connectionId) {
+      const wasActive = latestShell.activeWorkspaceId === workspace.id;
+      const canRestorePrevious = Boolean(previousCwd && !sameProject(previousCwd, cwd));
+      const previousTab = previousActiveId && previousActiveId !== workspace.id && previousActiveId !== HOME_WORKSPACE_ID
+        ? latestShell.workspaces.find(item => item.id === previousActiveId)
+        : undefined;
+      if (wasActive && canRestorePrevious) {
+        // 打开失败时立即回滚到原工作目录，避免失效目录留在全局投影、写入持久化或把侧栏污染成幽灵项目，
+        // 也不再拿同一份失效目录去拉起首页连接导致重复报错。
+        setDesktopScope(previousCwd, previousMode);
+        transitions.markClosing(connectionId);
+        latestShell.closeWorkspace(workspace.id);
+        try {
+          if (previousTab) await show(previousTab.id).catch(() => undefined);
+          else await showHomeScope(previousCwd, previousMode).catch(() => undefined);
+        } finally {
+          await retireConnection(connectionId, "工作区已关闭");
+        }
+      } else if (wasActive && previousTab && hasWorkspaceConnection(previousTab.connectionId)) {
+        transitions.markClosing(connectionId);
+        latestShell.closeWorkspace(workspace.id);
+        try {
+          await show(previousTab.id).catch(() => undefined);
+        } finally {
+          await retireConnection(connectionId, "工作区已关闭");
+        }
+      } else {
+        await close(workspace.id).catch(() => undefined);
+      }
+    }
     throw error;
   }
   if (mode === "project") void syncConfiguredProjectRoots(cwd, connectionId).catch(() => undefined);

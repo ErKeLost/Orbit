@@ -813,6 +813,17 @@ pub async fn pi_connect(
             ensure_mcp_auto_codemode_default(&runtime.agent_dir)?;
             let pi = runtime.pi.clone();
             let node = runtime.node.clone();
+            if let Some(raw_session) = session_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                if let Err(error) =
+                    crate::sessions::repair_missing_session_cwd(Path::new(raw_session), &path)
+                {
+                    log::warn!("启动会话前修复工作目录失败：{error}");
+                }
+            }
             let initial_session =
                 usable_initial_session(session_path.as_deref(), &path, &runtime.launch_args);
             let mut command = pi_rpc_command(&runtime, &path, initial_session.as_deref());
@@ -908,6 +919,23 @@ pub async fn pi_connect(
 
 #[tauri::command(async)]
 pub fn pi_send(project: String, command: Value, state: State<'_, Bridge>) -> Result<(), String> {
+    if command.get("type").and_then(Value::as_str) == Some("switch_session") {
+        if let Some(session_path) = command
+            .get("sessionPath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            if let Some((_, worker_cwd)) = state.resolve(&project) {
+                if let Err(error) = crate::sessions::repair_missing_session_cwd(
+                    Path::new(session_path),
+                    Path::new(&worker_cwd),
+                ) {
+                    log::warn!("切换会话前修复工作目录失败：{error}");
+                }
+            }
+        }
+    }
     state.send(&project, command)
 }
 

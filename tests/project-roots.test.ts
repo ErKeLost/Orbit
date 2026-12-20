@@ -14,6 +14,7 @@ import {
   type Project,
 } from "../src/lib/projects"
 import {
+  isLegacyShadowWorktreePath,
   isManagedWorktree,
   owningProject,
   rememberWorktreeProjects,
@@ -48,6 +49,19 @@ test("worktree ownership matches Windows verbatim paths, slashes, and drive casi
   } finally {
     useWorktreeProjects.setState(previous, true)
   }
+})
+
+test("legacy shadow-git worktree paths are detected and stripped from project registries", () => {
+  const macShadow = "/Users/erkelost/Library/Application Support/ai.pi.gui/shadow-git/v3/worktrees/b2eb5776/90fc2570f2241936"
+  const winShadow = "C:\\Users\\dev\\AppData\\Roaming\\ai.pi.gui\\shadow-git\\v3\\worktrees\\b2eb5776\\90fc2570f2241936"
+  expect(isLegacyShadowWorktreePath(macShadow)).toBe(true)
+  expect(isLegacyShadowWorktreePath(winShadow)).toBe(true)
+  expect(isLegacyShadowWorktreePath("/Users/work/pi-gui")).toBe(false)
+  expect(isLegacyShadowWorktreePath("/Users/erkelost/.pi/agent/worktrees/bucket/id")).toBe(false)
+
+  const existing = [{ path: "/Users/work/pi-gui", name: "pi-gui" }]
+  expect(mergeProjects(existing, [macShadow, winShadow])).toEqual(existing)
+  expect(reconcileWorktreeProjects([...existing, { path: macShadow, name: "90fc2570f2241936" }])).toEqual(existing)
 })
 
 const project = (path: string, roots?: string[]): Project => ({

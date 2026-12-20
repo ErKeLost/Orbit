@@ -745,6 +745,257 @@ fn fallback_mtime_ms(stamp: Option<FileStamp>) -> i64 {
     })
 }
 
+/// 识别已废弃的 Shadow Git V2/V3 影子工作树路径（`.../shadow-git/[v2|v3/]worktrees/...`）。
+/// v1.0.163 移除 Shadow Git 后，这类历史目录已不存在，不能再作为工作目录或项目注册。
+pub(crate) fn is_legacy_shadow_worktree_path(path: &str) -> bool {
+    let segments: Vec<&str> = path
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    segments.windows(2).any(|pair| {
+        pair[0].eq_ignore_ascii_case("shadow-git") && pair[1].eq_ignore_ascii_case("worktrees")
+    }) || segments.windows(3).any(|triple| {
+        triple[0].eq_ignore_ascii_case("shadow-git")
+            && (triple[1].eq_ignore_ascii_case("v2") || triple[1].eq_ignore_ascii_case("v3"))
+            && triple[2].eq_ignore_ascii_case("worktrees")
+    })
+}
+
+pub(crate) fn is_managed_worktree_cwd(path: &Path) -> bool {
+    #[cfg(desktop)]
+    {
+        crate::session_worktrees::find_worktree_for_cwd(path).is_some()
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn should_fallback_session_cwd(session_cwd: &str, bucket_cwd: &Path) -> bool {
+    if !bucket_cwd.is_dir() {
+        return false;
+    }
+    let trimmed = session_cwd.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let recorded = Path::new(trimmed);
+    if crate::bridge::same_native_path(recorded, bucket_cwd) {
+        return false;
+    }
+    if is_legacy_shadow_worktree_path(trimmed) {
+        return true;
+    }
+    !recorded.is_dir() && !is_managed_worktree_cwd(recorded)
+}
+
+fn read_header_cwd(path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(8192, file);
+    let mut raw = Vec::with_capacity(512);
+    loop {
+        raw.clear();
+        if reader.read_until(b'\n', &mut raw).ok()? == 0 {
+            return None;
+        }
+        let line = trim_line(&raw);
+        let line = line.strip_prefix(b"\xef\xbb\xbf").unwrap_or(line);
+        if line.is_empty() {
+            continue;
+        }
+        let header = serde_json::from_slice::<HeaderLine>(line).ok()?;
+        return header
+            .cwd
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+    }
+}
+
+/// 从会话桶目录（如 `--Users-me-proj--`）下的同级正常会话反推真实项目目录。
+pub(crate) fn infer_bucket_project_cwd(bucket_dir: &Path) -> Option<String> {
+    let bucket_name = bucket_dir.file_name()?;
+    let read = fs::read_dir(bucket_dir).ok()?;
+    let mut inspected = 0usize;
+    for entry in read.flatten() {
+        if inspected >= 64 {
+            break;
+        }
+        let path = entry.path();
+        let is_jsonl = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+        if !is_jsonl || !path.is_file() {
+            continue;
+        }
+        inspected += 1;
+        let Some(candidate) = read_header_cwd(&path) else {
+            continue;
+        };
+        if is_legacy_shadow_worktree_path(&candidate) {
+            continue;
+        }
+        let candidate_path = Path::new(&candidate);
+        if !candidate_path.is_dir() {
+            continue;
+        }
+        let direct_match = encoded_sessions_dir(candidate_path).file_name() == Some(bucket_name);
+        let canonical_match = candidate_path
+            .canonicalize()
+            .ok()
+            .is_some_and(|resolved| {
+                encoded_sessions_dir(&crate::bridge::native_path(&resolved)).file_name()
+                    == Some(bucket_name)
+            });
+        if direct_match || canonical_match {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+/// 在 Pi 打开或 `switch_session` 之前，把指向已删除目录（例如已退役的 Shadow Git V3 worktree）
+/// 的会话头 `cwd` 原子修复为当前真实项目目录。
+///
+/// Pi SDK 在 `--session` 和 `switch_session` 两条路径都会执行 `assertSessionCwdExists`，
+/// 仅在列表里替换展示 `cwd` 仍会在打开时被 SDK 拒绝；这里只改第一行 JSONL header 的 `cwd`
+/// 字段，其余字节流式拷贝不改一字，且仅限 `sessions_root` 内的合法 `.jsonl` 文件。
+pub(crate) fn repair_missing_session_cwd(
+    session_path: &Path,
+    target_cwd: &Path,
+) -> Result<bool, String> {
+    if !target_cwd.is_dir() {
+        return Ok(false);
+    }
+    let root = match sessions_root()?.canonicalize() {
+        Ok(root) => root,
+        Err(_) => return Ok(false),
+    };
+    let canonical_path = match session_path.canonicalize() {
+        Ok(path) => path,
+        Err(_) => return Ok(false),
+    };
+    let ext_ok = canonical_path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+    if !ext_ok || !canonical_path.starts_with(&root) || !canonical_path.is_file() {
+        return Ok(false);
+    }
+
+    let target = crate::bridge::native_path(target_cwd);
+    let canonical_target = target
+        .canonicalize()
+        .map(|resolved| crate::bridge::native_path(&resolved))
+        .unwrap_or_else(|_| target.clone());
+
+    let file = File::open(&canonical_path).map_err(|e| format!("会话文件不可读：{e}"))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut raw_first = Vec::with_capacity(512);
+    let mut leading = Vec::new();
+    loop {
+        raw_first.clear();
+        let read = reader
+            .read_until(b'\n', &mut raw_first)
+            .map_err(|e| format!("读取会话头失败：{e}"))?;
+        if read == 0 {
+            return Ok(false);
+        }
+        let trimmed = trim_line(&raw_first);
+        let trimmed_no_bom = trimmed.strip_prefix(b"\xef\xbb\xbf").unwrap_or(trimmed);
+        if trimmed_no_bom.is_empty() {
+            leading.extend_from_slice(&raw_first);
+            continue;
+        }
+        let Ok(Value::Object(mut header)) = serde_json::from_slice::<Value>(trimmed_no_bom) else {
+            return Ok(false);
+        };
+        if header.get("type").and_then(Value::as_str) != Some("session")
+            || header.get("id").and_then(Value::as_str).is_none()
+        {
+            return Ok(false);
+        }
+        let header_cwd = header
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if !header_cwd.is_empty()
+            && (crate::bridge::same_native_path(Path::new(header_cwd), &target)
+                || crate::bridge::same_native_path(Path::new(header_cwd), &canonical_target))
+        {
+            return Ok(false);
+        }
+        let legacy_shadow = is_legacy_shadow_worktree_path(header_cwd);
+        let stale = header_cwd.is_empty()
+            || legacy_shadow
+            || (!Path::new(header_cwd).is_dir() && !is_managed_worktree_cwd(Path::new(header_cwd)));
+        if !stale {
+            return Ok(false);
+        }
+        let bucket_matches = |dir: &Path| {
+            let expected = encoded_sessions_dir(dir);
+            let canonical_expected = expected.canonicalize().unwrap_or(expected);
+            canonical_path
+                .ancestors()
+                .skip(1)
+                .any(|ancestor| crate::bridge::same_native_path(ancestor, &canonical_expected))
+        };
+        if !legacy_shadow && !bucket_matches(&target) && !bucket_matches(&canonical_target) {
+            return Ok(false);
+        }
+
+        header.insert(
+            "cwd".into(),
+            Value::String(target.to_string_lossy().into_owned()),
+        );
+        let rewritten = serde_json::to_string(&Value::Object(header))
+            .map_err(|e| format!("序列化会话头失败：{e}"))?;
+        let line_ending: &[u8] = if raw_first.ends_with(b"\r\n") {
+            b"\r\n"
+        } else if raw_first.ends_with(b"\n") {
+            b"\n"
+        } else {
+            b""
+        };
+        let parent = canonical_path
+            .parent()
+            .ok_or_else(|| "无效的会话路径".to_string())?;
+        let mut tmp = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|e| format!("创建临时会话文件失败：{e}"))?;
+        {
+            use std::io::Write;
+            let mut writer = std::io::BufWriter::with_capacity(256 * 1024, tmp.as_file_mut());
+            if !leading.is_empty() {
+                writer
+                    .write_all(&leading)
+                    .map_err(|e| format!("写入会话头失败：{e}"))?;
+            }
+            writer
+                .write_all(rewritten.as_bytes())
+                .map_err(|e| format!("写入会话头失败：{e}"))?;
+            writer
+                .write_all(line_ending)
+                .map_err(|e| format!("写入会话头失败：{e}"))?;
+            std::io::copy(&mut reader, &mut writer)
+                .map_err(|e| format!("复制会话内容失败：{e}"))?;
+            writer
+                .flush()
+                .map_err(|e| format!("刷新会话文件失败：{e}"))?;
+        }
+        // Windows 不允许替换仍被打开读取的文件，必须在 persist 前释放读句柄。
+        drop(reader);
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("落盘会话文件失败：{e}"))?;
+        tmp.persist(&canonical_path)
+            .map_err(|e| format!("更新会话文件失败：{}", e.error))?;
+        return Ok(true);
+    }
+}
+
 /// 列出某个项目的全部会话（与 SDK `SessionManager.list(cwd)` 同源同序）。
 pub(crate) fn list_project_sessions(cwd: &Path) -> Result<Vec<SessionSummary>, String> {
     #[cfg(desktop)]
@@ -898,6 +1149,14 @@ fn list_checkout_sessions(cwd: &Path) -> Result<Vec<SessionSummary>, String> {
     });
 
     let mut list: Vec<SessionSummary> = slots.into_iter().flatten().collect();
+    if cwd.is_dir() {
+        let fallback = crate::bridge::native_path(cwd).to_string_lossy().into_owned();
+        for summary in &mut list {
+            if should_fallback_session_cwd(&summary.cwd, cwd) {
+                summary.cwd = fallback.clone();
+            }
+        }
+    }
     list.sort_by_key(|summary| std::cmp::Reverse(summary.modified_ms));
     Ok(list)
 }
@@ -1506,5 +1765,105 @@ mod tests {
             Some("最终进展：修复已完成 🚀")
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_shadow_worktree_path_detection_matches_posix_and_windows() {
+        assert!(is_legacy_shadow_worktree_path(
+            "/Users/erkelost/Library/Application Support/ai.pi.gui/shadow-git/v3/worktrees/b2eb5776/90fc2570f2241936"
+        ));
+        assert!(is_legacy_shadow_worktree_path(
+            r"C:\Users\dev\AppData\Roaming\ai.pi.gui\shadow-git\v3\worktrees\sess\90fc2570f2241936"
+        ));
+        assert!(is_legacy_shadow_worktree_path(
+            "/tmp/ai.pi.gui/shadow-git/v2/worktrees/abc"
+        ));
+        assert!(is_legacy_shadow_worktree_path(
+            "/tmp/ai.pi.gui/shadow-git/worktrees/abc"
+        ));
+        assert!(!is_legacy_shadow_worktree_path("/Users/work/pi-gui"));
+        assert!(!is_legacy_shadow_worktree_path(
+            "/Users/erkelost/.pi/agent/worktrees/abc/def"
+        ));
+        assert!(!is_legacy_shadow_worktree_path("/tmp/shadow-git/repo"));
+    }
+
+    #[test]
+    fn list_project_sessions_falls_back_stale_shadow_worktree_cwd_to_project() {
+        let cwd = temp_dir("stale-shadow-list");
+        let dir = encoded_sessions_dir(&cwd);
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_cwd = "/Users/erkelost/Library/Application Support/ai.pi.gui/shadow-git/v3/worktrees/b2eb5776/90fc2570f2241936";
+        let deleted_cwd = cwd.join("does-not-exist-anymore");
+        write_session(
+            &dir.join("legacy.jsonl"),
+            &[header_json("leg1", legacy_cwd, "2025-03-02T10:00:00.000Z")],
+        );
+        write_session(
+            &dir.join("deleted.jsonl"),
+            &[header_json(
+                "del1",
+                deleted_cwd.to_str().unwrap(),
+                "2025-03-01T10:00:00.000Z",
+            )],
+        );
+
+        let listed = list_project_sessions(&cwd).unwrap();
+        let expected = crate::bridge::native_path(&cwd).to_string_lossy().into_owned();
+        assert_eq!(listed.len(), 2);
+        assert!(listed.iter().all(|item| item.cwd == expected), "{listed:?}");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn repair_missing_session_cwd_rewrites_stale_header_and_preserves_body() {
+        let cwd = temp_dir("repair-stale-cwd");
+        let other = temp_dir("repair-existing-other");
+        let dir = encoded_sessions_dir(&cwd);
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_cwd = "/Users/erkelost/Library/Application Support/ai.pi.gui/shadow-git/v3/worktrees/b2eb5776/90fc2570f2241936";
+        let file = dir.join("legacy.jsonl");
+        let body_msg = message_json("user", "保留完整中文历史", "2025-03-02T10:00:05.000Z", 12345);
+        write_session(
+            &file,
+            &[
+                header_json("leg1", legacy_cwd, "2025-03-02T10:00:00.000Z"),
+                body_msg.clone(),
+            ],
+        );
+
+        assert!(repair_missing_session_cwd(&file, &cwd).unwrap());
+        let raw = fs::read_to_string(&file).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let header: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(header["type"], "session");
+        assert_eq!(header["id"], "leg1");
+        assert_eq!(
+            header["cwd"],
+            crate::bridge::native_path(&cwd).to_string_lossy().as_ref()
+        );
+        assert_eq!(lines[1], body_msg);
+
+        // 幂等：修完后再调用不再重写。
+        assert!(!repair_missing_session_cwd(&file, &cwd).unwrap());
+
+        // 指向另一个真实存在目录的会话不应被误改。
+        let foreign = dir.join("foreign.jsonl");
+        write_session(
+            &foreign,
+            &[header_json(
+                "for1",
+                other.to_str().unwrap(),
+                "2025-03-02T10:00:00.000Z",
+            )],
+        );
+        assert!(!repair_missing_session_cwd(&foreign, &cwd).unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&cwd);
+        let _ = fs::remove_dir_all(&other);
     }
 }

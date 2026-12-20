@@ -24,11 +24,24 @@ function pathKey(cwd: string): string {
   return /^(?:[a-z]:\/|\/\/)/i.test(normalized) ? normalized.toLowerCase() : normalized;
 }
 
+/** Retired Shadow Git V2/V3 checkout paths (`.../shadow-git/[v2|v3/]worktrees/...`). */
+export function isLegacyShadowWorktreePath(path: string): boolean {
+  if (!path) return false;
+  const segments = path.split(/[\\/]+/).filter(Boolean).map(segment => segment.toLowerCase());
+  for (let index = 0; index < segments.length; index++) {
+    if (segments[index] !== "shadow-git") continue;
+    const next = segments[index + 1];
+    if (next === "worktrees") return true;
+    if ((next === "v2" || next === "v3") && segments[index + 2] === "worktrees") return true;
+  }
+  return false;
+}
+
 export function rememberWorktreeProjects(records: readonly WorktreeProject[]) {
   const current = useWorktreeProjects.getState();
   const updates: Array<[string, string]> = [];
   for (const record of records) {
-    if (!record.cwd || !record.project) continue;
+    if (!record.cwd || !record.project || isLegacyShadowWorktreePath(record.project)) continue;
     const key = pathKey(record.cwd);
     const canonicalProject = normalizeStoredPath(record.project);
     if (current.get(key) !== canonicalProject) {

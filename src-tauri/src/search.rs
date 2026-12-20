@@ -392,6 +392,39 @@ fn session_hit(path: &Path, query: &str) -> Option<SessionHit> {
     })
 }
 
+fn session_bucket_dir(sessions_root: &Path, session_path: &Path) -> Option<PathBuf> {
+    let rel = session_path.strip_prefix(sessions_root).ok()?;
+    let first = rel.components().next()?;
+    match first {
+        std::path::Component::Normal(name) => Some(sessions_root.join(name)),
+        _ => None,
+    }
+}
+
+fn sanitize_hit_cwd(
+    sessions_root: &Path,
+    session_path: &Path,
+    raw_cwd: Option<String>,
+    bucket_cache: &mut std::collections::HashMap<PathBuf, Option<String>>,
+) -> Option<String> {
+    let cleaned = raw_cwd
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    if let Some(ref cwd) = cleaned {
+        let candidate = Path::new(cwd);
+        if !crate::sessions::is_legacy_shadow_worktree_path(cwd)
+            && (candidate.is_dir() || crate::sessions::is_managed_worktree_cwd(candidate))
+        {
+            return cleaned;
+        }
+    }
+    let bucket = session_bucket_dir(sessions_root, session_path)?;
+    bucket_cache
+        .entry(bucket.clone())
+        .or_insert_with(|| crate::sessions::infer_bucket_project_cwd(&bucket))
+        .clone()
+}
+
 /// Past conversations whose title or message text matches.
 #[tauri::command]
 pub async fn search_sessions(query: String) -> Result<Vec<SessionHit>, String> {
@@ -402,7 +435,7 @@ pub async fn search_sessions(query: String) -> Result<Vec<SessionHit>, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<Vec<SessionHit>, String> {
         let Some(dir) = sessions_dir() else { return Ok(Vec::new()) };
         let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
-        let mut stack = vec![dir];
+        let mut stack = vec![dir.clone()];
         while let Some(current) = stack.pop() {
             let Ok(read) = std::fs::read_dir(&current) else { continue };
             for entry in read.flatten() {
@@ -428,6 +461,7 @@ pub async fn search_sessions(query: String) -> Result<Vec<SessionHit>, String> {
             .map_or(1, std::num::NonZero::get)
             .clamp(1, 8);
         let mut hits = Vec::new();
+        let mut bucket_cache = std::collections::HashMap::new();
         // 按最近修改顺序分批并行扫描，凑满 MAX_SESSION_HITS 立刻早停并严格保留时间倒序。
         let wave_size = (threads * 4).max(16);
         for wave in candidates.chunks(wave_size) {
@@ -455,7 +489,8 @@ pub async fn search_sessions(query: String) -> Result<Vec<SessionHit>, String> {
             });
             let mut batch = found.into_inner().unwrap_or_default();
             batch.sort_by_key(|(idx, _)| *idx);
-            for (_, hit) in batch {
+            for (_, mut hit) in batch {
+                hit.cwd = sanitize_hit_cwd(&dir, Path::new(&hit.path), hit.cwd, &mut bucket_cache);
                 hits.push(hit);
                 if hits.len() >= MAX_SESSION_HITS {
                     return Ok(hits);
@@ -540,5 +575,49 @@ mod tests {
         assert!(!contents[0].path.contains('\\'), "{}", contents[0].path);
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sanitize_hit_cwd_recovers_project_for_legacy_shadow_session_and_clears_orphan() {
+        let base = std::env::temp_dir().join(format!("orbit-search-shadow-{}", uuid::Uuid::new_v4()));
+        let project = base.join("real-project");
+        let sessions_root = base.join("sessions");
+        let bucket_name = crate::sessions::encoded_sessions_dir(&project)
+            .file_name()
+            .unwrap()
+            .to_os_string();
+        let bucket = sessions_root.join(&bucket_name);
+        let subagent_dir = bucket.join("subagents").join("sub-1");
+        let orphan_bucket = sessions_root.join("--shadow-orphan--");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&subagent_dir).unwrap();
+        std::fs::create_dir_all(&orphan_bucket).unwrap();
+
+        let project_str = project.to_string_lossy().into_owned();
+        let legacy_cwd = "/Users/me/Library/Application Support/ai.pi.gui/shadow-git/v3/worktrees/s1/90fc2570f2241936";
+        std::fs::write(
+            bucket.join("normal.jsonl"),
+            format!("{{\"type\":\"session\",\"id\":\"n1\",\"cwd\":{}}}\n", serde_json::to_string(&project_str).unwrap()),
+        )
+        .unwrap();
+        let legacy_file = bucket.join("legacy.jsonl");
+        let subagent_file = subagent_dir.join("child.jsonl");
+        let orphan_file = orphan_bucket.join("orphan.jsonl");
+
+        let mut cache = std::collections::HashMap::new();
+        assert_eq!(
+            sanitize_hit_cwd(&sessions_root, &legacy_file, Some(legacy_cwd.into()), &mut cache),
+            Some(project_str.clone())
+        );
+        assert_eq!(
+            sanitize_hit_cwd(&sessions_root, &subagent_file, Some(legacy_cwd.into()), &mut cache),
+            Some(project_str)
+        );
+        assert_eq!(
+            sanitize_hit_cwd(&sessions_root, &orphan_file, Some(legacy_cwd.into()), &mut cache),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(base);
     }
 }
