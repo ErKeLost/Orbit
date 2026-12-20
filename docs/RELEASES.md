@@ -6,6 +6,17 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.173
+
+- **彻底修复点击旧版 Shadow Git V3 历史会话或失效工作目录会话时出现「幽灵哈希项目 + 连续两条工作目录不可用报错」的问题**：
+  - **后端会话目录兜底与头部原子自愈（[`sessions.rs`](src-tauri/src/sessions.rs)、[`pi_session.rs`](src-tauri/src/pi_session.rs)、[`search.rs`](src-tauri/src/search.rs)）**：
+    - `list_project_sessions` 对存放在正常项目会话桶内、但 JSONL header 的 `cwd` 指向已退役 `shadow-git/[v2|v3/]worktrees/...` 或已删除非托管目录的会话自动回落到当前真实项目目录（保留新版 V2 托管工作树的归档恢复逻辑）；
+    - 在 `pi_connect` 启动和 `pi_send` 执行 `switch_session` 之前，自动原子修复失效的 JSONL 第一行 `cwd`（流式拷贝其余正文，兼容 Windows 句柄释放与 `\\?\` 路径），绕开 Pi SDK `assertSessionCwdExists` 拒绝打开的问题，使历史会话直接完整可开；
+    - `search_sessions` 对命中旧 Shadow Git / 失效目录的搜索结果（含子 Agent 会话）自动从同桶会话反推真实项目目录，无法反推时清空失效 `cwd` 防止创建幽灵项目。
+  - **前端防范围污染、杜绝重复报错与启动自愈（[`use-workspace-tabs.ts`](src/features/shell/use-workspace-tabs.ts)、[`use-rail-sessions.ts`](src/features/shell/sessions/use-rail-sessions.ts)、[`projects.ts`](src/lib/projects.ts)、[`worktree-projects.ts`](src/lib/worktree-projects.ts)、[`use-workspace-shell.ts`](src/hooks/use-workspace-shell.ts)）**：
+    - 打开会话连接失败时同步回滚全局 `cwd` 与原激活标签页/首页，不再把失效目录留在全局投影或写入 `orbit-state.json`，也不再对失效目录二次发起首页 `pi_connect` 触发重复 toast；
+    - 统一识别并过滤已退役的 `shadow-git` 工作树路径，启动时自动清理此前已写入 `pi-gui.projects.v1` / `pi-gui.cwd` 的幽灵项目与残留目录。
+
 ## v1.0.172
 
 - **桌面操控全面补齐 Freefall (`67d3757`) 1:1 架构对等（Jev / Gemini Decisions 双裁判 + 原生 AX + 后台/私密单应用 + 中途重规划 + 记忆与完整绘图 + 真正实时语音打断）**：
