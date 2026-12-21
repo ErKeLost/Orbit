@@ -52,6 +52,10 @@ pub fn set_accepts_takeover(accepts: bool) {
     AGENT_ACCEPTS_TAKEOVER.store(accepts, Ordering::Release);
 }
 
+pub fn accepts_takeover() -> bool {
+    AGENT_ACCEPTS_TAKEOVER.load(Ordering::Acquire)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PointerTolerance {
     /// Default: 3 pointer move events within 250 ms.
@@ -77,7 +81,7 @@ impl PointerTolerance {
         }
     }
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(desktop)]
     fn from_u8(v: u8) -> Self {
         match v {
             1 => Self::Sensitive,
@@ -110,7 +114,7 @@ pub fn set_pointer_tolerance(t: PointerTolerance) {
     TOLERANCE_MODE.store(t.to_u8(), Ordering::Release);
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(desktop)]
 fn current_pointer_tolerance() -> PointerTolerance {
     PointerTolerance::from_u8(TOLERANCE_MODE.load(Ordering::Acquire))
 }
@@ -1068,9 +1072,9 @@ mod platform {
                     let mask = EventMask {
                         deviceid: 2, // XIAllMasterDevices
                         mask: vec![
-                            (u32::from(XIEventMask::RAW_KEY_PRESS)
-                                | u32::from(XIEventMask::RAW_BUTTON_PRESS)
-                                | u32::from(XIEventMask::RAW_MOTION)),
+                            (XIEventMask::RAW_KEY_PRESS
+                                | XIEventMask::RAW_BUTTON_PRESS
+                                | XIEventMask::RAW_MOTION),
                         ],
                     };
                     if conn.xinput_xi_select_events(root, &[mask]).is_err() {
@@ -1112,11 +1116,11 @@ mod platform {
                                     _ => None,
                                 };
                                 if let Some(obs) = observed {
-                                    if crate::desktop_input::recently_posted() {
+                                    if crate::desktop_input::is_recently_posting() {
                                         continue;
                                     }
                                     let busy = super::accepts_takeover();
-                                    let tol = super::pointer_tolerance();
+                                    let tol = super::current_pointer_tolerance();
                                     match arbiter.observe(obs, busy, tol) {
                                         ArbiterDecision::KillAll => {
                                             super::USER_EVENT_COUNT.fetch_add(1, Ordering::AcqRel);
