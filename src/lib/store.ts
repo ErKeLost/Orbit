@@ -6,7 +6,8 @@ import { createContext, useContext } from 'react'
 import { emptyTranscript, reduceEvent, type Event, type Transcript, type RpcSessionState, type UiRequest } from './protocol'
 import { parseAgentSnapshot, type AgentSnapshot } from './agents'
 import type { RemoteTheme } from './remote-protocol'
-export type Panel = 'chat' | 'sessions' | 'tree' | 'commands' | 'settings' | 'mobile-access' | 'changes' | 'pi-tools' | 'inbox' | 'search' | 'automations' | 'notes' | 'artifacts' | 'voice' | 'desktop-companion' | 'dingtalk' | 'douyin'
+import { parseIntelligentUiMode, type IntelligentUiMode } from '../features/iui/models'
+export type Panel = 'chat' | 'sessions' | 'tree' | 'commands' | 'settings' | 'mobile-access' | 'changes' | 'pi-tools' | 'inbox' | 'search' | 'automations' | 'notes' | 'artifacts' | 'voice' | 'desktop-companion' | 'dingtalk' | 'douyin' | 'iui-gallery'
 export type SettingsPage = 'general' | 'appearance' | 'chat' | 'skills' | 'inbox' | 'providers' | 'computer-use' | 'browser' | 'screen' | 'sessions' | 'tree' | 'pi-tools' | 'changes' | 'integrations' | 'keybindings' | 'voice' | 'usage' | 'diagnostics' | 'dingtalk' | 'douyin'
 export type WorkspaceMode = 'project' | 'home'
 export type RuntimeTarget = 'unknown' | 'browser' | 'desktop' | 'mobile'
@@ -15,7 +16,7 @@ export type LiveSession = { path: string; cwd: string; connectionId?: string; ti
 export type Workspace = {
   telemetry:Telemetry; inspector:boolean; transcript: Transcript; state: RpcSessionState | null; connection: 'offline' | 'connecting' | 'online';
   runtimeTarget:RuntimeTarget; runtimePlatform:string; remoteTheme:RemoteTheme|null; remoteMachineName:string; cwd:string; connectionId:string; homeDir:string; workspaceMode:WorkspaceMode; piVersion:string; panel:Panel; settingsPage:SettingsPage; error:string | null; draft:string;
-  dialogs:UiRequest[]; notices:string[]; statuses:Record<string,string>; widgets:Record<string,string[]>; liveSessions:LiveSession[]; agents:AgentSnapshot | null; multiAgentEnabled:boolean; computerUseEnabled:boolean; browserUseEnabled:boolean;
+  dialogs:UiRequest[]; notices:string[]; statuses:Record<string,string>; widgets:Record<string,string[]>; liveSessions:LiveSession[]; agents:AgentSnapshot | null; multiAgentEnabled:boolean; computerUseEnabled:boolean; browserUseEnabled:boolean; intelligentUiMode:IntelligentUiMode;
   /** Whether the floating screen window is open. Independent of the panel. */
   screenPip:boolean; screenExpanded:boolean;
   set: (patch: Partial<Omit<Workspace,'set'|'event'|'updateAgentSnapshot'>>) => void; event:(event:Event)=>void; updateAgentSnapshot:(input:unknown)=>void;
@@ -30,12 +31,14 @@ const initialComputerUseMode=()=>readLocalState('pi-gui.computerUseEnabled')==='
 // Browser Use 默认开启：它只驱动自己那个 Chrome，不碰用户的桌面；关掉后扩展里的
 // /gui-browser-use-mode 才不会把 browser_* 工具放回工具集。
 const initialBrowserUseMode=()=>readLocalState('pi-gui.browserUseEnabled')!=='false'
+// 富回答（Intelligent UI）：auto 按模型分级，前沿模型默认开；规范在会话模式同步时推给 Pi。
+const initialIntelligentUiMode=()=>parseIntelligentUiMode(readLocalState('pi-gui.intelligentUiMode'))
 // Even selecting the already visible panel supersedes an unfinished launch or session switch.
 let panelRevision = 0
 export const currentPanelRevision = () => panelRevision
 
 export const workspaceStore=create<Workspace>((set,get)=>({
-  telemetry:emptyTelemetry(),inspector:false,transcript:emptyTranscript(),state:null,connection:'offline',runtimeTarget:'unknown',runtimePlatform:'',remoteTheme:null,remoteMachineName:'',cwd:'',connectionId:'',homeDir:'',workspaceMode:'project',piVersion:'',panel:'chat',settingsPage:'general',error:null,draft:'',dialogs:[],notices:[],statuses:{},widgets:{},liveSessions:[],agents:null,multiAgentEnabled:initialMultiAgentMode(),computerUseEnabled:initialComputerUseMode(),browserUseEnabled:initialBrowserUseMode(),screenPip:false,screenExpanded:false,
+  telemetry:emptyTelemetry(),inspector:false,transcript:emptyTranscript(),state:null,connection:'offline',runtimeTarget:'unknown',runtimePlatform:'',remoteTheme:null,remoteMachineName:'',cwd:'',connectionId:'',homeDir:'',workspaceMode:'project',piVersion:'',panel:'chat',settingsPage:'general',error:null,draft:'',dialogs:[],notices:[],statuses:{},widgets:{},liveSessions:[],agents:null,multiAgentEnabled:initialMultiAgentMode(),computerUseEnabled:initialComputerUseMode(),browserUseEnabled:initialBrowserUseMode(),intelligentUiMode:initialIntelligentUiMode(),screenPip:false,screenExpanded:false,
   set:(patch)=>{
     if(patch.panel !== undefined) panelRevision += 1
     const current = get()

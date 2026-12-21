@@ -68,6 +68,7 @@
       },
       "devDependencies": {
         "@earendil-works/pi-codemode": "1.9.0",
+        "@iconify-json/fluent-emoji-flat": "1.2.6",
         "@tailwindcss/vite": "4.3.3",
         "@tauri-apps/cli": "2.11.4",
         "@tauri-apps/cli-cef": "3.0.0-alpha.27",
@@ -351,6 +352,8 @@
     "@iconify-json/catppuccin": ["@iconify-json/catppuccin@1.2.17", "", { "dependencies": { "@iconify/types": "*" } }, "sha512-l1pFOADEUlw+j7V+yfFzBowdE4deeMuI4amqfKaN+7uTI9B0Ho24C86DitQk5zb62NkEM9poOyfuG7WS2bw6jg=="],
 
     "@iconify-json/fluent-color": ["@iconify-json/fluent-color@1.2.21", "", { "dependencies": { "@iconify/types": "*" } }, "sha512-VETjGx7BMpVsCR3HV5g5t6oBGZ92XKzIRClS5xUvDn1YHAkQTF9OyF/aFdtxYOC8JROoI1SNO/Ql6jZeK7mroA=="],
+
+    "@iconify-json/fluent-emoji-flat": ["@iconify-json/fluent-emoji-flat@1.2.6", "", { "dependencies": { "@iconify/types": "*" } }, "sha512-RY47RgPb47fYUiyrA64sIOL0+UU02s29sXpNBbIQRBUlPlfNFTKUmZDERGuxDs/7yNGWqQYvuaSYM1M4fRXlUw=="],
 
     "@iconify/react": ["@iconify/react@6.0.2", "", { "dependencies": { "@iconify/types": "^2.0.0" }, "peerDependencies": { "react": ">=16" } }, "sha512-SMmC2sactfpJD427WJEDN6PMyznTFMhByK9yLW0gOTtnjzzbsi/Ke/XqsumsavFPwNiXs8jSiYeZTmLCLwO+Fg=="],
 

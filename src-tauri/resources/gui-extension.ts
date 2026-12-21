@@ -22,6 +22,7 @@ import {applyRequestBudget,resolveRequestBudgetSettings} from './request-budget.
 import type {BudgetMessage,RequestBudgetSettings} from './request-budget.ts'
 import {enableFastSearchTools,FAST_SEARCH_GUIDELINE} from './search-tools.ts'
 import {CURRENT_DATE_SECTION,currentDateSection} from './current-date.ts'
+import {createIntelligentUiMode} from './intelligent-ui.ts'
 import {USER_COMMUNICATION_GUIDELINE,STEERING_GUIDELINE} from './steering.ts'
 import {addCodemodeTitleGuideline} from './codemode-title.ts'
 import {enableWebSearchTool,registerWebSearch,resolveWebSearchSettings} from './web-search.ts'
@@ -1156,6 +1157,8 @@ function dropReason(settings:RequestBudgetSettings,result:{droppedByCount:number
 
 export default async function (pi: ExtensionAPI) {
   let latestProviderToolChars: number | undefined
+  // 富回答（Intelligent UI）：默认关，前端在会话模式同步时用 /gui-intelligent-ui-mode 推规范过来。
+  const intelligentUi = createIntelligentUiMode()
   const subagents = registerSubagentTools(pi)
   registerLifecycleHooks(pi)
   registerGoalMode(pi, { hasRunningSubagents: subagents.hasRunning })
@@ -1222,6 +1225,8 @@ export default async function (pi: ExtensionAPI) {
   pi.on('before_agent_start',event=>{
     event.systemPromptOptions.sections[CURRENT_DATE_SECTION]=currentDateSection()
   })
+  // 富回答规范：同属 sections，幂等覆盖；没开启就把同名段删掉（会话中途关掉时不残留）。
+  pi.on('before_agent_start',event=>{intelligentUi.apply(event.systemPromptOptions.sections)})
   const { SettingsManager, detectCacheMiss } = await import(pathToFileURL(join(dirname(realpathSync(process.argv[1])),'index.js')).href) as typeof import('../../scripts/pi-runtime/index.ts')
   pi.on('message_end', (event, ctx) => {
     const { message } = event
@@ -1273,6 +1278,10 @@ export default async function (pi: ExtensionAPI) {
     const collaboration=new Set<string>(SUBAGENT_TOOL_NAMES),active=new Set(pi.getActiveTools())
     for(const name of collaboration){if(value.enabled)active.add(name);else active.delete(name)}
     pi.setActiveTools([...active]);ctx.ui.setStatus('gui-agent-mode',value.enabled?'enabled':'disabled');publishTools(ctx)
+  }})
+  pi.registerCommand('gui-intelligent-ui-mode',{description:'GUI: enable or disable Intelligent UI rich answers (spec comes from the app)',handler:async(args:string,ctx:ExtensionCommandContext)=>{
+    const value=JSON.parse(args||'{}') as {enabled?:unknown;spec?:unknown}
+    const next=intelligentUi.set(value);ctx.ui.setStatus('gui-intelligent-ui-mode',next.enabled?'enabled':'disabled')
   }})
   pi.registerCommand('gui-tree', {description:'GUI: navigate a session branch',handler:async (args: string,ctx: ExtensionCommandContext) => {
     await ctx.waitForIdle();const target=JSON.parse(args);const result=await ctx.navigateTree(target.id,{summarize:target.summarize ?? false,customInstructions:target.customInstructions,replaceInstructions:target.replaceInstructions,label:target.label});

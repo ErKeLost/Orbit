@@ -9,8 +9,9 @@
     "lint": "oxlint src scripts tests src-tauri/resources",
     "preview": "vite preview",
     "tauri": "node scripts/tauri.mjs",
-    "check": "tsc -b && bun run check:providers && bun run check:subagents && bun run check:computer-use && bun run check:browser-use && bun run check:dead-exports && bun run check:model-icons && bun run lint",
+    "check": "tsc -b && bun run check:providers && bun run check:subagents && bun run check:computer-use && bun run check:browser-use && bun run check:dead-exports && bun run check:model-icons && bun run check:iui-icons && bun run lint",
     "check:model-icons": "node scripts/sync-model-icons.mjs --check",
+    "check:iui-icons": "node scripts/sync-iui-icons.mjs --check",
     "icons:models": "node scripts/sync-model-icons.mjs",
     "check:dead-exports": "node scripts/check-dead-exports.mjs",
     "check:providers": "tsc -p tsconfig.providers.json",
@@ -98,6 +99,7 @@
   },
   "devDependencies": {
     "@earendil-works/pi-codemode": "1.9.0",
+    "@iconify-json/fluent-emoji-flat": "1.2.6",
     "@tailwindcss/vite": "4.3.3",
     "@tauri-apps/cli": "2.11.4",
     "@tauri-apps/cli-cef": "3.0.0-alpha.27",

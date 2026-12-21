@@ -27,7 +27,7 @@
       }
     ],
     "createdAt": 1797421186797,
-    "verifiedAt": 1797421186797
+    "verifiedAt": 1797851543023
   },
   {
     "id": "lesson-mxq4d4hf",
@@ -83,5 +83,44 @@
     ],
     "createdAt": 1797591977807,
     "verifiedAt": 1797591977807
+  },
+  {
+    "id": "lesson-mxx2uoju",
+    "title": "Intelligent UI 组件三处登记 + 属性名归一化只在 SVG 层",
+    "rule": "Intelligent UI（```ui 围栏）的目录是唯一真相源：新增/修改组件必须同时改三处——catalog.ts（标签、属性、默认值）、components/index.tsx（UI_COMPONENTS 映射）、gallery/examples.ts（最小示例），components.test.tsx 会强制三处齐全。组件 prop 保留模型写的 camelCase（onChange），只有 SVG 标签在渲染时才做 kebab 归一化（attrKey），别在解析器层改属性名。模型表达式跑在手写解释器里，不要引入 new Function/eval。",
+    "anchors": [
+      {
+        "path": "src/features/iui/catalog.ts",
+        "line": 99,
+        "lineHash": "90fe56360bbfb710",
+        "prevHash": "df3982fd61017359",
+        "nextHash": "fa1759fa7989c375",
+        "symbolHint": "function p(kind: PropKind, description: string, extra: Partial<PropSpec> = {}): "
+      },
+      {
+        "path": "src/features/iui/components/index.tsx",
+        "line": 17,
+        "lineHash": "4d98aa95e1171c25",
+        "prevHash": "8a528046fa1f335c",
+        "nextHash": "bb9d398e0e334673"
+      },
+      {
+        "path": "src/components/CodeBlock.tsx",
+        "line": 538,
+        "lineHash": "1524777e6fe830fc",
+        "prevHash": "8c34df185d058bf3",
+        "nextHash": "fc4c1868f34cfb51",
+        "symbolHint": "export function Pre({"
+      },
+      {
+        "path": "src/features/iui/render/UiNodes.tsx",
+        "line": 15,
+        "lineHash": "3c2d98e97a65418d",
+        "prevHash": "ed9623369ff082ab",
+        "nextHash": "4371f5bace5665f4"
+      }
+    ],
+    "createdAt": 1797845601738,
+    "verifiedAt": 1797851543027
   }
 ]

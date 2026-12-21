@@ -1,0 +1,33 @@
+.iui-pending {
+  animation: iui-pending 1.2s ease-in-out infinite;
+  background: color-mix(in srgb, var(--color-content) 4%, transparent);
+}
+
+@keyframes iui-pending {
+  0%,
+  100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .iui-pending {
+    animation: none;
+  }
+}
+
+/* 横向滚动行：Orbit 全局已经隐藏滚动条，这里只保证内容不换行。 */
+.iui-scroll > * {
+  flex-shrink: 0;
+}
+
+/* 组件里的 Markdown 段落：和聊天正文一致的节奏，但在卡片里更紧凑。 */
+.iui-block .agent-markdown > :first-child {
+  margin-top: 0;
+}
+.iui-block .agent-markdown > :last-child {
+  margin-bottom: 0;
+}

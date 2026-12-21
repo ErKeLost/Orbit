@@ -5,7 +5,8 @@ import { forkSession } from "../../lib/fork";
 import { workspaceTabs } from "../shell/use-workspace-tabs";
 import { useBtwStore } from "./btwStore";
 import { perfMarkSend } from "../../lib/perf-log";
-import { applyLocalEvent, connect, ensureSessionModes, isSessionReplacing, openWorkspaceConnection, recallQueue, report, request, sendPrompt, setBrowserUseMode, setComputerUseMode, setMultiAgentMode, steerFollowUp, stop } from "../../lib/rpc";
+import { applyLocalEvent, connect, ensureSessionModes, isSessionReplacing, openWorkspaceConnection, recallQueue, report, request, sendPrompt, setBrowserUseMode, setComputerUseMode, setIntelligentUiMode, setMultiAgentMode, steerFollowUp, stop } from "../../lib/rpc";
+import { nextIntelligentUiMode, resolveIntelligentUi } from "../iui/models";
 import { useSessionTarget } from "../shell/use-session-target";
 import { CHAT_PANE_ID, useActiveWorkspace, useShell } from "../shell/shellStore";
 import { encodeBlobToBase64 } from "../../lib/image-encode";
@@ -16,7 +17,7 @@ import { withInboxAsk } from "../../lib/inbox-ask";
 import { useMetrics } from "../../hooks/use-metrics";
 import { Popover } from "../../shared/ui/Popover";
 import { toast } from "../../shared/ui/toast";
-import { CursorMagicSelection, Globe, ImagePlus, Sparkles, Ungroup, Plus } from "../../shared/ui/icons";
+import { CursorMagicSelection, DashboardSquare, Globe, ImagePlus, Sparkles, Ungroup, Plus } from "../../shared/ui/icons";
 import { ADD_NOTE_TO_CHAT_EVENT, appendNoteReference, type NoteComposerCard } from "../notes/notes";
 import { ModelPicker } from "./ModelPicker";
 import { MessageQueueView } from "./MessageQueueView";
@@ -162,6 +163,10 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
   const multiAgent = useWorkspace((state) => state.multiAgentEnabled);
   const computerUse = useWorkspace((state) => state.computerUseEnabled);
   const browserUse = useWorkspace((state) => state.browserUseEnabled);
+  // 富回答：auto 按当前模型分级（前沿模型开），所以实际开关要结合会话模型算，而不是只看设置值。
+  const intelligentUiMode = useWorkspace((state) => state.intelligentUiMode);
+  const sessionModel = useWorkspace((state) => state.state?.model);
+  const intelligentUiOn = resolveIntelligentUi(intelligentUiMode, sessionModel);
   const dialog = useWorkspace((state) => state.dialogs[0]);
   // 回合结束要不要把光标抢回来，取决于这个输入框是不是当前活动 pane 的。
   const activePane = useActiveWorkspace((workspace) => workspace.activePane);
@@ -645,6 +650,44 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
                       <span className="mt-0.5 block truncate text-2xs leading-4 text-ink-3" title="可委派子 agent 并行处理">可委派子 agent 并行处理</span>
                     </span>
                     {multiAgent ? <span className="mt-1 size-1.5 shrink-0 rounded-full bg-accent" /> : null}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!canToggleModes || running}
+                    className="flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-left text-ink-1 hover:bg-fill-strong disabled:cursor-not-allowed disabled:opacity-40"
+                    onClick={() => {
+                      setPlusOpen(false);
+                      const next = nextIntelligentUiMode(intelligentUiMode);
+                      void setIntelligentUiMode(next)
+                        .then(() =>
+                          toast.success(
+                            next === "auto"
+                              ? "富回答：自动（前沿模型开启）"
+                              : next === "on"
+                                ? "富回答已开启：对比、换算、图表这类回答会直接画成可交互的界面"
+                                : "富回答已关闭，回答只用 Markdown",
+                          ),
+                        )
+                        .catch(report);
+                    }}
+                  >
+                    <DashboardSquare className={`mt-0.5 size-3.5 shrink-0 ${intelligentUiOn ? "text-accent" : "text-ink-2"}`} strokeWidth={1.75} />
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-ui font-medium leading-5">富回答（Intelligent UI）</span>
+                      <span
+                        className="mt-0.5 block truncate text-2xs leading-4 text-ink-3"
+                        title="该用界面时（对比、换算、图表、分步教学）模型直接写出可交互的回答；点击在 自动 → 开 → 关 之间切换"
+                      >
+                        {intelligentUiMode === "auto"
+                          ? intelligentUiOn
+                            ? "自动 · 当前模型已开启"
+                            : "自动 · 当前模型不在支持列表"
+                          : intelligentUiMode === "on"
+                            ? "已强制开启（点击切到关）"
+                            : "已关闭（点击恢复自动）"}
+                      </span>
+                    </span>
+                    {intelligentUiOn ? <span className="mt-1 size-1.5 shrink-0 rounded-full bg-accent" /> : null}
                   </button>
                   {desktopMac ? (
                     <button

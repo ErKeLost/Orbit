@@ -1,5 +1,6 @@
 import { useMemo } from "react";
 import { Button, Group, Notice, Row } from "../../../shared/ui/controls";
+import { useWorkspace } from "../../../lib/store";
 import { toast as gooeyToast } from "../../../shared/ui/toast";
 import { runtimeHealthReport, useRuntimeHealth, type RuntimeProbe } from "../../../lib/runtime-diagnostics";
 
@@ -51,6 +52,9 @@ export function DiagnosticsPage() {
           </Button>
           <Button variant="outline" disabled={!data} onClick={() => void copy()}>
             复制诊断
+          </Button>
+          <Button variant="ghost" onClick={() => useWorkspace.getState().set({ panel: "iui-gallery" })}>
+            Intelligent UI 画廊
           </Button>
         </div>
       </div>

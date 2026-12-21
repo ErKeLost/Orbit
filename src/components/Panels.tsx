@@ -13,6 +13,7 @@ const PiToolsPage = lazy(() => import("../features/settings/pages/PiToolsPage").
 const SessionsPage = lazy(() => import("../features/settings/pages/SessionsPage").then((module) => ({ default: module.SessionsPage })));
 const TreePanel = lazy(() => import("./panels/TreePanel").then((module) => ({ default: module.TreePanel })));
 const ChangesPanel = lazy(() => import("./panels/ChangesPanel").then((module) => ({ default: module.ChangesPanel })));
+const IntelligentUIGallery = lazy(() => import("../features/iui/gallery/IntelligentUIGallery").then((module) => ({ default: module.IntelligentUIGallery })));
 
 /** Full-page routes occupy the same surface on either side of the layout breakpoint. */
 export const fullPagePanels: Partial<Record<PanelName, { title: string; view: ReactElement }>> = {
@@ -34,6 +35,7 @@ function panelComponent(panel: PanelName) {
   if (panel === "sessions") return <SessionsPage />;
   if (panel === "tree") return <TreePanel />;
   if (panel === "changes") return <ChangesPanel />;
+  if (panel === "iui-gallery") return <IntelligentUIGallery />;
   return null;
 }
 
@@ -44,7 +46,7 @@ export function Panel({ panel }: { panel: PanelName }) {
   if (!content) return null;
   // Notes is a two-pane surface with its own scrolling; it wants the full
   // bleed instead of the constrained settings column.
-  const fullBleed = panel === "notes" || panel === "artifacts";
+  const fullBleed = panel === "notes" || panel === "artifacts" || panel === "iui-gallery";
   return (
     <div ref={lockOverscroll} className={fullBleed ? "flex min-h-0 flex-1 flex-col" : "min-h-0 flex-1 overflow-y-auto overscroll-none"}>
       {fullBleed ? (

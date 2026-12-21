@@ -243,27 +243,27 @@ describe("disk projection cache", () => {
   })
 })
 
-describe("ensureSessionModes：切回标签页不再每次重发三条 /gui-*", () => {
+describe("ensureSessionModes：切回标签页不再每次重发四条 /gui-*", () => {
   const modePrompts = () => script.sent.filter(entry => entry.startsWith("prompt /gui-")).length
 
   test("同一组开关只同步一次；并发调用共用同一轮", async () => {
     seed("c", A, "A 的消息")
     await Promise.all([core.ensureSessionModes("c"), core.ensureSessionModes("c")])
-    expect(modePrompts()).toBe(3)
+    expect(modePrompts()).toBe(4)
     await core.ensureSessionModes("c")
-    expect(modePrompts()).toBe(3)
+    expect(modePrompts()).toBe(4)
   })
 
   test("开关或会话变了才再同步一轮", async () => {
     seed("c", A, "A 的消息")
     await core.ensureSessionModes("c")
-    expect(modePrompts()).toBe(3)
+    expect(modePrompts()).toBe(4)
     useWorkspace.getState().set({ multiAgentEnabled: !useWorkspace.getState().multiAgentEnabled })
     await core.ensureSessionModes("c")
-    expect(modePrompts()).toBe(6)
+    expect(modePrompts()).toBe(8)
     core.patch("c", { state: { ...state(), sessionFile: B } })
     await core.ensureSessionModes("c")
-    expect(modePrompts()).toBe(9)
+    expect(modePrompts()).toBe(12)
   })
 })
 

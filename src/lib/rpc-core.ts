@@ -25,6 +25,8 @@ import {
 } from "./protocol";
 import { sendRemotePiCommand } from "./remote-runtime";
 import type { RemoteJson } from "./remote-protocol";
+import { generateSpec } from "../features/iui/spec";
+import { resolveIntelligentUi } from "../features/iui/models";
 import { mobileRuntime } from "./runtime";
 import { foregroundFlushDelay } from "./stream-cadence";
 import { isStaleExtensionContextError } from "./extension-errors";
@@ -531,12 +533,16 @@ export function persistedSessionFile(project:string):string {
 const multiAgentModeCommand=(enabled=useWorkspace.getState().multiAgentEnabled)=>({type:'prompt' as const,message:`/gui-agent-mode ${JSON.stringify({enabled})}`})
 const computerUseModeCommand=(enabled=useWorkspace.getState().computerUseEnabled)=>({type:'prompt' as const,message:`/gui-computer-use-mode ${JSON.stringify({enabled})}`})
 const browserUseModeCommand=(enabled=useWorkspace.getState().browserUseEnabled)=>({type:'prompt' as const,message:`/gui-browser-use-mode ${JSON.stringify({enabled})}`})
+// 富回答：规范文本由组件目录生成后随命令推给扩展，扩展里不存副本（目录是唯一真相源）。
+const intelligentUiModeCommand=(enabled:boolean)=>({type:'prompt' as const,message:`/gui-intelligent-ui-mode ${JSON.stringify({enabled,spec:enabled?generateSpec():''})}`})
 export const syncMultiAgentMode=(target:string,enabled=useWorkspace.getState().multiAgentEnabled)=>request(multiAgentModeCommand(enabled),30000,target)
 export const inspectSubagent=(targetAgent:string|null,connection=activeTarget())=>request({type:'prompt',message:`/gui-agent-inspect ${JSON.stringify({target:targetAgent})}`},15000,connection)
 export const messageSubagent=(targetAgent:string,message:string,mode?:'steer'|'followUp',connection=activeTarget())=>request({type:'prompt',message:`/gui-agent-message ${JSON.stringify({target:targetAgent,message,...(mode?{mode}:{})})}`},30000,connection)
 export const interruptSubagent=(targetAgent:string,connection=activeTarget())=>request({type:'prompt',message:`/gui-agent-interrupt ${JSON.stringify({target:targetAgent})}`},15000,connection)
 export const syncComputerUseMode=(target:string,enabled=useWorkspace.getState().computerUseEnabled)=>request(computerUseModeCommand(enabled),30000,target)
 export const syncBrowserUseMode=(target:string,enabled=useWorkspace.getState().browserUseEnabled)=>request(browserUseModeCommand(enabled),30000,target)
+export const effectiveIntelligentUi=(id:string)=>resolveIntelligentUi(useWorkspace.getState().intelligentUiMode,current(id).state?.model)
+export const syncIntelligentUiMode=(target:string,enabled=effectiveIntelligentUi(route(target)))=>request(intelligentUiModeCommand(enabled),30000,target)
 // 模式开关记在 Pi 进程内，会话文件和开关值不变时没必要在每次发送前再往返两次。
 // key = 会话文件 + 三个开关值；切会话/开关变化/连接关闭时自然失效。
 const syncedModes=new Map<string,string>()
@@ -544,11 +550,11 @@ const computerUseOverrides=new Map<string,boolean>()
 /** Session-scoped Computer Use override (used by Companion so a global `false` never disables its `gui_task`). */
 export function setSessionComputerUseOverride(target:string,enabled:boolean|null){const id=route(target);if(enabled===null)computerUseOverrides.delete(id);else computerUseOverrides.set(id,enabled);syncedModes.delete(id)}
 const effectiveComputerUse=(id:string)=>computerUseOverrides.get(id)??useWorkspace.getState().computerUseEnabled
-const modesKey=(id:string)=>{const s=useWorkspace.getState();return `${current(id).state?.sessionFile??''}|${s.multiAgentEnabled}|${effectiveComputerUse(id)}|${s.browserUseEnabled}`}
+const modesKey=(id:string)=>{const s=useWorkspace.getState();return `${current(id).state?.sessionFile??''}|${s.multiAgentEnabled}|${effectiveComputerUse(id)}|${s.browserUseEnabled}|${effectiveIntelligentUi(id)}`}
 const syncSessionModes=async(target:string)=>{
  const id=route(target),key=modesKey(id)
  syncedModes.delete(id)
- await Promise.all([syncMultiAgentMode(target),syncComputerUseMode(target,effectiveComputerUse(id)),syncBrowserUseMode(target)])
+ await Promise.all([syncMultiAgentMode(target),syncComputerUseMode(target,effectiveComputerUse(id)),syncBrowserUseMode(target),syncIntelligentUiMode(target)])
  syncedModes.set(id,key)
 }
 const isolatedRootConnections=new Set<string>()

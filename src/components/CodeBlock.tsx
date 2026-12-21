@@ -2,9 +2,11 @@ import {
   Children,
   type ComponentPropsWithoutRef,
   isValidElement,
+  lazy,
   memo,
   type ReactElement,
   type ReactNode,
+  Suspense,
   useEffect,
   useMemo,
   useRef,
@@ -18,6 +20,14 @@ import { diffFenceLines, diffFenceStat, isDiffFence } from "../lib/diff-fence";
 import { navigatesWebview } from "../lib/link-safety";
 import { registerCodeBlockSource } from "./markdown/markdownContextMenu";
 import type { RenderOptions } from "beautiful-mermaid";
+
+/**
+ * ```ui 围栏：模型写的 Intelligent UI（Markdown + 组件 + 状态）。整条渲染链连
+ * lucide 图标一起只在真的出现 ui 围栏时才加载，普通回答不为它付一个字节。
+ */
+const IntelligentUIFence = lazy(() =>
+  import("../features/iui/IntelligentUIBlock").then((module) => ({ default: module.IntelligentUIFence })),
+);
 
 /**
  * Highlighting and diagram rendering are far more expensive than a reveal
@@ -387,6 +397,7 @@ const LANGUAGE_LABELS: Record<string, string> = {
   tsx: "TSX",
   txt: "纯文本",
   typescript: "TypeScript",
+  ui: "Intelligent UI",
   xml: "XML",
   yaml: "YAML",
   yml: "YAML",
@@ -522,6 +533,15 @@ export function Pre({
 
   const language = /language-([^\s]+)/.exec(child?.props.className ?? "")?.[1];
   const code = toText(child ?? children).replace(/\n$/, "");
+  // ```ui 不是代码：没有头栏和复制按钮，直接是界面。流式（settleDelay > 0）时
+  // 传 streaming，块内会画占位而不是空白。
+  if (language === "ui") {
+    return (
+      <Suspense fallback={<div className="iui-block my-3 h-12 rounded-lg border border-dashed border-line" aria-hidden />}>
+        <IntelligentUIFence code={code} streaming={settleDelay > 0} />
+      </Suspense>
+    );
+  }
   const body =
     language === "mermaid" ? (
       <Mermaid code={code} settleDelay={settleDelay} />

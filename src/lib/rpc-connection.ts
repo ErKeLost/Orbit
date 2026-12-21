@@ -4,6 +4,7 @@ import { Channel } from "@tauri-apps/api/core";
 import { invoke } from "./native";
 import type { RpcCommand } from "@earendil-works/pi-coding-agent";
 import { useWorkspace, type WorkspaceMode } from "./store";
+import type { IntelligentUiMode } from "../features/iui/models";
 import { normalizeProjectPath, sessionPathKey } from "./projects";
 import { owningProject } from "./worktree-projects";
 import { reconnectKeepsTranscript, sameModel, transcriptLoading, withPendingModel, type Event, type RpcSessionState } from "./protocol";
@@ -33,6 +34,7 @@ import {
   multiAgentModeCommand,
   browserUseModeCommand,
   computerUseModeCommand,
+  syncIntelligentUiMode,
   patch,
   persistSession,
   pendingModel,
@@ -366,6 +368,14 @@ export async function setComputerUseMode(enabled:boolean){
  if(useWorkspace.getState().connection!=='online')return
  try{await request(computerUseModeCommand(enabled),30000)}
  catch(error){useWorkspace.getState().set({computerUseEnabled:previous});writeLocalState('pi-gui.computerUseEnabled',String(previous));throw error}
+}
+/** 富回答模式：auto 按模型分级，on / off 强制；值先落本地，在线时立刻推给当前 Pi。 */
+export async function setIntelligentUiMode(mode:IntelligentUiMode){
+ const previous=useWorkspace.getState().intelligentUiMode
+ useWorkspace.getState().set({intelligentUiMode:mode});writeLocalState('pi-gui.intelligentUiMode',mode)
+ if(useWorkspace.getState().connection!=='online')return
+ try{await syncIntelligentUiMode(activeTarget())}
+ catch(error){useWorkspace.getState().set({intelligentUiMode:previous});writeLocalState('pi-gui.intelligentUiMode',previous);throw error}
 }
 export async function setBrowserUseMode(enabled:boolean){
  const previous=useWorkspace.getState().browserUseEnabled
