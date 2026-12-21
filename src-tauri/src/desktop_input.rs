@@ -1438,8 +1438,8 @@ mod win32 {
         ) -> i32;
         fn IsWindowVisible(hwnd: *mut c_void) -> i32;
         fn GetWindowRect(hwnd: *mut c_void, rect: *mut RectWin) -> i32;
-        fn ScreenToClient(hwnd: *mut c_void, pt: *mut PointWin) -> i32;
-        fn ChildWindowFromPointEx(hwnd: *mut c_void, pt: PointWin, flags: u32) -> *mut c_void;
+        fn ScreenToClient(hwnd: *mut c_void, pt: *mut POINT) -> i32;
+        fn ChildWindowFromPointEx(hwnd: *mut c_void, pt: POINT, flags: u32) -> *mut c_void;
         fn GetAsyncKeyState(vkey: i32) -> i16;
         fn MapVirtualKeyW(code: u32, map_type: u32) -> u32;
     }
@@ -1506,12 +1506,12 @@ mod win32 {
     }
 
     fn resolve_child_client_pt(top_hwnd: *mut c_void, x: f64, y: f64) -> (*mut c_void, isize) {
-        let mut pt = PointWin { x: x.round() as i32, y: y.round() as i32 };
+        let mut pt = POINT { x: x.round() as i32, y: y.round() as i32 };
         unsafe {
             ScreenToClient(top_hwnd, &mut pt);
             let child = ChildWindowFromPointEx(top_hwnd, pt, 0x0001 | 0x0002 /* CWP_SKIPINVISIBLE | CWP_SKIPDISABLED */);
             let target = if !child.is_null() && child != top_hwnd {
-                let mut cpt = PointWin { x: x.round() as i32, y: y.round() as i32 };
+                let mut cpt = POINT { x: x.round() as i32, y: y.round() as i32 };
                 ScreenToClient(child, &mut cpt);
                 pt = cpt;
                 child

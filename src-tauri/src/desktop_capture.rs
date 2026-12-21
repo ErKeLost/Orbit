@@ -2028,6 +2028,25 @@ mod win32 {
         bmi_colors: [u32; 1],
     }
 
+    impl BITMAPINFO {
+        /// 自顶向下的 32 位 BGRA：`bi_height` 取负表示第一行就是屏幕最上面一行，
+        /// `GetDIBits` 直接按这个布局填充，省一次翻转。
+        fn top_down_bgra(width: i32, height: i32) -> Self {
+            Self {
+                bmi_header: BITMAPINFOHEADER {
+                    bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    bi_width: width,
+                    bi_height: -height,
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: 0, // BI_RGB
+                    ..Default::default()
+                },
+                bmi_colors: [0; 1],
+            }
+        }
+    }
+
     type MonitorEnumProc = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut RECT, isize) -> i32;
 
     #[link(name = "user32")]
