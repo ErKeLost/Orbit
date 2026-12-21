@@ -6,9 +6,9 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
-## v1.0.176
+## v1.0.177
 
-- **修复 v1.0.175 未能发布的两处构建失败（[`desktop_input.rs`](src-tauri/src/desktop_input.rs)、[`desktop_capture.rs`](src-tauri/src/desktop_capture.rs)、[`Cargo.lock`](src-tauri/Cargo.lock)）**：Windows 的桌面操控 Win32 代码引用了不存在的 `PointWin` 类型且缺少 `BITMAPINFO::top_down_bgra`，改用模块内已有的 `POINT` 并补齐构造器；Linux 的 `zbus 5.13.2` 被锁到了 `zbus_macros 5.19.0`，宏生成的 `DispatchResult2` 在该版本 zbus 中不存在，已把 `zbus_macros` 锁回 5.13.2。v1.0.175 没有发布过，本节包含其全部内容。
+- **修复 v1.0.175 / v1.0.176 未能发布的构建失败（[`desktop_input.rs`](src-tauri/src/desktop_input.rs)、[`desktop_capture.rs`](src-tauri/src/desktop_capture.rs)、[`Cargo.lock`](src-tauri/Cargo.lock)）**：Windows 的桌面操控 Win32 代码引用了不存在的 `PointWin` 类型且缺少 `BITMAPINFO::top_down_bgra`，改用模块内已有的 `POINT` 并补齐构造器；Linux 的 `zbus 5.13.2` 被锁到了 `zbus_macros 5.19.0`，宏生成的 `DispatchResult2` 在该版本 zbus 中不存在，已把 `zbus_macros` 锁回 5.13.2；Linux 的 X11 急停（[`killswitch.rs`](src-tauri/src/killswitch.rs)）从未在 Linux 上编译过——`x11rb` 的 `EventMask.mask` 是 `Vec<XIEventMask>`、引用了不存在的 `recently_posted()`、缺少 `accepts_takeover()`、两个辅助函数被 cfg 排除在 Linux 之外，均已修复。v1.0.175 / v1.0.176 没有发布过，本节包含其全部内容。
 - **Intelligent UI：模型可以直接在回答里生成可交互的界面（[`src/features/iui`](src/features/iui)、[`CodeBlock.tsx`](src/components/CodeBlock.tsx)、[`intelligent-ui.ts`](src-tauri/resources/intelligent-ui.ts)）**：
   - **新格式与组件目录（[`catalog.ts`](src/features/iui/catalog.ts)、[`spec.ts`](src/features/iui/spec.ts)）**：回答里的 ```ui 围栏是 MDX-like 格式（Markdown 写文字、小写 JSX 组件写结构、`{expr}` 绑定、`:::js` 状态块）；41 个组件的目录是唯一真相源——渲染映射、未知标签降级、给模型的规范（约 3k token）全部由它派生。
   - **流式与安全（[`parse.ts`](src/features/iui/parse.ts)、[`interp.ts`](src/features/iui/runtime/interp.ts)、[`scope.ts`](src/features/iui/runtime/scope.ts)）**：容错解析在开始标签闭合时即挂载、流结束自动闭合、半截标签丢弃；模型表达式跑在手写的无 `eval` 解释器里（Unicode 标识符、正则字面量、可调用的 `Number/String/Array/Object`、步数与深度上限、宿主名一律不可用）；状态槽按变量名保留，流式过程中用户改过的值不回弹。
