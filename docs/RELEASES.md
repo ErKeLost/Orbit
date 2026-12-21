@@ -6,6 +6,16 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.175
+
+- **Intelligent UI：模型可以直接在回答里生成可交互的界面（[`src/features/iui`](src/features/iui)、[`CodeBlock.tsx`](src/components/CodeBlock.tsx)、[`intelligent-ui.ts`](src-tauri/resources/intelligent-ui.ts)）**：
+  - **新格式与组件目录（[`catalog.ts`](src/features/iui/catalog.ts)、[`spec.ts`](src/features/iui/spec.ts)）**：回答里的 ```ui 围栏是 MDX-like 格式（Markdown 写文字、小写 JSX 组件写结构、`{expr}` 绑定、`:::js` 状态块）；41 个组件的目录是唯一真相源——渲染映射、未知标签降级、给模型的规范（约 3k token）全部由它派生。
+  - **流式与安全（[`parse.ts`](src/features/iui/parse.ts)、[`interp.ts`](src/features/iui/runtime/interp.ts)、[`scope.ts`](src/features/iui/runtime/scope.ts)）**：容错解析在开始标签闭合时即挂载、流结束自动闭合、半截标签丢弃；模型表达式跑在手写的无 `eval` 解释器里（Unicode 标识符、正则字面量、可调用的 `Number/String/Array/Object`、步数与深度上限、宿主名一律不可用）；状态槽按变量名保留，流式过程中用户改过的值不回弹。
+  - **组件与图标（[`components/`](src/features/iui/components)、[`sync-iui-icons.mjs`](scripts/sync-iui-icons.mjs)）**：有状态控件内部为 Base UI，外观全部用 Orbit token；图标支持 lucide、Fluent Emoji（`icon set="emoji"`）与品牌 logo（`<brand>`：@lobehub/icons + Catppuccin），精选子集由脚本生成，SVG 正文懒加载。
+  - **接入（[`Composer.tsx`](src/features/chat/Composer.tsx)、[`rpc-core.ts`](src/lib/rpc-core.ts)、[`gui-extension.ts`](src-tauri/resources/gui-extension.ts)）**：输入框「+」菜单新增「富回答」开关（自动 / 开 / 关，按模型分级），Pi 侧通过 `/gui-intelligent-ui-mode` 把规范注入 system prompt；设置 › 运行诊断 新增「Intelligent UI 画廊」；`check` 链新增 `check:iui-icons`。
+- **独立工作树会话弹窗重做（[`SessionWorktreesDialog.tsx`](src/features/chat/SessionWorktreesDialog.tsx)）**：头部 / 可滚动主体 / 固定页脚三层结构；起始版本列表是可选中的行（悬停、选中态、勾选），分支名与路径截断并带 tooltip，状态标签统一。
+- **本轮改动文件列表改为浮层（[`TurnChanges.tsx`](src/features/chat/TurnChanges.tsx)）**：点开后作为浮层贴在胶囊上方向上展开，不再把 transcript 顶下去。
+
 ## v1.0.174
 
 - **桌面操控（Desktop Companion）实现与 Freefall `67d3757` 的全栈 1:1 完整对齐**：
