@@ -63,13 +63,19 @@ describe("本轮改动卡", () => {
     expect(header()?.getAttribute("aria-expanded")).toBe("false");
     expect(rows()).toHaveLength(0);
     expect(card?.textContent).not.toContain("src/a.ts");
+    const pill = card?.firstElementChild;
+    const closedClassName = pill?.className;
 
     await act(async () => header()?.click());
     expect(header()?.getAttribute("aria-expanded")).toBe("true");
     expect(rows()).toHaveLength(1);
-    // 文件列表在切换栏上方展开，保持底部操作条位置不跳动。
-    const inner = card?.firstElementChild;
-    expect(inner?.firstElementChild?.tagName).toBe("UL");
+    // 文件列表是浮层：绝对定位贴在切换栏上方，不占布局高度——
+    // transcript 可视区、胶囊自身和输入框在开/关时都不跳。
+    expect(pill?.className).toBe(closedClassName);
+    const list = pill?.firstElementChild;
+    expect(list?.tagName).toBe("UL");
+    expect(list?.className).toContain("absolute");
+    expect(list?.className).toContain("bottom-full");
     // 路径相对项目目录显示，别把 /work/app 前缀重复十几遍。
     expect(rows()[0]?.textContent).toContain("src/a.ts");
     expect(rows()[0]?.textContent).not.toContain("/work/app/");

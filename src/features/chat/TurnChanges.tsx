@@ -18,8 +18,9 @@ function displayPath(path: string, cwd: string) {
 /**
  * 这一轮改了什么（`N 个文件改动 +X −Y`）。
  *
- * 居中贴在输入框正上方，默认收成紧凑单行胶囊；点开时向上展开相对路径文件列表，
- * 底部切换栏位置不变。点文件在右侧编辑面板打开「本轮改动」标签页；这一轮没碰文件就
+ * 居中贴在输入框正上方，默认收成紧凑单行胶囊；点开时相对路径文件列表作为浮层贴在
+ * 胶囊上方向上展开，盖在 transcript 上而不占布局高度——transcript 可视区、胶囊和
+ * 输入框的位置都不动。点文件在右侧编辑面板打开「本轮改动」标签页；这一轮没碰文件就
  * 整块不渲染，不留空行。
  */
 export const TurnChangesCard = memo(function TurnChangesCard({ items, tools }: {
@@ -41,17 +42,15 @@ export const TurnChangesCard = memo(function TurnChangesCard({ items, tools }: {
 
   return (
     <div
-      className="transcript-turn-changes mx-auto flex w-full max-w-4xl justify-center px-1.5 pb-1.5"
+      className="transcript-turn-changes @container mx-auto flex w-full max-w-4xl justify-center px-1.5 pb-1.5"
       data-turn-changes
       data-open={open ? "" : undefined}
     >
-      <div
-        className={`overflow-hidden rounded-lg border border-line bg-fill-weak backdrop-blur-sm ${
-          open ? "w-full max-w-[420px]" : "w-fit max-w-full"
-        }`}
-      >
+      {/* 胶囊的尺寸在开/关两种状态下完全不变；文件列表是相对它定位的浮层，
+          宽度用 100cqw 钳在 transcript 列内，窄屏不溢出。 */}
+      <div className="relative w-fit max-w-full">
         {open ? (
-          <ul className="max-h-52 overflow-y-auto overscroll-contain border-b border-line">
+          <ul className="absolute bottom-full left-1/2 z-30 mb-1 max-h-52 w-[420px] max-w-[100cqw] -translate-x-1/2 overflow-y-auto overscroll-contain rounded-lg border border-line bg-background-base/95 shadow-lg backdrop-blur-sm">
             {files.map((file) => (
               <li key={turnFileKey(file)} className="border-b border-line/70 last:border-b-0">
                 <button
@@ -93,7 +92,7 @@ export const TurnChangesCard = memo(function TurnChangesCard({ items, tools }: {
             ))}
           </ul>
         ) : null}
-        <div className="flex h-7 items-center">
+        <div className="flex h-7 items-center overflow-hidden rounded-lg border border-line bg-fill-weak backdrop-blur-sm">
           <button
             type="button"
             aria-expanded={open}
