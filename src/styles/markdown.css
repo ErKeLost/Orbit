@@ -478,9 +478,8 @@
   margin-left: 0.28em;
   border-radius: 999px;
   vertical-align: -0.16em;
-  background: color-mix(in srgb, var(--color-accent) 70%, var(--color-content));
-  box-shadow: 0 0 8px color-mix(in srgb, var(--color-accent) 45%, transparent);
-  opacity: 0.75;
+  background: color-mix(in srgb, var(--color-accent) 75%, var(--ink-1));
+  opacity: 0.8;
   animation: var(--stream-caret-animation, orbit-stream-caret 1.15s ease-in-out infinite);
 }
 

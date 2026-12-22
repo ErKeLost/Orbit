@@ -182,7 +182,10 @@ describe("panel switches keep the work area alive", () => {
     const app = readFileSync("src/App.tsx", "utf8")
     const workArea = app.slice(app.indexOf("function WorkArea("), app.indexOf("export default function App("))
     expect(workArea).not.toMatch(/if \(panel === "(settings|inbox|search|automations)"\) return/)
-    expect(workArea).toContain('{fullPage?.view}')
+    // 全页面板渲染在 </section> 之后，作为会话面的兄弟节点（`orbit-fullpage-sheet`），
+    // 而不是渲染进那个被 `hidden` 的 <section> 里。
+    const fullPageAt = workArea.indexOf("{fullPage.view}")
+    expect(fullPageAt).toBeGreaterThan(workArea.indexOf("</section>"))
     // The grid itself is conditional CSS, not a conditional render.
     expect(workArea).toMatch(/className=\{panel === "chat" \? "relative min-h-0 min-w-0 flex-1" : "hidden"\}/)
   })
@@ -195,7 +198,8 @@ describe("panel switches keep the work area alive", () => {
     const app = readFileSync("src/App.tsx", "utf8")
     const workArea = app.slice(app.indexOf("function WorkArea("), app.indexOf("export default function App("))
     expect(workArea).toContain('const fullPage = fullPagePanels[panel]')
-    expect(workArea).toContain('className={fullPage ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}')
+    // 全页面板打开时整个 <section> 只是 `hidden`（class 可以追加，但不能换成条件渲染/提前 return）。
+    expect(workArea).toMatch(/className=\{fullPage \? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col[^"]*"\}/)
     const panelAt = workArea.indexOf("<Panel panel={panel} />")
     expect(panelAt).toBeGreaterThan(workArea.indexOf("<section className={fullPage"))
   })

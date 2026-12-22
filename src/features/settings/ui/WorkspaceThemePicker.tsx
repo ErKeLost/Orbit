@@ -130,7 +130,7 @@ function TokenRamp({ ramp }: { ramp: PaletteRamp }) {
 
 function WorkspaceThemeSwatch({ palette }: { palette: WorkspacePalette }) {
   return (
-    <span aria-hidden className="relative block size-4 shrink-0 overflow-hidden rounded-[4px] border border-content/15" style={{ background: palette.surface }}>
+    <span aria-hidden className="relative block size-4 shrink-0 overflow-hidden rounded-[4px] border border-line-strong" style={{ background: palette.surface }}>
       <span className="absolute inset-y-[3px] right-0 left-[5px] rounded-l-[2px]" style={{ background: palette.panelSolid }} />
       <span className="absolute top-[6px] left-[8px] size-[5px] rounded-full" style={{ background: palette.accent }} />
     </span>

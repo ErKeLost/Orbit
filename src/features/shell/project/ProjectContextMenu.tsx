@@ -82,7 +82,7 @@ export function ProjectContextMenu({
         }}
         onBlur={saveName}
         aria-label="项目名称"
-        className="h-8 w-full rounded-md border border-line bg-fill px-2 text-ui text-ink-1 outline-none focus-visible:border-accent/60"
+        className="h-8 w-full rounded-control border border-line bg-fill-weak px-2.5 text-ui text-ink-1 outline-none transition-[border-color,box-shadow] duration-150 focus-visible:border-accent/60 focus-visible:ring-2 focus-visible:ring-accent/15"
       />
 
       {/* Logo 行：替换侧栏里的文件夹图标，可移除（monocode 的 Project logo）。 */}
@@ -230,8 +230,8 @@ function MenuRow({ icon, label, danger = false, onClick }: { icon: React.ReactNo
       type="button"
       role="menuitem"
       onClick={onClick}
-      className={`flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-ui ${
-        danger ? "text-danger hover:bg-danger/10" : "text-ink-1 hover:bg-fill-strong"
+      className={`flex h-8 w-full items-center gap-2 rounded-control px-2.5 text-left text-ui transition-colors duration-120 ${
+        danger ? "text-danger hover:bg-danger/10" : "text-ink-1 hover:bg-hover"
       }`}
     >
       <span className={`shrink-0 ${danger ? "text-danger" : "text-ink-3"}`}>{icon}</span>

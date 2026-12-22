@@ -48,14 +48,12 @@ import {
   Settings,
   SmartPhone,
   Sparkles,
-  File,
   GitBranch,
   Zap,
-  Voice,
   type IconComponent,
 } from "../../../shared/ui/icons";
 import { currentShortcut, shortcutLabel } from "../../../lib/keybindings";
-import { DevModeSlot, IS_MAC, MOD, ResizeHandle, TabVisitNav } from "../chrome";
+import { DevModeSlot, IS_MAC, MOD, ResizeHandle, TabVisitNav, TitleIconButton } from "../chrome";
 import { TerminalSpinner } from "../TerminalSpinner";
 import { SessionWorktreesDialog } from "../../chat/SessionWorktreesDialog";
 import { ProjectContextMenu } from "./ProjectContextMenu";
@@ -90,19 +88,25 @@ export function RailAction({ label, icon: Icon, onClick, active = false, shortcu
       onClick={onClick}
       disabled={!onClick}
       aria-label={ariaLabel ?? label}
-      className={`rail-row relative flex h-8 w-full items-center gap-2 rounded-md px-2 text-left ${
-        active ? "bg-selection text-ink-1" : "text-ink-3 hover:bg-fill-strong hover:text-ink-1"
+      className={`rail-row relative flex h-8 w-full items-center gap-2 rounded-control border px-2 text-left transition-[background-color,border-color,color] duration-150 ${
+        active
+          ? "border-active-line bg-active font-medium text-ink-1"
+          : "border-transparent text-ink-2 hover:bg-hover hover:text-ink-1"
       } disabled:cursor-default disabled:opacity-40`}
     >
-      {brand ? <Icon className="size-4 shrink-0" /> : <Icon className="size-4 shrink-0 opacity-70" strokeWidth={1.75} />}
-      <span className="min-w-0 flex-1 truncate text-sm font-medium leading-tight">{label}</span>
+      {brand ? <Icon className="size-4 shrink-0" /> : <Icon className={`size-4 shrink-0 transition-colors duration-150 ${active ? "text-ink-1" : "text-ink-3"}`} strokeWidth={1.75} />}
+      <span className="min-w-0 flex-1 truncate text-ui leading-tight">{label}</span>
       {badge ? <span aria-hidden title="有新内容" className="size-1.5 shrink-0 rounded-full bg-accent" /> : null}
-      {shortcut ? <span aria-hidden className="shrink-0 text-2xs text-ink-3">{shortcut}</span> : null}
+      {shortcut ? (
+        <span aria-hidden className="rail-shortcut shrink-0 rounded-keycap bg-keycap px-1.5 py-0.5 text-[11px] font-medium leading-none text-ink-3">
+          {shortcut}
+        </span>
+      ) : null}
     </button>
   );
 }
 
-/** 搜索上面的主操作：在当前项目（或主目录）开一条新会话。 */
+/** 侧栏顶部的主操作：轻抬升纸面卡片按钮，安静清晰不抢画布焦点。 */
 function RailNewSession({
   disabled,
   shortcut,
@@ -120,30 +124,15 @@ function RailNewSession({
       disabled={disabled}
       title={label}
       aria-label={label}
-      className="rail-new-session rail-row relative mb-1 flex h-8 w-full items-center gap-2 rounded-md px-1.5 text-left disabled:cursor-default disabled:opacity-40"
+      className="rail-new-session rail-row relative mb-1.5 flex h-9 w-full items-center gap-2 rounded-lg border border-line bg-surface-card px-2.5 text-left text-ink-1 shadow-card transition-[background-color,border-color,box-shadow,transform] duration-150 hover:border-hover-line hover:shadow-card-hover active:translate-y-[0.5px] disabled:cursor-default disabled:opacity-40 disabled:active:translate-y-0"
     >
-      <Plus className="size-4 shrink-0" strokeWidth={1.75} />
-      <span className="min-w-0 flex-1 truncate text-sm font-medium leading-tight">新会话</span>
-      {shortcut ? <span aria-hidden className="rail-shortcut shrink-0 text-2xs text-white/70">{shortcut}</span> : null}
-    </button>
-  );
-}
-
-/** Orbit `RailSearch`. */
-function RailSearch({ onClick, active }: { onClick?: () => void; active?: boolean }) {
-  return (
-    <button
-      type="button"
-      onClick={onClick}
-      disabled={!onClick}
-      aria-label={`搜索 (${MOD}K)`}
-      className={`rail-row rail-search-row relative flex h-8 w-full items-center gap-2 rounded-md border border-line px-1.5 text-left ${
-        active ? "bg-selection text-ink-1" : "text-ink-3 hover:bg-fill-strong hover:text-ink-1"
-      } disabled:cursor-default disabled:opacity-40`}
-    >
-      <Search className="size-4 shrink-0 opacity-70" strokeWidth={1.75} />
-      <span className="min-w-0 flex-1 truncate text-sm font-medium leading-tight">搜索</span>
-      <span aria-hidden className="rail-shortcut shrink-0 text-2xs text-ink-3">{MOD}K</span>
+      <Plus className="size-4 shrink-0 text-ink-2" strokeWidth={1.85} />
+      <span className="min-w-0 flex-1 truncate text-ui font-medium leading-tight">新会话</span>
+      {shortcut ? (
+        <span aria-hidden className="rail-shortcut shrink-0 rounded-keycap bg-keycap px-1.5 py-0.5 text-[11px] font-medium leading-none text-ink-3">
+          {shortcut}
+        </span>
+      ) : null}
     </button>
   );
 }
@@ -159,8 +148,8 @@ function UpdateFooter() {
         type="button"
         onClick={() => void installDesktopUpdate()}
         disabled={installing}
-        className={`flex w-full items-center gap-2 rounded-lg px-2 py-2 text-left transition-colors ${
-          installing ? "bg-fill text-ink-2" : "bg-accent/15 text-ink-1 hover:bg-accent/20"
+        className={`flex w-full items-center gap-2 rounded-control px-2 py-2 text-left transition-colors duration-150 ${
+          installing ? "bg-fill text-ink-2" : "bg-accent/15 text-ink-1 hover:bg-accent/22"
         } disabled:cursor-default disabled:opacity-70`}
       >
         <span className="grid size-[18px] shrink-0 place-items-center">
@@ -185,7 +174,7 @@ function ArchivedFooter({ projects }: { projects: Project[] }) {
         type="button"
         aria-expanded={open}
         onClick={() => setOpen(value => !value)}
-        className={`flex h-7 w-full items-center gap-1 rounded-md px-2 text-left ${open ? "bg-fill" : "hover:bg-fill"}`}
+        className={`flex h-7 w-full items-center gap-1 rounded-control px-2 text-left transition-colors duration-150 ${open ? "bg-active text-ink-1" : "hover:bg-hover"}`}
       >
         <Archive className="size-3.5 shrink-0 text-ink-3" strokeWidth={1.75} />
         <span className="min-w-0 flex-1 truncate text-xs text-ink-3">已归档</span>
@@ -193,13 +182,13 @@ function ArchivedFooter({ projects }: { projects: Project[] }) {
       {open ? (
         <div className="mt-0.5 flex flex-col gap-px">
           {projects.map(project => (
-            <div key={project.path} className="group flex h-7 items-center gap-1.5 rounded-md px-2 hover:bg-fill">
+            <div key={project.path} className="group flex h-7 items-center gap-1.5 rounded-control px-2 transition-colors duration-150 hover:bg-hover">
               <span className="min-w-0 flex-1 truncate text-xs text-ink-2" title={project.path}>{project.name}</span>
               <button
                 type="button"
                 title="恢复项目"
                 onClick={() => update({ ...project, archivedAt: undefined })}
-                className="shrink-0 rounded px-1.5 text-2xs text-ink-3 hover:bg-fill-strong hover:text-ink-1"
+                className="shrink-0 rounded-keycap px-1.5 py-0.5 text-2xs text-ink-3 transition-colors duration-120 hover:bg-hover-strong hover:text-ink-1"
               >
                 恢复
               </button>
@@ -257,8 +246,10 @@ const RailSessionCard = memo(function RailSessionCard({
       onPointerDown={(event) => {
         if (event.button === 0 && !active) void primeProjection(session.path);
       }}
-      className={`group flex h-8 w-full cursor-default select-none items-center gap-2 rounded-control px-1.5 text-left ${
-        active ? "bg-selection-strong text-ink-1" : "text-ink-2 hover:bg-fill hover:text-ink-1"
+      className={`group flex h-8 w-full cursor-default select-none items-center gap-2 rounded-control border px-2 text-left transition-[background-color,border-color,color] duration-150 ${
+        active
+          ? "border-active-line bg-active font-medium text-ink-1"
+          : "border-transparent text-ink-2 hover:bg-hover hover:text-ink-1"
       }`}
     >
       <div
@@ -278,7 +269,7 @@ const RailSessionCard = memo(function RailSessionCard({
       >
         {/* 图标列定宽：标题的左沿必须是一条线，否则一列扫下去全是毛边。 */}
         <span className="grid w-4 shrink-0 place-items-center">
-          <Icon name={sessionGlyph(session.icon)} className="size-3.5 text-ink-3 group-hover:text-ink-2" />
+          <Icon name={sessionGlyph(session.icon)} className={`size-3.5 ${active || running ? "text-ink-1" : "text-ink-3 group-hover:text-ink-2"}`} />
         </span>
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
           {renaming ? (
@@ -286,7 +277,7 @@ const RailSessionCard = memo(function RailSessionCard({
           ) : (
             <>
               <span
-                className={`min-w-0 truncate text-ui leading-tight ${active ? "font-medium" : ""}`}
+                className={`min-w-0 truncate text-ui leading-tight ${active || running ? "font-medium text-ink-1" : ""}`}
                 onDoubleClick={(event) => {
                   event.preventDefault();
                   event.stopPropagation();
@@ -298,7 +289,7 @@ const RailSessionCard = memo(function RailSessionCard({
               {session.worktree || base ? (
                 <span
                   title={session.worktree ? (base ? `${session.worktree.branch} · ${base.tooltip}${session.worktree.missing ? "（已归档）" : ""}` : session.worktree.branch) : base?.tooltip}
-                  className={`flex max-w-[44%] shrink-0 items-center gap-1 rounded bg-fill-strong px-1 py-0.5 font-mono text-2xs leading-none ${session.worktree?.missing ? "text-ink-3/70 line-through" : "text-ink-3"}`}
+                  className={`flex max-w-[44%] shrink-0 items-center gap-1 rounded-keycap bg-keycap px-1.5 py-0.5 font-mono text-2xs leading-none ${session.worktree?.missing ? "text-ink-3/70 line-through" : "text-ink-3"}`}
                 >
                   <GitBranch aria-hidden="true" className="size-3 shrink-0" strokeWidth={1.75} />
                   <span className="min-w-0 truncate">{session.worktree?.branch ?? base?.label}</span>
@@ -324,14 +315,13 @@ const RailSessionCard = memo(function RailSessionCard({
 
 export const NAV: { id: Panel; label: string; icon: IconComponent; brand?: boolean }[] = [
   { id: "inbox", label: "收件箱", icon: InboxIcon },
-  { id: "notes", label: "笔记", icon: File },
+  { id: "automations", label: "自动化", icon: Zap },
   { id: "artifacts", label: "产物", icon: ChartBreakoutSquare },
-  // 语音 Agent 是一个独立页面，不是会话里的一个按钮：它的输入是嘴、输出是扬声器，
-  // 放进 composer 就只能退化成“语音输入法”，那正是它要避开的东西。
-  { id: "voice", label: "语音", icon: Voice },
+  // 笔记、语音入口暂从侧栏隐藏（面板与快捷键保留）。
+  // { id: "notes", label: "笔记", icon: File },
+  // { id: "voice", label: "语音", icon: Voice },
   // 独立桌面操控模块：不走项目 Pi 会话，开启后收起主窗口，由原生透明悬浮的 Orbit Logo 伴随操控电脑。
   { id: "desktop-companion", label: "桌面操控", icon: Sparkles },
-  { id: "automations", label: "自动化", icon: Zap },
   // 钉钉桥接：群里 @ 你 → 在群绑定的项目里起草回复 → 这里确认。
   { id: "dingtalk", label: "钉钉", icon: DingTalkMark, brand: true },
   // 抖音入口暂时从项目栏隐藏。
@@ -546,23 +536,30 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
     }
   }
 
+  const visibleNav = NAV.filter((item) => !(runtimeTarget === "mobile" && (item.id === "mobile-access" || item.id === "desktop-companion")));
+
   return (
     <nav
       ref={resize.setPaneRef}
       aria-label="项目"
-      className={`sidebar-glass relative shrink-0 flex-col border-r border-stroke ${visible ? "flex" : "hidden"}`}
+      className={`sidebar-glass relative shrink-0 flex-col ${visible ? "flex" : "hidden"}`}
     >
-      <div className="flex h-10 shrink-0 select-none items-center pr-1.5" data-tauri-drag-region="deep">
+      <div className="flex h-10 shrink-0 select-none items-center pr-2" data-tauri-drag-region="deep">
         {IS_MAC ? <div className="w-[78px] shrink-0" /> : null}
         <DevModeSlot />
         <TabVisitNav onTogglePanel={settingsOpen ? undefined : () => setProjectRailOpen(false)} panelActive />
+        {!settingsOpen ? (
+          <TitleIconButton label={`搜索 (${MOD}K)`} active={panel === "search"} onClick={onSearch}>
+            <Search className="size-3.5" strokeWidth={1.75} />
+          </TitleIconButton>
+        ) : null}
       </div>
 
       {settingsOpen ? (
         <SettingsNav />
       ) : (
         <>
-          <div className="flex shrink-0 flex-col gap-0.5 px-2 pb-2 pt-1.5">
+          <div className="flex shrink-0 flex-col gap-0.5 px-2 pb-2 pt-1">
             {/* 侧栏不再有顶部的项目标题行：项目切换统一走下面的「项目」段。 */}
             <RailNewSession
               disabled={!cwd}
@@ -573,22 +570,17 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
                 void tabs.create(projectCwd || cwd).catch(report);
               }}
             />
-            <RailSearch onClick={onSearch} />
-            <div className="mt-0.5" />
-            {NAV
-              // 「移动端」是电脑上的 Host 页面（开关 + 二维码），手机点进去只能看自己的配对页，
-              // 所以在手机上不占一行。
-              .filter((item) => !(runtimeTarget === "mobile" && (item.id === "mobile-access" || item.id === "desktop-companion")))
-              .map((item) => (
-                <RailAction
-                  key={item.id}
-                  label={item.label}
-                  icon={item.icon}
-                  badge={(item.id === "inbox" && inboxUnseen > 0) || (item.id === "dingtalk" && dingtalkWaiting > 0)}
-                  active={panel === item.id}
-                  onClick={() => useWorkspace.getState().set({ panel: panel === item.id ? "chat" : item.id })}
-                />
-              ))}
+            {visibleNav.map((item) => (
+              <RailAction
+                key={item.id}
+                label={item.label}
+                icon={item.icon}
+                brand={item.brand}
+                badge={(item.id === "inbox" && inboxUnseen > 0) || (item.id === "dingtalk" && dingtalkWaiting > 0)}
+                active={panel === item.id}
+                onClick={() => useWorkspace.getState().set({ panel: panel === item.id ? "chat" : item.id })}
+              />
+            ))}
           </div>
 
           <div ref={lockOverscroll} className="sidebar-scroll flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-none pb-2">
@@ -640,7 +632,7 @@ export const ProjectRail = memo(function ProjectRail({ visible, onSearch }: { vi
                     try { localStorage.setItem("orbit.shell.railSessions", String(!sessionsOpen)); } catch { /* storage unavailable */ }
                     setSessionsOpen((value) => !value);
                   }}
-                  className="flex h-7 w-full items-center gap-1 px-3 pb-1.5 text-left"
+                  className="flex h-7 w-full items-center gap-1 px-3 pb-1.5 text-left text-ink-3 transition-colors duration-150 hover:text-ink-2"
                 >
                   <ChevronDown
                     className={`size-3 shrink-0 text-ink-3 transition-transform ${sessionsOpen ? "" : "-rotate-90"}`}

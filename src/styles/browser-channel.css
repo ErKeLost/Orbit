@@ -37,26 +37,27 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  border: 1px solid var(--color-stroke);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--color-background-base) 92%, transparent);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface-overlay);
   backdrop-filter: blur(8px);
   padding: 6px 8px;
   font-size: 12px;
-  box-shadow: 0 8px 24px rgb(0 0 0 / 0.18);
+  box-shadow: var(--elevation-menu);
 }
 
 .browser-banner-action {
   flex: none;
-  border-radius: 6px;
+  border-radius: var(--radius-keycap);
   padding: 2px 8px;
   font-size: 12px;
-  color: var(--color-content);
-  background: color-mix(in srgb, var(--color-content) 10%, transparent);
+  color: var(--ink-1);
+  background: var(--fill);
+  transition: background-color var(--dur-1) var(--ease);
 }
 
 .browser-banner-action:hover {
-  background: color-mix(in srgb, var(--color-content) 16%, transparent);
+  background: var(--hover-bg-strong);
 }
 
 /*
@@ -94,12 +95,10 @@
   z-index: 60;
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--color-stroke);
-  border-radius: 12px;
-  background: var(--color-background-base);
-  box-shadow:
-    0 18px 48px rgb(0 0 0 / 0.34),
-    0 2px 8px rgb(0 0 0 / 0.22);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-popover);
+  background: var(--surface-overlay);
+  box-shadow: var(--elevation-dialog);
   overflow: hidden;
   /* 卡片本身不吃事件，只有它里面的东西吃：不然它会盖住底下整片聊天。 */
   pointer-events: none;
@@ -133,9 +132,9 @@
   flex: 1;
   min-height: 0;
   margin: 8px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   overflow: hidden;
-  background: var(--color-background-base);
+  background: var(--surface-canvas);
 }
 
 .browser-pip-grip {

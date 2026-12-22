@@ -104,8 +104,14 @@ function WorkArea() {
   // 切走的标签页面板不卸载（见 `WorkspaceSurface`），但也不无限留着：每个会话面都是
   // 一棵消息树 + 一个 CodeMirror 实例。按最近使用保留几个 —— 来回切的两三个标签页
   // 永远在，更早的再切回去时像以前一样重新挂载。
+  // 关键：DOM 渲染顺序按 id 排序保持稳定，不能把 activeWorkspaceId 顶到数组第一位——
+  // 否则每次切标签 React 都会对兄弟节点调用 `insertBefore()`，WKWebView/Chromium
+  // 移动滚动容器时会把 `scrollTop` 重置为 0 并触发整树重绘与闪烁。
   const recentIds = useShell((state) => state.recentWorkspaces);
-  const mountedIds = [activeWorkspaceId, ...recentIds.filter(id => id !== activeWorkspaceId)].slice(0, KEEP_ALIVE_SURFACES);
+  const mountedIds = useMemo(() => {
+    const kept = [activeWorkspaceId, ...recentIds.filter((id) => id !== activeWorkspaceId)].slice(0, KEEP_ALIVE_SURFACES);
+    return kept.sort();
+  }, [activeWorkspaceId, recentIds]);
   // A pane a split just created slides in from the edge it took. The store
   // records that edge, so `data-pane-enter` is on the pane's first paint and
   // the animation starts from the offscreen keyframe (never a final-position
@@ -229,13 +235,19 @@ function WorkArea() {
   const fullPage = fullPagePanels[panel];
   return (
     <>
-      <section className={fullPage ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col"}>
+      <section className={fullPage ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col bg-surface-sunken"}>
         {/* 红绿灯归属：展开栏开着→展开栏头部让位；侧栏真的画出来→侧栏头部让位；
             侧栏没画（关掉了、或首页/没有项目）→ 标题栏自己让位，不能被 tab 盖住。 */}
         <TitleBar
           railsHidden={!projectRailOpen}
         />
         <MetricsSync />
+        {/* 外框浅灰 + 内嵌圆角纸面画布：主舞台从 chrome 中安静托起，焦点自然落到对话与代码。 */}
+        <div
+          className={`orbit-inset-canvas relative flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-panel border border-line bg-surface-canvas mb-2 mr-2 ${
+            projectRailOpen ? "" : "ml-2"
+          }`}
+        >
         {/* 统一工作台画布：主会话/编辑器网格与文件树检视栏、终端、浏览器、产物预览
             共享同一套扁平绝对定位层与 `<PaneSash>` / 拖拽停靠系统，收起和切页均原位保活。 */}
         <WorkbenchLayout
@@ -324,10 +336,15 @@ function WorkArea() {
             />
           )}
         />
+        </div>
       </section>
-      <Suspense fallback={<div className="min-h-0 min-w-0 flex-1" />}>
-        {fullPage?.view}
-      </Suspense>
+      {fullPage ? (
+        <div className="orbit-fullpage-sheet flex min-h-0 min-w-0 flex-1 flex-col bg-surface-canvas border-l border-line">
+          <Suspense fallback={<div className="min-h-0 flex-1" />}>
+            {fullPage.view}
+          </Suspense>
+        </div>
+      ) : null}
     </>
   );
 }
@@ -400,7 +417,7 @@ export default function App() {
   return (
     <>
     <WindowWallpaper />
-    <div className="workspace-background body-glass relative z-10 flex h-full flex-col text-ink-1">
+    <div className="workspace-background relative z-10 flex h-full flex-col bg-surface-sunken text-ink-1">
       {/* Browser tabs are pane tabs, so they need no wrapper of their own. */}
       <div className="flex min-h-0 min-w-0 flex-1">
         {projectRailOpen ? (

@@ -191,7 +191,7 @@ export const DraftField = memo(
           <div
             ref={highlight}
             aria-hidden
-            className="composer-highlight pointer-events-none absolute inset-0 max-h-40 overflow-hidden whitespace-pre-wrap break-words px-3 py-3 font-sans text-sm leading-5.5 text-ink-1"
+            className="composer-highlight pointer-events-none absolute inset-0 max-h-40 overflow-hidden whitespace-pre-wrap break-words px-4 pb-2 pt-2.5 font-sans text-sm leading-6 text-ink-1"
           >
             <ComposerHighlight text={draft} names={skillNames} mentions={mentionLabels} ghost={ghost} />
           </div>
@@ -256,7 +256,7 @@ export const DraftField = memo(
               highlight.current.scrollTop = el.scrollTop;
               highlight.current.scrollLeft = el.scrollLeft;
             }}
-            className="composer-field scrollbar-none relative max-h-40 w-full resize-none overflow-x-hidden whitespace-pre-wrap break-words bg-transparent px-3 py-3 font-sans text-sm leading-5.5 outline-none placeholder:overflow-hidden placeholder:text-ellipsis placeholder:whitespace-nowrap"
+            className="composer-field scrollbar-none relative max-h-40 w-full resize-none overflow-x-hidden whitespace-pre-wrap break-words bg-transparent px-4 pb-2 pt-2.5 font-sans text-sm leading-6 outline-none placeholder:overflow-hidden placeholder:text-ellipsis placeholder:whitespace-nowrap"
           />
         </div>
       );

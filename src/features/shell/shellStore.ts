@@ -340,14 +340,14 @@ type ShellState = {
   updateWorkspace: (id: string, patch: Partial<Pick<WorkspaceTab, "sessionPath" | "title" | "cwd" | "connectionId">>) => void;
   /** Switch the visible workspace; the caller activates its pi connection. */
   activateWorkspace: (id: string) => void;
-  newWorkspace: (cwd?: string, connectionId?: string, options?: { background?: boolean }) => WorkspaceTab;
+  newWorkspace: (cwd?: string, connectionId?: string, options?: { background?: boolean; sessionPath?: string; title?: string }) => WorkspaceTab;
   closeWorkspace: (id: string) => void;
   /** 一次关掉一批标签页：只切一次面，不会逐个激活相邻会话、拉起多余的 pi 进程。 */
   closeWorkspaces: (ids: readonly string[]) => void;
   /** 写某个会话自己的终端列表（`terminalTabs` / `activeTerminalId`）。 */
   setWorkspaceTerminals: (workspaceId: string, terminalTabs: TerminalTabInfo[], activeTerminalId: string | null) => void;
-  /** 首页工作区发出第一条消息后，把它升格成一个真正的会话标签页。返回新标签的 id。 */
-  promoteHomeWorkspace: () => string | null;
+  /** 首页工作区发出第一条消息或承接历史会话后，把它升格成一个真正的会话标签页。返回新标签的 id。 */
+  promoteHomeWorkspace: (meta?: { sessionPath?: string; title?: string }) => string | null;
   /** Split a session pane and open a new session in it (Orbit ⌘D / ⌘⇧D). */
   splitSessionPane: (paneId: string, dir: "right" | "down") => string | null;
   bindSessionConnection: (workspaceId: string, paneId: string, connectionId: string) => void;
@@ -767,9 +767,14 @@ export const useShell = create<ShellState>((set, get) => {
 
     newWorkspace: (cwd, connectionId, options) => {
       const state = get();
-      // connectionId 一并建好：新建的标签页绝不能先以空连接渲染一下，
-      // 否则 SessionScope 会回退到当前投影（首页/上一个会话）闪一下。
-      const workspace = newWorkspaceTab(cwd ?? state.workspaces[activeIndex(state)].cwd, connectionId);
+      // connectionId / sessionPath / title 一次原子写入：新建标签页首帧就是最终态，
+      // 不会先闪空连接或先以 workspace.id 挂一次再换键跳动。
+      const base = newWorkspaceTab(cwd ?? state.workspaces[activeIndex(state)].cwd, connectionId);
+      const workspace: WorkspaceTab = {
+        ...base,
+        ...(options?.sessionPath ? { sessionPath: options.sessionPath } : {}),
+        ...(options?.title ? { title: options.title } : {}),
+      };
       const workspaces = insertTab(state.workspaces, workspace);
       // background：自动化/子任务在后台开自己的会话，绝不抢用户正在看的标签页。
       set({
@@ -849,14 +854,19 @@ export const useShell = create<ShellState>((set, get) => {
       set({ workspaces });
     },
 
-    promoteHomeWorkspace: () => {
+    promoteHomeWorkspace: (meta) => {
       const state = get();
       if (state.activeWorkspaceId !== HOME_WORKSPACE_ID) return null;
       const home = state.workspaces.find((workspace) => workspace.id === HOME_WORKSPACE_ID);
       if (!home) return null;
-      // 首页第一条消息 → 变成真正的标签页（连同它已有的面板树一起），
+      // 首页第一条消息（或切入历史会话）→ 变成真正的标签页（连同它已有的面板树一起），
       // 后面再补一个干净的首页。首页列里的页面跟着一起搬家。
-      const tab: WorkspaceTab = { ...home, id: newWorkspaceId() };
+      const tab: WorkspaceTab = {
+        ...home,
+        id: newWorkspaceId(),
+        ...(meta?.sessionPath ? { sessionPath: meta.sessionPath } : {}),
+        ...(meta?.title ? { title: meta.title } : {}),
+      };
       const rest = state.workspaces.filter((workspace) => workspace.id !== HOME_WORKSPACE_ID);
       const workspaces = [...rest, tab, newHomeWorkspace(home.cwd)];
       const browserActiveBySession = { ...state.browserActiveBySession };

@@ -40,12 +40,12 @@ export function TitleIconButton({
       onClick={() => {
         if (!disabled) onClick?.();
       }}
-      className={`grid size-6.5 place-items-center rounded-md ${
+      className={`grid size-7 place-items-center rounded-sm transition-[background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring ${
         disabled
-          ? "text-ink-3"
+          ? "text-ink-3/50"
           : active
-            ? "text-ink-1 hover:bg-fill-strong"
-            : "text-ink-3 hover:bg-fill-strong hover:text-ink-1"
+            ? "bg-active/80 text-ink-1 hover:bg-hover-strong"
+            : "text-ink-3 hover:bg-hover hover:text-ink-1 active:bg-hover-strong"
       }`}
     >
       {children}
@@ -94,9 +94,9 @@ export function DevModeSlot() {
       {import.meta.env.DEV ? (
         <span
           title="开发构建"
-          className="mr-1 min-w-0 truncate rounded-md bg-skill/15 px-1.5 py-0.5 text-2xs font-medium tracking-wide text-skill"
+          className="mr-1 shrink-0 rounded-keycap bg-skill/15 px-1.5 py-0.5 text-[10px] font-semibold tracking-wider text-skill"
         >
-          Development
+          DEV
         </span>
       ) : null}
     </div>
@@ -124,8 +124,8 @@ export function ResizeHandle({
       aria-orientation="vertical"
       aria-label={label}
       data-tauri-drag-region="false"
-      className={`absolute inset-y-0 ${side === "left" ? "-left-px" : "-right-px"} z-10 w-1.5 cursor-col-resize touch-none ${
-        dragging ? "bg-fill-strong" : "hover:bg-fill-strong"
+      className={`absolute inset-y-0 ${side === "left" ? "-left-px" : "-right-px"} z-10 w-1.5 cursor-col-resize touch-none transition-colors duration-150 ${
+        dragging ? "bg-hover-strong" : "hover:bg-hover-strong"
       }`}
       onPointerDown={onPointerDown}
       onDoubleClick={onDoubleClick}

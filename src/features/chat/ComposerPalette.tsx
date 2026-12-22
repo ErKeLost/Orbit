@@ -147,15 +147,15 @@ export function ComposerPalette({
           : "没有找到文件或文件夹";
 
   return (
-    <div data-mention-picker className="overflow-hidden rounded-lg border border-line bg-fill backdrop-blur-xl">
+    <div data-mention-picker className="overflow-hidden rounded-popover border border-line bg-surface-overlay shadow-menu">
       {rows.length === 0 ? (
-        <p className="px-3 py-2.5 text-xs text-ink-3">{empty}</p>
+        <p className="px-3.5 py-2.5 text-xs text-ink-3">{empty}</p>
       ) : (
         <div
           ref={listRef}
           role="listbox"
           aria-label={pending.kind === "slash" ? "命令与技能" : "文件与文件夹"}
-          className="max-h-[min(240px,40vh)] overflow-y-auto overscroll-none px-1 py-1"
+          className="max-h-[min(260px,42vh)] overflow-y-auto overscroll-none p-1.5"
         >
           {rows.map((row, index) => {
             const highlighted = index === active;
@@ -178,8 +178,8 @@ export function ComposerPalette({
                   onMouseDown={(event) => event.preventDefault()}
                   onMouseEnter={() => setActive(index)}
                   onClick={() => onPick(row.pick)}
-                  className={`flex h-8 w-full items-center gap-2 rounded-md px-2 text-left text-ui leading-none ${
-                    highlighted ? "bg-selection text-ink-1" : "text-ink-1"
+                  className={`flex h-8 w-full items-center gap-2 rounded-control px-2.5 text-left text-ui leading-none transition-colors duration-120 ${
+                    highlighted ? "bg-active text-ink-1" : "text-ink-1 hover:bg-hover"
                   }`}
                 >
                   <span className="shrink-0">
@@ -207,14 +207,14 @@ export function ComposerPalette({
                 onMouseDown={(event) => event.preventDefault()}
                 onMouseEnter={() => setActive(index)}
                 onClick={() => onPick(row.pick)}
-                className={`flex w-full flex-col gap-0.5 rounded-md px-2 py-1.5 text-left ${
-                  highlighted ? "bg-selection text-ink-1" : "text-ink-1"
+                className={`flex w-full flex-col gap-0.5 rounded-control px-2.5 py-1.5 text-left transition-colors duration-120 ${
+                  highlighted ? "bg-active text-ink-1" : "text-ink-1 hover:bg-hover"
                 }`}
               >
-                <span className="flex w-full min-w-0 items-baseline gap-2">
-                  <span className="truncate text-ui">{row.title}</span>
+                <span className="flex w-full min-w-0 items-center gap-2">
+                  <span className="truncate text-ui font-medium">{row.title}</span>
                   {row.note ? (
-                    <span className="shrink-0 text-2xs uppercase tracking-wide text-ink-3">{row.note}</span>
+                    <span className="shrink-0 rounded-keycap bg-keycap px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-ink-3">{row.note}</span>
                   ) : null}
                 </span>
                 {row.description ? (

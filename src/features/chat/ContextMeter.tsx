@@ -171,7 +171,7 @@ export function ContextMeter({ usage, compacting }: { usage?: { used: number; wi
           }
           setPinned(true);
         }}
-        className="-m-1 grid rounded-sm p-1 outline-none focus-visible:ring-1 focus-visible:ring-accent"
+        className="-m-1 grid rounded-full p-1 outline-none transition-colors duration-150 hover:bg-hover focus-visible:ring-2 focus-visible:ring-focus-ring"
       >
         <MeterRing ratio={ratio} spinning={compacting} />
       </button>
@@ -242,7 +242,7 @@ export function ContextMeter({ usage, compacting }: { usage?: { used: number; wi
                             key={key}
                             type="button"
                             onClick={() => setExpanded(open ? null : key)}
-                            className="-mx-1 flex w-[calc(100%+0.5rem)] flex-col rounded px-1 text-left hover:bg-fill"
+                            className="-mx-1.5 flex w-[calc(100%+0.75rem)] flex-col rounded-sm px-1.5 text-left transition-colors duration-120 hover:bg-hover"
                             aria-expanded={open}
                           >
                             <span className="flex items-center gap-2 py-[3px]">
@@ -279,7 +279,7 @@ export function ContextMeter({ usage, compacting }: { usage?: { used: number; wi
                   setExpanded(null);
                   void request({ type: "compact" }, 180000).then(() => loadMessages(cwd)).catch(report);
                 }}
-                className="w-full rounded-md border border-line bg-fill px-2 py-1.5 text-2xs text-ink-1 hover:bg-fill-strong disabled:cursor-not-allowed disabled:opacity-40"
+                className="w-full rounded-sm border border-line bg-surface-raised px-2.5 py-1.5 text-2xs font-medium text-ink-1 transition-[background-color,border-color] duration-150 hover:border-hover-line hover:bg-hover-strong disabled:cursor-not-allowed disabled:opacity-40"
               >
                 Compact now
               </button>

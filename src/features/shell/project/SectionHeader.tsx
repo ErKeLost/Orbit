@@ -25,10 +25,10 @@ export function SectionHeader({
 }) {
   const anchor = useRef<HTMLButtonElement>(null);
   const [menu, setMenu] = useState(false);
-  const plusClass = "grid size-5 shrink-0 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1 aria-expanded:bg-fill-strong aria-expanded:text-ink-1";
+  const plusClass = "grid size-5.5 shrink-0 place-items-center rounded-keycap text-ink-3 transition-[background-color,color] duration-150 hover:bg-hover hover:text-ink-1 aria-expanded:bg-active aria-expanded:text-ink-1";
   return (
     <div className="flex h-8 items-center gap-1 px-3 pb-1 pt-3">
-      <span className="min-w-0 flex-1 truncate px-0.5 text-2xs leading-5 text-ink-3">{label}</span>
+      <span className="min-w-0 flex-1 truncate px-0.5 text-2xs font-medium leading-5 text-ink-3">{label}</span>
       {onNewSession ? (
         <button type="button" title="在主目录新建会话" aria-label="在主目录新建会话" onClick={onNewSession} className={plusClass}>
           <Plus className="size-3.5" strokeWidth={1.75} />
@@ -48,7 +48,7 @@ export function SectionHeader({
             <Plus className="size-3.5" strokeWidth={1.75} />
           </button>
           {menu ? (
-            <Popover anchor={anchor} align="start" width={230} onDismiss={() => setMenu(false)} role="menu" aria-label="打开项目" className="p-1">
+            <Popover anchor={anchor} align="start" width={230} onDismiss={() => setMenu(false)} role="menu" aria-label="打开项目" className="p-1.5">
               <MenuItem icon={<FolderPlus strokeWidth={1.75} />} onClick={() => { setMenu(false); onAdd(); }}>
                 打开文件夹…
               </MenuItem>

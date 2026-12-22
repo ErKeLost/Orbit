@@ -803,7 +803,7 @@ function CopyButton({ text, label = "复制回复" }: { text: string; label?: st
       type="button"
       title={copied ? "已复制" : label}
       aria-label={copied ? "已复制" : label}
-      className="-ml-1 rounded-md p-1 text-ink-3 hover:bg-fill-strong hover:text-ink-2"
+      className="-ml-1 rounded-sm p-1 text-ink-3 transition-[background-color,color] duration-150 hover:bg-hover hover:text-ink-1 active:bg-hover-strong"
       onClick={(event) => {
         event.stopPropagation();
         void navigator.clipboard.writeText(text).then(() => {
@@ -856,7 +856,7 @@ function BranchButton({ message }: { message: PiMessage }) {
         title={busy ? "正在创建分支" : "分叉会话（当前目录 / Git Worktree）"}
         aria-label={busy ? "正在创建分支" : "分支到新聊天"}
         disabled={(!canDesktopFork && !canInPlace) || busy}
-        className="rounded-md p-1 text-ink-3 hover:bg-fill-strong hover:text-ink-2 disabled:opacity-40 disabled:hover:bg-transparent"
+        className="rounded-sm p-1 text-ink-3 transition-[background-color,color] duration-150 hover:bg-hover hover:text-ink-1 active:bg-hover-strong disabled:opacity-40 disabled:hover:bg-transparent"
         onClick={() => {
           if (canDesktopFork) {
             setOpen((prev) => !prev);
@@ -869,11 +869,11 @@ function BranchButton({ message }: { message: PiMessage }) {
         <GitBranch className="size-3.5" strokeWidth={1.75} />
       </button>
       {open ? (
-        <Popover anchor={buttonRef} side="top" align="start" width={228} onDismiss={() => setOpen(false)} className="p-1">
+        <Popover anchor={buttonRef} side="top" align="start" width={236} onDismiss={() => setOpen(false)} className="p-1.5">
           <button
             type="button"
             onClick={() => void runFork("same_cwd")}
-            className="flex w-full flex-col items-start rounded-lg px-2.5 py-1.5 text-left hover:bg-fill-strong"
+            className="flex w-full flex-col items-start rounded-control px-2.5 py-1.5 text-left transition-colors duration-120 hover:bg-hover"
           >
             <span className="text-xs font-medium text-ink-1">在当前目录分叉</span>
             <span className="text-2xs text-ink-3">新标签打开，保留至此轮历史</span>
@@ -881,23 +881,26 @@ function BranchButton({ message }: { message: PiMessage }) {
           <button
             type="button"
             onClick={() => void runFork("worktree")}
-            className="flex w-full flex-col items-start rounded-lg px-2.5 py-1.5 text-left hover:bg-fill-strong"
+            className="flex w-full flex-col items-start rounded-control px-2.5 py-1.5 text-left transition-colors duration-120 hover:bg-hover"
           >
             <span className="text-xs font-medium text-ink-1">在新 Git Worktree 中分叉</span>
             <span className="text-2xs text-ink-3">独立检出并复制当前未提交改动</span>
           </button>
           {canInPlace ? (
-            <button
-              type="button"
-              onClick={() => {
-                setOpen(false);
-                setBusy(true);
-                void branchFromMessage(message).catch(report).finally(() => setBusy(false));
-              }}
-              className="mt-0.5 flex w-full flex-col items-start border-t border-line/60 px-2.5 pb-1 pt-1.5 text-left hover:bg-fill-strong"
-            >
-              <span className="text-2xs text-ink-2">原地切换分支（Pi 原生）</span>
-            </button>
+            <>
+              <div role="separator" className="my-1 h-px bg-stroke" />
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  setBusy(true);
+                  void branchFromMessage(message).catch(report).finally(() => setBusy(false));
+                }}
+                className="flex w-full flex-col items-start rounded-control px-2.5 py-1.5 text-left transition-colors duration-120 hover:bg-hover"
+              >
+                <span className="text-2xs text-ink-2">原地切换分支（Pi 原生）</span>
+              </button>
+            </>
           ) : null}
         </Popover>
       ) : null}
@@ -930,7 +933,7 @@ function TurnFooter({
             type="button"
             title="引用"
             aria-label="引用这条回复"
-            className="rounded-md p-1 text-ink-3 hover:bg-fill-strong hover:text-ink-2"
+            className="rounded-sm p-1 text-ink-3 transition-[background-color,color] duration-150 hover:bg-hover hover:text-ink-1 active:bg-hover-strong"
             onClick={() => setQuote({ role: "assistant", text: copyText })}
           >
             <Quote className="size-3.5" strokeWidth={1.75} />
@@ -957,6 +960,30 @@ function TurnFooter({
 
 /* ---------------------------------------------------------------- messages */
 
+/** 估算单行视觉宽度（中文/全角按 2 列算），避免 40 字中文折成两行却仍挂 `rounded-full` 变大药丸。 */
+function visualTextWidth(value: string): number {
+  let width = 0;
+  for (const ch of value) {
+    const code = ch.codePointAt(0) ?? 0;
+    width += code >= 0x1100 && (
+      code <= 0x115f ||
+      code === 0x2329 ||
+      code === 0x232a ||
+      (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) ||
+      (code >= 0xac00 && code <= 0xd7a3) ||
+      (code >= 0xf900 && code <= 0xfaff) ||
+      (code >= 0xfe10 && code <= 0xfe19) ||
+      (code >= 0xfe30 && code <= 0xfe6f) ||
+      (code >= 0xff00 && code <= 0xff60) ||
+      (code >= 0xffe0 && code <= 0xffe6) ||
+      code >= 0x20000
+    )
+      ? 2
+      : 1;
+  }
+  return width;
+}
+
 /** Orbit `UserMessageBlock` in its chat layout. */
 const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }) {
   const timestamp = messageTime(item.message);
@@ -967,7 +994,7 @@ const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }
   const [expanded, setExpanded] = useState(false);
   const [clamped, setClamped] = useState(false);
   const textRef = useRef<HTMLDivElement | null>(null);
-  const singleLine = !text.includes("\n") && text.length < 48;
+  const singleLine = !text.includes("\n") && visualTextWidth(text) < 42;
   // 大粘贴不走 markdown：既避免解析整段大文本，也避免把几十万个节点塞进气泡。
   const huge = text.length > HUGE_USER_MESSAGE_CHARS;
   const shown = huge && !expanded ? `${text.slice(0, HUGE_USER_MESSAGE_PREVIEW_CHARS)}\n…` : text;
@@ -987,7 +1014,7 @@ const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }
     if (el) setClamped(el.scrollHeight > el.clientHeight + 1);
   }, [text]);
   return (
-    <div data-prompt-anchor={item.id} className="user-message-row group/usermsg flex flex-col items-end overflow-visible pl-14 pr-4 pt-3">
+    <div data-prompt-anchor={item.id} className="user-message-row group/usermsg flex flex-col items-end overflow-visible pl-14 pr-4 pt-4">
       <div className="user-message-hover-zone flex w-fit min-w-0 max-w-full flex-col items-end overflow-visible">
         {quote ? <QuoteCard text={quote.text} lines={4} className="mb-1.5" /> : null}
         {photos.length ? (
@@ -1001,7 +1028,7 @@ const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }
           <div
             data-chat-message={item.id}
             data-chat-message-role="user"
-            className={`user-message-bubble relative w-fit min-w-0 max-w-[min(100%,36rem)] bg-fill-strong px-3 py-2 font-sans text-ink-1 transition-[background-color] duration-200 ${
+            className={`user-message-bubble relative w-fit min-w-0 max-w-[min(100%,34rem)] border border-line bg-surface-card px-4 py-2 font-sans text-ink-1 transition-[background-color,border-color,box-shadow] duration-200 dark:bg-surface-raised ${
               singleLine ? "rounded-full" : "rounded-xl"
             }`}
           >
@@ -1046,7 +1073,7 @@ const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }
               type="button"
               title="引用"
               aria-label="引用"
-              className="rounded-md p-1 hover:bg-fill-strong hover:text-ink-2"
+              className="rounded-sm p-1 transition-[background-color,color] duration-150 hover:bg-hover hover:text-ink-1 active:bg-hover-strong"
               onClick={() => setQuote({ role: "user", text: quote ? `${quote.text}\n${text}` : text })}
             >
               <Quote className="size-3.5" strokeWidth={1.75} />
@@ -1495,7 +1522,7 @@ export function TranscriptSkeleton() {
       role="status"
       aria-busy="true"
       aria-live="polite"
-      className="mx-auto flex w-full min-w-0 max-w-4xl flex-col gap-6 px-4 pt-6"
+      className="mx-auto flex w-full min-w-0 max-w-3xl flex-col gap-6 px-4 pt-6"
     >
       <span className="sr-only">正在加载会话…</span>
       {blocks.map((block) => (

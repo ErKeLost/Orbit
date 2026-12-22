@@ -13,14 +13,9 @@
 @import "./styles/markdown.css";
 
 /*
- * 全局滚动条：不画出来，滚动照旧。
- *
- * 一条规则盖住聊天、侧栏、编辑器、代码块和设置页。不要在组件上再写
- * scrollbar-width: thin——那会在 Firefox 里把拇指画回来。
- *
- * WKWebView 不认 scrollbar-width，所以 webkit 伪元素必须写。两条都要，
- * 语音页已经验证过只写一条会漏。overflow 不动：hidden 会把滚动一起关掉。
- * !important 是为了压过后加载的组件样式和 xterm.css，不是为了盖住滚动本身。
+ * 全局滚动条：壳层、侧栏、标签条和聊天气泡区保持干净无滑块；
+ * 需要横向/大块审阅的代码块、表格、Diff 与文件视图保留极细低对比滑块，
+ * 让鼠标与非触控板用户能感知并拖动溢出内容。
  */
 html,
 html * {
@@ -33,6 +28,55 @@ html *::-webkit-scrollbar {
   display: none !important;
   width: 0 !important;
   height: 0 !important;
+}
+
+.code-block pre,
+.chat-markdown pre,
+.chat-markdown .md-table-scroll,
+.file-view,
+.file-view .cm-scroller,
+.unified-diff {
+  scrollbar-width: thin !important;
+  scrollbar-color: color-mix(in srgb, var(--ink-1) 20%, transparent) transparent;
+}
+
+.code-block pre::-webkit-scrollbar,
+.chat-markdown pre::-webkit-scrollbar,
+.chat-markdown .md-table-scroll::-webkit-scrollbar,
+.file-view::-webkit-scrollbar,
+.file-view .cm-scroller::-webkit-scrollbar,
+.unified-diff::-webkit-scrollbar {
+  display: block !important;
+  width: 6px !important;
+  height: 6px !important;
+}
+
+.code-block pre::-webkit-scrollbar-track,
+.chat-markdown pre::-webkit-scrollbar-track,
+.chat-markdown .md-table-scroll::-webkit-scrollbar-track,
+.file-view::-webkit-scrollbar-track,
+.file-view .cm-scroller::-webkit-scrollbar-track,
+.unified-diff::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.code-block pre::-webkit-scrollbar-thumb,
+.chat-markdown pre::-webkit-scrollbar-thumb,
+.chat-markdown .md-table-scroll::-webkit-scrollbar-thumb,
+.file-view::-webkit-scrollbar-thumb,
+.file-view .cm-scroller::-webkit-scrollbar-thumb,
+.unified-diff::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink-1) 18%, transparent);
+}
+
+.code-block pre::-webkit-scrollbar-thumb:hover,
+.chat-markdown pre::-webkit-scrollbar-thumb:hover,
+.chat-markdown .md-table-scroll::-webkit-scrollbar-thumb:hover,
+.file-view::-webkit-scrollbar-thumb:hover,
+.file-view .cm-scroller::-webkit-scrollbar-thumb:hover,
+.unified-diff::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--ink-1) 34%, transparent);
 }
 
 /* xterm 自己画的拇指，不是原生滚动条，上面的伪元素规则盖不到。 */

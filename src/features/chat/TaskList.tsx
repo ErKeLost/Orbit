@@ -73,7 +73,7 @@ export function ComposerTasks({ plan }: { plan: TaskPlan }) {
             aria-expanded={false}
             aria-label="展开任务"
             onClick={() => setOpen(true)}
-            className="flex h-8 w-full min-w-0 items-center gap-2 rounded-t-[11px] px-3 text-left hover:bg-fill"
+            className="flex h-8 w-full min-w-0 items-center gap-2 rounded-t-[19px] px-3.5 text-left transition-colors duration-150 hover:bg-hover"
           >
             {row}
           </button>
@@ -97,7 +97,7 @@ export function ComposerTasks({ plan }: { plan: TaskPlan }) {
           aria-expanded
           aria-label="收起任务"
           onClick={() => setOpen(false)}
-          className="grid size-6 shrink-0 place-items-center rounded-md text-ink-3 hover:bg-fill hover:text-ink-2"
+          className="grid size-6 shrink-0 place-items-center rounded-full text-ink-3 transition-colors duration-150 hover:bg-hover hover:text-ink-1"
         >
           <ChevronDown className="size-3 rotate-180" strokeWidth={1.75} />
         </button>

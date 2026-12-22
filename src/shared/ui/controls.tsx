@@ -34,12 +34,12 @@ export function Toggle({
       aria-checked={on}
       disabled={disabled}
       onClick={() => onChange(!on)}
-      className={`relative h-5 w-9 shrink-0 rounded-full transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
-        on ? "bg-accent" : "bg-fill-strong"
+      className={`relative h-5 w-9 shrink-0 rounded-full transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:cursor-not-allowed disabled:opacity-40 ${
+        on ? "bg-accent hover:brightness-95 dark:hover:brightness-110" : "bg-fill-strong hover:bg-hover-strong"
       }`}
     >
       <span
-        className={`absolute top-0.5 size-4 rounded-full bg-white transition-[left] ${
+        className={`absolute top-0.5 size-4 rounded-full bg-white shadow-xs transition-[left] duration-150 ease-[var(--ease)] ${
           on ? "left-4.5" : "left-0.5"
         }`}
       />
@@ -58,11 +58,11 @@ export function SecondaryButton({ danger = false, type = "button", className = "
     <button
       {...props}
       type={type}
-      className={`flex shrink-0 items-center gap-1.5 rounded-md border border-line px-2.5 py-1 text-xs ${
+      className={`flex shrink-0 items-center gap-1.5 rounded-sm border border-line bg-surface-card/70 px-2.5 py-1 text-xs transition-[background-color,border-color,color] duration-150 ${
         danger
-          ? "text-negative hover:border-negative/40 hover:bg-negative/10"
-          : "text-ink-2 hover:bg-fill-strong hover:text-ink-1"
-      } focus-visible:outline-2 focus-visible:outline-accent disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent ${className}`}
+          ? "text-negative hover:border-negative/35 hover:bg-negative/10 active:bg-negative/15"
+          : "text-ink-2 hover:border-hover-line hover:bg-hover hover:text-ink-1 active:bg-hover-strong"
+      } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:cursor-default disabled:opacity-40 disabled:hover:border-line disabled:hover:bg-surface-card/70 ${className}`}
     >
       {children}
     </button>
@@ -75,8 +75,8 @@ export function PrimaryButton({ type = "button", className = "", danger = false,
     <button
       {...props}
       type={type}
-      className={`inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-md px-3 text-xs font-medium disabled:cursor-default disabled:opacity-40 ${
-        danger ? "bg-negative text-on-status hover:bg-negative/85" : "bg-ink-1 text-background-base hover:bg-ink-1/70"
+      className={`inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-sm px-3 text-xs font-medium transition-[background-color,opacity,transform] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring active:scale-[0.98] disabled:cursor-default disabled:opacity-40 disabled:active:scale-100 ${
+        danger ? "bg-negative text-on-status hover:opacity-90" : "bg-ink-1 text-surface-canvas hover:opacity-90"
       } ${className}`}
     >
       {children}
@@ -87,11 +87,11 @@ export function PrimaryButton({ type = "button", className = "", danger = false,
 type ActionButtonVariant = "default" | "outline" | "secondary" | "ghost" | "destructive" | "link";
 
 const ACTION_BUTTON: Record<ActionButtonVariant, string> = {
-  default: "bg-ink-1 text-background-base hover:bg-ink-1/70",
-  secondary: "border border-line text-ink-2 hover:bg-fill-strong hover:text-ink-1",
-  outline: "border border-line text-ink-2 hover:bg-fill-strong hover:text-ink-1",
-  ghost: "text-ink-2 hover:bg-fill-strong hover:text-ink-1",
-  destructive: "border border-line text-negative hover:border-negative/40 hover:bg-negative/10",
+  default: "bg-ink-1 text-surface-canvas hover:opacity-90 active:scale-[0.98]",
+  secondary: "border border-line bg-surface-card/70 text-ink-2 hover:border-hover-line hover:bg-hover hover:text-ink-1 active:bg-hover-strong",
+  outline: "border border-line bg-surface-card/70 text-ink-2 hover:border-hover-line hover:bg-hover hover:text-ink-1 active:bg-hover-strong",
+  ghost: "text-ink-2 hover:bg-hover hover:text-ink-1 active:bg-hover-strong",
+  destructive: "border border-line text-negative hover:border-negative/35 hover:bg-negative/10 active:bg-negative/15",
   link: "text-accent-ink/90 hover:text-accent-ink hover:underline",
 };
 
@@ -117,7 +117,7 @@ export function Button({ type = "button", title, className = "", variant, size, 
       title={title}
       aria-label={props["aria-label"] ?? title}
       data-slot="button"
-      className={`inline-flex shrink-0 items-center justify-center gap-1.5 rounded-md text-xs font-medium whitespace-nowrap transition-colors disabled:cursor-default disabled:opacity-40 [&_svg]:size-3.5 ${
+      className={`inline-flex shrink-0 items-center justify-center gap-1.5 rounded-sm text-xs font-medium whitespace-nowrap transition-[background-color,border-color,color,opacity,transform] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring disabled:cursor-default disabled:opacity-40 disabled:active:scale-100 [&_svg]:size-3.5 ${
         iconOnly ? "size-7 p-0" : "h-7 px-2.5"
       } ${ACTION_BUTTON[inferred]} ${className}`}
     >
@@ -153,12 +153,12 @@ export function IconButton({
       onClick={() => {
         if (!disabled) onClick?.();
       }}
-      className={`grid size-6.5 shrink-0 place-items-center rounded-md ${
+      className={`grid size-7 shrink-0 place-items-center rounded-sm transition-[background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring ${
         disabled
-          ? "text-ink-3"
+          ? "text-ink-3/60"
           : active
-            ? "text-ink-1 hover:bg-fill-strong"
-            : "text-ink-3 hover:bg-fill-strong hover:text-ink-1"
+            ? "bg-active text-ink-1 hover:bg-hover-strong"
+            : "text-ink-3 hover:bg-hover hover:text-ink-1 active:bg-hover-strong"
       } ${className}`}
     >
       {children}
@@ -174,7 +174,7 @@ export function TextField({
 }: Omit<ComponentPropsWithRef<"input">, "className"> & { className?: string; wide?: boolean }) {
   return (
     <label
-      className={`flex h-7 ${wide ? "w-full" : "w-52"} max-w-full shrink-0 items-center rounded-md border border-line px-2 focus-within:border-line-strong ${className}`}
+      className={`flex h-7.5 ${wide ? "w-full" : "w-52"} max-w-full shrink-0 items-center rounded-sm border border-line bg-surface-card/70 px-2.5 transition-[border-color,box-shadow,background-color] duration-150 hover:border-hover-line focus-within:border-accent/60 focus-within:ring-2 focus-within:ring-accent/15 ${className}`}
     >
       <input
         spellCheck={false}
@@ -192,7 +192,7 @@ export function Input({ className = "", ...props }: Omit<ComponentPropsWithRef<"
       spellCheck={false}
       {...props}
       data-slot="input"
-      className={`h-7 w-full min-w-0 rounded-md border border-line bg-transparent px-2 text-xs text-ink-1 outline-none placeholder:text-ink-3 focus:border-line-strong disabled:opacity-50 ${className}`}
+      className={`h-7.5 w-full min-w-0 rounded-sm border border-line bg-surface-card/70 px-2.5 text-xs text-ink-1 outline-none transition-[border-color,box-shadow,background-color] duration-150 placeholder:text-ink-3 hover:border-hover-line focus:border-accent/60 focus:ring-2 focus:ring-accent/15 disabled:opacity-50 ${className}`}
     />
   );
 }
@@ -205,7 +205,7 @@ export function TextArea({
     <textarea
       spellCheck={false}
       {...props}
-      className={`w-full resize-y rounded-md border border-line bg-transparent px-2 py-1.5 font-sans text-xs leading-5 text-ink-1 outline-none placeholder:text-ink-3 focus:border-line-strong ${className}`}
+      className={`w-full resize-y rounded-sm border border-line bg-surface-card/70 px-2.5 py-1.5 font-sans text-xs leading-5 text-ink-1 outline-none transition-[border-color,box-shadow,background-color] duration-150 placeholder:text-ink-3 hover:border-hover-line focus:border-accent/60 focus:ring-2 focus:ring-accent/15 ${className}`}
     />
   );
 }
@@ -225,7 +225,7 @@ export function Segmented<T extends string>({
     <div
       role="radiogroup"
       aria-label={label}
-      className="inline-grid max-w-full shrink-0 gap-0.5 rounded-md border border-line p-0.5 text-xs"
+      className="inline-grid max-w-full shrink-0 gap-0.5 rounded-control border border-line bg-fill-weak p-0.5 text-xs"
       style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
     >
       {options.map((option) => (
@@ -235,8 +235,10 @@ export function Segmented<T extends string>({
           role="radio"
           aria-checked={value === option.value}
           onClick={() => onChange(option.value)}
-          className={`min-w-0 rounded-xs px-2.5 py-1 ${
-            value === option.value ? "bg-selection text-ink-1" : "text-ink-3 hover:text-ink-1"
+          className={`min-w-0 rounded-sm px-2.5 py-1 transition-[background-color,color,box-shadow] duration-150 ${
+            value === option.value
+              ? "bg-surface-card font-medium text-ink-1 shadow-card"
+              : "text-ink-3 hover:bg-hover/60 hover:text-ink-1"
           }`}
         >
           {option.label}
@@ -354,10 +356,10 @@ export function Select({
         aria-haspopup="listbox"
         aria-controls={open ? listId : undefined}
         onClick={() => setOpen((prev) => !prev)}
-        className={`flex w-full items-center justify-between gap-2 rounded-md text-left text-xs text-ink-1 disabled:cursor-not-allowed disabled:opacity-40 ${
+        className={`flex w-full items-center justify-between gap-2 rounded-sm text-left text-xs text-ink-1 transition-[background-color,border-color,color] duration-150 disabled:cursor-not-allowed disabled:opacity-40 ${
           compact
-            ? "h-6 bg-fill px-1.5 hover:bg-fill-strong focus-visible:outline focus-visible:outline-accent aria-expanded:bg-fill-strong"
-            : "border border-line bg-fill px-2 py-1 outline-none hover:border-line-strong"
+            ? "h-6.5 bg-transparent px-2 hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring aria-expanded:bg-active"
+            : "h-7.5 border border-line bg-surface-card/70 px-2.5 outline-none hover:border-hover-line hover:bg-hover aria-expanded:border-hover-line"
         }`}
       >
         <span className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -384,7 +386,7 @@ export function Select({
           aria-activedescendant={options[active] ? `${listId}-opt-${active}` : undefined}
           tabIndex={-1}
           onKeyDown={onMenuKey}
-          className="overflow-y-auto overscroll-contain p-1"
+          className="overflow-y-auto overscroll-contain p-1.5"
         >
           {options.map((option, index) => {
             const isSelected = option.value === value;
@@ -402,8 +404,8 @@ export function Select({
                 onMouseDown={(e) => e.preventDefault()}
                 onMouseEnter={() => setActive(index)}
                 onClick={() => pick(option.value)}
-                className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs disabled:opacity-40 ${
-                  highlighted || isSelected ? "bg-selection text-ink-1" : "text-ink-1 hover:bg-fill"
+                className={`flex w-full items-center gap-2 rounded-control px-2.5 py-1.5 text-left text-xs transition-colors duration-120 disabled:opacity-40 ${
+                  highlighted || isSelected ? "bg-active text-ink-1" : "text-ink-1 hover:bg-hover"
                 }`}
               >
                 {option.icon ? <span className="grid size-4 shrink-0 place-items-center">{option.icon}</span> : null}
@@ -446,13 +448,17 @@ export function MenuItem({
       disabled={disabled}
       onMouseDown={(event) => event.preventDefault()}
       onClick={onClick}
-      className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-ui outline-none focus-visible:bg-fill-strong disabled:cursor-default disabled:opacity-40 ${
-        danger ? "text-negative hover:bg-negative/10 focus-visible:bg-negative/10" : "text-ink-1 hover:bg-fill-strong hover:text-ink-1"
+      className={`flex w-full items-center gap-2.5 rounded-control px-2.5 py-1.5 text-left text-ui outline-none transition-colors duration-120 focus-visible:bg-hover disabled:cursor-default disabled:opacity-40 ${
+        danger ? "text-negative hover:bg-negative/10 focus-visible:bg-negative/10" : "text-ink-1 hover:bg-hover hover:text-ink-1"
       }`}
     >
       {icon ? <span className="grid size-3.5 shrink-0 place-items-center [&>svg]:size-3.5">{icon}</span> : null}
       <span className="min-w-0 flex-1 truncate">{children}</span>
-      {shortcut ? <span className="ml-auto shrink-0 pl-3 font-sans text-2xs text-ink-3">{shortcut}</span> : null}
+      {shortcut ? (
+        <span className="ml-auto shrink-0 rounded-keycap bg-keycap px-1.5 py-0.5 font-sans text-[11px] font-medium leading-none text-ink-3">
+          {shortcut}
+        </span>
+      ) : null}
     </button>
   );
 }
@@ -515,7 +521,7 @@ export function PointMenu({
         event.preventDefault();
         event.stopPropagation();
       }}
-      className="p-1"
+      className="p-1.5"
     >
       {children}
     </Popover>
@@ -535,7 +541,7 @@ export function PageHeader({ title, description }: { title: string; description?
 /** The plain card surface; `Group` is the same surface with a title above it. */
 export function Card({ className = "", children, ...props }: Omit<ComponentPropsWithRef<"div">, "className"> & { className?: string }) {
   return (
-    <div {...props} className={`overflow-hidden rounded-xl border border-line bg-fill-weak ${className}`}>
+    <div {...props} className={`overflow-hidden rounded-card border border-line bg-surface-card shadow-card ${className}`}>
       {children}
     </div>
   );
@@ -562,7 +568,7 @@ export function Group({
         </div>
         {action ? <div className="shrink-0 pb-0.5">{action}</div> : null}
       </div>
-      <div className="overflow-hidden rounded-xl border border-line bg-fill-weak">{children}</div>
+      <div className="overflow-hidden rounded-card border border-line bg-surface-card shadow-card">{children}</div>
     </section>
   );
 }
@@ -609,12 +615,12 @@ export function Skeleton({
     return (
       <div className={`flex flex-col gap-2 ${className}`} {...props}>
         {Array.from({ length: paragraph.rows ?? 3 }, (_, index) => (
-          <div key={index} className="h-6 w-full animate-pulse rounded-md bg-fill" />
+          <div key={index} className="h-6 w-full animate-pulse rounded-sm bg-fill" />
         ))}
       </div>
     );
   }
-  return <div className={`animate-pulse rounded-md bg-fill ${className}`} {...props} />;
+  return <div className={`animate-pulse rounded-sm bg-fill ${className}`} {...props} />;
 }
 
 /** Collapsible section used for raw metadata and per-model details. */
@@ -638,7 +644,7 @@ export function Disclosure({
         aria-expanded={open}
         aria-controls={id}
         onClick={() => setOpen((value) => !value)}
-        className="group flex min-w-0 items-center gap-1.5 py-1 text-left text-xs text-ink-2 hover:text-ink-1"
+        className="group flex min-w-0 items-center gap-1.5 rounded-sm px-1 py-1 text-left text-xs text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink-1"
       >
         <ChevronRight className={`size-3.5 shrink-0 transition-transform ${open ? "rotate-90" : ""}`} strokeWidth={1.75} />
         <span className="min-w-0 truncate">{title}</span>

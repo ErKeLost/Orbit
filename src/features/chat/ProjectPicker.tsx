@@ -75,7 +75,7 @@ export function ProjectPicker({ disabled }: { disabled: boolean }) {
         aria-haspopup="menu"
         aria-expanded={menu}
         onClick={() => setMenu((value) => !value)}
-        className="-ml-1.5 flex h-6 min-w-0 shrink items-center gap-1.5 rounded-md px-1.5 text-xs text-ink-2 hover:bg-fill-strong hover:text-ink-1 disabled:cursor-default disabled:opacity-40"
+        className="-ml-1.5 flex h-6.5 min-w-0 shrink items-center gap-1.5 rounded-sm px-2 text-xs text-ink-2 transition-[background-color,color] duration-150 hover:bg-hover hover:text-ink-1 active:bg-hover-strong aria-expanded:bg-active aria-expanded:text-ink-1 disabled:cursor-default disabled:opacity-40"
       >
         {busy ? (
           <Loader className="size-3.5 shrink-0 animate-spin" />
@@ -85,7 +85,7 @@ export function ProjectPicker({ disabled }: { disabled: boolean }) {
         <span className="min-w-0 truncate">{workspaceMode === "home" ? "主目录" : currentName}</span>
       </button>
       {menu ? (
-        <Popover anchor={anchor} align="start" width={240} onDismiss={() => setMenu(false)} role="menu" aria-label="选择工作范围" className="max-h-80 overflow-y-auto p-1">
+        <Popover anchor={anchor} align="start" width={240} onDismiss={() => setMenu(false)} role="menu" aria-label="选择工作范围" className="max-h-80 overflow-y-auto p-1.5">
           {homeDir ? (
             <MenuItem icon={<MessageSquare strokeWidth={1.75} />} onClick={() => void pick(homeDir, "home")}>
               <span className="flex min-w-0 flex-1 items-center gap-2">

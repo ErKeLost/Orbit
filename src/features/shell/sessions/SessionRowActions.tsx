@@ -21,7 +21,7 @@ export function SessionRowActions({ path, children }: { path?: string; children:
               toast.error("归档失败", { description: String(error) });
             }
           }}
-          className="session-archive-button grid size-6 shrink-0 place-items-center rounded-md text-ink-3 outline-none hover:bg-fill-strong hover:text-ink-1 focus-visible:ring-1 focus-visible:ring-accent"
+          className="session-archive-button grid size-6 shrink-0 place-items-center rounded-keycap text-ink-3 outline-none transition-[background-color,color] duration-120 hover:bg-hover-strong hover:text-ink-1 focus-visible:ring-1 focus-visible:ring-focus-ring"
         >
           <Archive className="size-3.5" strokeWidth={1.75} />
         </button>

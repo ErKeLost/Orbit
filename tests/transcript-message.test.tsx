@@ -55,6 +55,12 @@ describe("user messages", () => {
     expect(html).not.toContain("rounded-full");
   });
 
+  test("uses a rounded card for long single-line Chinese prompts that wrap visually", () => {
+    const html = render([{ id: "u", message: { role: "user", content: "这是一条超过二十一个汉字的单行中文提问，用来验证不会误挂胶囊圆角变成大药丸" } }]);
+    expect(html).toContain("rounded-xl");
+    expect(html).not.toContain("rounded-full");
+  });
+
   test("renders the prompt as markdown", () => {
     const html = render([{ id: "u", message: { role: "user", content: "**重点**\n\n- 一\n- 二" } }]);
     expect(html).toContain("<strong>重点</strong>");

@@ -7,6 +7,7 @@ import {
   galaxyDrift,
   galaxyPlateSize,
   spawnMeteor,
+  themeGalaxyColors,
 } from "../src/features/background/galaxyDots";
 
 /**
@@ -83,5 +84,25 @@ describe("galaxy background geometry", () => {
   test("keeps the squares on the terminal grid", () => {
     expect(CELL).toBe(6);
     expect(PITCH).toBe(CELL + 1);
+  });
+
+  test("deepens high-luminance accents on light paper while preserving hue warmth", () => {
+    const lum = (rgb: readonly [number, number, number]) =>
+      (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255;
+    // Bright gold on warm cream (e.g. Dune / custom gold) must stay clearly readable and warm.
+    const gold = themeGalaxyColors("220, 184, 107", "46, 40, 25", true);
+    expect(lum(gold.vivid)).toBeLessThanOrEqual(0.54);
+    expect(lum(gold.deep)).toBeLessThan(lum(gold.vivid));
+    expect(gold.vivid[0]).toBeGreaterThan(gold.vivid[1]);
+    expect(gold.vivid[1]).toBeGreaterThan(gold.vivid[2]);
+
+    // Near-white accent falls back toward ink so clouds never disappear on white paper.
+    const nearWhite = themeGalaxyColors("245, 245, 245", "26, 29, 36", true);
+    expect(lum(nearWhite.vivid)).toBeLessThanOrEqual(0.54);
+    expect(lum(nearWhite.deep)).toBeLessThanOrEqual(0.38);
+
+    // Dark accent on dark surface lifts softly so clouds remain visible on charcoal.
+    const deepBlueDark = themeGalaxyColors("25, 45, 90", "235, 238, 241", false);
+    expect(lum(deepBlueDark.vivid)).toBeGreaterThan(lum([25, 45, 90]));
   });
 });

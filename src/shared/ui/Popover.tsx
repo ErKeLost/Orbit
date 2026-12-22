@@ -50,7 +50,7 @@ type Props = Omit<ComponentPropsWithoutRef<"div">, "style"> & {
   layer?: number;
   /** Drops the glass frame and keeps only placement and the content animation. */
   bare?: boolean;
-  /** Corner radius of the glass frame. Defaults to `rounded-xl`. */
+  /** Corner radius of the glass frame. Defaults to `rounded-popover` (16px). */
   rounded?: string;
   style?: CSSProperties;
   autoFocus?: boolean;
@@ -62,7 +62,7 @@ type Props = Omit<ComponentPropsWithoutRef<"div">, "style"> & {
   ref?: Ref<HTMLDivElement>;
 };
 
-const FRAME = "isolate overflow-hidden border border-line shadow-xl";
+const FRAME = "isolate overflow-hidden border border-line shadow-menu";
 
 /** Which corner the open animation grows from, so it reads as anchored. */
 function origin(side: PopoverSide, align: PopoverAlign): string {
@@ -226,7 +226,7 @@ function WebPopover({
   constrainHeight = true,
   layer = LAYER.popover,
   bare = false,
-  rounded = "rounded-xl",
+  rounded = "rounded-popover",
   className,
   style,
   autoFocus = false,

@@ -44,7 +44,7 @@ export function WorkspaceRoots({
           className="min-w-0 max-w-44 shrink"
         />
       ) : !hidePrimaryName ? (
-        <span title={active} className="flex h-6 min-w-0 max-w-44 items-center gap-1.5 rounded-md bg-fill px-1.5 text-xs text-ink-1">
+        <span title={active} className="flex h-6.5 min-w-0 max-w-44 items-center gap-1.5 rounded-sm bg-fill-weak px-2 text-xs text-ink-1">
           <Folder className="size-3.5 shrink-0 text-accent" strokeWidth={1.75} />
           <span className="min-w-0 truncate">{name}</span>
         </span>

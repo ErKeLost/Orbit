@@ -65,22 +65,20 @@ export type GalaxyInk = {
   starGap: number;
   starPeak: number;
   /** What the squares are painted with when the caller has no preference. */
-  mode: "mono" | "color";
+  mode: "mono" | "color" | "theme";
   /** How far the artwork's own hues are pushed apart. */
   sat: number;
 };
 
 export const GALAXY_INK: GalaxyInk = {
-  border: 0.05,
-  nebulaFloor: 0.06,
-  nebulaPeak: 0.2,
-  nebulaGamma: 0.5,
+  border: 0.03,
+  nebulaFloor: 0.25,
+  nebulaPeak: 0.8,
+  nebulaGamma: 0.92,
   starFloor: 0.74,
   starGap: 0.16,
-  starPeak: 0.95,
-  mode: "color",
-  // Below 1 pulls the artwork's hues toward their own grey, so the nebula
-  // prints as pastel instead of as the vivid blue the PNG carries.
+  starPeak: 0.92,
+  mode: "theme",
   sat: 0.8,
 };
 
@@ -152,8 +150,12 @@ type GalaxyPaintOptions = {
   height: number;
   /** Theme content colour as an `r, g, b` triple. */
   rgb: string;
-  /** `"mono"` tints every square with the theme; `"color"` keeps the artwork's. */
-  mode?: "mono" | "color";
+  /** Live theme accent colour as an `r, g, b` triple (used by `"theme"` mode). */
+  accentRgb?: string;
+  /** Whether the canvas sits on a light paper surface. */
+  light?: boolean;
+  /** `"theme"` tints clouds & swirls with the live theme accent; `"mono"` uses ink; `"color"` keeps the artwork's. */
+  mode?: "mono" | "color" | "theme";
   /** Overrides the module default, so a caller can try both fits. */
   fit?: "cover" | "contain";
   anchorX?: number;
@@ -290,7 +292,120 @@ export function galaxyGridPattern(
   return ctx.createPattern(gridTile, "repeat");
 }
 
+function parseTriple(value: string): [number, number, number] {
+  const parts = value.split(",").map((part) => Number.parseFloat(part.trim()));
+  return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
+}
+
+function formatTriple(rgb: [number, number, number]): string {
+  return `${rgb[0]}, ${rgb[1]}, ${rgb[2]}`;
+}
+
+function mixTripleValues(
+  from: [number, number, number],
+  to: [number, number, number],
+  amount: number,
+): [number, number, number] {
+  const t = Math.max(0, Math.min(1, amount));
+  return [
+    Math.round(from[0] + (to[0] - from[0]) * t),
+    Math.round(from[1] + (to[1] - from[1]) * t),
+    Math.round(from[2] + (to[2] - from[2]) * t),
+  ];
+}
+
+function mixTriple(
+  from: [number, number, number],
+  to: [number, number, number],
+  amount: number,
+): string {
+  return formatTriple(mixTripleValues(from, to, amount));
+}
+
+function tripleChroma(rgb: [number, number, number]): number {
+  return (Math.max(rgb[0], rgb[1], rgb[2]) - Math.min(rgb[0], rgb[1], rgb[2])) / 255;
+}
+
 /**
+ * Calibrate a live theme accent for light paper using chroma-preserving gamma
+ * deepening + target-luminance scaling. Warm/bright accents (gold, amber, mint,
+ * sky blue) deepen into rich, vivid jewel tones instead of washing out on cream
+ * paper or turning muddy grey; near-achromatic accents fall back toward ink.
+ */
+function calibrateLightAccent(
+  accent: [number, number, number],
+  inkTone: [number, number, number],
+  targetLum: number,
+  extraGamma = 0,
+): [number, number, number] {
+  const accentLum = luminance(accent[0], accent[1], accent[2]);
+  const chroma = tripleChroma(accent);
+  const gamma = 1 + Math.max(0, accentLum - 0.3) * 1.9 + extraGamma;
+  let r = (Math.max(0, accent[0]) / 255) ** gamma * 255;
+  let g = (Math.max(0, accent[1]) / 255) ** gamma * 255;
+  let b = (Math.max(0, accent[2]) / 255) ** gamma * 255;
+  const deepenedLum = luminance(r, g, b);
+  if (deepenedLum > targetLum && deepenedLum > 1e-4) {
+    const scale = targetLum / deepenedLum;
+    r *= scale;
+    g *= scale;
+    b *= scale;
+  }
+  const calibrated: [number, number, number] = [
+    Math.round(Math.max(0, Math.min(255, r))),
+    Math.round(Math.max(0, Math.min(255, g))),
+    Math.round(Math.max(0, Math.min(255, b))),
+  ];
+  const achromaticMix = Math.max(0, 0.14 - chroma * 0.6);
+  return mixTripleValues(calibrated, inkTone, achromaticMix);
+}
+
+/**
+ * Contrast-calibrated theme ink palette for dot-matrix clouds, nebula swirls,
+ * stars, meteors, motes, and sweep. Keeps bright/warm accents crisp on light
+ * paper and dark accents luminous on dark surfaces.
+ */
+export function themeGalaxyColors(accentRgb: string, inkRgb: string, light: boolean) {
+  const accent = parseTriple(accentRgb);
+  const inkTone = parseTriple(inkRgb);
+  const white: [number, number, number] = [255, 255, 255];
+  if (light) {
+    const vivid = calibrateLightAccent(accent, inkTone, 0.52, 0);
+    const deep = calibrateLightAccent(accent, inkTone, 0.38, 0.45);
+    return {
+      vivid,
+      deep,
+      star: formatTriple(deep),
+      ambient: formatTriple(deep),
+      sweep: formatTriple(vivid),
+    };
+  }
+  const accentLum = luminance(accent[0], accent[1], accent[2]);
+  const vivid = mixTripleValues(accent, white, Math.max(0, (0.42 - accentLum) * 0.65));
+  return {
+    vivid,
+    deep: accent,
+    star: mixTriple(vivid, white, 0.56),
+    ambient: mixTriple(vivid, white, 0.36),
+    sweep: formatTriple(vivid),
+  };
+}
+
+function texelSaturation(texel: Texel): number {
+  const hi = Math.max(texel.r, texel.g, texel.b);
+  if (hi <= 0) return 0;
+  return (hi - Math.min(texel.r, texel.g, texel.b)) / hi;
+}
+
+/**
+ * Perceptual presence signal for theme-tinted rendering: blends Rec.709
+ * luminance with mean RGB energy so blue/violet nebula ribbons separate cleanly
+ * from the dark center sky instead of being crushed by Rec.709's 0.0722 blue weight.
+ */
+function texelThemeSignal(texel: Texel): number {
+  return 0.55 * texel.lum + 0.45 * ((texel.r + texel.g + texel.b) / 765);
+}
+
 /**
  * Stamp the plate — nebula squares only, no borders — and collect the stars the
  * caller should animate on top of it. The plate is drawn a `PAD` cells wider
@@ -302,7 +417,8 @@ export function paintGalaxy(
   padX = PAD,
   padY = PAD,
 ): GalaxyStamp {
-  const { image, imageWidth, imageHeight, width, height, rgb } = options;
+  const { image, imageWidth, imageHeight, width, height, rgb, light = false } = options;
+  const accentRgb = options.accentRgb ?? rgb;
   const ink = { ...GALAXY_INK, ...options.ink };
   const mode = options.mode ?? ink.mode;
   const fit = options.fit ?? FIT;
@@ -339,7 +455,9 @@ export function paintGalaxy(
   };
 
   const stars: GalaxyStar[] = [];
-  const mono = `rgb(${rgb})`;
+  const white: [number, number, number] = [255, 255, 255];
+  const themeColors = themeGalaxyColors(accentRgb, rgb, light);
+  const themeStarColor = `rgb(${themeColors.star})`;
 
   for (let y = 0; y < plateRows; y++) {
     const dissolve = edge(y);
@@ -347,15 +465,35 @@ export function paintGalaxy(
       const texel = cells[y * plateCols + x];
       if (!texel) continue;
       if (dissolve > 0 && isStar(cells, plateCols, plateRows, x, y, texel, ink)) {
-        stars.push(star(x - padX, y - padY, texel, y * plateCols + x, ink, mode === "color"));
+        const nextStar = star(x - padX, y - padY, texel, y * plateCols + x, ink, mode === "color");
+        if (mode === "theme") nextStar.color = themeStarColor;
+        stars.push(nextStar);
       }
-      if (texel.lum <= ink.nebulaFloor || dissolve <= 0) continue;
-      const lit = Math.min(1, (texel.lum - ink.nebulaFloor) / (1 - ink.nebulaFloor));
+      const presence = mode === "theme" ? texelThemeSignal(texel) : texel.lum;
+      if (presence <= ink.nebulaFloor || dissolve <= 0) continue;
+      const lit = Math.min(1, (presence - ink.nebulaFloor) / (1 - ink.nebulaFloor));
       const alpha = ink.nebulaPeak * lit ** ink.nebulaGamma * dissolve;
       if (alpha <= 0.012) continue;
       // A star keeps the square it would have had, so nothing punches a hole
       // that would then have to move with the plate.
-      ctx.fillStyle = mode === "color" ? saturate(texel, ink.sat) : mono;
+      if (mode === "color") {
+        ctx.fillStyle = saturate(texel, ink.sat);
+      } else if (mode === "theme") {
+        const sat = texelSaturation(texel);
+        // Sculptural duotone ramp:
+        // - Light mode: puffy bright cloud fills hold rich sunlit `vivid`, while
+        //   saturated nebula swirls & cloud contours deepen toward `deep`.
+        // - Dark mode: nebula swirls hold rich `vivid`, while cloud bodies lift
+        //   softly toward luminous moonlit highlights.
+        const tone = light
+          ? mixTriple(themeColors.vivid, themeColors.deep, Math.max(0, Math.min(1, sat * 0.65 + (1 - lit) * 0.22)))
+          : mixTriple(themeColors.vivid, white, Math.max(0, lit * 0.56 * (1 - sat * 0.52)));
+        const satBoost = light ? 0.94 + sat * 0.24 : 0.94 + sat * 0.22;
+        const cellAlpha = Math.min(0.9, alpha * satBoost);
+        ctx.fillStyle = `rgba(${tone}, ${cellAlpha.toFixed(3)})`;
+      } else {
+        ctx.fillStyle = `rgba(${rgb}, ${alpha.toFixed(3)})`;
+      }
       ctx.fillRect(x * PITCH, y * PITCH, CELL, CELL);
     }
   }
@@ -636,19 +774,18 @@ export function paintGalaxySweep(
   time: number,
   width: number,
   height: number,
+  rgb = "235, 235, 235",
 ) {
   const cycle = (((time % GALAXY_SWEEP.period) + GALAXY_SWEEP.period) % GALAXY_SWEEP.period) / GALAXY_SWEEP.period;
   const band = GALAXY_SWEEP.width;
   // Runs from fully off one edge to fully off the other, so it never pops.
   const at = -band + cycle * (1 + band * 2);
   const gradient = ctx.createLinearGradient(0, 0, width, height * 0.45);
-  gradient.addColorStop(Math.max(0, at - band), "rgba(186, 196, 255, 0)");
-  gradient.addColorStop(Math.max(0, Math.min(1, at)), `rgba(198, 208, 255, ${GALAXY_SWEEP.peak})`);
-  gradient.addColorStop(Math.min(1, at + band), "rgba(186, 196, 255, 0)");
-  ctx.globalCompositeOperation = "lighter";
+  gradient.addColorStop(Math.max(0, at - band), `rgba(${rgb}, 0)`);
+  gradient.addColorStop(Math.max(0, Math.min(1, at)), `rgba(${rgb}, ${GALAXY_SWEEP.peak * 0.65})`);
+  gradient.addColorStop(Math.min(1, at + band), `rgba(${rgb}, 0)`);
   ctx.fillStyle = gradient;
   ctx.fillRect(0, 0, width, height);
-  ctx.globalCompositeOperation = "source-over";
 }
 
 /* --------------------------------------------------------------------------

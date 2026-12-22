@@ -16,7 +16,7 @@
    */
   --chip-accent: var(--user-accent-color, var(--link-color));
   --font-chat: var(--font-sans);
-  --composer-max-width: 56rem;
+  --composer-max-width: 48rem;
   /* `env()` is the cutout on Android, not the status bar; `--android-inset-*`
      is what Android reports and is published by `MainActivity`. Either one
      alone leaves the title bar under the clock on some phone. */
@@ -36,6 +36,8 @@ html.has-user-accent {
     var(--user-accent-color) 55%,
     var(--color-content)
   );
+  --accent-ink: var(--link-color);
+  --color-accent-ink: var(--link-color);
 }
 
 html.has-user-accent.theme-light {
@@ -44,6 +46,8 @@ html.has-user-accent.theme-light {
     var(--user-accent-color) 45%,
     var(--color-content)
   );
+  --accent-ink: var(--link-color);
+  --color-accent-ink: var(--link-color);
 }
 
 /* Native text selection stays on for chat, file and settings bodies. */
@@ -221,7 +225,7 @@ html.has-user-accent.theme-light {
 .agent-markdown :not(pre) > code {
   display: inline;
   padding: 0.12em 0.4em;
-  border-radius: 6px;
+  border-radius: var(--radius-keycap);
   background: color-mix(in srgb, var(--color-content) 8%, transparent);
   font-family: var(--font-mono);
   font-size: 0.85em;
@@ -241,7 +245,7 @@ html.has-user-accent.theme-light {
   overflow-x: auto;
   border-collapse: collapse;
   border: 1px solid color-mix(in srgb, var(--color-content) 10%, transparent);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
 }
 
 .agent-markdown th,
@@ -258,7 +262,7 @@ html.has-user-accent.theme-light {
 
 .agent-markdown :is(img, img-auto-parallax) {
   max-width: 100%;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
 }
 
 .agent-markdown .katex-display {
@@ -272,7 +276,7 @@ html.has-user-accent.theme-light {
   margin-block: 14px;
   overflow: hidden;
   border: 1px solid color-mix(in srgb, var(--color-content) 10%, transparent);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: color-mix(in srgb, var(--color-content) 6%, transparent);
 }
 
@@ -380,28 +384,10 @@ html.theme-light {
   color: color-mix(in srgb, var(--color-content) 45%, transparent);
 }
 
-/*
- * 新会话是侧栏里唯一一块实心主题色。配色强调色大多在 L≈0.73，整条铺上去
- * 会在深色底上发亮。只封顶亮度，色相和彩度留着，所以换主题仍然是那一个颜色；
- * 本来就暗的强调色不动。浅色主题的强调色本身已经压过，不再封。
- */
-.rail-new-session {
-  background: color-mix(in oklch, var(--color-accent) 70%, black);
-  background: oklch(from var(--color-accent) clamp(0, l, 0.52) c h);
-  color: #fff;
-}
-
-.rail-new-session:hover:not(:disabled) {
-  background: color-mix(in oklch, var(--color-accent) 78%, black);
-  background: oklch(from var(--color-accent) clamp(0, l, 0.58) c h);
-}
-
-html.theme-light .rail-new-session {
-  background: var(--color-accent);
-}
-
-html.theme-light .rail-new-session:hover:not(:disabled) {
-  background: color-mix(in oklch, var(--color-accent) 88%, black);
+/* 窗口壁纸模式下，新会话卡片按钮跟着半透明化，不压成一块实心块。 */
+html.has-window-wallpaper .rail-new-session {
+  background: color-mix(in srgb, var(--surface-card) 72%, transparent);
+  backdrop-filter: blur(12px);
 }
 
 /* ---- Mobile / Android ---------------------------------------------------- */
@@ -482,8 +468,13 @@ html.theme-light .rail-new-session:hover:not(:disabled) {
     padding-bottom: calc(20px + var(--safe-bottom));
   }
 
+  .mobile-shell .composer-bezel {
+    padding: 3px;
+    border-radius: 21px;
+  }
+
   .mobile-shell [data-composer-box] {
-    border-radius: 14px;
+    border-radius: 18px;
   }
 
   .mobile-shell .composer-field {
@@ -1017,51 +1008,6 @@ html.has-user-accent .text-mention {
   gap: 6px;
 }
 
-/* ---- Terminal dock (xterm.js over a Rust PTY) ---------------------------- */
-
-:root {
-  --font-terminal: "JetBrainsMono NFM", "JetBrainsMono Nerd Font Mono", "JetBrainsMono NF",
-    ui-monospace, SFMono-Regular, Menlo, Monaco, "Symbols Nerd Font Mono",
-    "Symbols Nerd Font", "MesloLGS NF", "MesloLGS Nerd Font Mono",
-    "FiraCode Nerd Font Mono", "Hack Nerd Font Mono", "CaskaydiaCove Nerd Font Mono",
-    Consolas, "Liberation Mono", "Courier New", monospace;
-}
-
-.orbit-terminal {
-  overflow: hidden;
-  background: transparent;
-}
-
-.orbit-terminal .xterm,
-.orbit-terminal .xterm-screen,
-.orbit-terminal .xterm-screen canvas,
-.orbit-terminal .xterm-viewport {
-  background: transparent !important;
-}
-
-.orbit-terminal .xterm {
-  height: 100%;
-  padding: 2px 4px;
-}
-
-.orbit-terminal .xterm-viewport {
-  background: transparent !important;
-  scrollbar-width: none;
-}
-
-.orbit-terminal .xterm-screen {
-  user-select: text;
-}
-
-.orbit-terminal .xterm .xterm-scrollable-element > .shadow {
-  display: none !important;
-}
-
-.orbit-terminal .xterm-viewport::-webkit-scrollbar {
-  width: 0;
-  height: 0;
-}
-
 /* Search result rows and section labels follow the model menu's rhythm. */
 [aria-label="搜索"] section > div > button:hover {
   background: color-mix(in srgb, var(--color-content) 5%, transparent);
@@ -1089,14 +1035,9 @@ html.has-user-accent .text-mention {
   white-space: nowrap;
 }
 
-/* Quieter chrome: the rail rows sit flat, and the composer's light-mode
-   shadow is dialled well back from Orbit's 24px ambient blur. */
+/* Quieter chrome: rail rows sit flat; composer elevation comes from --shadow-composer. */
 nav[aria-label="Projects"] button {
   box-shadow: none !important;
-}
-
-[data-composer-box] {
-  box-shadow: 0 1px 3px color-mix(in srgb, var(--color-content) 4%, transparent);
 }
 
 /*
@@ -1107,7 +1048,7 @@ nav[aria-label="Projects"] button {
  */
 [data-component="session-question-dock"] {
   overflow: hidden;
-  border-radius: var(--radius-lg);
+  border-radius: var(--radius-card);
 }
 
 [data-component="session-question-dock"] :focus-visible {
@@ -1116,7 +1057,7 @@ nav[aria-label="Projects"] button {
 
 .question-option {
   border: 1px solid var(--line);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-control);
   background: transparent;
   outline: none;
   box-shadow: none;
@@ -1133,8 +1074,8 @@ button.question-option {
 }
 
 .question-option:hover:not([data-picked="true"]):not(:focus-visible):not(:focus-within) {
-  border-color: var(--line-strong);
-  background: var(--fill);
+  border-color: var(--hover-border);
+  background: var(--hover-bg);
 }
 
 .question-option:focus-visible,
@@ -1177,12 +1118,6 @@ button.question-option {
 [data-component="session-question-dock"] .primary-action:focus-visible {
   outline: none;
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 28%, transparent);
-}
-
-html.theme-light [data-composer-box] {
-  box-shadow:
-    0 2px 10px color-mix(in srgb, var(--color-content) 6%, transparent),
-    0 1px 3px color-mix(in srgb, var(--color-content) 4%, transparent);
 }
 
 /* ---- 移动端页面：套用 Orbit 的卡片体系 -------------------------------- */
@@ -1417,21 +1352,29 @@ html.theme-light [data-composer-box] {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 2px;
-  border: 1px solid color-mix(in srgb, var(--color-content) 10%, transparent);
-  border-radius: 9px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
   padding: 2px;
+  background: var(--fill-weak);
 }
 
 .mobile-access-mode-control button {
-  border-radius: 7px;
+  border-radius: var(--radius-sm);
   padding: 7px 10px;
   font-size: 12.5px;
-  color: color-mix(in srgb, var(--color-content) 55%, transparent);
+  color: var(--ink-3);
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease);
+}
+
+.mobile-access-mode-control button:hover:not([aria-pressed="true"]) {
+  background: var(--hover-bg);
+  color: var(--ink-1);
 }
 
 .mobile-access-mode-control button[aria-pressed="true"] {
-  background: var(--color-selection);
-  color: var(--color-content);
+  background: var(--surface-card);
+  color: var(--ink-1);
+  box-shadow: var(--elevation-card);
 }
 
 .mobile-access-mode-fieldset p {
@@ -1529,11 +1472,11 @@ html.theme-light [data-composer-box] {
   display: flex;
   align-items: center;
   gap: 2px;
-  padding: 3px 4px 3px 8px;
-  border: 1px solid var(--color-stroke);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--color-background-base) 92%, var(--color-content));
-  box-shadow: 0 8px 24px rgb(0 0 0 / 28%);
+  padding: 4px 5px 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface-overlay);
+  box-shadow: var(--elevation-menu);
   pointer-events: auto;
 }
 
@@ -1570,16 +1513,17 @@ html.theme-light [data-composer-box] {
 .orbit-find-button {
   display: grid;
   place-items: center;
-  min-width: 22px;
-  height: 22px;
-  padding: 0 3px;
+  min-width: 24px;
+  height: 24px;
+  padding: 0 4px;
   border: none;
-  border-radius: 5px;
+  border-radius: var(--radius-keycap);
   background: transparent;
-  color: color-mix(in srgb, var(--color-content) 55%, transparent);
+  color: var(--ink-3);
   font-size: 11px;
   line-height: 1;
   cursor: default;
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
 
 .orbit-find-button {
@@ -1588,8 +1532,8 @@ html.theme-light [data-composer-box] {
 
 .orbit-find-toggle:hover:not(:disabled),
 .orbit-find-button:hover:not(:disabled) {
-  background: var(--color-selection);
-  color: var(--color-content);
+  background: var(--hover-bg);
+  color: var(--ink-1);
 }
 
 .orbit-find-toggle[aria-pressed="true"] {
@@ -1609,85 +1553,21 @@ html.theme-light [data-composer-box] {
 }
 
 /*
- * 首页（空会话）永远是同一张图：深色纸面上的星系，不跟着 light/dark 走。
- * 否则 light 模式下白纸会从 6px 格子的缝里透出来，整幅银河变成白边的马赛克。
- * 这里把首页子树钉回暗色主题的 token——底与墨都由暗色决定，从标题、
- * composer 到底层画布一起保持一致。
+ * 首页（空会话）跟随明暗主题与内嵌画布：浅色模式保持纯净白纸与柔化后的
+ * 彩色像素星系，深色模式保留原本的动态星系画布，不再强插黑底。
  */
 .orbit-galaxy-surface {
-  /* 首页永远钉在 MonoCode 的默认深色上，不跟着 light/dark 或色相走。
-     浅色主题的白纸会从格子缝里透出来。 */
-  --theme-hue: 240;
-  --theme-saturation: 0%;
-  --background-lightness: 9%;
-  --content-lightness: 92%;
-  --color-skill: #e8c547;
-  --color-mention: #38bdf8;
-  --link-color: #7dd3fc;
-  --color-markdown-heading: #f9a8c9;
-  --surface-canvas: hsl(240 0% 9%);
-  --surface-sunken: #0d0d0d;
-  --surface-card: #141414;
-  --surface-raised: #1c1c1c;
-  --surface-overlay: #242424;
-  --ink-1: #ebebeb;
-  --ink-2: #a3a3a3;
-  --ink-3: #737373;
-  --line: color-mix(in srgb, #ebebeb 7%, transparent);
-  --line-strong: color-mix(in srgb, #ebebeb 18%, transparent);
-  --fill-weak: color-mix(in srgb, #ebebeb 8%, transparent);
-  --fill: color-mix(in srgb, #ebebeb 10%, transparent);
-  --fill-strong: color-mix(in srgb, #ebebeb 12%, transparent);
-  /*
-   * 别名也要在这一层重新声明一遍。
-   *
-   * CSS 自定义属性是在声明它的元素上就完成替换的：`--color-ink-1: var(--ink-1)`
-   * 写在 :root 上时，:`root` 的 --ink-1 值已经被固化进去，子树再改 --ink-1 不会
-   * 追溯。工具类读的是 --color-ink-1 / --color-surface-*，所以只钉语义 token
-   * 会让这一屏出现「暗底 + 浅色主题的黑字」。凡是这里钉过的语义 token，对应的
-   * --color-* 别名都在同一层再绑一次。
-   */
-  --color-background-base: var(--surface-canvas);
-  --color-surface: var(--surface-canvas);
-  --color-surface-canvas: var(--surface-canvas);
-  --color-surface-sunken: var(--surface-sunken);
-  --color-surface-card: var(--surface-card);
-  --color-surface-raised: var(--surface-raised);
-  --color-surface-overlay: var(--surface-overlay);
-  --color-content: var(--ink-1);
-  --color-ink-1: var(--ink-1);
-  --color-ink-2: var(--ink-2);
-  --color-ink-3: var(--ink-3);
-  --color-stroke: var(--line);
-  --color-line: var(--line);
-  --color-line-strong: var(--line-strong);
-  --color-selection-subtle: var(--fill-weak);
-  --color-selection: var(--fill);
-  --color-selection-strong: var(--fill-strong);
-  --color-selection-hover: color-mix(in srgb, var(--color-content) 15%, transparent);
-  --color-selection-emphasis: color-mix(in srgb, var(--color-content) 20%, transparent);
-  --color-fill-weak: var(--fill-weak);
-  --color-fill: var(--fill);
-  --color-fill-strong: var(--fill-strong);
-  /* 这一屏永远是深色底，强调色和状态色也跟着用深色主题那一档：
-     浅色主题的深蓝强调色在这一屏上会沉进背景里。 */
-  --accent: hsl(211 92% 62%);
-  --accent-ink: #7dd3fc;
-  --accent-fg: #0b0d13;
-  --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
-  --positive: #10b981;
-  --negative: #f43f5e;
-  --warning: #f5a524;
-  --color-accent: var(--accent);
-  --color-accent-ink: var(--accent-ink);
-  --color-accent-foreground: var(--accent-fg);
-  --color-positive: var(--positive);
-  --color-negative: var(--negative);
-  --color-warning: var(--warning);
-  --color-danger: var(--negative);
-  color-scheme: dark;
   background: var(--surface-canvas);
   color: var(--ink-1);
+}
+
+.orbit-galaxy-surface [data-composer-box] {
+  background: color-mix(in srgb, var(--surface-card) 88%, transparent);
+  backdrop-filter: blur(16px);
+}
+
+html.theme-light .orbit-galaxy-surface [data-composer-box] {
+  background: color-mix(in srgb, var(--surface-card) 94%, transparent);
 }
 
 /* A window picture sits under the chrome. These sheets have to stop painting
@@ -1696,17 +1576,21 @@ html.has-window-wallpaper .workspace-background,
 html.has-window-wallpaper .sidebar-glass,
 html.has-window-wallpaper .body-glass,
 html.has-window-wallpaper .tab-strip,
+html.has-window-wallpaper .orbit-inset-canvas,
+html.has-window-wallpaper .orbit-fullpage-sheet,
 html.has-window-wallpaper .orbit-galaxy-surface,
 html.has-window-wallpaper .mobile-shell {
   background: transparent;
 }
 
-/* 选中的标签页画的是面板底下那层画布（`surface-canvas`），本来就是为了和面板
-   连成一片。窗口底下铺了图片以后，这层不透明的画布就变成压在照片上的一块黑：
-   把这块也让开，图片从 tab 一路透到面板里，选中态只剩描边和文字颜色。
-   只挑 `.tab-strip` 里的标签，别碰设置页、检视栏那些小胶囊块。 */
+html.has-window-wallpaper .orbit-inset-canvas {
+  border-color: color-mix(in srgb, var(--ink-1) 12%, transparent);
+}
+
+/* 窗口壁纸模式下，选中标签保留轻磨砂描边，不压成一块实心块。 */
 html.has-window-wallpaper .tab-strip [role="tab"][aria-selected="true"] {
-  background: transparent;
+  background: color-mix(in srgb, var(--surface-card) 55%, transparent);
+  backdrop-filter: blur(12px);
 }
 
 

@@ -73,12 +73,14 @@ function NavRow({ label, icon: Icon, active = false, disabled = false, onClick, 
       disabled={disabled}
       title={disabled ? "请在电脑端管理" : undefined}
       aria-current={active ? "true" : undefined}
-      className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left disabled:cursor-default disabled:opacity-40 ${
-        active ? "bg-selection text-ink-1" : "text-ink-3 hover:bg-fill hover:text-ink-1"
+      className={`flex h-8 w-full items-center gap-2 rounded-control border px-2 text-left transition-[background-color,border-color,color] duration-150 disabled:cursor-default disabled:opacity-40 ${
+        active
+          ? "border-active-line bg-active font-medium text-ink-1"
+          : "border-transparent text-ink-2 hover:bg-hover hover:text-ink-1"
       }`}
     >
-      {brand ? <Icon className="size-4 shrink-0" /> : <Icon className="size-4 shrink-0 opacity-70" strokeWidth={1.75} />}
-      <span className="min-w-0 flex-1 truncate text-sm font-medium leading-tight">{label}</span>
+      {brand ? <Icon className="size-4 shrink-0" /> : <Icon className={`size-4 shrink-0 transition-colors duration-150 ${active ? "text-ink-1" : "text-ink-3"}`} strokeWidth={1.75} />}
+      <span className="min-w-0 flex-1 truncate text-ui leading-tight">{label}</span>
     </button>
   );
 }

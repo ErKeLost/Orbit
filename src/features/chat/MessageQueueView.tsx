@@ -45,7 +45,7 @@ export function MessageQueueView({
         {rows.map((row, index) => (
           <li
             key={`${row.kind}-${index}`}
-            className="flex min-h-7 items-center gap-2 rounded-md px-1 transition-colors duration-150 hover:bg-fill-weak"
+            className="flex min-h-7 items-center gap-2 rounded-sm px-1.5 transition-colors duration-150 hover:bg-hover"
           >
             <span className="grid size-4 shrink-0 place-items-center text-ink-3" aria-hidden>
               {row.kind === "steer" ? <CornerDownRight className="size-3.5" strokeWidth={1.75} /> : <ListEnd className="size-3.5" strokeWidth={1.75} />}
@@ -59,7 +59,7 @@ export function MessageQueueView({
                 title="改为现在引导"
                 aria-label="改为现在引导"
                 onClick={() => onSteer(row.text)}
-                className="grid size-6 shrink-0 place-items-center rounded-md text-ink-3 transition-colors duration-150 hover:bg-fill-strong hover:text-ink-1 focus-visible:bg-fill-strong focus-visible:text-ink-1"
+                className="grid size-6 shrink-0 place-items-center rounded-sm text-ink-3 transition-colors duration-150 hover:bg-hover-strong hover:text-ink-1 focus-visible:bg-hover-strong focus-visible:text-ink-1"
               >
                 <CornerDownRight className="size-3.5" strokeWidth={1.75} />
               </button>
@@ -70,7 +70,7 @@ export function MessageQueueView({
                 title="撤回全部排队消息"
                 aria-label="撤回全部排队消息"
                 onClick={onClear}
-                className="grid size-6 shrink-0 place-items-center rounded-md text-ink-3 transition-colors duration-150 hover:bg-fill-strong hover:text-ink-1 focus-visible:bg-fill-strong focus-visible:text-ink-1"
+                className="grid size-6 shrink-0 place-items-center rounded-sm text-ink-3 transition-colors duration-150 hover:bg-hover-strong hover:text-ink-1 focus-visible:bg-hover-strong focus-visible:text-ink-1"
               >
                 <Trash className="size-3.5" strokeWidth={1.75} />
               </button>

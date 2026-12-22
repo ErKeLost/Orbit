@@ -52,7 +52,7 @@ function CallControl({ label, danger, onClick, children }: { label: string; dang
       className={`grid size-9 place-items-center rounded-full border transition-colors outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
         danger
           ? "border-negative/25 bg-negative/10 text-negative hover:bg-negative/20"
-          : "border-stroke bg-content/5 text-content/60 hover:bg-content/10 hover:text-content"
+          : "border-line bg-fill-weak text-ink-2 hover:bg-fill hover:text-ink-1"
       }`}
     >
       {children}

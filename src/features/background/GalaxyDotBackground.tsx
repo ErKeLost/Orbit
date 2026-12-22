@@ -14,6 +14,7 @@ import {
   paintGalaxySweep,
   meteorBurst,
   spawnMeteor,
+  themeGalaxyColors,
   type GalaxyDrift,
   type GalaxyInk,
   type GalaxyMeteor,
@@ -44,11 +45,17 @@ function parseRgb(value: string, fallback: string) {
 }
 
 function contentRgb(element?: Element | null) {
-  // Read the ink from the pane the backdrop fills, not from <body>: the empty
-  // session pins itself to the dark theme, so the galaxy keeps the same light
-  // ink even while the app is in light mode.
   const target = element ?? document.body;
   return parseRgb(getComputedStyle(target).color, "235, 238, 241");
+}
+
+function accentRgb(element?: Element | null) {
+  const target = element ?? document.body;
+  return parseRgb(getComputedStyle(target).borderTopColor, "69, 155, 247");
+}
+
+function isLightScheme() {
+  return document.documentElement.classList.contains("theme-light");
 }
 
 /**
@@ -68,14 +75,16 @@ export function GalaxyDotBackground({
   ink,
   anchorX,
   anchorY,
+  className = "",
 }: {
   visible?: boolean;
   fit?: "cover" | "contain";
-  mode?: "mono" | "color";
+  mode?: "mono" | "color" | "theme";
   /** Ink overrides on top of the theme's own budget. */
   ink?: Partial<GalaxyInk>;
   anchorX?: number;
   anchorY?: number;
+  className?: string;
 } = {}) {
   const rootRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -96,6 +105,8 @@ export function GalaxyDotBackground({
     let raf = 0;
     let lastFrame = 0;
     let rgb = contentRgb(root);
+    let accent = accentRgb(root);
+    let light = isLightScheme();
     /** 静态网格层：布局时画一次，之后每帧只 blit，不再全屏描边。 */
     let grid: HTMLCanvasElement | null = null;
     let stars: GalaxyStar[] = [];
@@ -134,6 +145,8 @@ export function GalaxyDotBackground({
       needsLayout = !canPaint();
       if (needsLayout) return;
       rgb = contentRgb(root);
+      accent = accentRgb(root);
+      light = isLightScheme();
       const rect = root.getBoundingClientRect();
       bounds = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
       if (rect.width <= 0 || rect.height <= 0) {
@@ -186,6 +199,8 @@ export function GalaxyDotBackground({
           width,
           height,
           rgb,
+          accentRgb: accent,
+          light,
           fit,
           mode,
           ink,
@@ -231,9 +246,13 @@ export function GalaxyDotBackground({
         ctx.globalAlpha = 1;
         ctx.drawImage(grid, 0, 0, width, height);
       }
+      const activeMode = mode ?? ink?.mode ?? GALAXY_INK.mode;
+      const themeColors = activeMode === "theme" ? themeGalaxyColors(accent, rgb, light) : null;
+      const ambientRgb = themeColors ? themeColors.ambient : rgb;
+      const sweepRgb = themeColors ? themeColors.sweep : rgb;
       drawGalaxyPlate(ctx, plate, drift, galaxyBreath(clock, motion));
-      paintGalaxySweep(ctx, clock, width, height);
-      paintGalaxyStars(ctx, stars, motion ? time : 180, rgb, ink, drift);
+      paintGalaxySweep(ctx, clock, width, height, sweepRgb);
+      paintGalaxyStars(ctx, stars, motion ? time : 180, ambientRgb, ink, drift);
       if (!motion) {
         stillPainted = true;
         raf = 0;
@@ -249,8 +268,8 @@ export function GalaxyDotBackground({
         }
         nextMeteor = time + METEOR_GAP + Math.random() * METEOR_SPREAD;
       }
-      paintGalaxyMeteors(ctx, meteors, time, rgb, ink);
-      paintGalaxyMotes(ctx, motes, time, width, height, rgb, ink);
+      paintGalaxyMeteors(ctx, meteors, time, ambientRgb, ink);
+      paintGalaxyMotes(ctx, motes, time, width, height, ambientRgb, ink);
     };
 
     const start = () => {
@@ -328,9 +347,13 @@ export function GalaxyDotBackground({
       if (themeFrame) return;
       themeFrame = requestAnimationFrame(() => {
         themeFrame = 0;
-        const next = contentRgb(root);
-        if (next === rgb) return;
-        rgb = next;
+        const nextRgb = contentRgb(root);
+        const nextAccent = accentRgb(root);
+        const nextLight = isLightScheme();
+        if (nextRgb === rgb && nextAccent === accent && nextLight === light) return;
+        rgb = nextRgb;
+        accent = nextAccent;
+        light = nextLight;
         layout();
         onVisible();
       });
@@ -359,7 +382,8 @@ export function GalaxyDotBackground({
     <div
       ref={rootRef}
       aria-hidden
-      className="pointer-events-none absolute inset-0 z-0 overflow-hidden"
+      style={{ borderColor: "var(--color-accent)" }}
+      className={`pointer-events-none absolute inset-0 z-0 overflow-hidden ${className}`.trim()}
     >
       <canvas ref={canvasRef} className="absolute inset-0 h-full w-full" />
     </div>

@@ -549,7 +549,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
           ) : null}
           {dialog && !asking ? <ExtensionDialog key={dialog.id} dialog={dialog} embedded /> : null}
           {plan ? <ComposerTasks plan={plan} /> : null}
-          <div className="flex min-w-0 items-center gap-2.5 overflow-hidden px-3 pt-2.5">
+          <div className="flex min-w-0 items-center gap-2.5 overflow-hidden px-3.5 pt-2.5">
             {/* 新会话（首页）：头部带项目选择器，发送前就能切项目 / 不在文件夹里工作。
                 会话开始后（centered=false）撤下选择器——中途切范围等于打断会话。 */}
             {centered ? <ProjectPicker disabled={running} /> : null}
@@ -587,7 +587,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
             onHistory={navigateHistory}
           />
 
-          <div className="flex items-center gap-1 px-2 pb-2">
+          <div className="flex items-center gap-1 px-2.5 pb-2.5 pt-0.5">
             <div ref={plusRef} className="relative shrink-0">
               <ComposerToolButton label="添加文件或选择模式" active={plusOpen} onClick={() => setPlusOpen((value) => !value)}>
                 <Plus className="size-3.5" strokeWidth={1.5} />
@@ -597,7 +597,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
                   <p className="px-2 pb-1 pt-0.5 text-2xs font-medium uppercase tracking-wide text-ink-3">添加到消息</p>
                   <button
                     type="button"
-                    className="flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-left text-ink-1 hover:bg-fill-strong"
+                    className="flex w-full items-start gap-2.5 rounded-control px-2.5 py-2 text-left text-ink-1 transition-colors duration-120 hover:bg-hover"
                     onClick={() => {
                       setPlusOpen(false);
                       if (runtimeTarget === "desktop") {
@@ -620,7 +620,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
                   <button
                     type="button"
                     disabled={!suggestAvailable}
-                    className="flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-left text-ink-1 hover:bg-fill-strong disabled:cursor-not-allowed disabled:opacity-40"
+                    className="flex w-full items-start gap-2.5 rounded-control px-2.5 py-2 text-left text-ink-1 transition-colors duration-120 hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
                     onClick={() => {
                       const next = !suggestEnabled;
                       setSuggestEnabled(next);
@@ -638,7 +638,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
                   <button
                     type="button"
                     disabled={!canToggleModes || running}
-                    className="flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-left text-ink-1 hover:bg-fill-strong disabled:cursor-not-allowed disabled:opacity-40"
+                    className="flex w-full items-start gap-2.5 rounded-control px-2.5 py-2 text-left text-ink-1 transition-colors duration-120 hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
                     onClick={() => {
                       setPlusOpen(false);
                       void setMultiAgentMode(!multiAgent).catch(report);
@@ -654,7 +654,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
                   <button
                     type="button"
                     disabled={!canToggleModes || running}
-                    className="flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-left text-ink-1 hover:bg-fill-strong disabled:cursor-not-allowed disabled:opacity-40"
+                    className="flex w-full items-start gap-2.5 rounded-control px-2.5 py-2 text-left text-ink-1 transition-colors duration-120 hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
                     onClick={() => {
                       setPlusOpen(false);
                       const next = nextIntelligentUiMode(intelligentUiMode);
@@ -693,7 +693,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
                     <button
                       type="button"
                       disabled={!canToggleModes || running}
-                      className="flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-left text-ink-1 hover:bg-fill-strong disabled:cursor-not-allowed disabled:opacity-40"
+                      className="flex w-full items-start gap-2.5 rounded-control px-2.5 py-2 text-left text-ink-1 transition-colors duration-120 hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
                       onClick={() => {
                         setPlusOpen(false);
                         void setComputerUseMode(!computerUse)
@@ -712,7 +712,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
                   <button
                     type="button"
                     disabled={!canToggleModes || running}
-                    className="flex w-full items-start gap-2.5 rounded-lg px-2 py-2 text-left text-ink-1 hover:bg-fill-strong disabled:cursor-not-allowed disabled:opacity-40"
+                    className="flex w-full items-start gap-2.5 rounded-control px-2.5 py-2 text-left text-ink-1 transition-colors duration-120 hover:bg-hover disabled:cursor-not-allowed disabled:opacity-40"
                     onClick={() => {
                       setPlusOpen(false);
                       void setBrowserUseMode(!browserUse)

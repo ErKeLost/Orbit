@@ -337,11 +337,10 @@ export const SpeechInput = ({
       {/* Main record button */}
       <Button
         className={cn(
-          // Composer toolbar button, not a floating action: same square as
-          // `ToolButton` in the bottom row, lit with the accent while recording.
-          "relative z-10 size-6.5 shrink-0 rounded-md bg-selection text-ink-3 transition-colors hover:bg-selection-hover hover:text-ink-1",
+          // Ghost circular toolbar icon matching ComposerToolButton; lights up solid while recording.
+          "relative z-10 size-7 shrink-0 rounded-full bg-transparent text-ink-3 transition-[background-color,color] duration-150 hover:bg-hover hover:text-ink-1 active:bg-hover-strong",
           isListening &&
-            "border-0 bg-accent text-accent-foreground hover:bg-accent/90 hover:text-white",
+            "border-0 bg-accent text-accent-foreground hover:bg-accent/90",
           className
         )}
         title={buttonTitle}

@@ -13,7 +13,6 @@ import {
   FolderOpen,
   FolderTree,
   Inbox as InboxIcon,
-  File,
   MessageSquare,
   PanelLeft,
   Plus,
@@ -67,8 +66,10 @@ function CompactRailAction({
       aria-pressed={tab ? undefined : active}
       disabled={disabled}
       onClick={onClick}
-      className={`relative grid size-8 shrink-0 place-items-center rounded-md active:scale-[0.97] disabled:cursor-default disabled:opacity-35 ${
-        active ? "bg-selection text-ink-1" : "text-ink-3 hover:bg-fill-strong hover:text-ink-1"
+      className={`relative grid size-8 shrink-0 place-items-center rounded-control border transition-[background-color,border-color,color] duration-150 disabled:cursor-default disabled:opacity-35 ${
+        active
+          ? "border-active-line bg-active text-ink-1"
+          : "border-transparent text-ink-3 hover:bg-hover hover:text-ink-1 active:bg-hover-strong"
       }`}
     >
       {brand ? <Icon className={`size-4 ${dot ? "compact-rail-icon-with-dot" : ""}`} /> : <Icon className={`size-4 ${dot ? "compact-rail-icon-with-dot" : ""}`} strokeWidth={1.75} />}
@@ -85,11 +86,10 @@ const WORKSPACE_TABS: { id: SidebarTab; label: string; icon: IconComponent }[] =
 ];
 
 /** 与展开项目栏一致的导航面板（设置里可撤下的那组）。 */
-const NAV_PANELS: { id: "inbox" | "notes" | "desktop-companion" | "automations" | "dingtalk" | "douyin" | "mobile-access"; label: string; icon: IconComponent; brand?: boolean }[] = [
+const NAV_PANELS: { id: "inbox" | "desktop-companion" | "automations" | "dingtalk" | "douyin" | "mobile-access"; label: string; icon: IconComponent; brand?: boolean }[] = [
   { id: "inbox", label: "收件箱", icon: InboxIcon },
-  { id: "notes", label: "笔记", icon: File },
-  { id: "desktop-companion", label: "桌面操控", icon: Sparkles },
   { id: "automations", label: "自动化", icon: Zap },
+  { id: "desktop-companion", label: "桌面操控", icon: Sparkles },
   { id: "dingtalk", label: "钉钉", icon: DingTalkMark, brand: true },
   // { id: "douyin", label: "抖音", icon: DouyinMark, brand: true },
   { id: "mobile-access", label: "移动端", icon: SmartPhone },
@@ -130,7 +130,7 @@ export function CompactRail() {
     });
   };
 
-  const togglePanel = (id: "inbox" | "notes" | "desktop-companion" | "automations" | "dingtalk" | "douyin" | "mobile-access") => {
+  const togglePanel = (id: "inbox" | "desktop-companion" | "automations" | "dingtalk" | "douyin" | "mobile-access") => {
     useWorkspace.getState().set({ panel: panel === id ? "chat" : id });
   };
 
@@ -216,8 +216,8 @@ export function CompactRail() {
                 // 被改到另一个项目的范围里，下一次 show 会拿它的连接 id 去另一个目录重起进程。
                 void tabs.selectProject(project.path, "project").catch(report);
               }}
-              className={`relative grid size-8 shrink-0 place-items-center rounded-md active:scale-[0.97] ${
-                selected ? "bg-selection-strong text-ink-1" : "text-ink-2 opacity-65 hover:bg-fill-strong hover:opacity-100"
+              className={`relative grid size-8 shrink-0 place-items-center rounded-control border transition-[background-color,border-color,opacity] duration-150 ${
+                selected ? "border-active-line bg-active text-ink-1" : "border-transparent text-ink-2 opacity-65 hover:bg-hover hover:opacity-100"
               }`}
             >
               {/* Logo 图片优先，否则文件夹图标（选中 = 打开态）。 */}
@@ -244,7 +244,7 @@ export function CompactRail() {
             setProjectRailOpen(true);
             toast.info("在展开的项目栏里点击 + 添加项目");
           }}
-          className="grid size-8 shrink-0 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1 active:scale-[0.97]"
+          className="grid size-8 shrink-0 place-items-center rounded-control text-ink-3 transition-[background-color,color] duration-150 hover:bg-hover hover:text-ink-1 active:bg-hover-strong"
         >
           <Plus className="size-4" strokeWidth={1.75} />
         </button>

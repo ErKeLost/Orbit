@@ -218,3 +218,37 @@ test("the title bar shows a background tab once its conversation starts, even wh
     vi.unstubAllGlobals();
   }
 });
+
+test("known tab title renders immediately while connecting and preserves DOM identity when sessionPath lands", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const previousWorkspace = workspaceStore.getState();
+  const previousShell = useShell.getState();
+  const cwd = "/work/title-bar";
+  const id = "stable-key-conn";
+  const tab = { ...newWorkspaceTab(cwd, id), title: "宇宙大爆炸详解" };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  try {
+    workspaceStore.setState({ cwd, connectionId: id, liveSessions: [] });
+    useShell.setState({ workspaces: [tab, newHomeWorkspace(cwd)], activeWorkspaceId: tab.id });
+    patchConnectionSnapshot(id, { connection: "connecting" });
+    await act(async () => root.render(<SessionQueries><TitleBar railsHidden={false} /></SessionQueries>));
+    const button = host.querySelector<HTMLButtonElement>('[role="tab"]')!;
+    expect(button.textContent).toBe("宇宙大爆炸详解");
+    expect(button.querySelector(".animate-pulse")).toBeNull();
+
+    // sessionPath 到位后 React key 不切换（始终使用 workspace.id），DOM 节点原位保留不卸载重挂。
+    await act(async () => {
+      useShell.getState().updateWorkspace(tab.id, { sessionPath: "/sessions/big-bang.jsonl" });
+    });
+    expect(host.querySelector<HTMLButtonElement>('[role="tab"]')).toBe(button);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    snapshots.delete(id);
+    workspaceStore.setState(previousWorkspace);
+    useShell.setState(previousShell);
+    vi.unstubAllGlobals();
+  }
+});

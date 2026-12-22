@@ -128,6 +128,7 @@ mock.module("../src/lib/rpc", () => ({
   },
   patchConnectionSnapshot: (id: string, value: Partial<Snap>) => patch(id, value),
   primeConnectionSnapshot: (id: string) => { if (!model.snapshots.has(id)) model.snapshots.set(id, fresh()) },
+  primeProjection: async () => undefined,
   restoreProjectRoute(cwd: string, id: string) { if (model.connections.has(id)) model.projectActive.set(cwd, id) },
   isConnectionHandoff: () => false,
   isSessionReplacing: () => false,
@@ -811,5 +812,20 @@ describe("多 session 后台运行", () => {
     expect(useWorkspace.getState().connectionId).toBe(aConn)
     expect(model.closed).toEqual([])
     expect(snap(aConn).transcript.running).toBe(true)
+  })
+
+  test("从空闲首页打开历史会话时先同步升格标签页（带标题），避免切换完成后卸载重挂闪屏", async () => {
+    const tabs = useWorkspaceTabs()
+    await tabs.show(HOME_WORKSPACE_ID)
+    const homeConn = useWorkspace.getState().connectionId
+
+    await tabs.openSession({ path: "/p/history.jsonl", cwd: "/p", title: "历史会话标题" })
+
+    const activeId = useShell.getState().activeWorkspaceId
+    expect(activeId).not.toBe(HOME_WORKSPACE_ID)
+    const activeTab = useShell.getState().workspaces.find(w => w.id === activeId)!
+    expect(activeTab.connectionId).toBe(homeConn)
+    expect(activeTab.sessionPath).toBe("/p/history.jsonl")
+    expect(activeTab.title).toBe("历史会话标题")
   })
 })

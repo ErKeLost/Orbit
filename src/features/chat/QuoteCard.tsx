@@ -29,7 +29,7 @@ export function ComposerQuote({
         title="取消引用"
         aria-label="取消引用"
         onClick={onClear}
-        className="-mr-1 grid size-6 shrink-0 place-items-center rounded-md text-ink-3 transition-colors duration-150 hover:bg-fill-strong hover:text-ink-1 focus-visible:bg-fill-strong focus-visible:text-ink-1"
+        className="-mr-1 grid size-6 shrink-0 place-items-center rounded-full text-ink-3 transition-colors duration-150 hover:bg-hover hover:text-ink-1 focus-visible:bg-hover focus-visible:text-ink-1"
       >
         <X className="size-3.5" strokeWidth={1.75} />
       </button>
@@ -54,7 +54,7 @@ export function QuoteCard({
     <div
       role="group"
       aria-label="引用"
-      className={`flex w-fit max-w-[min(100%,36rem)] items-center gap-2.5 rounded-xl border border-line bg-surface-card py-2 pl-3 dark:bg-surface-raised ${
+      className={`flex w-fit max-w-[min(100%,36rem)] items-center gap-2.5 rounded-card border border-line bg-surface-card py-2 pl-3 shadow-card dark:bg-surface-raised ${
         onClear ? "pr-1.5" : "pr-3"
       } ${className}`}
     >
@@ -68,7 +68,7 @@ export function QuoteCard({
           title="取消引用"
           aria-label="取消引用"
           onClick={onClear}
-          className="grid size-6 shrink-0 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1"
+          className="grid size-6 shrink-0 place-items-center rounded-full text-ink-3 transition-colors duration-150 hover:bg-hover hover:text-ink-1"
         >
           <X className="size-3.5" />
         </button>

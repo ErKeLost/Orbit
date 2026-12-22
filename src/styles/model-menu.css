@@ -1,26 +1,27 @@
 :root {
-  /* Resolve at the document root so the Galaxy home trigger and its portalled
-     menu agree even though the home surface overrides --color-accent. */
   --model-picker-accent: var(--color-accent);
 }
 
 [data-model-control] {
-  background-color: var(--color-selection);
+  background-color: transparent;
+  transition:
+    background-color var(--dur-1) var(--ease),
+    color var(--dur-1) var(--ease);
 }
 
 @media (hover: hover) {
   [data-model-control]:hover {
-    background-color: color-mix(in srgb, var(--model-picker-accent) 16%, transparent);
+    background-color: var(--hover-bg);
   }
 }
 
 [data-model-control][aria-expanded="true"] {
-  background-color: color-mix(in srgb, var(--model-picker-accent) 22%, transparent);
+  background-color: var(--active-bg);
 }
 
 .composer-model-menu {
   display: grid;
-  width: min(280px, calc(100vw - 24px));
+  width: min(288px, calc(100vw - 24px));
   /* 高度跟着模型数量走：两三个模型就只是两三个模型的高度；
      列表超过 .composer-model-groups 的 max-height 才固定高度并滚动。 */
   max-height: min(470px, calc(100vh - 96px));
@@ -28,11 +29,13 @@
   gap: 0;
   padding: 0;
   overflow: hidden;
-  border-radius: 16px;
-  background: var(--color-background-base);
+  border-radius: var(--radius-popover);
+  background: var(--surface-overlay);
 }
 
-.composer-model-menu section { min-width: 0; }
+.composer-model-menu section {
+  min-width: 0;
+}
 
 .composer-model-search {
   display: flex;
@@ -40,76 +43,11 @@
   align-items: center;
   gap: 7px;
   margin: 8px 8px 6px;
-  padding: 0 9px;
-  border: 1px solid var(--color-stroke);
-  border-radius: 12px;
-  background: color-mix(in srgb, var(--color-content) 4%, transparent);
-}
-
-.composer-model-search svg { width: 14px; height: 14px; color: color-mix(in srgb, var(--color-content) 50%, transparent); }
-
-.composer-model-search input { min-width: 0; flex: 1; border: 0; outline: 0; background: transparent; color: var(--color-content); font-size: 11px; }
-
-.composer-model-search input::placeholder { color: color-mix(in srgb, var(--color-content) 50%, transparent); }
-
-.composer-model-groups { min-height: 0; max-height: 300px; padding: 1px 6px 6px; overflow-y: auto; overscroll-behavior: contain; border-top: 1px solid var(--color-stroke); }
-
-.composer-model-group { padding: 6px 0 1px; }
-
-.composer-model-group h3 { margin: 0 7px 3px; color: color-mix(in srgb, var(--color-content) 50%, transparent); font-size: 9px; font-weight: 550; }
-
-.composer-model-row {
-  display: flex;
-  width: 100%;
-  min-height: 36px;
-  align-items: center;
-  gap: 7px;
-  padding: 5px 7px;
-  border: 0;
-  border-radius: 10px;
-  background: transparent;
-  color: var(--color-content);
-  text-align: left;
-  cursor: pointer;
-}
-
-/* 行与行之间留一点上下间距，不再挤成一片。 */
-.composer-model-row + .composer-model-row { margin-top: 4px; }
-
-.composer-model-row:where(:enabled):is(:hover, :focus-visible) {
-  background-color: color-mix(in srgb, var(--model-picker-accent) 14%, transparent);
-}
-
-.composer-model-row.active {
-  background-color: color-mix(in srgb, var(--model-picker-accent) 22%, transparent);
-}
-
-[data-model-control]:focus-visible,
-.composer-model-row:focus-visible {
-  outline: 2px solid color-mix(in srgb, var(--model-picker-accent) 72%, var(--color-content));
-  outline-offset: -2px;
-}
-
-.composer-model-row:disabled { cursor: not-allowed; }
-.composer-model-row:disabled:not(.active) { opacity: 0.6; }
-
-.composer-model-row-copy { display: flex; min-width: 0; flex: 1; flex-direction: column; gap: 1px; }
-
-.composer-model-row-copy strong { overflow: hidden; color: var(--color-content); font-size: 10.5px; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
-
-.composer-model-row-copy small { color: color-mix(in srgb, var(--color-content) 50%, transparent); font-size: 8.5px; }
-
-.composer-model-empty { margin: 12px 8px; color: color-mix(in srgb, var(--color-content) 50%, transparent); font-size: 11px; }
-
-/* Let the menu surface paint through the footer so both sections share one color. */
-.composer-effort-footer {
-  flex-shrink: 0;
-  padding: 10px 12px 12px;
-  border-top: 1px solid var(--color-stroke);
-}
-
-:where(.light, html[data-theme="light"]) .composer-model-search {
-  border-color: color-mix(in srgb, var(--color-content) 10%, var(--color-stroke));
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--fill-weak);
+  transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease);
 }
 
 .composer-model-search:focus-within {
@@ -117,20 +55,45 @@
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--model-picker-accent) 12%, transparent);
 }
 
-.light .composer-model-groups,
-.light .composer-effort-footer,
-html[data-theme="light"] .composer-model-groups,
-html[data-theme="light"] .composer-effort-footer {
-  border-color: color-mix(in srgb, var(--color-content) 11%, var(--color-stroke));
+.composer-model-search svg {
+  width: 14px;
+  height: 14px;
+  color: var(--ink-3);
 }
 
-/* Group header with a count, Orbit-style row rhythm. */
+.composer-model-search input {
+  min-width: 0;
+  flex: 1;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--ink-1);
+  font-size: 12px;
+}
+
+.composer-model-search input::placeholder {
+  color: var(--ink-3);
+}
+
+.composer-model-groups {
+  min-height: 0;
+  max-height: 300px;
+  padding: 4px 6px 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: 1px solid var(--line);
+}
+
+.composer-model-group {
+  padding: 6px 0 1px;
+}
+
 .composer-model-group h3 {
   display: flex;
   align-items: center;
   gap: 6px;
   margin: 0 7px 4px;
-  color: color-mix(in srgb, var(--color-content) 45%, transparent);
+  color: var(--ink-3);
   font-size: 10px;
   font-weight: 600;
   letter-spacing: 0.04em;
@@ -140,59 +103,113 @@ html[data-theme="light"] .composer-effort-footer {
 .composer-model-group-count {
   border-radius: 999px;
   padding: 0 5px;
-  background: color-mix(in srgb, var(--color-content) 8%, transparent);
+  background: var(--fill);
   font-size: 9px;
   font-weight: 600;
   letter-spacing: 0;
 }
 
 .composer-model-row {
+  display: flex;
+  width: 100%;
   height: 40px;
+  align-items: center;
   gap: 9px;
-  padding: 0 8px;
-  border-radius: 9px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--ink-1);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur-1) var(--ease);
+}
+
+/* 行与行之间留一点上下间距，不再挤成一片。 */
+.composer-model-row + .composer-model-row {
+  margin-top: 2px;
+}
+
+.composer-model-row:where(:enabled):is(:hover, :focus-visible) {
+  background-color: var(--hover-bg);
+}
+
+.composer-model-row.active {
+  background-color: var(--accent-soft);
+}
+
+[data-model-control]:focus-visible,
+.composer-model-row:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--model-picker-accent) 72%, var(--ink-1));
+  outline-offset: -2px;
+}
+
+.composer-model-row:disabled {
+  cursor: not-allowed;
+}
+
+.composer-model-row:disabled:not(.active) {
+  opacity: 0.55;
+}
+
+.composer-model-row-copy {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
 }
 
 .composer-model-row-copy strong {
+  overflow: hidden;
+  color: var(--ink-1);
   font-size: 12px;
   font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .composer-model-row-copy small {
+  color: var(--ink-3);
   font-size: 10px;
-  color: color-mix(in srgb, var(--color-content) 40%, transparent);
 }
 
 .composer-model-empty {
   margin: 20px 12px;
+  color: var(--ink-3);
+  font-size: 12px;
   text-align: center;
 }
 
 .composer-model-error {
-  color: var(--color-danger, color-mix(in srgb, red 60%, var(--color-content)));
+  color: var(--negative);
 }
 
 .composer-model-retry {
   display: block;
   margin: 8px auto 0;
-  padding: 2px 10px;
-  border-radius: 5px;
+  padding: 4px 12px;
+  border-radius: var(--radius-sm);
   font-size: 11px;
-  color: var(--color-content);
-  background: color-mix(in srgb, var(--color-content) 10%, transparent);
+  color: var(--ink-1);
+  background: var(--fill);
+  transition: background-color var(--dur-1) var(--ease);
 }
 
 .composer-model-retry:hover {
-  background: color-mix(in srgb, var(--color-content) 16%, transparent);
+  background: var(--hover-bg-strong);
 }
 
-.composer-model-groups {
-  padding: 4px 6px 8px;
+/* Let the menu surface paint through the footer so both sections share one color. */
+.composer-effort-footer {
+  flex-shrink: 0;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--line);
 }
 
 .composer-model-check {
   width: 14px;
   height: 14px;
   flex-shrink: 0;
-  color: color-mix(in srgb, var(--model-picker-accent) 62%, var(--color-content));
+  color: var(--accent-ink);
 }

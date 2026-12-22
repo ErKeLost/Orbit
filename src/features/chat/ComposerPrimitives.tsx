@@ -71,7 +71,7 @@ export function ComposerAttachmentChip({
     return (
       <>
         <div
-          className="relative flex min-w-0 items-center gap-2 rounded-lg border border-line bg-fill-weak py-1.5 pl-2 pr-1.5"
+          className="relative flex min-w-0 items-center gap-2 rounded-control border border-line bg-surface-raised/80 py-1.5 pl-2.5 pr-1.5 transition-[border-color,background-color] duration-150 hover:border-hover-line"
           title={`${attachment.name} · ${attachment.chars.toLocaleString()} 字`}
         >
           <button
@@ -101,7 +101,7 @@ export function ComposerAttachmentChip({
               event.stopPropagation();
               onRemove();
             }}
-            className="grid size-4 shrink-0 place-items-center rounded-full text-ink-3 hover:bg-fill-strong hover:text-ink-1"
+            className="grid size-4.5 shrink-0 place-items-center rounded-full text-ink-3 transition-[background-color,color] duration-150 hover:bg-hover-strong hover:text-ink-1"
           >
             <X className="size-3" strokeWidth={2} />
           </button>
@@ -113,7 +113,7 @@ export function ComposerAttachmentChip({
             fitViewport
             onClose={() => setPreview(false)}
           >
-            <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-words rounded-md bg-fill p-3 font-mono text-xs leading-5 text-ink-1">
+            <pre className="max-h-[60vh] overflow-auto whitespace-pre-wrap break-words rounded-lg bg-fill p-3 font-mono text-xs leading-5 text-ink-1">
               {attachment.text.slice(0, 8000)}
               {attachment.chars > 8000 ? "\n…" : ""}
             </pre>
@@ -125,8 +125,8 @@ export function ComposerAttachmentChip({
   return (
     <>
       <div
-        className={`group relative flex min-w-0 items-center gap-1.5 rounded-md ${
-          image ? "" : "bg-fill-strong py-0.5 pl-1 pr-1"
+        className={`group relative flex min-w-0 items-center gap-1.5 rounded-sm ${
+          image ? "" : "border border-line bg-surface-raised/80 py-0.5 pl-1.5 pr-1 transition-colors duration-150 hover:border-hover-line"
         }`}
         title={attachment.kind === "file" ? attachment.path : attachment.name}
         draggable={Boolean(dragPath)}
@@ -139,13 +139,13 @@ export function ComposerAttachmentChip({
             type="button"
             aria-label={`全屏查看 ${attachment.name}`}
             onClick={() => setPreview(true)}
-            className="shrink-0 cursor-zoom-in rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+            className="shrink-0 cursor-zoom-in rounded-control focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
           >
             <ParallaxImage
               src={url}
               alt=""
               draggable={false}
-              className="size-9 rounded-lg object-cover"
+              className="size-10 rounded-control border border-line object-cover"
             />
           </button>
         ) : (
@@ -164,7 +164,7 @@ export function ComposerAttachmentChip({
             title="复制到另一个输入框"
             aria-label="复制到另一个输入框"
             onClick={() => setCopyOpen((open) => !open)}
-            className="absolute -left-1 -top-1 grid size-5 place-items-center rounded-full bg-fill-strong text-ink-2 shadow-sm"
+            className="absolute -left-1.5 -top-1.5 grid size-5 place-items-center rounded-full border border-line bg-surface-overlay text-ink-2 shadow-card transition-[background-color,color] duration-150 hover:bg-hover-strong hover:text-ink-1"
           >
             <Plus className="size-3" strokeWidth={2} />
           </button>
@@ -177,22 +177,22 @@ export function ComposerAttachmentChip({
             event.stopPropagation();
             onRemove();
           }}
-          className={`grid shrink-0 place-items-center rounded-full text-ink-2 hover:bg-fill-strong hover:text-ink-1 ${
+          className={`grid shrink-0 place-items-center rounded-full text-ink-2 transition-[background-color,color] duration-150 hover:bg-hover-strong hover:text-ink-1 ${
             image
-              ? "absolute -right-1 -top-1 size-5 bg-fill-strong opacity-100 shadow-sm backdrop-blur-sm"
+              ? "absolute -right-1.5 -top-1.5 size-5 border border-line bg-surface-overlay opacity-100 shadow-card"
               : "size-4 text-ink-3"
           }`}
         >
           <X className="size-3" strokeWidth={2} />
         </button>
         {copyOpen ? (
-          <div className="absolute left-0 top-full z-30 mt-1 min-w-36 rounded-md border border-line bg-fill p-1 shadow-sm">
+          <div className="absolute left-0 top-full z-30 mt-1.5 min-w-36 rounded-popover border border-line bg-surface-overlay p-1.5 shadow-menu">
             {targets.length ? (
               targets.map((target) => (
                 <button
                   key={target.key}
                   type="button"
-                  className="block w-full truncate rounded px-2 py-1 text-left text-2xs text-ink-1 hover:bg-fill-strong"
+                  className="block w-full truncate rounded-control px-2.5 py-1.5 text-left text-2xs text-ink-1 transition-colors duration-120 hover:bg-hover"
                   onClick={() => {
                     copyAttachmentTo(target.key, attachment);
                     setCopyOpen(false);
@@ -205,7 +205,7 @@ export function ComposerAttachmentChip({
                 </button>
               ))
             ) : (
-              <p className="px-2 py-1 text-2xs text-ink-3">没有其他输入框</p>
+              <p className="px-2.5 py-1.5 text-2xs text-ink-3">没有其他输入框</p>
             )}
           </div>
         ) : null}
@@ -221,7 +221,7 @@ export function ComposerAttachmentChip({
   );
 }
 
-/** Orbit `ToolButton` — the square action chip in the composer toolbar row. */
+/** Orbit `ToolButton` — calm ghost circular button in the composer toolbar row. */
 export function ComposerToolButton({
   active,
   disabled,
@@ -242,10 +242,10 @@ export function ComposerToolButton({
       aria-label={label}
       disabled={disabled}
       onClick={onClick}
-      className={`grid size-6.5 shrink-0 place-items-center rounded-md ${
+      className={`grid size-7 shrink-0 place-items-center rounded-full transition-[background-color,color] duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring ${
         active
-          ? "bg-selection-emphasis text-ink-1"
-          : "bg-selection text-ink-3 hover:bg-selection-hover hover:text-ink-1"
+          ? "bg-accent-soft text-accent-ink hover:bg-accent-soft"
+          : "bg-transparent text-ink-3 hover:bg-hover hover:text-ink-1 active:bg-hover-strong"
       } disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-ink-3`}
     >
       {children}
@@ -253,7 +253,7 @@ export function ComposerToolButton({
   );
 }
 
-/** Orbit `ComposerAction`: primary send / stop button shared across main and Team composers. */
+/** Orbit `ComposerAction`: circular primary send / stop button. */
 export function ComposerAction({
   busy,
   steerMode,
@@ -278,7 +278,7 @@ export function ComposerAction({
         title="Send"
         aria-label="发送"
         disabled
-        className="composer-send primary-action grid size-6.5 place-items-center rounded-md disabled:cursor-default"
+        className="composer-send primary-action grid size-7.5 place-items-center rounded-full transition-colors disabled:cursor-default"
       >
         <ArrowUp className="size-3.5" strokeWidth={2.25} />
       </button>
@@ -295,7 +295,7 @@ export function ComposerAction({
         }
         aria-label={steerMode ? "发送引导" : "发送排队"}
         onClick={onSend}
-        className="composer-send primary-action grid size-6.5 place-items-center rounded-md"
+        className="composer-send primary-action grid size-7.5 place-items-center rounded-full transition-colors"
       >
         <ArrowUp className="size-3.5" strokeWidth={2.25} />
       </button>
@@ -305,7 +305,7 @@ export function ComposerAction({
         title={stopLabel}
         aria-label={stopLabel}
         onClick={onStop}
-        className="grid size-6.5 place-items-center rounded-control bg-ink-1 text-surface-canvas hover:bg-ink-1/90"
+        className="grid size-7.5 place-items-center rounded-full border border-negative/25 bg-negative/12 text-negative transition-[background-color,transform] duration-150 hover:bg-negative/20 active:scale-95"
       >
         <Square className="size-2.5 fill-current" strokeWidth={0} />
       </button>
@@ -318,14 +318,14 @@ export function ComposerAction({
       aria-label="发送"
       disabled={!hasValue}
       onClick={onSend}
-      className="composer-send primary-action grid size-6.5 place-items-center rounded-md disabled:cursor-default"
+      className="composer-send primary-action grid size-7.5 place-items-center rounded-full transition-colors disabled:cursor-default"
     >
       <ArrowUp className="size-3.5" strokeWidth={2.25} />
     </button>
   );
 }
 
-/** Shared outer frame & `[data-composer-box]` glass card used by both main Composer and TeamComposer. */
+/** Shared outer frame & floating double-bezel `[data-composer-box]` card. */
 export function ComposerBox({
   centered = false,
   hidden = false,
@@ -347,7 +347,7 @@ export function ComposerBox({
 }) {
   return (
     <div
-      className={`relative mx-auto w-full max-w-4xl ${centered ? "" : "p-1.5 pt-0"}`}
+      className={`relative mx-auto w-full max-w-3xl ${centered ? "" : "px-4 pb-3.5 pt-1"}`}
       data-session-composer
     >
       {beforeBox}
@@ -357,26 +357,34 @@ export function ComposerBox({
         inert={hidden ? true : undefined}
       >
         {palette ? (
-          <div className="absolute inset-x-0 bottom-full z-30 mb-1">
+          <div className="absolute inset-x-0 bottom-full z-30 mb-1.5">
             {palette}
           </div>
         ) : null}
         <div
-          ref={boxRef}
-          data-composer-box
-          onPaste={onPaste}
-          className={`relative z-10 rounded-lg border bg-fill-weak backdrop-blur-sm ${
+          className={`composer-bezel relative z-10 rounded-shell border p-1 backdrop-blur-md transition-[border-color,background-color] duration-150 ${
             fileDrag
-              ? "border-accent/60"
-              : "border-line has-focus:border-line-strong"
+              ? "border-accent/45 bg-accent/8"
+              : "border-bezel-line bg-bezel"
           }`}
         >
-          {fileDrag ? (
-            <div className="pointer-events-none absolute inset-0 z-20 grid place-items-center rounded-lg bg-accent/8 text-xs text-ink-2">
-              拖放文件以附加
-            </div>
-          ) : null}
-          {children}
+          <div
+            ref={boxRef}
+            data-composer-box
+            onPaste={onPaste}
+            className={`relative rounded-composer border bg-surface-card shadow-composer transition-[border-color,box-shadow] duration-150 ${
+              fileDrag
+                ? "border-accent/60"
+                : "border-line has-focus:border-hover-line"
+            }`}
+          >
+            {fileDrag ? (
+              <div className="pointer-events-none absolute inset-0 z-20 grid place-items-center rounded-composer bg-accent/8 text-xs text-ink-2">
+                拖放文件以附加
+              </div>
+            ) : null}
+            {children}
+          </div>
         </div>
       </div>
     </div>

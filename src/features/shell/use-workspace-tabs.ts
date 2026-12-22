@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import type { Session } from "../../lib/protocol";
+import { emptyTranscript, transcriptLoading, type Session } from "../../lib/protocol";
 import { isQueuedPreview } from "../../lib/protocol/grouping";
 import { isSessionBusy, useWorkspace, type WorkspaceMode } from "../../lib/store";
 import { invoke } from "../../lib/native";
@@ -275,9 +275,14 @@ async function runShow(id: string, cwd: string, requestedTarget: string) {
     if (surfaceStillCurrent(id, workspace.cwd) && useWorkspace.getState().connectionId !== target) focusWorkspaceConnection(target, workspace.cwd);
     return;
   }
-  shell.bindWorkspaceConnection(id, target);
   primeConnectionSnapshot(target);
-  if (cached) patchConnectionSnapshot(target, { transcript: cached }, revivePath);
+  if (cached) {
+    patchConnectionSnapshot(target, { connection: "connecting", transcript: cached }, revivePath);
+  } else if (revivePath) {
+    // 复活的旧标签页未命中缓存时先标 loading，避免切换瞬间闪出 EmptySession 首页。
+    patchConnectionSnapshot(target, { connection: "connecting", transcript: transcriptLoading(emptyTranscript(), true) });
+  }
+  shell.bindWorkspaceConnection(id, target);
   // 新建/首页的空快照不需要骨架屏；复活的旧标签页才走骨架屏，避免先闪旧内容。
   const empty = (connectionSnapshot(target)?.transcript.messages.length ?? 0) === 0;
   // 手机端回来的是电脑端真实那条连接的 id（本地编的 `<cwd>#<uuid>` 电脑端不认），
@@ -691,11 +696,24 @@ function promoteHome() {
   useShell.getState().promoteHomeWorkspace();
 }
 
+type OpenSessionTarget = Pick<Session, "path"> & {
+  cwd?: string;
+  worktree?: Session["worktree"];
+  title?: string;
+  name?: string;
+  firstMessage?: string;
+};
+
+function resolvedSessionTitle(session: OpenSessionTarget): string | undefined {
+  const raw = session.title?.trim() || session.name?.trim() || session.firstMessage?.trim() || "";
+  return raw ? raw.replace(/\s+/g, " ").slice(0, 80) : undefined;
+}
+
 /**
  * 打开一个已存在的会话：它是一条真实会话，所以出现在 header 的标签页里。
  * 已经开着的会话切到原标签页，不开第二个。
  */
-function openSession(session: Pick<Session, "path"> & { cwd?: string; worktree?: Session["worktree"] }): Promise<void> {
+function openSession(session: OpenSessionTarget): Promise<void> {
   const key = sessionPathKey(session.path);
   if (deletingSessions.has(key)) return Promise.resolve();
   useShell.getState().setTitleSessionClosed(key, false);
@@ -710,9 +728,10 @@ function openSession(session: Pick<Session, "path"> & { cwd?: string; worktree?:
   return task;
 }
 
-async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string; worktree?: Session["worktree"] }) {
+async function openSessionOnce(session: OpenSessionTarget) {
   const span = perfSpan("open-session", session.path.split(/[\\/]/).at(-1));
   try {
+  const title = resolvedSessionTitle(session);
   if (session.worktree) {
     rememberWorktreeProjects([{ cwd: session.worktree.cwd, project: session.worktree.project }]);
     if (session.worktree.missing && !mobileRuntime()) {
@@ -722,7 +741,7 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string; 
       });
     }
   }
-  const shell = useShell.getState();
+  let shell = useShell.getState();
   // 这个会话的连接正在被关（刚关掉它的标签页又点开它）：等它关完再开，否则同一个会话文件
   // 在 abort 落盘的那几秒里会有两个 pi 进程在写。
   const findOwner = () => connectionOwningSession(session.path) || workspaceConnectionIds().find(id =>
@@ -742,6 +761,7 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string; 
       || sameProject(item.sessionPath, session.path)
     ));
   if (existing) {
+    if (title && !existing.title) shell.updateWorkspace(existing.id, { title });
     const pane = Object.keys(existing.sessions).find(paneId => {
       const connection = existing.sessions[paneId].connectionId;
       return (owner && connection === owner) || sameProject(connectionSnapshot(connection)?.state?.sessionFile, session.path);
@@ -766,36 +786,58 @@ async function openSessionOnce(session: Pick<Session, "path"> & { cwd?: string; 
   const homeDir = previousWorkspace.homeDir;
   const mode: WorkspaceMode = sameProject(cwd, homeDir) ? "home" : "project";
 
-  // 首页同范围且会话没有活连接时，复用首页连接切过去，再升格成标签页。
-  const active = shell.workspaces.find((item) => item.id === shell.activeWorkspaceId);
+  // 同步命中预取/历史缓存时直接先画正文；未命中则先置 loading 并立刻并行拉起
+  // `openWorkspaceConnection`（内部 ~2ms 跑 `primeProjection`），ChatPane 延迟 140ms 才出骨架，
+  // 兼得 0ms 延迟启动与零闪烁切换。
+  const cached = cachedPreviewTranscript(session.path);
+
+  // 离开首页前，若首页本身已有真实对话或正在运行，先把它升格保留到后台标签页，
+  // 绝不能被即将打开的历史会话顶掉或关掉。
+  shell = useShell.getState();
+  let active = shell.workspaces.find((item) => item.id === shell.activeWorkspaceId);
   const projection = useWorkspace.getState();
+  if (isHomeWorkspace(active) && active?.connectionId && connectionHasWork(active.connectionId)) {
+    shell.promoteHomeWorkspace();
+    shell = useShell.getState();
+    active = shell.workspaces.find((item) => item.id === shell.activeWorkspaceId);
+  }
+
+  // 首页空闲且同范围、会话也没有活连接时：先同步升格成正式标签页（带上 sessionPath 与 title），
+  // 再在这条连接上 `switch_session`。绝不在 switch_session 结束后再 promoteHome ——
+  // 延迟升格会换掉 workspace.id，导致 1 秒后整棵 WorkspaceSurface / ChatPane 卸载重挂闪屏！
   if (
     !owner
     && isHomeWorkspace(active)
     && projection.connection === "online"
     && projection.connectionId
+    && !connectionHasWork(projection.connectionId)
     && sameProject(connectionCwd(projection.connectionId), cwd)
   ) {
+    const promotedId = shell.promoteHomeWorkspace({ sessionPath: session.path, title });
+    if (promotedId) {
+      if (cached) patchConnectionSnapshot(projection.connectionId, { transcript: cached }, session.path);
+      else patchConnectionSnapshot(projection.connectionId, { transcript: transcriptLoading(emptyTranscript(), true) });
+    }
     await changeSession({ type: "switch_session", sessionPath: session.path }, { keepPanel: true });
-    // 等切换的这一下里，初始化那次首页 show 可能刚好收尾并把焦点拉走。
-    // 只有还停在首页上才升格，否则会把用户已经点开的标签顶掉。
-    if (useShell.getState().activeWorkspaceId === HOME_WORKSPACE_ID) promoteHome();
     return;
   }
 
   // 慢路径：为这个会话新起一条连接。
+  const target = owner || `${cwd}#${crypto.randomUUID()}`;
+  // 在 newWorkspace 切换激活面之前先把快照预热到位：有缓存直接放正文，没缓存先置 loading，
+  // 绝不让新挂载的 ChatPane 首帧读到空快照而闪一下 EmptySession 首页。
+  primeConnectionSnapshot(target);
+  if (cached) {
+    patchConnectionSnapshot(target, { connection: hasWorkspaceConnection(target) ? "online" : "connecting", transcript: cached }, session.path);
+  } else if (!hasWorkspaceConnection(target)) {
+    patchConnectionSnapshot(target, { connection: "connecting", transcript: transcriptLoading(emptyTranscript(), true) });
+  }
 
   // 侧栏、范围选择器都读全局 cwd，所以切会话时范围要跟着走。
   setDesktopScope(cwd, mode);
 
-  const target = owner || `${cwd}#${crypto.randomUUID()}`;
-  // 连接 id 在创建时就绑好，标签页一出现就是这条连接，不会先渲染成首页。
-  const workspace = shell.newWorkspace(cwd, target);
-  shell.updateWorkspace(workspace.id, { sessionPath: session.path });
-  primeConnectionSnapshot(target);
-  // 之前开过或 pointerdown 预热过的会话：先把缓存正文画上去，连 pi 进程的时间也不用看骨架屏。
-  const cached = cachedPreviewTranscript(session.path);
-  if (cached) patchConnectionSnapshot(target, { transcript: cached }, session.path);
+  // connectionId、sessionPath、title 一次性原子写入，header 标签首帧即显示真标题且无脉冲闪条。
+  const workspace = shell.newWorkspace(cwd, target, { sessionPath: session.path, title });
   if (hasWorkspaceConnection(target)) {
     focusWorkspaceConnection(target, cwd);
     return;

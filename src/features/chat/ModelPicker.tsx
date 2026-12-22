@@ -261,12 +261,12 @@ function ModelPickerImpl() {
           if (!online && allModels.length === 0) reconnectForCatalog();
           setOpen(true);
         }}
-        className="flex h-6.5 shrink-0 items-center gap-1 rounded-md px-1.5 text-ink-1 disabled:opacity-40"
+        className="flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2 text-ink-1 transition-colors disabled:opacity-40"
       >
-        {shown ? <ModelLogo modelId={shown.id} size={16} /> : null}
-        <span className="whitespace-nowrap text-2xs">{label}</span>
-        {showEffort ? <span className="shrink-0 text-2xs text-ink-3">{effortLabel(activeThinkingLevel)}</span> : null}
-        <ChevronDown className={`size-3 shrink-0 text-ink-3 ${open ? "rotate-180" : ""}`} strokeWidth={1.75} />
+        {shown ? <ModelLogo modelId={shown.id} size={15} /> : null}
+        <span className="whitespace-nowrap text-xs font-medium">{label}</span>
+        {showEffort ? <span className="shrink-0 text-xs text-ink-3">{effortLabel(activeThinkingLevel)}</span> : null}
+        <ChevronDown className={`size-3 shrink-0 text-ink-3 transition-transform ${open ? "rotate-180" : ""}`} strokeWidth={1.75} />
       </button>
       {open ? (
         <Popover
@@ -281,7 +281,7 @@ function ModelPickerImpl() {
           role="dialog"
           aria-label="选择模型和思考强度"
           tabIndex={-1}
-          className="composer-model-menu border border-line shadow-xl"
+          className="composer-model-menu border border-line shadow-menu"
         >
           <div>
             <label className="composer-model-search">

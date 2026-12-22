@@ -68,21 +68,7 @@
   );
 }
 
-/*
- * Tab strip. The strip is one step below the page and carries a single
- * hairline along its bottom edge; the active tab paints over that line with
- * the page surface, so it reads as the same sheet as the content below it —
- * the browser convention, and the reason a tab needs no shadow or glow.
- */
-.tab-strip::after {
-  content: "";
-  position: absolute;
-  inset-inline: 0;
-  bottom: 0;
-  height: 1px;
-  background: var(--line);
-  pointer-events: none;
-}
+/* Pill tabs sit on the sunken chrome strip directly above the inset canvas. */
 
 /* Static so Tailwind always emits it: only xterm reads it, via JS. */
 @theme static {
@@ -360,24 +346,19 @@ html:not(.is-mac) #root {
 .workspace-tab[data-dragging] > button:not([aria-selected="true"]),
 .project-reorder-item:not([data-reordering], [data-selected]):hover,
 .project-reorder-item[data-dragging]:not([data-selected]) {
-  background: color-mix(in srgb, var(--color-content) 5%, transparent);
+  background: var(--hover-bg);
   color: var(--color-content);
 }
 
 .sidebar-glass {
-  background: color-mix(in srgb, var(--color-background-base) 90%, black);
+  background: var(--surface-sunken);
   transition: background-color var(--motion-feedback-duration)
     var(--motion-ease-out);
 }
 
-html.theme-light .sidebar-glass {
-  background: var(--color-background-base);
-}
-
 /* A workspace theme (workspaceThemes.ts) replaces the hue/saturation tint with
-   its own text, accent, markdown and code colours. Strokes and selections mix
-   from `--color-content`, so they follow. Orbit has no inset shell, so the
-   same variables paint the window rather than only `html.layout-inset`. */
+   its own chrome, canvas, text, accent, markdown and code colours. Strokes and
+   selections mix from `--color-content`, so they follow automatically. */
 html.has-workspace-theme {
   --color-content: var(--wt-dark-content);
   --color-background-base: var(--wt-dark-surface);
@@ -394,22 +375,22 @@ html.has-workspace-theme {
   --syntax-property: var(--wt-dark-syntax-property);
   --syntax-meta: var(--wt-dark-syntax-meta);
   --syntax-invalid: var(--wt-dark-syntax-invalid);
-  --color-stroke: color-mix(in srgb, var(--wt-dark-content) 7%, transparent);
-  --surface-canvas: var(--wt-dark-surface);
+  --color-stroke: color-mix(in srgb, var(--wt-dark-content) 8%, transparent);
   --surface-sunken: var(--wt-dark-surface);
-  --surface-card: var(--wt-dark-panel-solid);
-  --surface-raised: color-mix(in srgb, var(--wt-dark-content) 8%, var(--wt-dark-surface));
-  --surface-overlay: color-mix(in srgb, var(--wt-dark-content) 12%, var(--wt-dark-surface));
+  --surface-canvas: var(--wt-dark-panel-solid);
+  --surface-card: color-mix(in srgb, var(--wt-dark-content) 4.5%, var(--wt-dark-panel-solid));
+  --surface-raised: color-mix(in srgb, var(--wt-dark-content) 8%, var(--wt-dark-panel-solid));
+  --surface-overlay: color-mix(in srgb, var(--wt-dark-content) 11%, var(--wt-dark-panel-solid));
   --ink-1: var(--wt-dark-content);
-  --ink-2: var(--wt-dark-secondary, color-mix(in srgb, var(--wt-dark-content) 62%, var(--wt-dark-surface)));
-  --ink-3: var(--wt-dark-muted, color-mix(in srgb, var(--wt-dark-content) 42%, var(--wt-dark-surface)));
+  --ink-2: var(--wt-dark-secondary, color-mix(in srgb, var(--wt-dark-content) 70%, var(--wt-dark-panel-solid)));
+  --ink-3: var(--wt-dark-muted, color-mix(in srgb, var(--wt-dark-content) 52%, var(--wt-dark-panel-solid)));
   --line: var(--color-stroke);
   --accent: var(--wt-dark-accent);
   --accent-ink: var(--wt-dark-link);
-  --color-surface: var(--wt-dark-surface);
-  --color-surface-canvas: var(--wt-dark-surface);
-  --color-surface-sunken: var(--wt-dark-surface);
-  --color-surface-card: var(--wt-dark-panel-solid);
+  --color-surface: var(--surface-canvas);
+  --color-surface-canvas: var(--surface-canvas);
+  --color-surface-sunken: var(--surface-sunken);
+  --color-surface-card: var(--surface-card);
   --color-surface-raised: var(--surface-raised);
   --color-surface-overlay: var(--surface-overlay);
   --color-ink-1: var(--wt-dark-content);
@@ -435,24 +416,24 @@ html.has-workspace-theme.theme-light {
   --syntax-property: var(--wt-light-syntax-property);
   --syntax-meta: var(--wt-light-syntax-meta);
   --syntax-invalid: var(--wt-light-syntax-invalid);
-  --color-stroke: color-mix(in srgb, var(--wt-light-content) 7%, transparent);
-  --surface-canvas: var(--wt-light-surface);
+  --color-stroke: color-mix(in srgb, var(--wt-light-content) 8%, transparent);
   --surface-sunken: var(--wt-light-surface);
+  --surface-canvas: var(--wt-light-panel-solid);
   --surface-card: var(--wt-light-panel-solid);
-  --surface-raised: var(--wt-light-panel-solid);
+  --surface-raised: color-mix(in srgb, var(--wt-light-content) 5%, var(--wt-light-panel-solid));
   --surface-overlay: var(--wt-light-panel-solid);
   --ink-1: var(--wt-light-content);
-  --ink-2: var(--wt-light-secondary, color-mix(in srgb, var(--wt-light-content) 62%, var(--wt-light-surface)));
-  --ink-3: var(--wt-light-muted, color-mix(in srgb, var(--wt-light-content) 42%, var(--wt-light-surface)));
+  --ink-2: var(--wt-light-secondary, color-mix(in srgb, var(--wt-light-content) 72%, var(--wt-light-panel-solid)));
+  --ink-3: var(--wt-light-muted, color-mix(in srgb, var(--wt-light-content) 58%, var(--wt-light-panel-solid)));
   --line: var(--color-stroke);
   --accent: var(--wt-light-accent);
   --accent-ink: var(--wt-light-link);
-  --color-surface: var(--wt-light-surface);
-  --color-surface-canvas: var(--wt-light-surface);
-  --color-surface-sunken: var(--wt-light-surface);
-  --color-surface-card: var(--wt-light-panel-solid);
-  --color-surface-raised: var(--wt-light-panel-solid);
-  --color-surface-overlay: var(--wt-light-panel-solid);
+  --color-surface: var(--surface-canvas);
+  --color-surface-canvas: var(--surface-canvas);
+  --color-surface-sunken: var(--surface-sunken);
+  --color-surface-card: var(--surface-card);
+  --color-surface-raised: var(--surface-raised);
+  --color-surface-overlay: var(--surface-overlay);
   --color-ink-1: var(--wt-light-content);
   --color-ink-2: var(--ink-2);
   --color-ink-3: var(--ink-3);
@@ -480,7 +461,7 @@ html.has-workspace-theme.theme-light .sidebar-glass {
 }
 
 .body-glass {
-  background: var(--color-background-base);
+  background: var(--surface-canvas);
   transition: background-color var(--motion-feedback-duration)
     var(--motion-ease-out);
 }
@@ -686,9 +667,15 @@ html.has-chat-background.chat-background-effect-ready:not(
   }
 }
 
+html.theme-light .user-message-bubble {
+  box-shadow:
+    0 2px 10px rgb(15 23 42 / 0.06),
+    0 1px 2px rgb(15 23 42 / 0.04);
+}
+
 html.has-user-accent .user-message-bubble {
-  background: color-mix(in srgb, var(--user-accent-color) 24%, transparent);
-  border-color: color-mix(in srgb, var(--user-accent-color) 30%, transparent);
+  background: color-mix(in srgb, var(--user-accent-color) 14%, var(--surface-card));
+  border-color: color-mix(in srgb, var(--user-accent-color) 28%, transparent);
 }
 
 .user-message-bubble[data-draft="true"] {
@@ -755,27 +742,6 @@ input,
   top: calc(35px + 0.5rem);
 }
 
-.agent-markdown [data-streamdown="blockquote"] {
-  padding-left: 0;
-  padding-inline-start: 1rem;
-  border-left: 0;
-  border-inline-start: 4px solid
-    color-mix(in srgb, var(--color-content) 20%, transparent);
-}
-
-.agent-markdown [data-streamdown="ordered-list"],
-.agent-markdown [data-streamdown="unordered-list"] {
-  list-style-position: outside;
-  padding-left: 0;
-  padding-inline-start: 1.5rem;
-}
-
-.agent-markdown li > [data-streamdown="ordered-list"],
-.agent-markdown li > [data-streamdown="unordered-list"] {
-  padding-left: 0;
-  padding-inline-start: 1.5rem;
-}
-
 .workspace-surface[aria-hidden="true"] {
   visibility: hidden;
   pointer-events: none;
@@ -809,51 +775,45 @@ html.is-resizing * {
   }
 }
 
-html.theme-light [data-composer-box],
-html.theme-light .agent-chat-composer {
-  background: var(--color-background-base);
-  box-shadow:
-    0 6px 24px color-mix(in srgb, var(--color-content) 9%, transparent),
-    0 2px 6px color-mix(in srgb, var(--color-content) 6%, transparent);
-}
-
-/*
- * 但首页（空会话）是钉死暗色的星系面：面内 `--color-background-base` 已经被改写成
- * 暗色纸面，上面那条 light 规则会在 light 模式下把 composer 刷成一块不透明的黑板，
- * 盖掉底下的星系格子。面内保持和暗色模式一样的半透明处理。
- */
-html.theme-light .orbit-galaxy-surface [data-composer-box] {
-  background: color-mix(in srgb, var(--color-content) 3%, transparent);
-  box-shadow: 0 1px 3px color-mix(in srgb, var(--color-content) 4%, transparent);
-}
-
-/* Solid primary actions share the composer submit treatment. */
+/* Solid primary actions: crisp ink pill, elevated hover, clean press feedback. */
 .primary-action:not(:disabled) {
-  background: white;
-  color: black;
+  background: var(--ink-1);
+  color: var(--surface-canvas);
+  transition:
+    background-color var(--dur-1) var(--ease),
+    box-shadow var(--dur-1) var(--ease),
+    transform var(--dur-1) var(--ease);
 }
 
 .primary-action:not(:disabled):hover {
-  background: color-mix(in srgb, white 90%, transparent);
+  background: color-mix(in srgb, var(--ink-1) 88%, var(--surface-canvas));
+}
+
+.primary-action:not(:disabled):active {
+  transform: scale(0.97);
 }
 
 .primary-action:disabled {
-  background: color-mix(in srgb, white 30%, transparent);
-  color: color-mix(in srgb, black 40%, transparent);
+  background: var(--fill);
+  color: var(--ink-3);
 }
 
-html.theme-light .primary-action:not(:disabled) {
-  background: var(--color-content);
-  color: var(--color-background-base);
+/* Composer send circle uses the live theme accent when ready (Antigravity style). */
+.composer-send:not(:disabled) {
+  background: var(--color-accent);
+  color: var(--accent-fg);
+  box-shadow: 0 1px 3px color-mix(in srgb, var(--color-accent) 28%, transparent);
 }
 
-html.theme-light .primary-action:not(:disabled):hover {
-  background: color-mix(in srgb, var(--color-content) 90%, transparent);
+.composer-send:not(:disabled):hover {
+  background: color-mix(in srgb, var(--color-accent) 88%, var(--ink-1));
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--color-accent) 34%, transparent);
 }
 
-html.theme-light .primary-action:disabled {
-  background: color-mix(in srgb, var(--color-content) 25%, transparent);
-  color: color-mix(in srgb, var(--color-background-base) 75%, transparent);
+.composer-send:disabled {
+  background: var(--fill);
+  color: var(--ink-3);
+  box-shadow: none;
 }
 
 html.has-user-accent .primary-action:not(:disabled) {
@@ -870,8 +830,8 @@ html.has-user-accent .primary-action:not(:disabled):hover {
 }
 
 html.has-user-accent .primary-action:disabled {
-  background: color-mix(in srgb, var(--user-accent-color) 28%, transparent);
-  color: color-mix(in srgb, var(--color-content) 35%, transparent);
+  background: var(--fill);
+  color: var(--ink-3);
 }
 
 /* A quote is the first lines of the field, not a section above it. */
@@ -1145,25 +1105,6 @@ header[data-tauri-drag-region] button {
   cursor: pointer;
 }
 
-.agent-markdown [data-streamdown="code-block"],
-.agent-markdown [data-streamdown="table-wrapper"] {
-  gap: 0;
-  padding: 0;
-  border-color: color-mix(in srgb, var(--color-content) 10%, transparent);
-  border-radius: 10px;
-  background: color-mix(in srgb, var(--color-content) 6%, transparent);
-}
-
-.agent-markdown [data-streamdown="code-block"] {
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-}
-
-.agent-markdown [data-streamdown="table-wrapper"] {
-  overflow: hidden;
-}
-
 .agent-markdown .markdown-code-shell {
   position: relative;
   margin-block: 16px;
@@ -1175,10 +1116,6 @@ header[data-tauri-drag-region] button {
 .agent-markdown a[dir],
 .agent-markdown code[dir] {
   unicode-bidi: isolate;
-}
-
-.agent-markdown .markdown-code-shell [data-streamdown="code-block"] {
-  margin-block: 0;
 }
 
 .agent-markdown .markdown-code-copy {
@@ -1312,13 +1249,6 @@ header[data-tauri-drag-region] button {
   text-decoration: underline;
 }
 
-.agent-markdown
-  .markdown-code-shell:has(.markdown-code-path)
-  [data-streamdown="code-block-header"]
-  > span {
-  visibility: hidden;
-}
-
 .agent-markdown .markdown-code-fallback-label {
   position: absolute;
   z-index: 1;
@@ -1336,65 +1266,6 @@ header[data-tauri-drag-region] button {
   pointer-events: none;
 }
 
-/* highlightLanguageFor swaps text/plaintext/txt/untagged fences to the "js"
-   grammar so Shiki still colors them, but Streamdown's own header reuses
-   that same value as its visible label. Hide the vendor label here and show
-   the real fence language via .markdown-code-fallback-label instead. */
-.agent-markdown
-  .markdown-code-shell:has(.markdown-code-fallback-label)
-  [data-streamdown="code-block-header"]
-  > span {
-  visibility: hidden;
-}
-
-.agent-markdown
-  .markdown-code-shell:has(.markdown-code-fallback-label:empty)
-  [data-streamdown="code-block-header"] {
-  display: none;
-}
-
-.agent-markdown
-  .markdown-code-shell:has(.markdown-code-fallback-label:empty)
-  [data-streamdown="code-block-header"]
-  + [data-streamdown="code-block-body"] {
-  border-top: 0;
-}
-
-.agent-markdown [data-streamdown="heading-1"] {
-  font-size: 22px;
-}
-
-.agent-markdown [data-streamdown="heading-2"] {
-  font-size: 18px;
-}
-
-.agent-markdown [data-streamdown="code-block-header"] {
-  height: auto;
-  min-height: 36px;
-  padding: 8px 10px;
-  color: color-mix(in srgb, var(--color-content) 65%, transparent);
-}
-
-.agent-markdown [data-streamdown="code-block-header"] > span {
-  margin-left: 0;
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.agent-markdown .markdown-code-shell [data-streamdown="code-block-header"] {
-  padding-left: 34px;
-}
-
-.agent-markdown [data-streamdown="code-block-header"]:has(span:empty) {
-  display: none;
-}
-
-.agent-markdown
-  .markdown-code-shell:has(.markdown-code-copy)
-  [data-streamdown="code-block-header"]:has(span:empty) {
-  display: flex;
-}
-
 @media (prefers-reduced-motion: reduce) {
   .agent-markdown .markdown-code-copy-pages,
   .agent-markdown .markdown-code-copy-check {
@@ -1402,133 +1273,33 @@ header[data-tauri-drag-region] button {
   }
 }
 
-.agent-markdown [data-streamdown="code-block-body"] {
-  padding: 10px 8px 10px 0;
-  border: 0;
-  border-top: 1px solid
-    color-mix(in srgb, var(--color-content) 10%, transparent);
-  border-radius: 0;
-  background: transparent;
-  font-size: 12px;
-  width: 100%;
-  min-width: 0;
-  max-width: 100%;
-  overflow-x: auto;
-  overscroll-behavior-x: contain;
-}
-
-.agent-markdown
-  [data-streamdown="code-block-header"]:has(span:empty)
-  + [data-streamdown="code-block-body"] {
-  border-top: 0;
-}
-
-.agent-markdown [data-streamdown="code-block-body"] pre {
-  margin: 0;
-  white-space: pre;
-  width: max-content;
-  min-width: 100%;
-}
-
-.agent-markdown [data-streamdown="code-block-body"] code > span {
-  display: block;
-  width: max-content;
-  min-width: 100%;
-  white-space: pre;
-}
-
-.agent-markdown [data-streamdown="code-block-body"] code > span::before {
-  width: 24px;
-  margin-right: 8px;
-  color: color-mix(in srgb, var(--color-content) 35%, transparent);
-  font-size: 10px;
-}
-
-.agent-markdown [data-streamdown="table-wrapper"] > div {
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-}
-
-.agent-markdown [data-streamdown="table"] > :not(:last-child),
-.agent-markdown [data-streamdown="table-body"] > :not(:last-child) {
-  border-color: color-mix(in srgb, var(--color-content) 5%, transparent);
-}
-
-.agent-markdown [data-streamdown="table-header-cell"],
-.agent-markdown [data-streamdown="table-cell"] {
-  padding: 8px 10px;
-  font-size: 12px;
-}
-
-.agent-markdown [data-streamdown="horizontal-rule"] {
-  border: 0;
-  border-top: 1px solid
-    color-mix(in srgb, var(--color-content) 10%, transparent);
-}
-
 .agent-markdown p,
 .agent-markdown li {
-  color: color-mix(in srgb, var(--color-content) 78%, transparent);
+  color: color-mix(in srgb, var(--ink-1) 90%, transparent);
 }
 
-/* AgentMarkdown passes dir="auto", so every block sits in its own
-   <div dir="..." class="agent-markdown-block"> wrapper (a real block box, not
-   Streamdown's display:contents one, so triple-click stops at the block; #496).
-   The wrapper carries no margin of its own: Streamdown's `space-y-4` on the
-   root would otherwise space every wrapper, including empty ones, and override
-   the tighter list gap below. Headings, blockquotes and rules keep their
-   spacing because their margin sits on the element itself (mt-6/mb-2, my-4,
-   my-6) and collapses through the wrapper; paragraphs and lists carry none, so
-   every "\n\n" would start a new <p> with no visible gap (#218).
-   Put the gap back on the block inside the wrapper, top side only, so a reply
-   never ends with a trailing gap. Ignore empty wrappers before the first
-   visible block, and keep lists closer to the paragraph that introduces them. */
-.agent-markdown > .agent-markdown-block {
-  margin: 0;
-}
-
-.agent-markdown > div:not(:empty) ~ div > p {
-  margin-top: 1rem;
-}
-
-/* Nested blocks do not get Streamdown's root spacing. Keep blank-line
-   paragraphs inside a quote distinct without adding space above the first. */
-.agent-markdown [data-streamdown="blockquote"] > p:not(:first-child) {
-  margin-top: 1rem;
-}
-
-.agent-markdown > div:not(:empty) ~ div > [data-streamdown="unordered-list"],
-.agent-markdown > div:not(:empty) ~ div > [data-streamdown="ordered-list"] {
-  margin-top: 0.5rem;
+.user-message-markdown .agent-markdown p,
+.user-message-markdown .agent-markdown li {
+  color: var(--ink-1);
 }
 
 .agent-markdown p strong,
 .agent-markdown p em,
-.agent-markdown p [data-streamdown="strong"] {
-  color: var(--color-content) !important;
-  opacity: 1;
-}
-
 .agent-markdown li strong,
-.agent-markdown li em,
-.agent-markdown li [data-streamdown="strong"] {
-  color: var(--color-content) !important;
-  opacity: 1;
+.agent-markdown li em {
+  color: var(--ink-1);
 }
 
 .agent-reasoning.agent-markdown p,
 .agent-reasoning.agent-markdown li {
-  color: color-mix(in srgb, var(--color-content) 48%, transparent);
+  color: var(--ink-3);
 }
 
 .agent-reasoning.agent-markdown p strong,
 .agent-reasoning.agent-markdown p em,
-.agent-reasoning.agent-markdown p [data-streamdown="strong"],
 .agent-reasoning.agent-markdown li strong,
-.agent-reasoning.agent-markdown li em,
-.agent-reasoning.agent-markdown li [data-streamdown="strong"] {
-  color: color-mix(in srgb, var(--color-content) 62%, transparent) !important;
+.agent-reasoning.agent-markdown li em {
+  color: var(--ink-2);
 }
 
 .agent-markdown .mermaid-block svg {
@@ -1675,6 +1446,7 @@ header[data-tauri-drag-region] button {
 .orbit-terminal {
   box-sizing: border-box;
   overflow: hidden;
+  background: transparent;
   /* Shell padding; full-screen TUIs use the alt buffer and drop to 0. */
   padding: 8px 10px;
 }
@@ -1684,12 +1456,20 @@ header[data-tauri-drag-region] button {
 }
 
 .orbit-terminal .xterm {
+  height: 100%;
   padding: 0;
 }
 
+.orbit-terminal .xterm,
+.orbit-terminal .xterm-screen,
+.orbit-terminal .xterm-screen canvas,
 .orbit-terminal .xterm-viewport {
   background: transparent !important;
+}
+
+.orbit-terminal .xterm-viewport {
   overflow: hidden;
+  scrollbar-width: none;
 }
 
 .orbit-terminal .xterm-scrollable-element > .shadow {
@@ -2112,7 +1892,6 @@ header[data-tauri-drag-region] button {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .agent-markdown.word-fading [data-word-fade],
   .zen-phase-step[data-entering],
   .zen-phase-step[data-entering]::before,
   .zen-phase-step[data-entering]::after,

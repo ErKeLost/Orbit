@@ -1,4 +1,4 @@
-import { memo, startTransition, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useWorkspace } from "../../lib/store";
 import { getSessionTurnDurations, persistedSessionFile } from "../../lib/rpc";
@@ -58,27 +58,48 @@ function extensionStatusRows(line: string): [string, string][] {
   });
 }
 
-/** Orbit's `EmptySession`: the galaxy backdrop with the composer centered on it. */
+const LIGHT_THEME_GALAXY_INK = {
+  border: 0.026,
+  nebulaFloor: 0.25,
+  nebulaPeak: 0.8,
+  nebulaGamma: 0.92,
+  starPeak: 0.92,
+} as const;
+
+const DARK_THEME_GALAXY_INK = {
+  border: 0.032,
+  nebulaFloor: 0.24,
+  nebulaPeak: 0.84,
+  nebulaGamma: 0.92,
+  starPeak: 0.94,
+} as const;
+
+/** Orbit's `EmptySession`: theme-accent tinted dot-matrix clouds & stars on the theme canvas. */
 function EmptySession({ cwd, onSubmitted, paneId, visible }: { cwd: string; onSubmitted: () => void; paneId: string; visible: boolean }) {
   const lockOverscroll = useLockOverscroll<HTMLDivElement>();
   const projects = useProjects((state) => state.projects);
   const homeDir = useWorkspace((state) => state.homeDir);
   const wallpaper = useAppearance((state) => state.chatBackground);
+  const scheme = useAppearance((state) => state.scheme);
   // 项目名只显示目录名（不显示整条路径）；cwd 的分隔符可能和注册的不一致，比较走比较键。
   const key = cwd ? normalizeProjectPath(cwd) : "";
   const homeKey = homeDir ? normalizeProjectPath(homeDir) : "";
   const registered = projects.find((item) => normalizeProjectPath(item.path) === key)?.name;
   const project = key && key !== homeKey ? registered ?? pathFolderName(cwd) : null;
   const title = project ? `What should we work on in ${project}?` : "What should we work on?";
+  const light = scheme === "light";
   return (
-    // `orbit-galaxy-surface` pins the whole home page to the dark theme: the
-    // plate is printed on dark paper with light ink, so it reads the same in
-    // light and dark mode instead of turning into white-edged squares.
-    <div ref={lockOverscroll} className="orbit-galaxy-surface relative flex h-full min-h-0 overflow-y-auto overscroll-none">
-      {wallpaper ? null : <GalaxyDotBackground visible={visible} />}
-      <div className="pointer-events-none relative z-10 mx-auto flex w-full max-w-4xl flex-1 flex-col justify-center px-1.5 py-12">
-        <div className="pointer-events-auto mb-4 px-2.5">
-          <h1 className="truncate text-lg text-ink-1" title={project ? cwd : undefined}>{title}</h1>
+    <div ref={lockOverscroll} className="orbit-galaxy-surface relative flex h-full min-h-0 overflow-y-auto overscroll-none bg-surface-canvas text-ink-1">
+      {wallpaper ? null : (
+        <GalaxyDotBackground
+          visible={visible}
+          mode="theme"
+          ink={light ? LIGHT_THEME_GALAXY_INK : DARK_THEME_GALAXY_INK}
+        />
+      )}
+      <div className="pointer-events-none relative z-10 mx-auto flex w-full max-w-3xl flex-1 flex-col justify-center px-4 py-12">
+        <div className="pointer-events-auto mb-5 px-1">
+          <h1 className="truncate text-[22px] font-semibold tracking-tight text-ink-1" title={project ? cwd : undefined}>{title}</h1>
         </div>
         <div className="pointer-events-auto w-full">
           <Composer onSubmitted={onSubmitted} centered paneId={paneId} visible={visible} />
@@ -132,23 +153,38 @@ export const ChatPane = memo(function ChatPane({
   // is a new visit: it uses the true transcript height so the latest reply sits
   // near the composer instead of a hole of empty space (Orbit `anchorTurn`).
   const [anchorTurn, setAnchorTurn] = useState(busy);
-  // 切标签/切会话时 ChatPane 会重挂：长会话的 markdown 解析 + 布局是几百毫秒到
-  // 几秒的一整块同步工作，卡在这一帧里就连标签栏的高亮都画不出来。第一帧只画
-  // 骨架，把真正的正文放到下一轮 task 里的 transition 中渲染：React 可以把这棵
-  // 大树分片安排，中间的帧照样画（占位条还在动、点别的标签也有反馈），而不是
-  // 整机“卡成 ppt”。挂载后不再变，流式渲染不受影响。
-  const [heavyReady, setHeavyReady] = useState(() => groups.length <= 32);
+  // 本地会话投影通常只需 2–30ms，立刻画整屏骨架灰条会变成刺眼闪烁；延迟 140ms 再展示，
+  // 且保持底部 Composer 常驻不卸载，彻底消灭「切 session 闪一下灰条 + 输入框消失重现」。
+  const [showSkeleton, setShowSkeleton] = useState(false);
   useEffect(() => {
-    if (heavyReady) return;
-    const timer = window.setTimeout(() => startTransition(() => setHeavyReady(true)), 0);
+    if (!transcript.loading) {
+      setShowSkeleton(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setShowSkeleton(true), 140);
     return () => window.clearTimeout(timer);
-  }, [heavyReady]);
-  const seenUserTurns = useRef(userTurns);
-  if (userTurns !== seenUserTurns.current) {
-    // 只有「多了一条提示」才是发送；切会话/重连 hydrate 一次换进整段历史不算。
-    const sent = !transcript.loading && userTurns === seenUserTurns.current + 1;
-    seenUserTurns.current = userTurns;
+  }, [transcript.loading]);
+  const skeletonVisible = transcript.loading && showSkeleton;
+
+  const seenTurns = useRef({ sessionFile: liveSessionFile, loading: transcript.loading, userTurns });
+  if (
+    seenTurns.current.sessionFile !== liveSessionFile ||
+    seenTurns.current.loading !== transcript.loading ||
+    seenTurns.current.userTurns !== userTurns
+  ) {
+    const previous = seenTurns.current;
+    // 只有同一会话、非加载态、且用户刚发出新轮（busy）时，+1 才算发送；
+    // 防止打开只有 1 轮对话的历史会话时，从 0 → 1 误判成发送而触发升起动画和大片留白。
+    const sent =
+      !previous.loading &&
+      !transcript.loading &&
+      previous.sessionFile === liveSessionFile &&
+      busy &&
+      userTurns === previous.userTurns + 1;
+    const switched = previous.sessionFile !== liveSessionFile && Boolean(previous.sessionFile && liveSessionFile);
+    seenTurns.current = { sessionFile: liveSessionFile, loading: transcript.loading, userTurns };
     if (sent && !anchorTurn) setAnchorTurn(true);
+    else if (switched && anchorTurn && !busy) setAnchorTurn(false);
   }
   // WKWebView 会把原生选区的间隙涂满选区色；挂载后聊天区改用 Custom
   // Highlight API 只重绘文字（样式见 orbit.css 的 custom-selection-highlight）。
@@ -232,7 +268,7 @@ export const ChatPane = memo(function ChatPane({
   // 判定只做一次：这一次挂载既然已经按「全量」渲染，就一路全量到底——读到一半
   // 被抽掉上面几百行，阅读位置会跳。切换会话 / 重新打开时才重新判定，而历史
   // 会话本来就是在打开时就走窗口的那一类。
-  const initialWindow = !transcript.loading && groups.length > 0 ? groups.length > TRANSCRIPT_WINDOW + TRANSCRIPT_PAGE : null;
+  const initialWindow = !transcript.loading && groups.length > 0 ? groups.length > TRANSCRIPT_WINDOW + 16 : null;
   const [paging, setPaging] = useState(() => ({ sessionFile, windowed: initialWindow, start: null as number | null }));
   // Reset before committing the next session's DOM. A layout-effect reset can mount
   // thousands of rows once with the previous session's window.
@@ -320,19 +356,7 @@ export const ChatPane = memo(function ChatPane({
     </div>
   );
 
-  // 会话还没到：骨架屏占位，不要停在旧会话的内容上再突然换掉。
-  // 首帧（切换后的那一帧）也只有长会话才画骨架：短/中会话直接出正文，不闪。
-  if (transcript.loading || (!heavyReady && groups.length > 32)) {
-    return sheet(
-      <>
-        <div className="relative z-10 min-h-0 flex-1 overflow-hidden">
-          <TranscriptSkeleton />
-        </div>
-      </>,
-    );
-  }
-
-  if (groups.length === 0 && !waiting) {
+  if (!transcript.loading && groups.length === 0 && !waiting) {
     return sheet(<EmptySession cwd={project} onSubmitted={onSubmitted ?? noop} paneId={paneId} visible={visible} />);
   }
 
@@ -354,81 +378,92 @@ export const ChatPane = memo(function ChatPane({
       <button
         type="button"
         onClick={showEarlier}
-        className="rounded-full border border-stroke/60 bg-fill-weak px-3 py-1 font-sans text-xs text-ink-2 hover:bg-fill-strong hover:text-ink-1"
+        className="rounded-full border border-stroke/60 bg-fill-weak px-3 py-1 font-sans text-xs text-ink-2 transition-colors duration-150 hover:bg-hover hover:text-ink-1"
       >
         显示更早的 {Math.min(TRANSCRIPT_PAGE, start)} 段（之前还有 {start} 段）
       </button>
     </div>
   ) : null;
 
+  // 加载态与正文态共用外层布局与底部 Composer，避免加载切换瞬间卸载重挂输入框与工具栏。
   return sheet(
     <>
-      <ForkBanner sessionFile={sessionFile} paneId={paneId} />
-      {/* Kept content during a mobile host reconnect: the screen is still the
-          session the user left, and saying so is the difference between "it is
-          thinking" and "it is lying to me". Desktop warms Pi in the background
-          after instant local preview, so it does not show a reconnect pill. */}
-      {runtimeTarget === "mobile" && connection === "connecting" && transcript.messages.length > 0 ? (
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex justify-center">
-          <span className="mt-2 rounded-full border border-stroke/60 bg-background-base/85 px-2.5 py-1 text-2xs text-ink-2 backdrop-blur">正在重连电脑…</span>
-        </div>
-      ) : null}
-      <div className="@container relative min-h-0 flex-1 transcript-composer-fade">
-        {/* 底部渐隐的 mask 放在这层静态包裹上，而不是滚动容器本身：mask 层不用
-            跟着 scrollTop 重算，滚动仍然是合成器上的纯位移（PERF.md 候选 #2）。 */}
-        <div className="transcript-scroll-fade h-full">
-          <div ref={setScroller} className="agent-transcript h-full overflow-y-auto overscroll-none font-mono text-ui leading-5 [overflow-anchor:none]">
-          {/* Orbit's chat transcript: top-aligned content whose newest turn
-              reserves a pane of height (`transcript-turn-anchor`), so a prompt
-              sent with the transcript pinned to the bottom sits at the top. */}
-          <div data-transcript-content className="mx-auto flex w-full min-w-0 max-w-4xl flex-col gap-1 pb-8">
-            {earlier}
-            {anchorFrom < start ? (
-              <>
-                {groups.slice(start).map((group, offset) => renderGroup(group, start + offset))}
-                {waitingStatus}
-              </>
-            ) : (
-              <>
-                {groups.slice(start, anchorFrom).map((group, offset) => renderGroup(group, start + offset))}
-                {/* The running turn holds its prompt, answer and status line, and
-                    is stretched to a pane (`.transcript-turn-anchor`). Pinned to
-                    the bottom, that pane-tall turn shows the prompt at its top
-                    with the rest of the pane free — Orbit's stretched turn. */}
-                <div data-transcript-anchor className="transcript-turn transcript-turn-anchor flex min-w-0 flex-col">
-                  {groups.slice(anchorFrom).map((group, offset) => renderGroup(group, anchorFrom + offset))}
-                  {waitingStatus}
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+        {transcript.loading ? (
+          <div className="relative z-10 min-h-0 flex-1 overflow-hidden">
+            {skeletonVisible ? <TranscriptSkeleton /> : null}
+          </div>
+        ) : (
+          <>
+            <ForkBanner sessionFile={sessionFile} paneId={paneId} />
+            {/* Kept content during a mobile host reconnect: the screen is still the
+                session the user left, and saying so is the difference between "it is
+                thinking" and "it is lying to me". Desktop warms Pi in the background
+                after instant local preview, so it does not show a reconnect pill. */}
+            {runtimeTarget === "mobile" && connection === "connecting" && transcript.messages.length > 0 ? (
+              <div className="pointer-events-none absolute inset-x-0 top-0 z-20 flex justify-center">
+                <span className="mt-2 rounded-full border border-stroke/60 bg-background-base/85 px-2.5 py-1 text-2xs text-ink-2 backdrop-blur">正在重连电脑…</span>
+              </div>
+            ) : null}
+            <div className="@container relative min-h-0 flex-1 transcript-composer-fade">
+              {/* 底部渐隐的 mask 放在这层静态包裹上，而不是滚动容器本身：mask 层不用
+                  跟着 scrollTop 重算，滚动仍然是合成器上的纯位移（PERF.md 候选 #2）。 */}
+              <div className="transcript-scroll-fade h-full">
+                <div ref={setScroller} className="agent-transcript h-full overflow-y-auto overscroll-none font-mono text-ui leading-5 [overflow-anchor:none]">
+                {/* Orbit's chat transcript: top-aligned content whose newest turn
+                    reserves a pane of height (`transcript-turn-anchor`), so a prompt
+                    sent with the transcript pinned to the bottom sits at the top. */}
+                <div data-transcript-content className="mx-auto flex w-full min-w-0 max-w-3xl flex-col gap-3 px-2 pb-10">
+                  {earlier}
+                  {anchorFrom < start ? (
+                    <>
+                      {groups.slice(start).map((group, offset) => renderGroup(group, start + offset))}
+                      {waitingStatus}
+                    </>
+                  ) : (
+                    <>
+                      {groups.slice(start, anchorFrom).map((group, offset) => renderGroup(group, start + offset))}
+                      {/* The running turn holds its prompt, answer and status line, and
+                          is stretched to a pane (`.transcript-turn-anchor`). Pinned to
+                          the bottom, that pane-tall turn shows the prompt at its top
+                          with the rest of the pane free — Orbit's stretched turn. */}
+                      <div data-transcript-anchor className="transcript-turn transcript-turn-anchor flex min-w-0 flex-col">
+                        {groups.slice(anchorFrom).map((group, offset) => renderGroup(group, anchorFrom + offset))}
+                        {waitingStatus}
+                      </div>
+                    </>
+                  )}
+                  {transcript.error && !transcript.running && transcript.error !== lastMessageError ? <ErrorRow error={transcript.error} /> : null}
                 </div>
-              </>
-            )}
-            {transcript.error && !transcript.running && transcript.error !== lastMessageError ? <ErrorRow error={transcript.error} /> : null}
-          </div>
-          </div>
-        </div>
-        <PromptOutline scope={ref} />
-        <TranscriptJumpToBottom visibility={jumpVisibility} onJump={jumpToBottom} />
-        <TranscriptSelectionMenu
-          selection={textSelection}
-          onDismiss={dismissTextSelection}
-          onAskBtw={
-            runtimeTarget === "desktop" && project
-              ? (quotedText) => {
-                  useBtwStore.getState().openBtw(paneId, {
-                    question: "请结合当前代码和上下文解释这段内容并给出关键位置。",
-                    quotedText,
-                    sourceSessionPath: sessionFile,
-                    cwd: project,
-                  });
+                </div>
+              </div>
+              <PromptOutline scope={ref} />
+              <TranscriptJumpToBottom visibility={jumpVisibility} onJump={jumpToBottom} />
+              <TranscriptSelectionMenu
+                selection={textSelection}
+                onDismiss={dismissTextSelection}
+                onAskBtw={
+                  runtimeTarget === "desktop" && project
+                    ? (quotedText) => {
+                        useBtwStore.getState().openBtw(paneId, {
+                          question: "请结合当前代码和上下文解释这段内容并给出关键位置。",
+                          quotedText,
+                          sourceSessionPath: sessionFile,
+                          cwd: project,
+                        });
+                      }
+                    : undefined
                 }
-              : undefined
-          }
-        />
+              />
+            </div>
+            {activeBtw ? <BtwDrawer key={activeBtw.id} btw={activeBtw} onClose={closeBtw} /> : null}
+            <PlanGateBanner />
+            <GoalBanner />
+            {extensionStatusRows(extensionStatuses).map(([key, value]) => <div key={key} className="extension-status">{key}: {value}</div>)}
+            <TurnChangesCard key={`${sessionFile}:${latestTurn.key}`} items={latestTurn.items} tools={transcript.tools} />
+          </>
+        )}
       </div>
-      {activeBtw ? <BtwDrawer key={activeBtw.id} btw={activeBtw} onClose={closeBtw} /> : null}
-      <PlanGateBanner />
-      <GoalBanner />
-      {extensionStatusRows(extensionStatuses).map(([key, value]) => <div key={key} className="extension-status">{key}: {value}</div>)}
-      <TurnChangesCard key={`${sessionFile}:${latestTurn.key}`} items={latestTurn.items} tools={transcript.tools} />
       {/* Sending anchors the turn to the top instead of pinning to the bottom. */}
       <Composer onSubmitted={onSubmitted ?? noop} paneId={paneId} visible={visible} />
     </>,

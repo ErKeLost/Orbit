@@ -56,20 +56,20 @@
 .dir-crumb-button {
   max-width: 190px;
   overflow: hidden;
-  padding: 2px 6px;
-  border-radius: 6px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
   font-size: 12px;
-  color: color-mix(in srgb, var(--color-content) 55%, transparent);
+  color: var(--ink-2);
   text-overflow: ellipsis;
   white-space: nowrap;
   transition:
-    background-color 120ms var(--motion-ease-out),
-    color 120ms var(--motion-ease-out);
+    background-color var(--dur-1) var(--ease),
+    color var(--dur-1) var(--ease);
 }
 
 .dir-crumb-button:hover {
-  background: color-mix(in srgb, var(--color-content) 8%, transparent);
-  color: var(--color-content);
+  background: var(--hover-bg);
+  color: var(--ink-1);
 }
 
 .dir-crumb-button[aria-current="page"] {
@@ -87,17 +87,18 @@
 
 .dir-refresh {
   display: grid;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   flex-shrink: 0;
   place-items: center;
-  border-radius: 6px;
-  color: color-mix(in srgb, var(--color-content) 45%, transparent);
+  border-radius: var(--radius-sm);
+  color: var(--ink-3);
+  transition: background-color var(--dur-1) var(--ease), color var(--dur-1) var(--ease);
 }
 
 .dir-refresh:hover {
-  background: color-mix(in srgb, var(--color-content) 8%, transparent);
-  color: var(--color-content);
+  background: var(--hover-bg);
+  color: var(--ink-1);
 }
 
 .dir-refresh svg {
@@ -182,19 +183,19 @@
   height: 32px;
   align-items: center;
   gap: 8px;
-  padding: 0 8px;
-  border-radius: 6px;
+  padding: 0 9px;
+  border-radius: var(--radius-control);
   text-align: left;
   font-size: 12.5px;
-  color: color-mix(in srgb, var(--color-content) 82%, transparent);
+  color: var(--ink-2);
   transition:
-    background-color 120ms var(--motion-ease-out),
-    color 120ms var(--motion-ease-out);
+    background-color var(--dur-1) var(--ease),
+    color var(--dur-1) var(--ease);
 }
 
 .dir-folder:hover {
-  background: color-mix(in srgb, var(--color-content) 6%, transparent);
-  color: var(--color-content);
+  background: var(--hover-bg);
+  color: var(--ink-1);
 }
 
 .dir-folder-name {
@@ -225,10 +226,10 @@
   aspect-ratio: 1;
   overflow: hidden;
   place-items: center;
-  border: 1px solid color-mix(in srgb, var(--color-content) 10%, transparent);
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--color-content) 4%, transparent);
-  transition: border-color 120ms var(--motion-ease-out);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-lg);
+  background: var(--fill-weak);
+  transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease);
 }
 
 .dir-tile-frame :is(img, img-auto-parallax) {
@@ -255,7 +256,8 @@
 }
 
 .dir-tile:hover .dir-tile-frame {
-  border-color: color-mix(in srgb, var(--color-content) 25%, transparent);
+  border-color: var(--hover-border);
+  box-shadow: var(--elevation-card);
 }
 
 .dir-tile:hover .dir-tile-name {
@@ -276,19 +278,19 @@
   height: 30px;
   align-items: center;
   gap: 10px;
-  padding: 0 8px;
-  border-radius: 6px;
+  padding: 0 9px;
+  border-radius: var(--radius-control);
   text-align: left;
   font-size: 12.5px;
-  color: color-mix(in srgb, var(--color-content) 78%, transparent);
+  color: var(--ink-2);
   transition:
-    background-color 120ms var(--motion-ease-out),
-    color 120ms var(--motion-ease-out);
+    background-color var(--dur-1) var(--ease),
+    color var(--dur-1) var(--ease);
 }
 
 .dir-file:hover {
-  background: color-mix(in srgb, var(--color-content) 6%, transparent);
-  color: var(--color-content);
+  background: var(--hover-bg);
+  color: var(--ink-1);
 }
 
 .dir-file-name {

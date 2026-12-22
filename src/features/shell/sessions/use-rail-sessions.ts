@@ -4,6 +4,7 @@ import { useArchivedSessionPaths } from "../../../lib/session-archive";
 import { useWorkspace } from "../../../lib/store";
 import type { Session } from "../../../lib/protocol";
 import { report } from "../../../lib/rpc";
+import { sessionTitle } from "../../../lib/session-visual";
 import { isLegacyShadowWorktreePath, owningProject, useWorktreeProjects } from "../../../lib/worktree-projects";
 import { useWorkspaceTabs } from "../use-workspace-tabs";
 
@@ -43,7 +44,8 @@ export function useRailSessions() {
     const safeScope = scope && !isLegacyShadowWorktreePath(scope) ? scope : "";
     const targetCwd = sessionCwd || safeScope || projectCwd || homeDir;
     const loose = homeDir && sessionPathKey(safeScope || scope) === sessionPathKey(homeDir) && owningProject(targetCwd) === targetCwd;
-    void tabs.openSession({ path: session.path, cwd: loose ? homeDir : targetCwd, worktree: session.worktree }).catch(report);
+    const title = sessionTitle(session);
+    void tabs.openSession({ path: session.path, cwd: loose ? homeDir : targetCwd, worktree: session.worktree, title }).catch(report);
   }, [homeDir, projectCwd, tabs]);
 
   return { cwd, homeDir, owners, projectCwd, sessionRoots, railSessions, listedPaths, liveSessions, openSession };

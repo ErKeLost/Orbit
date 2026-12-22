@@ -29,7 +29,7 @@ vi.mock("../../../lib/desktop-update", () => ({ installDesktopUpdate: vi.fn(), u
 import { SessionSidebar } from "../sessions/SessionSidebar";
 import { ProjectRail } from "./ProjectRail";
 import { TitleBar } from "../tabs/TitleBar";
-import { useShell } from "../shellStore";
+import { HOME_WORKSPACE_ID, newHomeWorkspace, newWorkspaceTab, useShell } from "../shellStore";
 import { queryClient, retireSession } from "../../../lib/rpc";
 import { useWorkspace } from "../../../lib/store";
 import { restoreSession } from "../../../lib/session-archive";
@@ -109,9 +109,13 @@ it("does not rerender session rows for parent renders or streaming text", async 
 it.each(["rail", "sidebar"])("archives from the %s and keeps the conversation hidden after it is saved", async source => {
   const session = makeSession(`archive-from-${source}`, 0);
   const live = { path: session.path, cwd, title: session.name!, running: true, modified: session.modified };
+  const openedTab = { ...newWorkspaceTab(cwd, `conn-${source}`), sessionPath: session.path, title: session.name! };
+  const previousShell = useShell.getState();
   useWorkspace.getState().set({ workspaceMode: "project", liveSessions: [live] });
+  useShell.setState({ workspaces: [openedTab, newHomeWorkspace(cwd)], activeWorkspaceId: openedTab.id });
   const saved = [recent, session];
   native.invoke.mockImplementation(async (operation: string) => operation === "list_sessions" ? saved : null);
+  const show = vi.spyOn(workspaceTabs, "show").mockResolvedValue();
   const open = vi.spyOn(workspaceTabs, "openSession").mockResolvedValue();
   try {
     await act(async () => root.render(<QueryClientProvider client={queryClient}>
@@ -122,7 +126,9 @@ it.each(["rail", "sidebar"])("archives from the %s and keeps the conversation hi
     const selector = `[data-session-card="${session.path}"]`;
     const tab = (row: Session) => `[data-title-session-path="${row.path}"]`;
     expect(host.querySelectorAll(selector)).toHaveLength(2);
+    // 顶部 header 只显示用户实际打开的标签，不再把磁盘里的历史会话 recent 自动带进 header。
     expect(host.querySelectorAll(tab(session))).toHaveLength(1);
+    expect(host.querySelector(tab(recent))).toBeNull();
     const button = host.querySelector<HTMLButtonElement>(`[data-list="${source}"] ${selector} button[title="归档聊天"]`);
     expect(button).not.toBeNull();
     await act(async () => button!.click());
@@ -146,18 +152,24 @@ it.each(["rail", "sidebar"])("archives from the %s and keeps the conversation hi
     expect(host.querySelectorAll(selector)).toHaveLength(2);
     const restored = host.querySelector<HTMLButtonElement>(`${tab(session)} [role="tab"]`);
     expect(restored?.textContent).toBe(session.name!);
+    // 设为非激活后点击 header 标签应调用 tabs.show 回到原工作区。
+    await act(async () => useShell.setState({ activeWorkspaceId: HOME_WORKSPACE_ID }));
     await act(async () => restored!.click());
-    expect(open).toHaveBeenCalledWith({ path: session.path, cwd });
+    expect(show).toHaveBeenCalledWith(openedTab.id);
   } finally {
+    show.mockRestore();
     open.mockRestore();
     await act(async () => restoreSession(session.path));
+    useShell.setState(previousShell);
   }
 });
 
-it("closes a saved title tab without removing the session from either sidebar", async () => {
-  const session = makeSession("close-saved-tab", 0);
+it("does not flood the title bar with saved history and closing an opened tab keeps both sidebars intact", async () => {
+  const session = makeSession("close-opened-tab", 0);
   const saved = [recent, session];
+  const previousShell = useShell.getState();
   useWorkspace.getState().set({ workspaceMode: "project" });
+  useShell.setState({ workspaces: [newHomeWorkspace(cwd)], activeWorkspaceId: HOME_WORKSPACE_ID });
   queryClient.setQueryData(listKey, saved);
   native.invoke.mockImplementation(async (operation: string) => operation === "list_sessions" ? [...saved] : null);
   const titleTab = `[data-title-session-path="${session.path}"]`;
@@ -168,16 +180,24 @@ it("closes a saved title tab without removing the session from either sidebar", 
       <SessionSidebar visible railVisible onSearch={onSearch} />
       <TitleBar railsHidden={false} />
     </QueryClientProvider>));
+    // 打开项目时，磁盘里的历史会话只留在侧栏，不自动灌进顶部标签栏。
+    expect(host.querySelectorAll('[data-title-tab-strip] [role="tab"]')).toHaveLength(0);
+    expect(host.querySelectorAll(sessionCard)).toHaveLength(2);
+
+    // 显式打开一个会话标签后出现在 header，关闭它只移除标签，不影响侧栏历史。
+    const openedTab = { ...newWorkspaceTab(cwd, "conn-opened"), sessionPath: session.path, title: session.name! };
+    await act(async () => useShell.setState({ workspaces: [openedTab, newHomeWorkspace(cwd)], activeWorkspaceId: openedTab.id }));
     const close = host.querySelector<HTMLButtonElement>(`${titleTab} button[title="关闭标签页"]`);
     expect(close).not.toBeNull();
     await act(async () => close!.click());
     await act(async () => { await queryClient.refetchQueries({ queryKey: listKey }); });
     expect(host.querySelector(titleTab)).toBeNull();
-    expect(host.querySelector(`[data-title-session-path="${recent.path}"]`)).not.toBeNull();
+    expect(host.querySelectorAll('[data-title-tab-strip] [role="tab"]')).toHaveLength(0);
     expect(host.querySelectorAll(sessionCard)).toHaveLength(2);
     expect(queryClient.getQueryData(listKey)).toEqual(saved);
   } finally {
     await act(async () => useShell.getState().setTitleSessionClosed(session.path, false));
+    useShell.setState(previousShell);
   }
 });
 
@@ -249,7 +269,7 @@ it("keeps the owner project selected and opens a sibling in its actual checkout"
     const siblingRow = row(sibling) as HTMLElement;
     expect(siblingRow).toBeTruthy();
     await act(async () => siblingRow.click());
-    expect(open).toHaveBeenCalledWith({ path: sibling.path, cwd: two });
+    expect(open).toHaveBeenCalledWith(expect.objectContaining({ path: sibling.path, cwd: two, title: sibling.name }));
   } finally {
     open.mockRestore();
     useWorktreeProjects.setState(ownerMap, true);

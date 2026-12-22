@@ -20,17 +20,39 @@
   --background-lightness: var(--theme-dark-lightness);
   --content-lightness: 92%;
 
-  /* Interactive fills. Light mode lowers these in `html.theme-light`. */
-  --selection-subtle-strength: 8%;
-  --selection-strength: 10%;
+  /* Interactive fills. Light mode tunes these in `html.theme-light`. */
+  --selection-subtle-strength: 5%;
+  --selection-strength: 9%;
   --selection-strong-strength: 12%;
-  --selection-hover-strength: 15%;
-  --selection-emphasis-strength: 20%;
+  --selection-hover-strength: 14%;
+  --selection-emphasis-strength: 19%;
+
+  /* Unified interaction state tokens (runtime-reactive across dark, light,
+     custom accent, and workspace themes). */
+  --hover-bg: color-mix(in srgb, var(--color-content) 6%, transparent);
+  --hover-bg-strong: color-mix(in srgb, var(--color-content) 11%, transparent);
+  --active-bg: color-mix(in srgb, var(--color-content) 9.5%, transparent);
+  --active-border: color-mix(in srgb, var(--color-content) 12%, transparent);
+  --hover-border: color-mix(in srgb, var(--color-content) 20%, transparent);
+  --focus-ring: color-mix(in srgb, var(--color-accent) 44%, transparent);
+  --bezel-bg: color-mix(in srgb, var(--surface-raised) 55%, transparent);
+  --bezel-border: color-mix(in srgb, var(--color-content) 7.5%, transparent);
+  --keycap-bg: color-mix(in srgb, var(--color-content) 8.5%, transparent);
 
   --ease: cubic-bezier(0.22, 1, 0.36, 1);
   --dur-1: 120ms;
-  --dur-2: 200ms;
-  --dur-3: 360ms;
+  --dur-2: 180ms;
+  --dur-3: 320ms;
+
+  /* Runtime elevation values (referenced via var() by Tailwind shadow-* tokens
+     so light/dark switching swaps the live shadow rather than inlining dark values). */
+  --elevation-card: 0 1px 2px rgb(0 0 0 / 0.28);
+  --elevation-card-hover: 0 2px 8px rgb(0 0 0 / 0.36), 0 0 0 1px
+    color-mix(in srgb, var(--color-content) 10%, transparent);
+  --elevation-composer: 0 10px 30px rgb(0 0 0 / 0.34), 0 1px 3px rgb(0 0 0 / 0.22);
+  --elevation-menu: 0 12px 32px rgb(0 0 0 / 0.45), 0 1px 0
+    color-mix(in srgb, var(--color-content) 7%, transparent) inset;
+  --elevation-dialog: 0 24px 64px rgb(0 0 0 / 0.55);
 }
 
 @theme static {
@@ -42,7 +64,7 @@
     var(--theme-hue) var(--theme-saturation) var(--content-lightness)
   );
   /* Structural separators: border-stroke, divide-stroke, or bg-stroke. */
-  --color-stroke: color-mix(in srgb, var(--color-content) 7%, transparent);
+  --color-stroke: color-mix(in srgb, var(--color-content) 8%, transparent);
   --color-selection-subtle: color-mix(
     in srgb,
     var(--color-content) var(--selection-subtle-strength),
@@ -68,25 +90,26 @@
     var(--color-content) var(--selection-emphasis-strength),
     transparent
   );
-  /* Fixed blue, not the background hue. A custom accent or a workspace
-     theme replaces it. */
+  /* Fixed blue, not the background hue. Darkened for light mode below; a
+     custom accent or workspace theme replaces it. */
   --color-accent: hsl(211 92% 62%);
   --color-skill: #e8c547;
   --color-mention: #38bdf8;
 
   /* ---- semantics: surfaces ------------------------------------------ */
-  /* Dark shell is the page mixed toward black, the same step MonoCode uses
-     for an opaque sidebar. Cards sit on the solid panel, not a lightness ramp. */
+  /* Outer window chrome (rail + top strip) sits one step deeper than the
+     inset stage canvas; elevated cards/controls step up cleanly. */
+  --surface-sunken: color-mix(in srgb, var(--color-background-base) 76%, black);
   --surface-canvas: var(--color-background-base);
-  --surface-sunken: color-mix(in srgb, var(--color-background-base) 90%, black);
-  --surface-card: color-mix(in srgb, var(--color-content) 5%, var(--color-background-base));
+  --surface-card: color-mix(in srgb, var(--color-content) 4.5%, var(--color-background-base));
   --surface-raised: color-mix(in srgb, var(--color-content) 8%, var(--color-background-base));
-  --surface-overlay: color-mix(in srgb, var(--color-content) 12%, var(--color-background-base));
+  --surface-overlay: color-mix(in srgb, var(--color-content) 11%, var(--color-background-base));
 
   /* ---- semantics: text and lines ------------------------------------ */
+  /* Tuned to keep body >= 7:1 and muted/secondary >= 4.5:1 (WCAG AA). */
   --ink-1: var(--color-content);
-  --ink-2: color-mix(in srgb, var(--color-content) 62%, var(--color-background-base));
-  --ink-3: color-mix(in srgb, var(--color-content) 42%, var(--color-background-base));
+  --ink-2: color-mix(in srgb, var(--color-content) 70%, var(--color-background-base));
+  --ink-3: color-mix(in srgb, var(--color-content) 52%, var(--color-background-base));
   --line: var(--color-stroke);
   --line-strong: color-mix(in srgb, var(--color-content) 18%, transparent);
 
@@ -113,23 +136,37 @@
   --text-ui: 13px;
   --text-ui--line-height: 20px;
 
-  /* ---- primitives: radius ------------------------------------------ */
-  --radius-xs: 4px;
-  --radius-sm: 6px;
-  --radius-md: 8px;
+  /* ---- primitives: concentric radius ladder (Antigravity geometry) -- */
+  /* Concentric rule: R_outer = R_inner + inset_padding.
+     24px composer bezel (4px pad) -> 20px composer card;
+     16px popover (6px pad) -> 10px menu/list row;
+     14px feature card (5px pad) -> 8–9px inner action button;
+     10px segmented shell (2px pad) -> 8px active segment. */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 10px;
   --radius-lg: 12px;
   --radius-xl: 16px;
-  --radius-keycap: 5px;
-  --radius-control: 8px;
-  --radius-card: 12px;
-  --radius-panel: 16px;
+  --radius-2xl: 20px;
+  --radius-3xl: 24px;
 
-  --shadow-menu: 0 12px 32px rgb(0 0 0 / 0.45), 0 1px 0
-    color-mix(in srgb, var(--color-content) 7%, transparent) inset;
-  --shadow-dialog: 0 24px 64px rgb(0 0 0 / 0.55);
+  /* ---- semantics: surface & control radii --------------------------- */
+  --radius-keycap: 6px;
+  --radius-control: 10px;
+  --radius-card: 14px;
+  --radius-popover: 16px;
+  --radius-panel: 16px;
+  --radius-dialog: 20px;
+  --radius-composer: 20px;
+  --radius-shell: 24px;
 }
 
 @theme {
+  --shadow-card: var(--elevation-card);
+  --shadow-card-hover: var(--elevation-card-hover);
+  --shadow-composer: var(--elevation-composer);
+  --shadow-menu: var(--elevation-menu);
+  --shadow-dialog: var(--elevation-dialog);
   --color-surface-sunken: var(--surface-sunken);
   --color-surface: var(--surface-canvas);
   --color-surface-canvas: var(--surface-canvas);
@@ -144,6 +181,15 @@
   --color-fill-weak: var(--fill-weak);
   --color-fill: var(--fill);
   --color-fill-strong: var(--fill-strong);
+  --color-hover: var(--hover-bg);
+  --color-hover-strong: var(--hover-bg-strong);
+  --color-active: var(--active-bg);
+  --color-active-line: var(--active-border);
+  --color-hover-line: var(--hover-border);
+  --color-focus-ring: var(--focus-ring);
+  --color-bezel: var(--bezel-bg);
+  --color-bezel-line: var(--bezel-border);
+  --color-keycap: var(--keycap-bg);
   --color-accent-ink: var(--accent-ink);
   --color-accent-foreground: var(--accent-fg);
   --color-accent-soft: var(--accent-soft);
@@ -156,26 +202,49 @@
 
 html.theme-light {
   --background-lightness: 97%;
-  --content-lightness: 18%;
-  --selection-subtle-strength: 5%;
+  --content-lightness: 13%;
+  --selection-subtle-strength: 3.5%;
   --selection-strength: 6%;
-  --selection-strong-strength: 7%;
-  --selection-hover-strength: 10%;
-  --selection-emphasis-strength: 14%;
+  --selection-strong-strength: 8.5%;
+  --selection-hover-strength: 9.5%;
+  --selection-emphasis-strength: 13%;
 
-  /* Light shell is the page itself. Cards are white, not a darker step. */
+  --hover-bg: color-mix(in srgb, var(--color-content) 4.5%, transparent);
+  --hover-bg-strong: color-mix(in srgb, var(--color-content) 8%, transparent);
+  --active-bg: color-mix(in srgb, var(--color-content) 6%, transparent);
+  --active-border: color-mix(in srgb, var(--color-content) 9%, transparent);
+  --hover-border: color-mix(in srgb, var(--color-content) 17%, transparent);
+  --focus-ring: color-mix(in srgb, var(--color-accent) 38%, transparent);
+  --bezel-bg: color-mix(in srgb, var(--surface-sunken) 88%, transparent);
+  --bezel-border: color-mix(in srgb, var(--color-content) 6.5%, transparent);
+  --keycap-bg: color-mix(in srgb, var(--color-content) 5.5%, transparent);
+
+  /* Two-tone paper architecture: cool-neutral #f7f7f7 outer chrome framing a
+     crisp pure-white inset canvas, with a distinct neutral tint for raised
+     chips and secondary resting surfaces. */
   --surface-sunken: var(--color-background-base);
+  --surface-canvas: #ffffff;
   --surface-card: #ffffff;
-  --surface-raised: #ffffff;
+  --surface-raised: color-mix(in srgb, var(--color-content) 4.5%, #ffffff);
   --surface-overlay: #ffffff;
 
-  --color-skill: #a07c10;
-  --color-mention: #0284c7;
+  /* AA-compliant inks on both #f7f7f7 chrome and #ffffff canvas. */
+  --ink-2: color-mix(in srgb, var(--color-content) 72%, #ffffff);
+  --ink-3: color-mix(in srgb, var(--color-content) 60%, #ffffff);
+  --color-stroke: color-mix(in srgb, var(--color-content) 8%, transparent);
+  --line-strong: color-mix(in srgb, var(--color-content) 16%, transparent);
+
+  /* Darkened light-mode accent: >= 4.6:1 against both #f7f7f7 and #ffffff. */
+  --color-accent: hsl(211 84% 46%);
+  --color-skill: #9a740c;
+  --color-mention: #0277bd;
   --accent-fg: #ffffff;
-  --accent-soft: color-mix(in srgb, var(--color-accent) 12%, transparent);
+  --accent-soft: color-mix(in srgb, var(--color-accent) 11%, transparent);
   --warning: #b45309;
 
-  --shadow-menu: 0 12px 32px rgb(15 23 42 / 0.12), 0 1px 2px
-    rgb(15 23 42 / 0.06);
-  --shadow-dialog: 0 24px 64px rgb(15 23 42 / 0.18);
+  --elevation-card: 0 1px 2px rgb(15 23 42 / 0.05), 0 0 0 1px rgb(15 23 42 / 0.04);
+  --elevation-card-hover: 0 3px 10px rgb(15 23 42 / 0.08), 0 0 0 1px rgb(15 23 42 / 0.06);
+  --elevation-composer: 0 4px 20px rgb(15 23 42 / 0.06), 0 1px 3px rgb(15 23 42 / 0.04);
+  --elevation-menu: 0 12px 32px rgb(15 23 42 / 0.11), 0 1px 3px rgb(15 23 42 / 0.05);
+  --elevation-dialog: 0 22px 60px rgb(15 23 42 / 0.16), 0 2px 8px rgb(15 23 42 / 0.06);
 }

@@ -33,7 +33,7 @@ type SortableApi = ReturnType<typeof useAnimatedReorder>;
  */
 function EmptyProjects({ onAdd }: { onAdd?: () => void }) {
   const tile =
-    "grid size-12 place-items-center rounded-control border border-dashed border-line-strong text-ink-3";
+    "grid size-12 place-items-center rounded-lg border border-dashed border-line-strong text-ink-3 transition-[border-color,background-color,color] duration-150";
   return (
     <div className="flex justify-center px-2 py-2">
       {onAdd ? (
@@ -42,7 +42,7 @@ function EmptyProjects({ onAdd }: { onAdd?: () => void }) {
           title="打开文件夹"
           aria-label="打开文件夹"
           onClick={onAdd}
-          className={`${tile} hover:border-accent/50 hover:bg-fill hover:text-ink-1`}
+          className={`${tile} hover:border-accent/50 hover:bg-hover hover:text-ink-1`}
         >
           <FolderPlus className="size-6" strokeWidth={1.75} />
         </button>
@@ -87,8 +87,10 @@ function ProjectRow({
       data-selected={selected || undefined}
       data-project-row={project.path}
       data-project-roots={roots.length}
-      className={`reorder-item group relative flex h-8 cursor-default touch-none select-none items-center rounded-control ${
-        selected ? "bg-selection-strong text-ink-1" : "text-ink-2 hover:bg-fill hover:text-ink-1"
+      className={`reorder-item group relative flex h-8 cursor-default touch-none select-none items-center rounded-control border transition-[background-color,border-color,color] duration-150 ${
+        selected
+          ? "border-active-line bg-active font-medium text-ink-1"
+          : "border-transparent text-ink-2 hover:bg-hover hover:text-ink-1"
       }`}
       onPointerDown={(event) => {
         if (event.button !== 0) return;
@@ -110,7 +112,7 @@ function ProjectRow({
         title={title}
         aria-label={project.name}
         aria-current={selected ? "true" : undefined}
-        className="flex h-full min-w-0 flex-1 cursor-default items-center gap-2 pl-1.5 pr-7 text-left"
+        className="flex h-full min-w-0 flex-1 cursor-default items-center gap-2 pl-2 pr-7 text-left"
       >
         {/* Logo 优先，否则文件夹（选中 = 打开态），颜色按项目派生。 */}
         {project.logoPath ? (
@@ -137,7 +139,7 @@ function ProjectRow({
           event.stopPropagation();
           onOpenMenu(project, event.clientX, event.clientY);
         }}
-        className="absolute right-1 top-1/2 hidden size-5 -translate-y-1/2 place-items-center rounded-md text-ink-2 hover:bg-fill-strong hover:text-ink-1 group-hover:grid group-data-[selected]:grid"
+        className="absolute right-1 top-1/2 hidden size-6 -translate-y-1/2 place-items-center rounded-keycap text-ink-3 transition-[background-color,color] duration-120 hover:bg-hover-strong hover:text-ink-1 group-hover:grid group-data-[selected]:grid"
       >
         <MoreHorizontal className="size-4" strokeWidth={1.75} />
       </button>

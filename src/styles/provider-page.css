@@ -89,16 +89,22 @@
   display: flex;
   align-items: center;
   gap: 7px;
-  height: 30px;
-  padding: 0 9px;
-  border: 1px solid color-mix(in srgb, var(--color-content) 10%, transparent);
-  border-radius: 8px;
-  color: color-mix(in srgb, var(--color-content) 40%, transparent);
-  transition: border-color 120ms var(--motion-ease-out);
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-card);
+  color: var(--ink-3);
+  transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease);
+}
+
+.provider-search:hover {
+  border-color: var(--hover-border);
 }
 
 .provider-search:focus-within {
-  border-color: color-mix(in srgb, var(--color-content) 20%, transparent);
+  border-color: color-mix(in srgb, var(--color-accent) 55%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 12%, transparent);
 }
 
 .provider-search > svg {
@@ -185,23 +191,27 @@
   height: 34px;
   flex-shrink: 0;
   padding: 0 9px;
-  border-radius: 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
   text-align: left;
   font-size: 13px;
-  color: color-mix(in srgb, var(--color-content) 78%, transparent);
+  color: var(--ink-2);
   transition:
-    background-color 120ms var(--motion-ease-out),
-    color 120ms var(--motion-ease-out);
+    background-color var(--dur-1) var(--ease),
+    border-color var(--dur-1) var(--ease),
+    color var(--dur-1) var(--ease);
 }
 
 .provider-browser-item:hover {
-  background: color-mix(in srgb, var(--color-content) 6%, transparent);
-  color: var(--color-content);
+  background: var(--hover-bg);
+  color: var(--ink-1);
 }
 
 .provider-browser-item[aria-current="true"] {
-  background: var(--color-selection-strong);
-  color: var(--color-content);
+  background: var(--active-bg);
+  border-color: var(--active-border);
+  color: var(--ink-1);
+  font-weight: 500;
 }
 
 .provider-browser-name {

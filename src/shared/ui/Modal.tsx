@@ -89,9 +89,9 @@ export function ModalPanel({
           aria-labelledby={titleId}
           aria-describedby={descriptionId}
           onMouseDown={(event) => event.stopPropagation()}
-          className={`relative isolate flex flex-col overflow-hidden rounded-2xl border border-line shadow-2xl ${fitViewport ? "max-h-[calc(100dvh-32px)]" : ""} ${className ?? ""}`}
+          className={`relative isolate flex flex-col overflow-hidden rounded-dialog border border-line shadow-dialog ${fitViewport ? "max-h-[calc(100dvh-32px)]" : ""} ${className ?? ""}`}
         >
-          <GlassBackdrop className="bg-background-base dark:bg-background-base/55" />
+          <GlassBackdrop className="bg-surface-overlay dark:bg-surface-overlay/85" />
           <div className="modal-panel relative z-[1] flex min-h-0 flex-1 flex-col">
             <header
               className={
@@ -123,7 +123,7 @@ export function ModalPanel({
                 type="button"
                 aria-label="Close"
                 onClick={onClose}
-                className="grid size-7 shrink-0 place-items-center rounded-md text-ink-3 hover:bg-fill-strong hover:text-ink-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                className="grid size-7 shrink-0 place-items-center rounded-full text-ink-3 transition-[background-color,color] duration-150 hover:bg-hover hover:text-ink-1 active:bg-hover-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus-ring"
               >
                 <X className="size-3.5" strokeWidth={1.75} />
               </button>
