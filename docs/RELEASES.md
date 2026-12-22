@@ -6,6 +6,15 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.179
+
+- **钉钉数字员工基线分支三层决策架构与防“假装已开单”闭环重构（[`base_branch.rs`](src-tauri/src/dingtalk/engine/base_branch.rs)、[`engine.rs`](src-tauri/src/dingtalk/engine.rs)、[`tasks.rs`](src-tauri/src/dingtalk/engine/tasks.rs)、[`draft_context.rs`](src-tauri/src/dingtalk/draft_context.rs)、[`draft.ts`](src/features/dingtalk/model/draft.ts)、[`channelRuntime.ts`](src/features/channels/channelRuntime.ts)、[`DevelopmentTask.tsx`](src/features/dingtalk/DevelopmentTask.tsx)）**：
+  - **统一基线分支解析引擎（`Accepted` / `FallbackToDefault` / `NeedsConfirmation`）**：默认基线按「群绑定 `baseBranches` > 仓库真实存在的 `owner`/`lead` 权威 L2 主线事实 > `origin/HEAD`」自动解析；`owner`/`lead` 录入的发版与主线事实无需原文出现「发版/封版」关键词即可直接放行，同时支持近 4 小时待确认方案、唯一口语版本别名与同发送人近 30 分钟跨轮上下文；原文无分支意图而模型错猜未知分支时安全回退默认基线开工并留痕，仅在存在真实分支冲突/截断风险时拦截暂停。
+  - **Orbit 收件箱一键选分支开工**：当基线确实存在冲突/歧义暂停在「仅在 Orbit 中处理」时，收件箱卡片直接渲染结构化候选分支按钮（`按 <分支> 开工`），点击携带人工确认标记直接切出 Worktree 并打开开发会话，彻底告别反复点「重新处理」死循环。
+  - **杜绝“未开单却回复不重复开单”**：重新处理失败记录时自动保留 `lastError` 注入长会话提醒，`draft_context::work()` 将近 6 小时失败的 `orbit_only` 记录以 `开单失败（未执行）` 显式纳入 `【本群最近的工作】`，并在系统提示词中将台账钉死为开单唯一真相源。
+  - **跨轮补图需求不丢失**：起草阶段收敛的需求要点独立持久化为内部字段 `taskBrief`（绝不外发钉钉），自动开发与手动点「交给 agent / 选分支开工」时均完整透传给开发会话。
+- **CI 发布重试修复（[`release-retry.yml`](.github/workflows/release-retry.yml)）**：当某个平台因 GitHub runner 抢占取消导致 `Publish release` 缺失产物失败时，不再把下游 `Publish release=failure` 误判为平台构建损坏，确保自动重试能正常补跑缺失平台（如 Apple Silicon macOS）。
+
 ## v1.0.178
 
 - **设计 token 体系重构：双层内嵌纸面壳层 + 同心圆角阶梯 + 统一交互态 / 阴影 token（[`tokens.css`](src/styles/tokens.css)、[`TOKENS.md`](docs/TOKENS.md)、[`orbit-theme.css`](src/styles/orbit-theme.css)、[`App.tsx`](src/App.tsx)）**：
