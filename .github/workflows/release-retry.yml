@@ -47,6 +47,9 @@ jobs:
           for job in jobs:
               if job.get("status") != "completed" or job.get("conclusion") in ("success", "skipped", "neutral"):
                   continue
+              # `Publish release` failing is an expected downstream consequence when a platform runner was never acquired.
+              if job.get("name") == "Publish release":
+                  continue
               never_acquired = not job.get("runner_id") and not (job.get("steps") or [])
               platform = platform_for_job.get(job.get("name"))
               if never_acquired and job.get("conclusion") in ("failure", "cancelled", "timed_out") and platform:
