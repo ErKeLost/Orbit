@@ -128,12 +128,45 @@ function runGit(repoRoot: string, args: string[], timeout = GIT_TIMEOUT_MS): str
   }
 }
 
-export function executeGitArchaeology(params: GitArchaeologyParams, sessionCwd: string): string {
+const SECRET_DIFF_PATTERNS: RegExp[] = [
+  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
+  /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{30,})/g,
+  /((?:password|passwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|authorization)\s*[:=]\s*["']?)([^\s"',;)}\]`]{6,})/gi,
+]
+
+function redactDiffOutput(text: string): string {
+  let out = text
+  out = out.replace(SECRET_DIFF_PATTERNS[0], "[已隐藏私钥]")
+  out = out.replace(SECRET_DIFF_PATTERNS[1], "[已隐藏密钥]")
+  out = out.replace(SECRET_DIFF_PATTERNS[2], "$1[已隐藏]")
+  return out
+}
+
+function stripSecretDiffSections(patch: string): string {
+  const sections = patch.split(/(?=^diff --git )/m)
+  return sections
+    .map((section) => {
+      const header = /^diff --git a\/([^\s]+) b\/([^\s]+)/m.exec(section)
+      if (header && (isSecretPath(header[1]) || isSecretPath(header[2]))) {
+        return `diff --git a/${header[1]} b/${header[2]}\n[安全边界：敏感文件 diff 已省略]\n`
+      }
+      return section
+    })
+    .join("")
+}
+
+export function executeGitArchaeology(
+  params: GitArchaeologyParams,
+  sessionCwd: string,
+  options?: { allowFetch?: boolean },
+): string {
   const rawRepo = typeof params.repo === "string" && params.repo.trim() ? resolveLikePi(params.repo.trim(), sessionCwd) : sessionCwd
   const repoRoot = canonicalPath(rawRepo)
   // Verify the target is an actual Git repository.
-  const topLevel = runGit(repoRoot, ["rev-parse", "--show-toplevel"]).trim()
+  const topLevel = canonicalPath(runGit(repoRoot, ["rev-parse", "--show-toplevel"]).trim())
   if (!topLevel) throw new Error(`目录不是有效的 Git 仓库：${repoRoot}`)
+  const subdirPrefix = relative(topLevel, repoRoot).split(sep).join("/")
+  const scopedSubdir = subdirPrefix && !subdirPrefix.startsWith("..") ? subdirPrefix : ""
 
   const checkedRef = (raw: string | undefined, fallback = "HEAD"): string => {
     const value = (raw ?? fallback).trim() || fallback
@@ -144,16 +177,22 @@ export function executeGitArchaeology(params: GitArchaeologyParams, sessionCwd: 
     if (typeof raw !== "string" || !raw.trim()) return undefined
     return sanitizeRepoPath(repoRoot, raw)
   }
+  /** 将相对于当前绑定目录 `repoRoot` 的路径拼回 Git 仓库顶层路径，防止 `git show ref:rel` 在子目录绑定时越权读兄弟目录。 */
+  const toTopLevelPath = (rel: string): string => (scopedSubdir ? `${scopedSubdir}/${rel}` : rel)
 
   switch (params.op) {
     case "branches": {
       let fetchNote = ""
       if (params.fetch) {
-        try {
-          runGit(repoRoot, ["-c", "credential.interactive=false", "fetch", "--prune", "--no-tags", "origin"], FETCH_TIMEOUT_MS)
-          fetchNote = "（已同步 origin 最新引用）\n"
-        } catch (error) {
-          fetchNote = `（远端 fetch 跳过：${error instanceof Error ? error.message.split("\n")[0] : String(error)}；以下为本地已有引用）\n`
+        if (options?.allowFetch === false) {
+          fetchNote = "（只读保护下已跳过远端 fetch；以下为本地已有引用）\n"
+        } else {
+          try {
+            runGit(repoRoot, ["-c", "credential.interactive=false", "fetch", "--prune", "--no-tags", "origin"], FETCH_TIMEOUT_MS)
+            fetchNote = "（已同步 origin 最新引用）\n"
+          } catch (error) {
+            fetchNote = `（远端 fetch 跳过：${error instanceof Error ? error.message.split("\n")[0] : String(error)}；以下为本地已有引用）\n`
+          }
         }
       }
       const limit = clamp(params.limit, 25, 1, 50)
@@ -243,8 +282,10 @@ export function executeGitArchaeology(params: GitArchaeologyParams, sessionCwd: 
       const headRef = checkedRef(params.headRef, "HEAD")
       const rel = checkedPath(params.path)
       const range = `${baseRef}...${headRef}`
-      const stat = runGit(repoRoot, ["diff", "--no-ext-diff", "--no-textconv", "--stat", range, ...(rel ? ["--", rel] : [])])
-      const patch = runGit(repoRoot, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U2", range, ...(rel ? ["--", rel] : [])])
+      const scopeArg = rel ? ["--", rel] : scopedSubdir ? ["--", "."] : []
+      const stat = runGit(repoRoot, ["diff", "--no-ext-diff", "--no-textconv", "--stat", range, ...scopeArg])
+      const rawPatch = runGit(repoRoot, ["diff", "--no-ext-diff", "--no-textconv", "--no-color", "-U2", range, ...scopeArg])
+      const patch = redactDiffOutput(stripSecretDiffSections(rawPatch))
       return clipOutput(`对比 ${range}：\n${stat}\n${patch}`)
     }
 
@@ -262,7 +303,7 @@ export function executeGitArchaeology(params: GitArchaeologyParams, sessionCwd: 
       const ref = checkedRef(params.ref, "HEAD")
       const rel = checkedPath(params.path)
       if (!rel) throw new Error("read_at_ref 必须指定相对路径 path")
-      const content = runGit(repoRoot, ["show", `${ref}:${rel}`])
+      const content = runGit(repoRoot, ["show", `${ref}:${toTopLevelPath(rel)}`])
       const lines = content.split(/\r?\n/)
       const start = clamp(params.startLine, 1, 1, Math.max(1, lines.length))
       const end = clamp(params.endLine, Math.min(lines.length, start + 199), start, Math.min(lines.length, start + 399))
@@ -275,7 +316,10 @@ export function executeGitArchaeology(params: GitArchaeologyParams, sessionCwd: 
   }
 }
 
-export function registerGitArchaeology(pi: ExtensionAPI): void {
+export function registerGitArchaeology(
+  pi: ExtensionAPI,
+  options?: { isReadOnly?: () => boolean },
+): void {
   pi.registerTool({
     name: GIT_ARCHAEOLOGY_TOOL,
     label: "Git Archaeology",
@@ -313,7 +357,9 @@ export function registerGitArchaeology(pi: ExtensionAPI): void {
     defaultActive: true,
     annotations: { readOnlyHint: true },
     async execute(_toolCallId: string, params: unknown, _signal: AbortSignal | undefined, _onUpdate: unknown, ctx: { cwd?: string }) {
-      const output = executeGitArchaeology(params as GitArchaeologyParams, ctx?.cwd || process.cwd())
+      const output = executeGitArchaeology(params as GitArchaeologyParams, ctx?.cwd || process.cwd(), {
+        allowFetch: options?.isReadOnly ? !options.isReadOnly() : true,
+      })
       return {
         content: [{ type: "text", text: output }],
         details: { op: (params as GitArchaeologyParams).op },

@@ -285,8 +285,8 @@ test("a group keeps one ongoing session: an @ continues the session the binding 
   const fallback = queuedAdapter(dingtalkDraftAdapter.prepare, { ...currentRecord(), id: "record-2" });
   await new ChannelRuntime(fallback.adapter).pump();
   await flush();
-  expect(open).toHaveBeenNthCalledWith(1, cwd, { sessionPath: groupSession });
-  expect(open).toHaveBeenLastCalledWith(cwd, {});
+  expect(open).toHaveBeenNthCalledWith(1, cwd, { sessionPath: groupSession, isolateModes: true });
+  expect(open).toHaveBeenLastCalledWith(cwd, { isolateModes: true });
   expect(mocks.request).toHaveBeenCalledWith({ type: "set_model", provider: "relay", modelId: "team-model" }, 30_000, "fresh");
   dispatchRemoteEvent("fresh", { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "CONFIDENCE: 0.9\nREPLY_ACTION: answer\n依据：无\n\n好" }] } });
   dispatchRemoteEvent("fresh", { type: "agent_settled", aborted: false });

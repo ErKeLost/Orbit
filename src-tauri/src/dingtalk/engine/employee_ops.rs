@@ -38,11 +38,15 @@ fn advance(record: &mut Record, work: &mut Assignment, flow: &employee::Flow, fr
         record.status = status::DRAFTED.into();
         record.orbit_only = false;
         record.needs_human = false;
-        record.confidence = None;
+        record.confidence = work.auto_send.then_some(1.0);
         record.draft = last.text.clone();
         record.error.clear();
         work.finished = true;
-        work.note(now, "finished", "流程完成，等你确认后发送");
+        work.note(
+            now,
+            "finished",
+            if work.auto_send { "流程完成，准备自动发送" } else { "流程完成，等你确认后发送" },
+        );
     } else {
         let reason = "agent 判断没有适用阶段，已跳过流程";
         work.finished = true;

@@ -24,6 +24,7 @@ import {
   connectionsFor,
   connectionsForProject,
   isolatedRootConnections,
+  isolatedModeConnections,
   current,
   dispatch,
   failPending,
@@ -96,7 +97,7 @@ function closeConnection(id:string,message='连接已关闭'){
 async function runCloseConnection(id:string,message='连接已关闭'){
  const cwd=connections.get(id)?.cwd,s=current(id)
  if(s.transcript.running){try{await request({type:'clear_queue'},30000,id);await request({type:'abort'},60000,id)}catch{/* process may already be gone */}}
- clearEvents(id);syncedModes.delete(id);isolatedRootConnections.delete(id);pendingModels.delete(id);deferredModels.delete(id);deferredThinkingLevels.delete(id);connections.delete(id);transcriptOwners.delete(id);connectionHandoffs.delete(id);loadGenerations.delete(id);failPending(id,message);patch(id,{connection:'offline'});snapshots.delete(id);notifySnapshot(id)
+ clearEvents(id);syncedModes.delete(id);isolatedRootConnections.delete(id);isolatedModeConnections.delete(id);pendingModels.delete(id);deferredModels.delete(id);deferredThinkingLevels.delete(id);connections.delete(id);transcriptOwners.delete(id);connectionHandoffs.delete(id);loadGenerations.delete(id);failPending(id,message);patch(id,{connection:'offline'});snapshots.delete(id);notifySnapshot(id)
  if(cwd&&projectActive.get(cwd)===id)projectActive.delete(cwd)
  for(const [file,owner] of [...sessionOwners]) if(owner===id) sessionOwners.delete(file)
  if(mobileRuntime()){if(useWorkspace.getState().connectionId===id){useWorkspace.getState().set({connection:'offline',connectionId:''})};syncLiveSessions();return}
@@ -202,9 +203,10 @@ async function applyDeferredThinkingLevel(id:string,live:RpcSessionState){
  patch(id,{state:next})
  queryClient.setQueryData(['pi','live-state',id],next)
 }
-async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:boolean;sessionPath?:string;keepTranscript?:boolean;background?:boolean;signal?:AbortSignal}){
+async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:boolean;sessionPath?:string;keepTranscript?:boolean;background?:boolean;isolateModes?:boolean;signal?:AbortSignal}){
  if(options?.signal?.aborted)throw new DOMException("Aborted","AbortError")
  const token=Symbol(id);connections.set(id,{token,cwd});if(!options?.background)projectActive.set(cwd,id)
+ if(options?.isolateModes)isolatedModeConnections.add(id)
  const initialSessionPath = options?.sessionPath ?? (options?.restoreLast ? (persistedSessionFile(cwd) || undefined) : undefined)
  // 新会话没有任何历史消息要加载，绝不盖骨架屏；只有加载已有历史会话（或手机端重连）
  // 且没有命中缓存/keepTranscript 时才置 loading。
@@ -255,6 +257,8 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
    const {transcript} = current(id)
    clearEvents(id)
    syncedModes.delete(id)
+   isolatedRootConnections.delete(id)
+   isolatedModeConnections.delete(id)
    pendingModels.delete(id)
    deferredModels.delete(id)
    deferredThinkingLevels.delete(id)
@@ -316,7 +320,8 @@ async function runStartConnection(cwd:string,id:string,options?:{restoreLast?:bo
   if(deferred)await applyDeferredModel(id,state).catch(report)
   if(connections.get(id)?.token!==token)return
   // 模式同步不挡连接：发送前 `ensureSessionModes` 会再确认一次键，这里错了也会被纠正。
-  void ensureSessionModes(id).catch(()=>{})
+  // 频道隔离连接跳过全局模式同步，避免把宿主机键鼠（gui_task）、已登录浏览器或 `<iui>` 注入给外部群消息触发的会话。
+  if(!options?.isolateModes)void ensureSessionModes(id).catch(()=>{})
   // switch_session 成功（或 --session 已直达目标会话）才有资格把路径当作投影预告：否则先画的会是别人的历史。
   let switchedTo:string|undefined=alreadyOnTarget?wantedSessionPath:undefined
   if(targetSessionPath){
@@ -556,7 +561,7 @@ export function workspaceConnectionIds() { return [...connections.keys()] }
  *  Inbox Ask pane runs a session the workspace never asked for, and landing the
  *  workspace on it after closing the Inbox would swap the conversation the user
  *  was reading. */
-export async function openWorkspaceConnection(cwd: string, id: string, options?: { sessionPath?: string; restoreLast?: boolean; keepTranscript?: boolean; background?: boolean }, stillSelected?: () => boolean): Promise<string> {
+export async function openWorkspaceConnection(cwd: string, id: string, options?: { sessionPath?: string; restoreLast?: boolean; keepTranscript?: boolean; background?: boolean; isolateModes?: boolean }, stillSelected?: () => boolean): Promise<string> {
  if (!mobileRuntime()) { await startConnection(cwd, id, options); return id }
  // 手机上的面板拿到的 id 通常是本地编的（`<cwd>#<uuid>`）：电脑端不认识它，
  // attach 只会得到「桌面连接不存在或已经关闭」。先问出电脑端那条真实连接，把

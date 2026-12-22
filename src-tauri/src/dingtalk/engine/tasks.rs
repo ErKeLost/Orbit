@@ -581,7 +581,8 @@ impl Core {
         let wanted = norm(root);
         let mut renamed = false;
         let _gate = crate::session_worktree_remove::checkout_lock(&crate::git::expand_home(&claim.record.cwd));
-        let _checkout = _gate.read().map_err(|e| e.to_string())?;
+        let _checkout = _gate.write().map_err(|e| e.to_string())?;
+        claim.check_account()?;
         for workspace in &mut workspaces {
             let root_norm = norm(&workspace.root);
             let matches = wanted.is_empty()
@@ -599,7 +600,6 @@ impl Core {
         if !renamed {
             return Err("未找到匹配的 Git 工作树进行分支重命名".into());
         }
-        claim.check_account()?;
         let updated = workspaces.clone();
         claim.save(|row| {
             row.task_workspaces = Some(updated.clone());

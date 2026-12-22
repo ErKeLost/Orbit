@@ -41,15 +41,24 @@ beforeEach(() => {
   f.context.mockResolvedValue({ quoted: record.quoted, thread: [] });
   f.open.mockImplementation(async () => { owner = "project-connection"; return owner; });
   f.cwd.mockReturnValue(task.cwd);
-  // 规范走 /gui-channel-context 装进系统提示：request 收到它就把状态置为已装上。
+  // 规范走 /gui-channel-context、工作树安全围栏走 /gui-session-guard 装进会话状态。
   let contextArmed = false;
+  let guardArmed = false;
   f.request.mockImplementation(async (cmd: { type?: string; message?: string }) => {
+    if (cmd.message?.startsWith("/gui-session-guard")) { guardArmed = true; return {}; }
     if (cmd.message?.startsWith("/gui-channel-context")) { contextArmed = true; return {}; }
     return state;
   });
   let attached: string[] = [];
   f.roots.mockImplementation(async (roots: string[]) => { attached = [...roots]; });
-  f.snapshot.mockImplementation(() => ({ state, statuses: { "gui-workspace": JSON.stringify({ roots: attached }), ...(contextArmed ? { "gui-channel-context": JSON.stringify({ armed: true }) } : {}) } }));
+  f.snapshot.mockImplementation(() => ({
+    state,
+    statuses: {
+      "gui-workspace": JSON.stringify({ roots: attached }),
+      ...(guardArmed ? { "gui-session-guard": JSON.stringify({ armed: true, level: "worktree" }) } : {}),
+      ...(contextArmed ? { "gui-channel-context": JSON.stringify({ armed: true }) } : {}),
+    },
+  }));
   f.status.mockResolvedValue(status);
   f.inbox.mockResolvedValue([{ ...record, status: "running", orbitOnly: true, taskSession: task }]);
   f.events.mockImplementation((_id, listener) => { emit = event => listener({ sessionFile: task.sessionPath, event }); return vi.fn(); });
@@ -66,10 +75,14 @@ beforeEach(() => {
 test("a group task runs once in its own checkout with every root attached where the host put it", async () => {
   await developRequest(record);
   expect(f.prepare).toHaveBeenCalledExactlyOnceWith(record.id, record.draftRun, ["/plugin", "/design"]);
-  expect(f.open).toHaveBeenCalledExactlyOnceWith(task.cwd, { sessionPath: task.sessionPath });
+  expect(f.open).toHaveBeenCalledExactlyOnceWith(task.cwd, { sessionPath: task.sessionPath, isolateModes: true });
   expect(f.markIsolated).toHaveBeenCalledWith("project-connection");
   expect(f.roots).toHaveBeenCalledExactlyOnceWith(roots, "project-connection");
-  expect(f.request.mock.calls.map(([cmd]) => cmd.message ?? cmd.type)).toEqual(["get_state", expect.stringContaining("/gui-channel-context")]);
+  expect(f.request.mock.calls.map(([cmd]) => cmd.message ?? cmd.type)).toEqual([
+    "get_state",
+    expect.stringContaining('/gui-session-guard {"level":"worktree"'),
+    expect.stringContaining("/gui-channel-context"),
+  ]);
   expect(f.prompt).toHaveBeenCalledOnce();
   const message = f.prompt.mock.calls[0][0].message;
   expect(message).toContain(record.text);
@@ -81,7 +94,8 @@ ${record.cwd} → /worktrees/blue/project：分支 orbit/blue，基于 dev（sha
 /plugin → /worktrees/plugin：分支 orbit/plugin，基于 release/1（sha）
 /design → 原目录（不是 Git 仓库，直接在里面改）`);
   // 规范在系统提示里：先读本群技能（没勾选时按 AGENTS.md）、不是需求就不建分支、结束时的输出格式。
-  const context = JSON.parse(f.request.mock.calls[1][0].message.replace("/gui-channel-context ", "")).text as string;
+  const contextCall = f.request.mock.calls.find(([cmd]) => cmd.message?.startsWith("/gui-channel-context"))![0].message as string;
+  const context = JSON.parse(contextCall.replace("/gui-channel-context ", "")).text as string;
   expect(context).toContain("这个群没有勾选技能");
   expect(context).toContain("不建分支");
   expect(context).toContain("第一行写 CONFIDENCE: 0 到 1 的把握值");
@@ -144,7 +158,8 @@ test("the group's skills are resolved in the project's catalog and listed by pat
   ]);
   await developRequest(record);
   expect(f.skills).toHaveBeenCalledExactlyOnceWith(record.cwd, roots);
-  const context = JSON.parse(f.request.mock.calls[1][0].message.replace("/gui-channel-context ", "")).text as string;
+  const contextCall = f.request.mock.calls.find(([cmd]) => cmd.message?.startsWith("/gui-channel-context"))![0].message as string;
+  const context = JSON.parse(contextCall.replace("/gui-channel-context ", "")).text as string;
   expect(context).toContain("/project/.agents/skills/ide-agent-team/SKILL.md");
   expect(context).not.toContain("deliver-mr", "the group's own choice replaces the default");
   expect(f.prompt.mock.calls[0][0].message).not.toContain("SKILL.md", "the user message is only the task; the skill list is in the system prompt");
@@ -243,11 +258,28 @@ test("a project outside Git keeps working in its own directory without the workt
   f.prepare.mockResolvedValue(plain);
   f.cwd.mockReturnValue(record.cwd);
   await developRequest(record);
-  expect(f.open).toHaveBeenCalledExactlyOnceWith(record.cwd, { sessionPath: plain.sessionPath });
+  expect(f.open).toHaveBeenCalledExactlyOnceWith(record.cwd, { sessionPath: plain.sessionPath, isolateModes: true });
   expect(f.roots).toHaveBeenCalledExactlyOnceWith([], "project-connection");
-  const context = JSON.parse(f.request.mock.calls[1][0].message.replace("/gui-channel-context ", "")).text as string;
+  const contextCall = f.request.mock.calls.find(([cmd]) => cmd.message?.startsWith("/gui-channel-context"))![0].message as string;
+  const context = JSON.parse(contextCall.replace("/gui-channel-context ", "")).text as string;
   expect(context).not.toContain("独立工作树");
   expect(f.prompt.mock.calls[0][0].message).toContain("/project → 原目录（不是 Git 仓库，直接在里面改）");
+});
+
+test("lazy multi-root checkout selecting only an extra root passes ownership check", async () => {
+  const lazyTask: DingtalkPreparedTask = {
+    cwd: "/worktrees/plugin",
+    sessionPath: "/worktrees/plugin/sessions/task",
+    workspaces: [{ root: "/plugin", baseBranch: "release/1", worktree: checkout("plugin", "/plugin", "/worktrees/plugin", "/worktrees/plugin/sessions/task") }],
+  };
+  state = { sessionFile: lazyTask.sessionPath, messageCount: 0, isStreaming: false };
+  f.prepare.mockResolvedValue(lazyTask);
+  f.cwd.mockReturnValue(lazyTask.cwd);
+  f.inbox.mockResolvedValue([{ ...record, status: "running", orbitOnly: true, taskSession: lazyTask }]);
+  f.events.mockImplementation((_id, listener) => { emit = event => listener({ sessionFile: lazyTask.sessionPath, event }); return vi.fn(); });
+  await developRequest(record);
+  expect(f.open).toHaveBeenCalledExactlyOnceWith(lazyTask.cwd, { sessionPath: lazyTask.sessionPath, isolateModes: true });
+  expect(f.finish).toHaveBeenCalledOnce();
 });
 
 afterEach(() => { vi.useRealTimers(); useWorktreeProjects.setState(new Map(), true); });

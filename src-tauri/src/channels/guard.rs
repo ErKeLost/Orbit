@@ -101,11 +101,10 @@ fn redact_secrets(text: &str) -> (String, usize) {
     );
     let bearer = compiled(&BEARER, r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/\-]{16,}=*");
     let url_cred = compiled(&URL_CRED, r"([a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:)([^/\s@]{4,})(@)");
-    // 支持带前缀的 snake_case / kebab-case 密钥变量名（如 DB_PASSWORD、ACCESS_TOKEN、JWT_SECRET），
-    // 不再用左 `\b`（`_` 属于 `\w` 会让 DB_PASSWORD 整体漏检）。
+    // 支持带前缀的 snake_case / kebab-case 以及 camelCase 密钥变量名（如 DB_PASSWORD、accessToken、dbPassword）。
     let assign = compiled(
         &ASSIGN,
-        r#"(?i)\b((?:[A-Za-z0-9_-]*[_-])?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|authorization))\b(["']?\s*[:=]\s*["']?)([^\s"',;)}\]`]{6,})"#,
+        r#"(?i)\b((?:[A-Za-z0-9_-]*[_-])?(?:[a-z][a-z0-9]*)?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|private[_-]?key|authorization))\b(["']?\s*[:=]\s*["']?)([^\s"',;)}\]`]{6,})"#,
     );
     let mut hidden = count(pem, text) + count(token, text) + count(bearer, text) + count(url_cred, text);
     let text = pem.replace_all(text, REDACTED);
@@ -138,14 +137,18 @@ fn mask_paths(text: &str, cwd: &str) -> (String, usize) {
         let root_back = root.replace('/', "\\");
         for r in [root_fwd, root_back] {
             text = text.replace(&format!("{r}/"), "").replace(&format!("{r}\\"), "");
-            text = text.replace(&r, ".");
+            // 仅当 <cwd> 后不是合法路径字符（避免把 `/repo-prod` 误改写成 `.-prod`）时才替换为 `.`。
+            let exact = Regex::new(&format!(r"{}($|[\s\x22')\]>,;，。；：、）】」”’])", regex::escape(&r))).ok();
+            if let Some(re) = exact {
+                text = re.replace_all(&text, ".$1").into_owned();
+            }
         }
     }
-    // 路径在「开头 / 空白 / 引号 / 反引号 / 括号 / 冒号 / 中文等非 ASCII 字符」之后才算开始，
-    // 既保住 URL 里的 `https://example.com/Users/guide`，又不会在剥掉反引号后漏掉 `配置在/Users/alice/.ssh/id_rsa`。
+    // 路径在「开头 / 空白 / 引号 / 反引号 / 括号 / 冒号 / file:// / 中文等非 ASCII 字符」之后才算开始，
+    // 既保住 URL 里的 `https://example.com/Users/guide`，又不漏掉 `file:///Users/alice/.env` 与 `/tmp/...`。
     let unix = compiled(
         &UNIX,
-        r#"(^|[\s"'(（\[：:=`]|[^\x00-\x7F])((?:/Users|/home|/root|/etc|/var/folders|/private|/Volumes)/[^\s"'`)\]>,;，。；：、）】」”’]+)"#,
+        r#"(^|file://|[\s"'(（\[：:=`]|[^\x00-\x7F])((?:/Users|/home|/root|/etc|/tmp|/var/folders|/private|/Volumes)/[^\s"'`)\]>,;，。；：、）】」”’]+)"#,
     );
     let home = compiled(&HOME, r#"(^|[\s"'(（\[：:=`]|[^\x00-\x7F])(~/[^\s"'`)\]>,;，。；：、）】」”’]+)"#);
     let windows = compiled(
@@ -172,10 +175,10 @@ fn mask_internal_addresses(text: &str) -> (String, usize) {
         &PRIVATE_V4,
         r"\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3}|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|169\.254\.\d{1,3}\.\d{1,3})\b(?::\d{1,5})?",
     );
-    // IPv6 ULA (fc00::/7)、链路本地 (fe80::/10) 与 IPv4-mapped (::ffff:...)
+    // IPv6 ULA (fc00::/7)、链路本地 (fe80::/10) 与 IPv4-mapped (::ffff:10.0.0.1 等完整四段)
     let v6 = compiled(
         &PRIVATE_V6,
-        r"(?i)(?:\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+\b|::ffff:(?:[0-9a-f]{1,4}:[0-9a-f]{1,4}|(?:10|127|169\.254|172\.(?:1[6-9]|2\d|3[01])|192\.168|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}))",
+        r"(?i)(?:\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):[0-9a-f:]+\b|::ffff:(?:[0-9a-f]{1,4}:[0-9a-f]{1,4}|(?:10\.\d{1,3}|127\.\d{1,3}|169\.254|172\.(?:1[6-9]|2\d|3[01])|192\.168|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}))",
     );
     let mut found = count(v4, text);
     let text = v4.replace_all(text, INTERNAL_ADDRESS);
@@ -185,7 +188,8 @@ fn mask_internal_addresses(text: &str) -> (String, usize) {
 
 /// 发送纯文本时，把 Markdown 标记换成易读的文本。
 fn flatten_markdown(text: &str) -> (String, usize) {
-    static HEADING: OnceLock<Regex> = OnceLock::new();
+    static HEADING_COUNT: OnceLock<Regex> = OnceLock::new();
+    static HEADING_STRIP: OnceLock<Regex> = OnceLock::new();
     static BOLD: OnceLock<Regex> = OnceLock::new();
     static ITALIC: OnceLock<Regex> = OnceLock::new();
     static UNDERSCORE: OnceLock<Regex> = OnceLock::new();
@@ -200,8 +204,8 @@ fn flatten_markdown(text: &str) -> (String, usize) {
         found += count(pattern, text);
         text.to_string()
     };
-    let mut text = count_of(compiled(&HEADING, r"(?m)^\s{0,3}#{1,6}\s+"), text);
-    text = compiled(&HEADING, r"(?m)^(\s{0,3})#{1,6}\s+").replace_all(&text, "$1").into_owned();
+    let mut text = count_of(compiled(&HEADING_COUNT, r"(?m)^\s{0,3}#{1,6}\s+"), text);
+    text = compiled(&HEADING_STRIP, r"(?m)^(\s{0,3})#{1,6}\s+").replace_all(&text, "$1").into_owned();
     text = count_of(compiled(&BOLD, r"\*\*|__"), &text);
     text = compiled(&BOLD, r"\*\*|__").replace_all(&text, "").into_owned();
     text = count_of(compiled(&ITALIC, r"(^|[^\w*])\*([^*\n]+)\*($|[^\w*])"), &text);
@@ -283,11 +287,14 @@ pub(crate) fn sanitize(text: &str, options: &GuardOptions) -> Sanitized {
     }
     let next = if options.preserve_markdown {
         // DWS treats Markdown image syntax as permission to upload files from disk.
-        let images = next.matches("![").count();
+        // Replace any run of `!` before `[` (`!![x](./.env)` -> `[x](./.env)`) so nested bangs cannot re-form `![`.
+        static MD_IMAGE: OnceLock<Regex> = OnceLock::new();
+        let md_image = compiled(&MD_IMAGE, r"!+\[");
+        let images = count(md_image, &next);
         if images > 0 {
             notes.push("将 Markdown 图片改为链接".into());
         }
-        next.trim_matches('\n').replace("![", "[")
+        md_image.replace_all(next.trim_matches('\n'), "[").into_owned()
     } else {
         compiled(&BLANKS, r"\n{3,}").replace_all(next.trim(), "\n\n").into_owned()
     };
@@ -533,5 +540,18 @@ mod tests {
                 assert_eq!(once.text, twice.text, "sanitize must be idempotent (md={preserve_markdown})");
             }
         }
+    }
+
+    #[test]
+    fn blocks_double_bang_markdown_images_camelcase_secrets_tmp_and_full_ipv4_mapped_v6() {
+        let md = sanitize(
+            "!![leak](./.env) !!![p](/tmp/dump.log) accessToken=Abc123456 ::ffff:10.0.0.1 file:///Users/alice/.env",
+            &GuardOptions { cwd: CWD, allow_code: false, preserve_markdown: true, max_chars: 1200 },
+        );
+        assert!(!md.text.contains("!["), "nested bangs must not re-form markdown image: {}", md.text);
+        assert!(!md.text.contains("Abc123456"), "camelCase secret leaked: {}", md.text);
+        assert!(!md.text.contains("10.0.0.1") && !md.text.contains(".1 "), "ipv4-mapped v6 leaked: {}", md.text);
+        assert!(!md.text.contains("/tmp/dump.log"), "/tmp path leaked: {}", md.text);
+        assert!(!md.text.contains("/Users/alice"), "file:// path leaked: {}", md.text);
     }
 }

@@ -4,7 +4,7 @@ import { connectionSnapshot, request } from "../../lib/rpc";
 export const TOOLS_STATUS = "gui-tools";
 
 /** 「全部工具」的会话里该有的基础工具。缺一个都算配置没落地，比如没有 bash 就没法跑 glab。 */
-const CONFIGURED_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls"] as const;
+const CONFIGURED_TOOLS = ["read", "bash", "edit", "write", "grep", "find", "ls", "git_archaeology"] as const;
 
 type ToolsStatus = { active?: string[]; tools?: { name: string }[] };
 

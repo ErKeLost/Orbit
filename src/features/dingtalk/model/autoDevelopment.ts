@@ -24,7 +24,7 @@ let activeDevSlots = 0;
 const devWaiters: Array<() => void> = [];
 
 async function withDevSlot<T>(task: () => Promise<T>): Promise<T> {
-  if (activeDevSlots >= MAX_PARALLEL_DEV_WORKTREES) {
+  while (activeDevSlots >= MAX_PARALLEL_DEV_WORKTREES) {
     await new Promise<void>((resolve) => devWaiters.push(resolve));
   }
   activeDevSlots++;
@@ -63,14 +63,14 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
     ? dingtalkTaskPrepare(record.id, run, extraRoots, baseBranch)
     : dingtalkTaskPrepare(record.id, run, extraRoots));
   const { cwd, sessionPath: file } = task;
-  if (!workspaceBelongsTo(task.workspaces[0], record.cwd)) throw new Error("开发会话与群绑定的项目不一致");
+  if (!workspaceBelongsTo(task.workspaces[0], record.cwd, extraRoots)) throw new Error("开发会话与群绑定的项目不一致");
   const roots = workspaceRoots(task.workspaces);
   // 侧栏、标签页和分支标签按原项目归集这个会话。
   rememberWorktreeProjects(task.workspaces.flatMap((workspace) => workspace.worktree ? [{ cwd: workspace.worktree.cwd, project: workspace.root }] : []));
   const fileKey = sessionPathKey(file);
   const cwdKey = normalizeProjectPath(cwd);
   const existingId = connectionOwningSession(file);
-  const id = existingId || await workspaceTabs.openBackground(cwd, { sessionPath: file });
+  const id = existingId || await workspaceTabs.openBackground(cwd, { sessionPath: file, isolateModes: true });
   const closeIfLeaked = () => {
     if (!existingId) void closeWorkspaceConnection(id, "自动开发启动取消").catch(() => undefined);
   };
@@ -80,6 +80,7 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
   let message = "";
   let images: DingtalkImage[] | undefined;
   let skillPaths: string[] = [];
+  let readRoots: string[] | undefined;
   let state!: RpcSessionState;
   const ownsSession = () => normalizeProjectPath(connectionCwd(id) ?? "") === cwdKey && connectionOwningSession(file) === id && sessionPathKey(connectionSnapshot(id)?.state?.sessionFile ?? "") === fileKey;
   const ready = () => ownsSession() && rootsAttached(id, roots);
@@ -100,10 +101,17 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
     }
     await attachTaskRoots(id, roots);
     ({ binding, config } = await liveBinding());
-    ({ systemPrompt, message, images, skillPaths } = await taskParts(record, binding, config, roots, context, task.workspaces));
+    ({ systemPrompt, message, images, skillPaths, readRoots } = await taskParts(record, binding, config, roots, context, task.workspaces));
     const model = await applySessionProvider(id, config.sessionProvider, state.model, Boolean(images?.length), config.sessionModel);
     if (images?.length && model?.input && !model.input.includes("image")) {
       throw new Error("当前开发模型不支持图片输入");
+    }
+    // 给自动开发会话挂上 worktree 守卫：禁用 gui_task / browser_* / subagent / 写工作区共享经验，同时圈定任务工作树路径围栏。
+    await request({ type: "prompt", message: `/gui-session-guard ${JSON.stringify({ level: "worktree", root: cwd, roots, ...(readRoots?.length ? { readRoots } : {}) })}` }, 30_000, id);
+    const guardRaw = connectionSnapshot(id)?.statuses?.["gui-session-guard"];
+    const guardState = guardRaw ? (() => { try { return JSON.parse(guardRaw) as { armed?: boolean; level?: string }; } catch { return null; } })() : null;
+    if (guardState?.armed !== true || guardState.level !== "worktree") {
+      throw new Error("自动开发工作树安全守卫未就绪，已停止这次开发");
     }
     // 规范进系统提示，用户消息只有需求；装不上就不开工。
     if (!(await armContext(id, systemPrompt))) throw new Error("开发回合的规范没有装进系统提示，已停止这次开发");

@@ -193,13 +193,30 @@ struct Failure {
     retry_at: i64,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum ReviewedMark {
+    Detailed { at: i64, fingerprint: String },
+    Legacy(i64),
+}
+
+impl ReviewedMark {
+    fn matches_fingerprint(&self, current: &str) -> bool {
+        match self {
+            Self::Detailed { fingerprint, .. } => fingerprint == current,
+            // 旧格式未记录指纹，视为已复盘过当前状态，但新复盘会写入完整指纹以支持后续群更正自动重评。
+            Self::Legacy(_) => true,
+        }
+    }
+}
+
 #[derive(Default, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Store {
     enabled_at: Option<i64>,
     skills: Vec<Skill>,
     suggestions: Vec<Suggestion>,
-    reviewed: HashMap<String, i64>,
+    reviewed: HashMap<String, ReviewedMark>,
     review_outcomes: HashMap<String, String>,
     failures: Vec<Failure>,
     job: Option<Job>,
@@ -482,9 +499,16 @@ impl Store {
         available.sort_by_key(|r| std::cmp::Reverse(r.sent_at));
         let latest: Vec<_> = available.into_iter().take(15).map(|record| {
             let error = self.failures.iter().find(|failure| failure.task_id == record.id).map(|f| f.error.as_str());
-            let reviewed = self.reviewed.contains_key(&record.id);
-            let outcome = self.review_outcomes.get(&record.id).map(String::as_str)
-                .or_else(|| reviewed.then_some("旧版复盘没有保留结果原因，可重新复盘。"));
+            let fp = fingerprint(inner, record);
+            let reviewed = self.reviewed.get(&record.id).is_some_and(|mark| mark.matches_fingerprint(&fp));
+            let outcome = if reviewed {
+                self.review_outcomes.get(&record.id).map(String::as_str)
+                    .or(Some("旧版复盘没有保留结果原因，可重新复盘。"))
+            } else if self.reviewed.contains_key(&record.id) {
+                Some("来源任务已发生人工更正，等待重新复盘。")
+            } else {
+                None
+            };
             json!({"taskId": record.id, "group": record.title, "title": hindsight::clean(&record.text, &record.cwd, 150), "error": error, "reviewed": reviewed, "outcome": outcome})
         }).collect();
         json!({
@@ -524,7 +548,13 @@ impl Store {
                             row.id == id && !self.suggestions.iter().any(|s| s.task_id == id)
                         }
                         None => {
-                            !self.reviewed.contains_key(&row.id)
+                            let fp = fingerprint(inner, row);
+                            let already_reviewed = self
+                                .reviewed
+                                .get(&row.id)
+                                .is_some_and(|mark| mark.matches_fingerprint(&fp));
+                            !already_reviewed
+                                && !self.suggestions.iter().any(|s| s.task_id == row.id && s.fingerprint == fp)
                                 && row.sent_at.is_some_and(|at| at >= since)
                                 && self
                                     .failures
@@ -700,8 +730,14 @@ impl Store {
             }
         };
         self.review_outcomes.insert(record.id.clone(), outcome);
-        self.reviewed
-            .insert(record.id.clone(), record.sent_at.unwrap_or_default());
+        let fp = fingerprint(inner, record);
+        self.reviewed.insert(
+            record.id.clone(),
+            ReviewedMark::Detailed {
+                at: record.sent_at.unwrap_or_default(),
+                fingerprint: fp,
+            },
+        );
         self.failures.retain(|failure| failure.task_id != record.id);
         self.job = None;
         Ok(())
@@ -938,16 +974,24 @@ impl Core {
                 store.skills[index].append(previous.content, previous.task_id);
             }
             Operation::ExportToProject { skill_id } => {
-                let skill = store
+                let skill_idx = store
                     .skills
                     .iter()
-                    .find(|s| s.id == skill_id && s.scope.binding(&inner).is_some())
+                    .position(|s| s.id == skill_id && s.scope.binding(&inner).is_some())
                     .ok_or("找不到可用的 Skill")?;
+                let skill = &store.skills[skill_idx];
                 let current = skill.current();
-                let slug: String = current
+                let short_id: String = skill
+                    .id
+                    .to_ascii_lowercase()
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric())
+                    .take(8)
+                    .collect();
+                let raw_slug: String = current
                     .content
                     .name
-                    .to_lowercase()
+                    .to_ascii_lowercase()
                     .chars()
                     .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
                     .collect::<String>()
@@ -955,32 +999,65 @@ impl Core {
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join("-");
-                let dir_name = if slug.is_empty() {
-                    format!("evolved-{}", &skill.id[..8.min(skill.id.len())])
+                let base_slug: String = raw_slug.chars().take(40).collect::<String>().trim_end_matches('-').to_owned();
+                let dir_name = if base_slug.is_empty() {
+                    format!("evolved-{}", if short_id.is_empty() { "skill" } else { &short_id })
+                } else if short_id.is_empty() {
+                    base_slug
                 } else {
-                    slug.chars().take(48).collect()
+                    format!("{base_slug}-{short_id}")
                 };
-                let target_dir = crate::git::expand_home(&skill.scope.cwd)
-                    .join(".agents")
-                    .join("skills")
-                    .join(&dir_name);
+                if !super::super::skills::valid_name(&dir_name) {
+                    return Err(format!("无法为 Skill 生成合法目录名：{dir_name}"));
+                }
+                let project_root = std::fs::canonicalize(crate::git::expand_home(&skill.scope.cwd))
+                    .map_err(|e| format!("无法解析项目目录：{e}"))?;
+                let skills_root = project_root.join(".agents").join("skills");
+                std::fs::create_dir_all(&skills_root).map_err(|e| e.to_string())?;
+                let canonical_skills_root = std::fs::canonicalize(&skills_root).map_err(|e| e.to_string())?;
+                if !canonical_skills_root.starts_with(&project_root) {
+                    return Err("拒绝导出：.agents/skills 指向项目目录之外".into());
+                }
+                let target_dir = canonical_skills_root.join(&dir_name);
+                if target_dir.exists() && std::fs::symlink_metadata(&target_dir).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return Err("拒绝导出：目标 Skill 目录为符号链接".into());
+                }
                 std::fs::create_dir_all(&target_dir).map_err(|e| e.to_string())?;
                 let skill_file = target_dir.join("SKILL.md");
+                if skill_file.exists() {
+                    let existing = std::fs::read_to_string(&skill_file).unwrap_or_default();
+                    if !existing.contains("source: orbit-dingtalk-evolution") {
+                        return Err(format!("目标位置已存在手工维护的 Skill（{}），已拒绝覆盖", skill_file.display()));
+                    }
+                }
                 let routing_section = if current.content.routing_hint.is_empty() {
                     String::new()
                 } else {
                     format!("\n## 判断与路由提示\n{}\n", current.content.routing_hint)
                 };
+                let yaml_desc = current
+                    .content
+                    .description
+                    .replace('\r', "")
+                    .replace('\n', " ")
+                    .replace('\'', "''");
                 let markdown = format!(
-                    "---\nname: {dir_name}\ndescription: {:?}\nmetadata:\n  source: orbit-dingtalk-evolution\n  version: \"{}\"\n---\n\n# {}\n{}\n{}\n",
-                    current.content.description,
+                    "---\nname: {dir_name}\ndescription: '{yaml_desc}'\nmetadata:\n  source: orbit-dingtalk-evolution\n  version: \"{}\"\n---\n\n# {}\n{}\n{}\n",
                     current.version,
                     current.content.name,
                     routing_section,
                     current.content.instructions
                 );
                 std::fs::write(&skill_file, markdown).map_err(|e| e.to_string())?;
-                return Ok(json!({ "exportedPath": skill_file.to_string_lossy() }));
+                // 导出为仓库标准 Skill 后停用内存版自进化副本，避免同一份规则双份注入提示词。
+                store.skills[skill_idx].enabled = false;
+                let path = store_path(&self.dir, &owner);
+                std::fs::create_dir_all(path.parent().expect("store directory"))
+                    .map_err(|error| error.to_string())?;
+                write_json(&path, &store)?;
+                drop(inner);
+                self.sink.changed();
+                return Ok(json!({ "exportedPath": skill_file.to_string_lossy(), "disabledEvolvedCopy": true }));
             }
         }
         let path = store_path(&self.dir, &owner);

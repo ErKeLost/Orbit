@@ -558,8 +558,11 @@ const syncSessionModes=async(target:string)=>{
  syncedModes.set(id,key)
 }
 const isolatedRootConnections=new Set<string>()
+const isolatedModeConnections=new Set<string>()
 /** Mark a connection as owning isolated multi-root worktrees (e.g. DingTalk tasks) so project-level root sync never clobbers them with un-isolated extra roots. */
 export function markIsolatedRootConnection(target:string){isolatedRootConnections.add(route(target))}
+/** Mark a connection as channel-isolated so global desktop modes (gui_task, browser_*, subagent, iui) are never injected into external-triggered sessions. */
+export function markIsolatedModeConnection(target:string){isolatedModeConnections.add(route(target))}
 /** 让当前会话拿到项目的附加 root（`gui-workspace-set`，扩展写会话记录并注入 prompt）。 */
 export const setSessionRoots=(roots:string[],target=activeTarget())=>request({type:'prompt',message:`/gui-workspace-set ${JSON.stringify({roots})}`},30000,target)
 export async function syncConfiguredProjectRoots(cwd:string,target=cwd){
@@ -572,6 +575,7 @@ export async function syncConfiguredProjectRoots(cwd:string,target=cwd){
 const modeSyncs=new Map<string,Promise<void>>()
 export async function ensureSessionModes(target=activeTarget()):Promise<void>{
  const id=route(target)
+ if(isolatedModeConnections.has(id))return
  // 同一条连接同时只同步一次：切回标签页、发送前检查、连接刚起三处可能在同一拍里都要同步。
  // 等别人那轮结束后按现在的键再比一次（等的期间会话可能又换了）；自己那轮失败就像以前一样报错。
  for(let round=0;round<3;round++){
@@ -981,6 +985,7 @@ export {
   connectionsFor,
   connectionsForProject,
   isolatedRootConnections,
+  isolatedModeConnections,
   readSessionFiles,
   writeSessionFiles,
   persistSession,

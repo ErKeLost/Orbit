@@ -310,4 +310,18 @@ describe("registered guard", () => {
     expect(h.active()).toContain("bash")
     expect(h.emit("tool_call", { toolName: "bash", input: {} }, root)).toBeUndefined()
   })
+
+  test("readRoots lets readonly and worktree sessions read inbound attachments without allowing writes there", async () => {
+    const { root, outside } = project()
+    const h = harness()
+    await h.run({ level: "readonly", root, readRoots: [outside] }, root)
+    expect(h.emit("tool_call", { toolName: "read", input: { path: join(outside, "passwd") } }, root)).toBeUndefined()
+    expect(h.emit("tool_call", { toolName: "git_archaeology", input: { op: "branches", fetch: true } }, root)).toMatchObject({ block: true })
+
+    await h.run({ level: "worktree", root, readRoots: [outside] }, root)
+    expect(h.emit("tool_call", { toolName: "read", input: { path: join(outside, "passwd") } }, root)).toBeUndefined()
+    expect(h.emit("tool_call", { toolName: "write", input: { path: join(outside, "pwn.txt") } }, root)).toMatchObject({ block: true })
+    expect(h.emit("tool_call", { toolName: "gui_task", input: {} }, root)).toMatchObject({ block: true })
+    expect(h.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, root)).toBeUndefined()
+  })
 })

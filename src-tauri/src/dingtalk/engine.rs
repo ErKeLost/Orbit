@@ -381,7 +381,7 @@ impl Core {
 
     fn write_inbox(&self, inner: &mut Inner) -> Result<(), String> {
         let Inner { sending, task_busy, inbox, .. } = inner;
-        model::trim_inbox_keeping(inbox, |r| r.has_development() || task_busy.contains(&r.id) || sending.contains_key(&r.id) || (r.status == status::SENT && r.pending_lesson.is_some()));
+        model::trim_inbox_keeping(inbox, |r| r.has_active_development() || task_busy.contains(&r.id) || sending.contains_key(&r.id) || (r.status == status::SENT && r.pending_lesson.is_some()));
         write_json(&self.dir.join("dingtalk-inbox.json"), &inner.inbox)
     }
 
@@ -488,7 +488,7 @@ impl Core {
             return Err("回复模式只能是 draft 或 auto".into());
         }
         let updated = {
-            let mut inner = self.lock();
+            let (mut inner, _owner) = self.verified_owner()?;
             let mut config = inner.config.clone();
             let binding = config.bindings.iter_mut().find(|binding| binding.conversation_id == conversation_id)
                 .ok_or("这个群的绑定已经不存在")?;
@@ -685,9 +685,20 @@ impl Core {
             if let Some(branch) = &patch.requested_base_branch {
                 let release_branches = facts::active_release_branches(&inner.facts, memory::Scope::from(&record), now_ms());
                 let allowed_stage = patch.orbit_only == Some(true) || patch.awaiting_confirm == Some(true);
+                let is_child_task = !record.parent_id.is_empty();
+                let child_preserves_branch = is_child_task
+                    && record.requested_base_branch.as_deref() == Some(branch.as_str());
+                let repo_branches = if !child_preserves_branch && !record.cwd.is_empty() {
+                    draft_context::discover_repo_branches(&record.cwd, None)
+                        .map(|info| info.branches)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 if patch.expected_draft_run.is_none() || !allowed_stage
-                    || record.assignment.is_some() || record.owner_command || record.has_development()
-                    || !tasks::is_requested_base_with_context(&record, branch, &release_branches, &[]) {
+                    || record.assignment.is_some() || record.owner_command
+                    || (record.has_development() && !child_preserves_branch)
+                    || (!child_preserves_branch && !tasks::is_requested_base_with_context(&record, branch, &release_branches, &repo_branches)) {
                     return Err("无法从本条需求核实指定的基线分支，请在 Orbit 中确认。".into());
                 }
                 record.requested_base_branch = Some(branch.clone());
@@ -1003,16 +1014,31 @@ impl Core {
         if result.facts.is_empty() {
             result.replies = local;
         } else {
-            // Newly corrected text is authoritative even while its replacement is being indexed.
-            let mut corrections: Vec<_> = local.iter().filter(|hit| hit.entry.group_correction.is_some()
-                && !result.facts.iter().any(|fact| fact.corrected && fact.source_id == hit.entry.id))
-                .map(|hit| memory::Fact {
-                    text: hit.entry.group_answer().to_owned(), source_id: hit.entry.id.clone(), corrected: true,
-                    supporting_ids: Vec::new(), sent_at: hit.entry.sent_at, edited: hit.entry.edited,
-                }).collect();
-            corrections.append(&mut result.facts);
-            corrections.truncate(memory::DEFAULT_HITS);
-            result.facts = corrections;
+            // Newly corrected text and fresh unindexed local replies remain visible even while Hindsight sync is pending.
+            let indexed_docs = match inner.hindsight_index.get(&project_bank) {
+                Some(hindsight::BankIndex::Project(project)) => Some(&project.indexed),
+                _ => None,
+            };
+            let mut merged: Vec<_> = local.iter().filter(|hit| {
+                let covered = result.facts.iter().any(|fact| {
+                    fact.source_id == hit.entry.id
+                        || fact.supporting_ids.iter().any(|sid| sid == &hit.entry.id)
+                });
+                if hit.entry.group_correction.is_some() {
+                    return !result.facts.iter().any(|fact| fact.corrected && fact.source_id == hit.entry.id);
+                }
+                !covered && indexed_docs.is_none_or(|ids| !ids.contains(hit.entry.project_document()))
+            }).map(|hit| memory::Fact {
+                text: hindsight::clean(hit.entry.group_answer(), scope.cwd, 400),
+                source_id: hit.entry.id.clone(),
+                corrected: hit.entry.group_correction.is_some(),
+                supporting_ids: Vec::new(),
+                sent_at: hit.entry.sent_at,
+                edited: hit.entry.edited,
+            }).filter(|fact| !fact.text.trim().is_empty()).collect();
+            merged.append(&mut result.facts);
+            merged.truncate(memory::DEFAULT_HITS);
+            result.facts = merged;
         }
         let reads = memory::read_receipts(&result, scope, &inner.memory);
         if !reads.is_empty() {
@@ -1356,18 +1382,26 @@ impl Core {
             let Some(record) = inner.inbox.iter().find(|r| r.id == id && r.owner_profile == owner).cloned() else {
                 return Ok(0);
             };
+            if record.status == status::IGNORED || record.needs_human {
+                return Ok(0);
+            }
             let Some(binding) = inner.config.binding(&record.binding_id).filter(|b| b.enabled).cloned() else {
                 return Ok(0);
             };
-            let is_lead = binding.lead_senders.contains(&record.sender_id);
+            let me = inner.auth.as_ref()
+                .filter(|(_, auth)| auth.owner_profile == owner)
+                .map(|(_, auth)| auth.user_name.as_str())
+                .unwrap_or("");
+            let is_owner_sender = !me.is_empty() && me == record.sender;
+            let is_lead = binding.lead_senders.contains(&record.sender_id) || is_owner_sender;
             let authority = if is_lead { "lead" } else { "verified" };
             let scope = memory::Scope::from(&record);
             let now = now_ms();
             let mut count = 0usize;
             for raw in lines.iter().take(4) {
                 let Some(input) = facts::parse_learned_line(raw) else { continue };
-                // 仅授权负责人或本人触发的消息允许自动更新发版基线分支，普通群友只能沉淀术语/排查事实。
-                if input.category == facts::FactCategory::ReleaseBranch && !is_lead && !binding.lead_senders.is_empty() {
+                // 默认拒绝普通群友自动改写发版基线分支：仅当发送人是群授权负责人或账号本人时放行。
+                if input.category == facts::FactCategory::ReleaseBranch && !is_lead {
                     continue;
                 }
                 if facts::upsert(&mut inner.facts, scope, input, authority, &record.id, now).is_ok() {
@@ -1472,36 +1506,68 @@ impl Core {
 
     pub(crate) fn clear_memory(&self) -> Result<usize, String> {
         let _sync = self.hindsight_io.try_lock().map_err(|_| "记忆正在同步，请稍后再清空".to_string())?;
-        let banks: Vec<_> = self.lock().hindsight_index.keys().cloned().collect();
-        for bank in banks {
-            self.hindsight.delete_bank(&bank).map_err(|error| format!("无法清空语义记忆，本地记录已保留。{error}"))?;
+        let (owner, banks) = {
+            let (inner, owner) = self.verified_owner()?;
+            let mut owner_banks = std::collections::HashSet::new();
+            owner_banks.insert(hindsight::personal_bank_id(&owner));
+            for entry in inner.memory.iter().filter(|e| e.owner_profile.is_empty() || e.owner_profile == owner) {
+                owner_banks.insert(hindsight::bank_id(&owner, &entry.cwd, &entry.conversation_id));
+            }
+            for binding in &inner.config.bindings {
+                owner_banks.insert(hindsight::bank_id(&owner, &binding.cwd, &binding.conversation_id));
+            }
+            let banks: Vec<_> = inner.hindsight_index.keys().filter(|k| owner_banks.contains(*k)).cloned().collect();
+            (owner, banks)
+        };
+        let mut remote_error: Option<String> = None;
+        for bank in &banks {
+            if let Err(error) = self.hindsight.delete_bank(bank) {
+                log::warn!("dingtalk: best-effort hindsight bank delete failed for {bank}: {error}");
+                remote_error.get_or_insert(error);
+            }
         }
         let count = {
             let mut inner = self.lock();
             let mut inbox = inner.inbox.clone();
-            for r in &mut inbox { r.pending_lesson = None; r.learned_method = false; }
+            for r in inbox.iter_mut().filter(|r| r.owner_profile.is_empty() || r.owner_profile == owner) {
+                r.pending_lesson = None;
+                r.learned_method = false;
+            }
             write_json(&self.dir.join("dingtalk-inbox.json"), &inbox)?;
             inner.inbox = inbox;
-            write_json(&self.dir.join(MEMORY_FILE), &Vec::<memory::Entry>::new())?;
-            let count = inner.memory.len();
-            inner.memory.clear();
-            write_json(&self.dir.join(HINDSIGHT_INDEX_FILE), &hindsight::Index::new())?;
-            inner.hindsight_index.clear();
-            inner.hindsight_error = None;
-            count
+            let mut remaining = Vec::with_capacity(inner.memory.len());
+            let mut removed = 0usize;
+            for entry in &inner.memory {
+                if entry.owner_profile.is_empty() || entry.owner_profile == owner {
+                    removed += 1;
+                } else {
+                    remaining.push(entry.clone());
+                }
+            }
+            write_json(&self.dir.join(MEMORY_FILE), &remaining)?;
+            inner.memory = remaining;
+            let mut next_index = inner.hindsight_index.clone();
+            for bank in &banks {
+                next_index.remove(bank);
+            }
+            write_json(&self.dir.join(HINDSIGHT_INDEX_FILE), &next_index)?;
+            inner.hindsight_index = next_index;
+            inner.hindsight_error = remote_error;
+            removed
         };
         self.sink.changed();
         Ok(count)
     }
 
-    /// 一个群（当前账号 + 绑定的项目 + 群）在账本里的已发问答，给 agent 整理记忆用。
+    /// 一个群（当前账号 + 绑定的项目 + 群）在账本里的已发问答，给 agent 整理记忆用（取最新 200 条，按时间升序返回）。
     pub(crate) fn memory_entries(self: &Arc<Self>, binding_id: &str) -> Result<Vec<memory::Entry>, String> {
         let (inner, owner) = self.verified_owner()?;
         let binding = inner.config.binding(binding_id).ok_or("找不到群绑定")?;
         let scope = memory::Scope { owner: &owner, cwd: &binding.cwd, group: &binding.conversation_id };
         let mut entries: Vec<_> = inner.memory.iter().filter(|entry| scope.contains(entry) && entry.personal_note.is_empty() && entry.group_correction.is_none()).cloned().collect();
-        entries.sort_by_key(|entry| entry.sent_at);
+        entries.sort_by_key(|entry| std::cmp::Reverse(entry.sent_at));
         entries.truncate(MAX_CURATION_ENTRIES);
+        entries.reverse();
         Ok(entries)
     }
 
@@ -1642,7 +1708,7 @@ impl Core {
                     }
                 }
             }
-            if !record.binding_id.is_empty() && record.status != status::IGNORED {
+            if !record.binding_id.is_empty() && record.status != status::IGNORED && !incoming.at_all {
                 inner.rates.observe(&record, now);
                 self.persist_rates(&inner);
             }
@@ -1722,7 +1788,8 @@ impl Core {
                 if record.needs_human {
                     return Err("agent 判断这条需要你本人处理，不会自动发送".into());
                 }
-                if record.confidence.is_none_or(|confidence| confidence < config.min_confidence) {
+                let workflow_auto_send = record.assignment.as_ref().is_some_and(|w| w.finished && w.auto_send);
+                if !workflow_auto_send && record.confidence.is_none_or(|confidence| confidence < config.min_confidence) {
                     return Err("agent 的把握不足，不会自动发送".into());
                 }
                 if record.delivery_uncertain { return Err("上次投递结果待核对，请先查看原群消息".into()); }
@@ -1840,7 +1907,8 @@ impl Core {
                     stored.original_draft = record.draft.clone();
                 }
                 let lesson = stored.pending_lesson.take().filter(|lesson| learn && !edited
-                    && record.pending_lesson.as_ref() == Some(lesson) && lesson.matches_reply(&stored.reply));
+                    && record.pending_lesson.as_ref() == Some(lesson)
+                    && (lesson.matches_reply(text) || lesson.matches_reply(&stored.reply)));
                 stored.learned_method = lesson.is_some();
                 stored.pending_lesson = lesson;
                 stored.draft = text.to_string();
@@ -1982,7 +2050,12 @@ impl Core {
 
     /// 群里最近的几条消息，给 agent 当上下文。拿不到不是大事，调用方当没有。
     pub(crate) fn context(&self, conversation_id: &str, limit: u32, exclude_message_id: &str) -> Result<Vec<ContextMessage>, String> {
-        self.context_as(conversation_id, limit, exclude_message_id, "")
+        let (inner, owner) = self.verified_owner()?;
+        if !conversation_id.is_empty() && inner.config.binding_for(conversation_id).is_none() {
+            return Err("该群未绑定项目，拒绝拉取群聊上下文".into());
+        }
+        drop(inner);
+        self.context_as(conversation_id, limit, exclude_message_id, &owner)
     }
 
     fn context_as(&self, conversation_id: &str, limit: u32, exclude_message_id: &str, owner: &str) -> Result<Vec<ContextMessage>, String> {

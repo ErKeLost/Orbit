@@ -1025,11 +1025,12 @@ function enforceConnectionBudget(protectedConnection?: string) {
 }
 
 /** 启动供后台任务使用的连接。开始对话后才把它加入标签栏。 */
-async function openBackground(cwd: string, options?: { prompt?: string; sessionPath?: string }): Promise<string> {
+async function openBackground(cwd: string, options?: { prompt?: string; sessionPath?: string; isolateModes?: boolean }): Promise<string> {
   const target = `${cwd}#${crypto.randomUUID()}`;
   const connectionId = await openWorkspaceConnection(cwd, target, {
     keepTranscript: true,
     background: true,
+    ...(options?.isolateModes ? { isolateModes: true } : {}),
     ...(options?.sessionPath ? { sessionPath: options.sessionPath } : {}),
   }) || target;
   const active = useWorkspace.getState().connectionId;

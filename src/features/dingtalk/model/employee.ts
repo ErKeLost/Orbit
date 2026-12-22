@@ -87,8 +87,9 @@ export const WAIT_INPUT = "WAIT_INPUT";
 
 export function stageQuestion(text: string): string | null {
   const trimmed = text.trim();
-  if (!trimmed.startsWith(WAIT_INPUT)) return null;
-  const question = trimmed.slice(WAIT_INPUT.length).replace(/^[:：\s]+/, "").trim();
+  const match = /^\*{0,2}WAIT_INPUT\*{0,2}(?:[:：\s]+|$)/i.exec(trimmed);
+  if (!match) return null;
+  const question = trimmed.slice(match[0].length).trim();
   return question || null;
 }
 
@@ -166,7 +167,7 @@ export function buildStagePrompt(
 }
 
 export function newSchedule(spec: DingtalkDefinition): DingtalkDefinition["schedules"][number] {
-  return { id: `计划 ${spec.schedules.length + 1}`, flow: spec.fallback ?? spec.flows[0]?.name ?? "", input: "", enabled: true, startAt: Date.now() + 3_600_000, intervalMinutes: 1440, limit: 0, until: null };
+  return { id: `计划 ${spec.schedules.length + 1}`, flow: spec.fallback || spec.flows[0]?.name || "", input: "", enabled: true, startAt: Date.now() + 3_600_000, intervalMinutes: 1440, limit: 0, until: null };
 }
 
 /* ------------------------------------------------------------ 时间 */

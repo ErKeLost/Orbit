@@ -67,7 +67,14 @@ export function TeamFactsPanel({ binding }: { binding: DingtalkBinding }) {
   });
 
   const save = useMutation({
-    mutationFn: (payload: DingtalkTeamFactUpsert) => dingtalkUpsertTeamFact(binding.id, payload),
+    mutationFn: async (payload: DingtalkTeamFactUpsert & { replaceId?: string }) => {
+      const { replaceId, ...upsert } = payload;
+      const saved = await dingtalkUpsertTeamFact(binding.id, upsert);
+      if (replaceId && replaceId !== saved.id) {
+        await dingtalkRemoveTeamFact(replaceId).catch(() => undefined);
+      }
+      return saved;
+    },
     onSuccess: async (saved) => {
       setForm(EMPTY_FORM);
       setEditingKey(null);
@@ -111,18 +118,22 @@ export function TeamFactsPanel({ binding }: { binding: DingtalkBinding }) {
       ...(form.branch.trim() && { branch: form.branch.trim() }),
       projectWide: form.projectWide,
       ...(parsedTtl !== undefined && { ttlDays: Math.round(parsedTtl) }),
+      ...(editingKey ? { replaceId: editingKey } : {}),
     });
   };
 
   const startEdit = (item: DingtalkTeamFact) => {
     setEditingKey(item.id);
+    const remainingDays = item.expiresAt
+      ? Math.max(1, Math.min(365, Math.ceil((item.expiresAt - Date.now()) / (24 * 60 * 60 * 1000))))
+      : undefined;
     setForm({
       category: item.category,
       key: item.key,
       value: item.value,
       branch: item.branch ?? "",
       projectWide: item.conversationId === "*",
-      ttlDays: "",
+      ttlDays: remainingDays ? String(remainingDays) : "",
     });
   };
 

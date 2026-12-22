@@ -55,6 +55,37 @@ function RootsNote({ cwd, roots }: { cwd: string; roots: ReturnType<typeof proje
   );
 }
 
+function CommaListInput({
+  ariaLabel,
+  values,
+  placeholder,
+  className,
+  onChange,
+}: {
+  ariaLabel: string;
+  values: readonly string[];
+  placeholder: string;
+  className?: string;
+  onChange: (next: string[]) => void;
+}) {
+  const joined = values.join(", ");
+  const [raw, setRaw] = useState<string | null>(null);
+  return (
+    <Input
+      aria-label={ariaLabel}
+      value={raw ?? joined}
+      placeholder={placeholder}
+      onChange={(event) => {
+        const text = event.target.value;
+        setRaw(text);
+        onChange(text.split(/[,，\s]+/).filter(Boolean));
+      }}
+      onBlur={() => setRaw(null)}
+      className={className}
+    />
+  );
+}
+
 function DevelopmentBase({ root, value, onChange }: { root: string; value: string; onChange: (value: string) => void }) {
   const checkout = useQuery({
     queryKey: ["git", "session-worktree-refs", root],
@@ -578,11 +609,11 @@ export function DingtalkSettingsPage() {
                   </div>
                   <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
                     <span className="text-ink-3">群负责人 / 领导</span>
-                    <Input
-                      aria-label="群负责人名单"
-                      value={(binding.leadSenders ?? []).join(", ")}
+                    <CommaListInput
+                      ariaLabel="群负责人名单"
+                      values={binding.leadSenders ?? []}
                       placeholder="填 openDingTalkId（逗号分隔）；允许跨人续接分支与声明发版分支事实"
-                      onChange={(event) => patchBinding({ leadSenders: event.target.value.split(/[,，\s]+/).filter(Boolean) })}
+                      onChange={(leadSenders) => patchBinding({ leadSenders })}
                       className="w-96 max-w-full"
                     />
                   </div>
@@ -626,7 +657,13 @@ export function DingtalkSettingsPage() {
                   </Disclosure>
                   <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
                     <span className="text-ink-3">只响应这些人</span>
-                    <Input aria-label="发送人名单" value={binding.allowedSenders.join(", ")} placeholder="留空 = 群里任何人；填 openDingTalkId，多个用逗号分开" onChange={(event) => patchBinding({ allowedSenders: event.target.value.split(/[,，\s]+/).filter(Boolean) })} className="w-96 max-w-full" />
+                    <CommaListInput
+                      ariaLabel="发送人名单"
+                      values={binding.allowedSenders}
+                      placeholder="留空 = 群里任何人；填 openDingTalkId，多个用逗号分开"
+                      onChange={(allowedSenders) => patchBinding({ allowedSenders })}
+                      className="w-96 max-w-full"
+                    />
                   </div>
                   {savedBinding && verifiedOwner && binding.cwd === savedBinding.cwd && binding.enabled && savedBinding.enabled ? (
                     <>

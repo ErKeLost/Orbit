@@ -1,4 +1,4 @@
-import { normalizeProjectPath, sessionPathKey } from "../../../lib/projects";
+import { configuredExtraRoots, normalizeProjectPath, sessionPathKey } from "../../../lib/projects";
 import { rememberWorktreeProjects } from "../../../lib/worktree-projects";
 import { useWorkspace } from "../../../lib/store";
 import { connectionCwd, connectionOwningSession, connectionSnapshot, request, sendPrompt } from "../../../lib/rpc";
@@ -44,7 +44,7 @@ export function openDevelopmentSession(record: DingtalkRecord, task: DingtalkPre
   if (pending) return pending;
   const run = async () => {
     const inScope = () => taskInScope(record, getStatus());
-    if (!inScope() || !workspaceBelongsTo(task.workspaces[0], record.cwd)) throw new Error("钉钉账号或项目绑定已变更");
+    if (!inScope() || !workspaceBelongsTo(task.workspaces[0], record.cwd, configuredExtraRoots(record.cwd))) throw new Error("钉钉账号或项目绑定已变更");
     const cwd = task.cwd;
     const cwdKey = normalizeProjectPath(cwd);
     const roots = workspaceRoots(task.workspaces);

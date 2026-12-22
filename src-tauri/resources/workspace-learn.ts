@@ -2,7 +2,7 @@ import { createHash } from "node:crypto"
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs"
 import { isAbsolute, join, relative, resolve, sep } from "node:path"
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
-import { isSecretPath } from "./session-guard.ts"
+import { canonicalPath, isSecretPath, isWithin } from "./session-guard.ts"
 
 export interface SourceAnchor {
   path: string
@@ -68,8 +68,10 @@ function nearestSymbol(lines: readonly string[], zeroBased: number): string | un
 }
 
 function safeProjectRelative(cwd: string, rawPath: string): string | null {
-  const abs = isAbsolute(rawPath) ? resolve(rawPath) : resolve(cwd, rawPath)
-  const rel = relative(resolve(cwd), abs)
+  const root = canonicalPath(resolve(cwd))
+  const abs = canonicalPath(isAbsolute(rawPath) ? resolve(rawPath) : resolve(root, rawPath))
+  if (!isWithin(root, abs)) return null
+  const rel = relative(root, abs)
   if (!rel || rel.startsWith("..") || isAbsolute(rel)) return null
   const posix = rel.split(sep).join("/")
   if (isSecretPath(posix)) return null
@@ -77,7 +79,9 @@ function safeProjectRelative(cwd: string, rawPath: string): string | null {
 }
 
 function readSourceLines(cwd: string, relPath: string): string[] | null {
-  const full = join(cwd, relPath)
+  const safeRel = safeProjectRelative(cwd, relPath)
+  if (!safeRel) return null
+  const full = join(canonicalPath(resolve(cwd)), safeRel)
   if (!existsSync(full)) return null
   try {
     const stat = statSync(full)
@@ -86,6 +90,14 @@ function readSourceLines(cwd: string, relPath: string): string[] | null {
   } catch {
     return null
   }
+}
+
+function containsSensitiveText(text: string): boolean {
+  return (
+    /-----BEGIN [A-Z ]*PRIVATE KEY-----/.test(text) ||
+    /\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|glpat-[A-Za-z0-9_-]{20,}|(?:AKIA|ASIA)[0-9A-Z]{16})\b/.test(text) ||
+    /(?:^|[\s"'`(])(?:\/Users|\/home|\/root|\/etc|\/private)\/[^\s"'`)]+/.test(text)
+  )
 }
 
 /**
@@ -139,7 +151,9 @@ export function verifyAnchor(cwd: string, anchor: SourceAnchor): AnchorCheck {
   // Scan the file for an intact 3-line block relocation.
   const candidates: number[] = []
   for (let i = 0; i < lines.length; i++) {
-    if (matchesAt(i)) candidates.push(i + 1)
+    if (!matchesAt(i)) continue
+    if (anchor.symbolHint && nearestSymbol(lines, i) !== anchor.symbolHint) continue
+    candidates.push(i + 1)
   }
   if (candidates.length === 1) {
     return { valid: true, relocatedLine: candidates[0] }
@@ -177,7 +191,10 @@ export function writeLessons(cwd: string, lessons: LearnedLesson[]): void {
  * Lessons with zero anchors are always active; lessons with anchors stay valid only while
  * every anchor verifies against current source files.
  */
-export function recallValidLessons(cwd: string): { valid: LearnedLesson[]; staleCount: number } {
+export function recallValidLessons(
+  cwd: string,
+  options?: { persistRelocations?: boolean },
+): { valid: LearnedLesson[]; staleCount: number } {
   const stored = readLessons(cwd)
   if (stored.length === 0) return { valid: [], staleCount: 0 }
   const valid: LearnedLesson[] = []
@@ -185,8 +202,8 @@ export function recallValidLessons(cwd: string): { valid: LearnedLesson[]; stale
   let mutated = false
 
   for (const lesson of stored) {
-    if (lesson.anchors.length === 0) {
-      valid.push(lesson)
+    if (!Array.isArray(lesson.anchors) || lesson.anchors.length === 0) {
+      staleCount += 1
       continue
     }
     let allOk = true
@@ -211,7 +228,7 @@ export function recallValidLessons(cwd: string): { valid: LearnedLesson[]; stale
     }
   }
 
-  if (mutated) {
+  if (mutated && options?.persistRelocations !== false) {
     try {
       writeLessons(cwd, stored.map((item) => valid.find((v) => v.id === item.id) ?? item))
     } catch {
@@ -221,7 +238,12 @@ export function recallValidLessons(cwd: string): { valid: LearnedLesson[]; stale
   return { valid, staleCount }
 }
 
-export function registerWorkspaceLearn(pi: ExtensionAPI): void {
+export function registerWorkspaceLearn(
+  pi: ExtensionAPI,
+  options?: { isDisabled?: () => boolean },
+): void {
+  const isDisabled = () => Boolean(options?.isDisabled?.())
+
   pi.registerTool({
     name: "save_learned_lesson",
     label: "沉淀源码锚定经验",
@@ -235,7 +257,8 @@ export function registerWorkspaceLearn(pi: ExtensionAPI): void {
         rule: { type: "string", description: "Actionable rule or pitfall reminder for future sessions" },
         anchors: {
           type: "array",
-          description: "Optional source file:line anchors grounding this lesson in real code",
+          description: "Required source file:line anchors grounding this lesson in real code (1 to 4 entries)",
+          minItems: 1,
           items: {
             type: "object",
             properties: {
@@ -247,17 +270,26 @@ export function registerWorkspaceLearn(pi: ExtensionAPI): void {
           },
         },
       },
-      required: ["title", "rule"],
+      required: ["title", "rule", "anchors"],
       additionalProperties: false,
     },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+      if (isDisabled()) {
+        throw new Error("当前会话处于受保护/频道隔离模式，禁止写入共享工作区经验（.pi/learned-lessons.json）")
+      }
       const input = params as { title: string; rule: string; anchors?: Array<{ path: string; line: number }> }
       const title = input.title.trim().slice(0, 80)
       const rule = input.rule.trim().slice(0, 1200)
       if (!title || !rule) throw new Error("title 和 rule 不能为空")
+      if (containsSensitiveText(title) || containsSensitiveText(rule)) {
+        throw new Error("经验内容包含疑似密钥或本机绝对路径，已拒绝写入 .pi/learned-lessons.json")
+      }
+      if (!Array.isArray(input.anchors) || input.anchors.length === 0) {
+        throw new Error("必须至少提供 1 个有效的源码行锚点，防止无锚点经验永久滞留")
+      }
 
       const builtAnchors: SourceAnchor[] = []
-      for (const ref of input.anchors ?? []) {
+      for (const ref of input.anchors.slice(0, 4)) {
         const anchor = buildAnchor(ctx.cwd, ref.path, Math.floor(ref.line))
         if (!anchor) {
           throw new Error(`无法为 ${ref.path}:${ref.line} 建立源码锚点（文件不存在、行号越界、空行或敏感路径）`)
@@ -329,7 +361,11 @@ export function registerWorkspaceLearn(pi: ExtensionAPI): void {
   })
 
   pi.on("before_agent_start", (event, ctx) => {
-    const { valid } = recallValidLessons(ctx.cwd)
+    if (isDisabled()) {
+      delete event.systemPromptOptions.sections.learned_workspace_lessons
+      return
+    }
+    const { valid } = recallValidLessons(ctx.cwd, { persistRelocations: false })
     if (valid.length === 0) {
       delete event.systemPromptOptions.sections.learned_workspace_lessons
       return

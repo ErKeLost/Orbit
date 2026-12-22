@@ -124,15 +124,22 @@ describe("source-anchored universal /learn", () => {
     await writeFile(join(root, ".env"), "API_KEY=secret\n")
     expect(buildAnchor(root, ".env", 1)).toBeNull()
 
-    // Register smoke test
-    const tools: string[] = []
+    // Register smoke test & channel-session isolation
+    const registered = new Map<string, { execute: (...args: unknown[]) => Promise<unknown> }>()
+    const hooks = new Map<string, (event: any, ctx: any) => unknown>()
     registerWorkspaceLearn({
-      registerTool: (t: { name: string }) => tools.push(t.name),
+      registerTool: (t: { name: string; execute: (...args: unknown[]) => Promise<unknown> }) => registered.set(t.name, t),
       registerCommand: () => {},
-      on: () => {},
+      on: (name: string, fn: (event: any, ctx: any) => unknown) => hooks.set(name, fn),
       sendMessage: () => {},
-    } as never)
-    expect(tools).toContain("save_learned_lesson")
+    } as never, { isDisabled: () => true })
+    expect(registered.has("save_learned_lesson")).toBe(true)
+    await expect(
+      registered.get("save_learned_lesson")!.execute("c1", { title: "t", rule: "r", anchors: [{ path: "src/auth.ts", line: 1 }] }, undefined, undefined, { cwd: root }),
+    ).rejects.toThrow("禁止写入共享工作区经验")
+    const ev = { systemPromptOptions: { sections: { learned_workspace_lessons: "stale" } as Record<string, string> } }
+    hooks.get("before_agent_start")?.(ev, { cwd: root })
+    expect(ev.systemPromptOptions.sections.learned_workspace_lessons).toBeUndefined()
   })
 })
 

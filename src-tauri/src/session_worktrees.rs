@@ -304,6 +304,12 @@ pub(crate) fn relabel_branch(record: &SessionWorktree, new_branch: &str) -> Resu
     let tree = crate::session_worktree_remove::verify_checkout_location(record)?;
     let current = git_stdout(&tree, &["symbolic-ref", "--quiet", "--short", "HEAD"])
         .ok_or("工作树处于游离 HEAD 状态，无法重命名分支")?;
+    if !valid_task_branch(&current) {
+        return Err(format!("工作树当前位于受保护或非任务分支（{current}），禁止重命名"));
+    }
+    if !record.branch.is_empty() && current != record.branch {
+        return Err(format!("工作树当前分支（{current}）与任务记录分支（{}）不一致，已取消重命名", record.branch));
+    }
     if current != target {
         if git_stdout(&tree, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{target}")]).is_some() {
             return Err(format!("本地已存在同名分支：{target}"));

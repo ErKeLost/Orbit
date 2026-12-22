@@ -35,6 +35,7 @@ export function parseContextArgs(raw: string): ContextArgs {
 export type ChannelContextHandle = {
   /** 装上或换掉稳定层；`undefined` 等于卸下。 */
   set(text: string | undefined, ctx: Pick<ExtensionCommandContext, "ui">): void
+  isActive(): boolean
 }
 
 export function registerChannelContext(pi: ExtensionAPI): ChannelContextHandle {
@@ -66,5 +67,5 @@ export function registerChannelContext(pi: ExtensionAPI): ChannelContextHandle {
   })
 
   pi.on("session_start", (_event, ctx) => set(undefined, ctx))
-  return { set }
+  return { set, isActive: () => Boolean(text) }
 }

@@ -126,7 +126,16 @@ pub(crate) fn path(dir: &Path) -> PathBuf {
     dir.join(FACTS_FILE)
 }
 
-/// 校验并写入/覆盖一条事实；同作用域、同类别、同归一化 key 的旧事实会被原地升级版本。
+fn authority_rank(authority: &str) -> u8 {
+    match authority {
+        "owner" => 3,
+        "lead" => 2,
+        "verified" => 1,
+        _ => 0,
+    }
+}
+
+/// 校验并写入/覆盖一条事实；同作用域、同类别、同归一化 key 的旧事实会被原地升级版本（不可低权限覆盖高权限）。
 pub(crate) fn upsert(
     facts: &mut Vec<TeamFact>,
     scope: memory::Scope<'_>,
@@ -178,6 +187,9 @@ pub(crate) fn upsert(
             && f.category == input.category
             && normalize_key(&f.key) == norm
     }) {
+        if authority_rank(authority) < authority_rank(&existing.authority) {
+            return Err("已有更高权威等级的词条，拒绝被自动提取覆盖".into());
+        }
         if existing.value != value || existing.branch != branch {
             existing.previous_value = std::mem::replace(&mut existing.value, value);
             existing.revision = existing.revision.saturating_add(1);
@@ -189,6 +201,20 @@ pub(crate) fn upsert(
         existing.updated_at = now_ms;
         existing.expires_at = expires_at;
         return Ok(existing.clone());
+    }
+    // 群内低权限自动提取也不允许借群作用域静默遮蔽主人录入的跨群通用同名词条（仅当发版分支由负责人更新时允许覆盖）。
+    if conversation_id != "*"
+        && authority_rank(authority) < authority_rank("lead")
+        && facts.iter().any(|f| {
+            f.owner_profile == scope.owner
+                && f.cwd == scope.cwd
+                && f.conversation_id == "*"
+                && f.category == input.category
+                && normalize_key(&f.key) == norm
+                && authority_rank(&f.authority) >= authority_rank("owner")
+        })
+    {
+        return Err("已有本人确认的项目通用词条，拒绝被自动提取覆盖".into());
     }
 
     let in_scope_count = facts
@@ -237,10 +263,41 @@ pub(crate) fn remove(facts: &mut Vec<TeamFact>, owner: &str, id: &str) -> bool {
     facts.len() != before
 }
 
-/// 解析起草/复盘输出中的结构化事实提取行：`category | key => value`
+/// 解析起草/复盘输出中的结构化事实提取行：
+/// 支持 `category | key => value` 以及 4 段竖线格式 `category | key | value | branch=release/4.35`。
 pub(crate) fn parse_learned_line(line: &str) -> Option<FactUpsert> {
-    let (cat_raw, rest) = line.split_once(['|', '｜'])?;
-    let category = FactCategory::parse(cat_raw)?;
+    let parts: Vec<&str> = line.split(['|', '｜']).map(str::trim).collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let category = FactCategory::parse(parts[0])?;
+    if parts.len() >= 3 && !parts[1].contains("=>") && !parts[1].contains("->") {
+        let key = parts[1];
+        let value = parts[2];
+        if key.is_empty() || value.is_empty() {
+            return None;
+        }
+        let branch = parts.get(3).and_then(|extra| {
+            let trimmed = extra.trim();
+            let raw = trimmed
+                .strip_prefix("branch=")
+                .or_else(|| trimmed.strip_prefix("branch:"))
+                .or_else(|| trimmed.strip_prefix("分支="))
+                .or_else(|| trimmed.strip_prefix("分支："))
+                .unwrap_or(trimmed)
+                .trim();
+            (!raw.is_empty()).then(|| raw.to_owned())
+        });
+        return Some(FactUpsert {
+            category,
+            key: key.to_owned(),
+            value: value.to_owned(),
+            branch,
+            project_wide: false,
+            ttl_days: None,
+        });
+    }
+    let rest = parts[1..].join(" | ");
     let (key, value) = rest
         .split_once("=>")
         .or_else(|| rest.split_once("->"))
@@ -261,7 +318,7 @@ pub(crate) fn parse_learned_line(line: &str) -> Option<FactUpsert> {
 }
 
 /// 按当前问题召回本群生效的 L2 动态事实：
-/// - `ReleaseBranch` 与 `Convention` 属于全局背景，按最新时间优先常驻带入（最多 4 条）；
+/// - `ReleaseBranch`（最多 3 条）与 `Convention`（最多 3 条）各自独立配额常驻带入，互不挤占；
 /// - `Glossary` 与 `Ownership` 按子串命中或词项相关度召回（最多 6 条），解决跨组黑话翻译。
 pub(crate) fn recall(facts: &[TeamFact], scope: memory::Scope<'_>, query: &str, now_ms: i64) -> Vec<TeamFact> {
     let mut scoped: Vec<&TeamFact> = facts
@@ -287,10 +344,17 @@ pub(crate) fn recall(facts: &[TeamFact], scope: memory::Scope<'_>, query: &str, 
 
     let mut always: Vec<TeamFact> = deduped
         .iter()
-        .filter(|f| matches!(f.category, FactCategory::ReleaseBranch | FactCategory::Convention))
-        .take(4)
+        .filter(|f| f.category == FactCategory::ReleaseBranch)
+        .take(3)
         .map(|f| (*f).clone())
         .collect();
+    always.extend(
+        deduped
+            .iter()
+            .filter(|f| f.category == FactCategory::Convention)
+            .take(3)
+            .map(|f| (*f).clone()),
+    );
 
     let lower_query = query.to_lowercase();
     let relevance = memory::relevance_to(query);
@@ -314,13 +378,30 @@ pub(crate) fn recall(facts: &[TeamFact], scope: memory::Scope<'_>, query: &str, 
     always
 }
 
-/// 返回本群当前生效的发版/基线分支事实（供 `tasks.rs` 校验领导口语指代的发版分支）。
+/// 返回本群当前生效的发版/基线分支事实（供 `tasks.rs` 校验领导口语指代的发版分支）；本群词条优先覆盖跨群 `*` 词条。
 pub(crate) fn active_release_branches(facts: &[TeamFact], scope: memory::Scope<'_>, now_ms: i64) -> Vec<(String, String)> {
-    facts
+    let mut scoped: Vec<&TeamFact> = facts
         .iter()
         .filter(|f| f.is_active(now_ms) && f.matches_scope(scope) && f.category == FactCategory::ReleaseBranch)
-        .filter_map(|f| f.branch.as_ref().map(|b| (f.key.clone(), b.clone())))
-        .collect()
+        .collect();
+    scoped.sort_by(|a, b| {
+        let a_exact = a.conversation_id == scope.group;
+        let b_exact = b.conversation_id == scope.group;
+        b_exact.cmp(&a_exact).then_with(|| b.updated_at.cmp(&a.updated_at))
+    });
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for f in scoped {
+        let norm = normalize_key(&f.key);
+        if seen.contains(&norm) {
+            continue;
+        }
+        seen.push(norm);
+        if let Some(branch) = &f.branch {
+            out.push((f.key.clone(), branch.clone()));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -409,5 +490,71 @@ mod tests {
         assert_eq!(parsed.category, FactCategory::Glossary);
         assert_eq!(parsed.key, "分享卡片");
         assert_eq!(parsed.value, "位于 src/share/Card.vue");
+
+        let four_pipe = parse_learned_line("release_branch | 4.35 | 本周发版分支为 release/4.35 | branch=release/4.35").unwrap();
+        assert_eq!(four_pipe.category, FactCategory::ReleaseBranch);
+        assert_eq!(four_pipe.key, "4.35");
+        assert_eq!(four_pipe.value, "本周发版分支为 release/4.35");
+        assert_eq!(four_pipe.branch.as_deref(), Some("release/4.35"));
+    }
+
+    #[test]
+    fn lower_authority_cannot_overwrite_owner_fact_and_release_branch_has_dedicated_recall_cap() {
+        let mut ledger = Vec::new();
+        upsert(
+            &mut ledger,
+            scope(),
+            FactUpsert {
+                category: FactCategory::ReleaseBranch,
+                key: "主线".into(),
+                value: "走 dev".into(),
+                branch: Some("dev".into()),
+                project_wide: true,
+                ttl_days: Some(0),
+            },
+            "owner",
+            "seed",
+            1_000,
+        )
+        .unwrap();
+        // Low-authority extracted fact cannot clobber owner's fact.
+        assert!(upsert(
+            &mut ledger,
+            scope(),
+            FactUpsert {
+                category: FactCategory::ReleaseBranch,
+                key: "主线".into(),
+                value: "改走 hacked".into(),
+                branch: Some("hacked".into()),
+                project_wide: false,
+                ttl_days: None,
+            },
+            "verified",
+            "msg-evil",
+            2_000,
+        )
+        .is_err());
+        // 4 newer conventions must not evict the active release branch.
+        for i in 1..=4 {
+            upsert(
+                &mut ledger,
+                scope(),
+                FactUpsert {
+                    category: FactCategory::Convention,
+                    key: format!("约定{i}"),
+                    value: format!("规范内容{i}"),
+                    branch: None,
+                    project_wide: true,
+                    ttl_days: None,
+                },
+                "owner",
+                "seed",
+                3_000 + i,
+            )
+            .unwrap();
+        }
+        let recalled = recall(&ledger, scope(), "请问", 4_000);
+        assert!(recalled.iter().any(|f| f.category == FactCategory::ReleaseBranch && f.key == "主线"));
+        assert_eq!(recalled.iter().filter(|f| f.category == FactCategory::Convention).count(), 3);
     }
 }

@@ -38,11 +38,12 @@ export async function attachTaskRoots(connection: string, roots: string[]): Prom
 }
 
 /** 只将宿主已关联的任务上下文交给开发会话。 */
-export async function taskParts(record: DingtalkRecord, binding: DingtalkBinding, config: Pick<DingtalkConfig, "defaultSkills">, roots: string[], savedContext?: DingtalkTaskContext, workspaces?: readonly DingtalkTaskWorkspace[]): Promise<{ systemPrompt: string; message: string; images?: DingtalkImage[]; skillPaths: string[] }> {
+export async function taskParts(record: DingtalkRecord, binding: DingtalkBinding, config: Pick<DingtalkConfig, "defaultSkills">, roots: string[], savedContext?: DingtalkTaskContext, workspaces?: readonly DingtalkTaskWorkspace[]): Promise<{ systemPrompt: string; message: string; images?: DingtalkImage[]; skillPaths: string[]; readRoots?: string[] }> {
   const [context, attachments] = await Promise.all([
     savedContext ?? dingtalkTaskContext(record.id),
     loadInboundAttachments(record),
   ]);
+  const readRoots = [...new Set((attachments?.files ?? []).map((f) => f.path.replace(/[\\/][^\\/]+$/, "")).filter(Boolean))];
   const projects: string[] = [];
   if (binding.includeGitlab) {
     // Supplementary metadata only. A non-Git root or an offline instance still has its local files.
@@ -63,10 +64,13 @@ export async function taskParts(record: DingtalkRecord, binding: DingtalkBinding
     ].filter(Boolean).join("\n\n"),
     images: attachments?.images,
     skillPaths: skills.map((skill) => skill.path),
+    ...(readRoots.length > 0 && { readRoots }),
   };
 }
 
-/** 主 root 的工作目录必须仍属于群绑定的项目；路径写法（尾斜杠、符号链接）可以不同。 */
-export function workspaceBelongsTo(workspace: DingtalkTaskWorkspace | undefined, project: string): boolean {
-  return Boolean(workspace && normalizeProjectPath(workspaceOwner(workspace)) === normalizeProjectPath(project));
+/** 任务工作目录必须属于群绑定项目的主仓或已配置的附加 root（支持多仓库子任务懒检出 `target_roots`）。 */
+export function workspaceBelongsTo(workspace: DingtalkTaskWorkspace | undefined, project: string, extraRoots: readonly string[] = []): boolean {
+  if (!workspace) return false;
+  const owner = normalizeProjectPath(workspaceOwner(workspace));
+  return [project, ...extraRoots].some((candidate) => normalizeProjectPath(candidate) === owner);
 }

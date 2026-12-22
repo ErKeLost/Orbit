@@ -20,6 +20,7 @@ import {
   dingtalkPersonalMemory,
   dingtalkSaveConfig,
   dingtalkSend,
+  dingtalkSendFiles,
   dingtalkStatus,
   type DingtalkBinding,
   type DingtalkConfig,
@@ -186,6 +187,7 @@ const adapter: InboxAdapter = {
   clear: dingtalkInboxClear,
   remove: dingtalkInboxRemove,
   send: dingtalkSend,
+  sendFiles: dingtalkSendFiles,
   settingsPage: "dingtalk",
   emptyList: (filter) => (filter === "waiting" ? "没有等你的回复" : filter === "open" ? "没有进行中的" : "还没有 @ 你的消息"),
   emptyDetail: (status, openSettings) =>

@@ -275,6 +275,11 @@ impl Record {
             || !self.parent_id.is_empty()
     }
 
+    /// 仍有未结束开发流转的记录（待运行/运行中/等确认），裁剪收件箱时才需要永久钉住；已发/已忽略的历史开发记录遵循上限裁剪。
+    pub(crate) fn has_active_development(&self) -> bool {
+        self.has_development() && status::is_open(&self.status)
+    }
+
     pub(crate) fn apply(&mut self, patch: RecordPatch) -> Result<(), String> {
         if let Some(next) = patch.status {
             if !status::is_known(&next) {

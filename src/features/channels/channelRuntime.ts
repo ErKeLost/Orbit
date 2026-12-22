@@ -10,7 +10,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { useWorkspace } from "../../lib/store";
-import { answerDialog, connectionOwningSession, connectionSnapshot, report, request, setSessionRoots, subscribeSessionEvents, subscribeSnapshot } from "../../lib/rpc";
+import { answerDialog, closeWorkspaceConnection, connectionOwningSession, connectionSnapshot, report, request, setSessionRoots, subscribeSessionEvents, subscribeSnapshot } from "../../lib/rpc";
 import { sendPrompt } from "../../lib/rpc-session";
 import { messagePlainText, type Event, type PiMessage, type RpcSessionState } from "../../lib/protocol";
 import { configuredExtraRoots, sessionPathKey } from "../../lib/projects";
@@ -35,6 +35,8 @@ type DraftTarget = {
   modelId?: string;
   readonly: boolean;
   singleTurnGuard?: boolean;
+  /** 仅允许只读访问的额外目录（例如本条来话下载到本机的钉钉附件目录）。 */
+  readRoots?: string[];
   bindingId: string;
 };
 
@@ -57,7 +59,7 @@ export type ChannelAdapter = {
   bindingSession: (bindingId: string, sessionPath: string) => Promise<unknown>;
   /** 起草前的准备：取上下文和配置，定在哪个目录开 会话、规范（系统提示）和这一条的数据（用户消息）各是什么。`timeoutSecs` 只对抖音有意义。 */
   routeTask?: (record: DingtalkRecord) => Promise<DingtalkTaskRoute>;
-  prepare: (record: DingtalkRecord, route?: DingtalkTaskRoute) => Promise<{ target: DraftTarget; systemPrompt?: string; prompt: string; images?: DingtalkImage[]; notes?: string[]; timeoutSecs?: number; capture?: DraftCapture; allowIgnore?: boolean; work?: DingtalkWorkItem[] }>;
+  prepare: (record: DingtalkRecord, route?: DingtalkTaskRoute) => Promise<{ target: DraftTarget; systemPrompt?: string; prompt: string; images?: DingtalkImage[]; notes?: string[]; timeoutSecs?: number; capture?: DraftCapture; allowIgnore?: boolean; allowGroupClarify?: boolean; work?: DingtalkWorkItem[] }>;
   /** 能不能自动发；null = 能，否则是原因（真正的闸在 Rust）。 */
   autoSendBlocker: (record: DingtalkRecord) => Promise<string | null>;
   /** 一条回复发出去之后的事（比如让 agent 整理这个群的记忆）；`run` 开一个只读的一次性会话。 */
@@ -101,7 +103,7 @@ export async function deliverReply(
   return { sentText: Boolean(body), sentFiles };
 }
 
-type InFlight = { record: DingtalkRecord; connectionId: string; timeoutSecs: number; stop: () => void; capture?: DraftCapture; allowIgnore?: boolean; route?: DingtalkTaskRoute; work?: DingtalkWorkItem[] };
+type InFlight = { record: DingtalkRecord; connectionId: string; timeoutSecs: number; stop: () => void; releaseBusy: () => void; capture?: DraftCapture; allowIgnore?: boolean; allowGroupClarify?: boolean; route?: DingtalkTaskRoute; work?: DingtalkWorkItem[] };
 
 /** Pi 进程退出或连接被关后快照就没了；只要快照还在且在线，这一轮就还可能收尾。 */
 function gone(snapshot: ReturnType<typeof connectionSnapshot>): string | null {
@@ -115,10 +117,10 @@ function gone(snapshot: ReturnType<typeof connectionSnapshot>): string | null {
  */
 export const extraRootsOf = configuredExtraRoots;
 
-/** 上只读 guard：工具收成 read/grep/find/ls，路径圈在项目（含附加 root）里。返回它有没有真的生效。 */
-async function armGuard(connectionId: string, cwd: string, roots: string[], once = false): Promise<boolean> {
+/** 上只读 guard：工具收成 read/grep/find/ls/git_archaeology，路径圈在项目（含附加 root 与入站附件只读目录）里。返回它有没有真的生效。 */
+async function armGuard(connectionId: string, cwd: string, roots: string[], once = false, readRoots: string[] = []): Promise<boolean> {
   try {
-    await request({ type: "prompt", message: `/gui-session-guard ${JSON.stringify({ level: "readonly", root: cwd, roots, ...(once && { once: true }) })}` }, 30_000, connectionId);
+    await request({ type: "prompt", message: `/gui-session-guard ${JSON.stringify({ level: "readonly", root: cwd, roots, ...(readRoots.length > 0 && { readRoots }), ...(once && { once: true }) })}` }, 30_000, connectionId);
     const status = connectionSnapshot(connectionId)?.statuses?.["gui-session-guard"];
     const guard = status ? JSON.parse(status) : null;
     return guard?.armed === true && guard.level === "readonly" && (!once || guard.once === true);
@@ -165,7 +167,7 @@ export class ChannelRuntime {
 
   private async start(claimed: DingtalkRecord, route?: DingtalkTaskRoute) {
     const { adapter } = this;
-    const { target, systemPrompt, prompt, images, notes: preparedNotes = [], timeoutSecs = 600, capture, allowIgnore, work } = await adapter.prepare(claimed, route);
+    const { target, systemPrompt, prompt, images, notes: preparedNotes = [], timeoutSecs = 600, capture, allowIgnore, allowGroupClarify, work } = await adapter.prepare(claimed, route);
     if (!target.cwd) throw new Error("这条来话还没有可起草的目录");
     const notes = [...claimed.notes, ...preparedNotes];
     const bindingKey = claimed.bindingId || claimed.id;
@@ -178,11 +180,11 @@ export class ChannelRuntime {
     let connectionId = target.sessionPath ? connectionOwningSession(target.sessionPath) : "";
     if (!connectionId) {
       try {
-        connectionId = await workspaceTabs.openBackground(target.cwd, target.sessionPath ? { sessionPath: target.sessionPath } : {});
+        connectionId = await workspaceTabs.openBackground(target.cwd, { ...(target.sessionPath ? { sessionPath: target.sessionPath } : {}), isolateModes: true });
       } catch (error) {
         if (!target.sessionPath) throw error;
         notes.push(`群的会话打不开，这一轮用了新会话：${describe(error)}`);
-        connectionId = await workspaceTabs.openBackground(target.cwd, {});
+        connectionId = await workspaceTabs.openBackground(target.cwd, { isolateModes: true });
       }
     }
     const state = await waitIdle(connectionId);
@@ -195,13 +197,16 @@ export class ChannelRuntime {
     if (adapter.source === "dingtalk") await setSessionRoots(roots, connectionId);
     else if (roots.length) await setSessionRoots(roots, connectionId).catch((error) => console.warn("channel: extra roots not attached", error));
     if (target.singleTurnGuard) temporaryGuardConnection = connectionId;
-    if (target.readonly && !(await armGuard(connectionId, target.cwd, roots, target.singleTurnGuard))) {
+    if (target.readonly && !(await armGuard(connectionId, target.cwd, roots, target.singleTurnGuard, target.readRoots))) {
       if (adapter.source === "dingtalk") throw new Error("钉钉只读保护未就绪，已停止本轮起草");
       notes.push("只读 guard 没有生效：这一轮 agent 没有被限制成只读");
     }
-    // 非只读 = 群配置的是「全部工具」：会话里被历史只读回合收窄掉的工具要补回来。
-    // 群会话是长期会话，Pi 按会话文件里的工具集恢复，不补就永远没有 bash。
+    // 非只读 = 群配置的是「全部工具」：先显式卸下可能残留的只读 guard，再补回会话里被历史只读回合收窄掉的工具。
     if (!target.readonly) {
+      const currentGuard = connectionSnapshot(connectionId)?.statuses?.["gui-session-guard"];
+      if (currentGuard && currentGuard.includes('"armed":true')) {
+        await request({ type: "prompt", message: '/gui-session-guard {"level":"off"}' }, 10_000, connectionId).catch(() => undefined);
+      }
       const added = await widenConfiguredTools(connectionId).catch((error) => {
         notes.push(`工具集没有跟「全部工具」对上：${describe(error)}`);
         return [];
@@ -225,6 +230,7 @@ export class ChannelRuntime {
       connectionId,
       timeoutSecs,
       allowIgnore,
+      allowGroupClarify,
       route,
       work,
       capture: file ? capture : undefined,
@@ -232,8 +238,8 @@ export class ChannelRuntime {
         window.clearTimeout(timer);
         unsubscribe();
         unsubscribeSnapshot();
-        unlock();
       },
+      releaseBusy: unlock,
     };
     // 轮询和历史加载都会改变 transcript.running。Pi 的 agent_settled 才覆盖自动重试的整轮。
     // 从本轮的 message_end 拿正文，续会话时也能把草稿限定在当前一轮。
@@ -267,7 +273,10 @@ export class ChannelRuntime {
       const submitted = await sendPrompt({ type: "prompt", message: prompt, ...(images?.length && { images }) }, connectionId, false);
       if (submitted?.disposition && submitted.disposition !== "started") throw new Error("Pi 没有开始起草");
     } catch (error) {
-      if (this.release(constructed)) throw error;
+      if (this.release(constructed)) {
+        constructed.releaseBusy();
+        throw error;
+      }
     }
     } catch (error) {
       // If the prompt never started, the extension will not see agent_settled.
@@ -364,6 +373,7 @@ export class ChannelRuntime {
       report(error);
       await this.adapter.update(entry.record.id, workerPatch(entry.record, failedTurn(this.adapter.source, describe(error)))).catch(() => undefined);
     } finally {
+      entry.releaseBusy();
       this.finishing--;
       void this.pump();
     }
@@ -410,18 +420,20 @@ export class ChannelRuntime {
       return;
     }
     const memoryWorth = parsed.memoryWorth ?? undefined;
-    if (dingtalk && parsed.learnedFacts?.length && adapter.learnFacts) {
-      void adapter.learnFacts(record, parsed.learnedFacts).catch((error) => console.warn("dingtalk: learn facts skipped", error));
-    }
     if (entry.route?.action === "retrospective" && parsed.action !== "answer" && parsed.action !== "owner_review") {
       await update(failedTurn(adapter.source, "这条消息是复盘和经验整理，请重新起草答复。"));
       return;
     }
     if ((entry.route?.action === "progress" && parsed.action === "retry_mr") ||
-      ((entry.route?.action === "progress" || entry.route?.action === "review") && (parsed.action === "develop" || parsed.action === "workflow"))) {
+      ((entry.route?.action === "progress" || entry.route?.action === "review")
+        && (parsed.action === "develop" || parsed.action === "workflow" || parsed.action === "continue_task" || parsed.action === "multi_dispatch"))) {
       const error = entry.route.action === "review" ? entry.route.reason : "这条消息询问原任务的进度，需要核对后回复";
       await update(failedTurn(adapter.source, error));
       return;
+    }
+    if (dingtalk && parsed.learnedFacts?.length && adapter.learnFacts
+      && !parsed.warnings.length && parsed.action !== "ignore" && parsed.action !== "owner_review") {
+      void adapter.learnFacts(record, parsed.learnedFacts).catch((error) => console.warn("dingtalk: learn facts skipped", error));
     }
     if (planning && parsed.action !== "workflow" && parsed.action !== "owner_review") {
       parsed.warnings.push("这件流程任务仍需决定适用阶段");
@@ -488,7 +500,7 @@ export class ChannelRuntime {
       confidence: parsed.confidence,
       needsHuman,
       memoryWorth,
-      ...(parsed.action === "propose_plan" && {
+      ...(parsed.action === "propose_plan" && entry.allowGroupClarify !== false && {
         awaitingConfirm: true,
         ...(parsed.baseBranch && { requestedBaseBranch: parsed.baseBranch }),
         ...(parsed.targetBranch && { requestedTargetBranch: parsed.targetBranch }),
@@ -561,31 +573,35 @@ export type IsolatedRunner = (turn: IsolatedTurn) => Promise<string>;
  * 返回最后一条回复的文本。会话留在侧栏里，出问题能点进去看。
  */
 export async function isolatedTurn(turn: IsolatedTurn): Promise<string> {
-  const connectionId = await workspaceTabs.openBackground(turn.cwd, {});
-  if (turn.provider) await applySessionProvider(connectionId, turn.provider, connectionSnapshot(connectionId)?.state?.model, false, turn.modelId);
-  const roots = extraRootsOf(turn.cwd);
-  if (roots.length) await setSessionRoots(roots, connectionId).catch((error) => console.warn("channel: extra roots not attached", error));
-  if (turn.readonly && !(await armGuard(connectionId, turn.cwd, roots))) throw new Error("只读保护未就绪，已停止");
-  if (!(await armContext(connectionId, turn.systemPrompt))) throw new Error("规范没有装进系统提示，已停止");
-  const file = connectionSnapshot(connectionId)?.state?.sessionFile;
-  return new Promise<string>((resolve, reject) => {
-    let assistant: PiMessage | undefined;
-    const unsubscribe = subscribeSessionEvents(connectionId, ({ sessionFile, event }) => {
-      if (file && sessionPathKey(sessionFile) !== sessionPathKey(file)) return;
-      if (event.type === "message_end" && event.message?.role === "assistant") assistant = event.message;
-      if (event.type === "agent_settled") {
-        clearTimeout(timer);
+  const connectionId = await workspaceTabs.openBackground(turn.cwd, { isolateModes: true });
+  try {
+    if (turn.provider) await applySessionProvider(connectionId, turn.provider, connectionSnapshot(connectionId)?.state?.model, false, turn.modelId);
+    const roots = extraRootsOf(turn.cwd);
+    if (roots.length) await setSessionRoots(roots, connectionId).catch((error) => console.warn("channel: extra roots not attached", error));
+    if (turn.readonly && !(await armGuard(connectionId, turn.cwd, roots))) throw new Error("只读保护未就绪，已停止");
+    if (!(await armContext(connectionId, turn.systemPrompt))) throw new Error("规范没有装进系统提示，已停止");
+    const file = connectionSnapshot(connectionId)?.state?.sessionFile;
+    return await new Promise<string>((resolve, reject) => {
+      let assistant: PiMessage | undefined;
+      const unsubscribe = subscribeSessionEvents(connectionId, ({ sessionFile, event }) => {
+        if (file && sessionPathKey(sessionFile) !== sessionPathKey(file)) return;
+        if (event.type === "message_end" && event.message?.role === "assistant") assistant = event.message;
+        if (event.type === "agent_settled") {
+          clearTimeout(timer);
+          unsubscribe();
+          if (event.aborted || assistant?.stopReason !== "stop") reject(new Error(assistant?.errorMessage || "这一轮没有完成，可在侧栏的会话里查看"));
+          else resolve(messagePlainText(assistant));
+        }
+      });
+      const timer = setTimeout(() => {
         unsubscribe();
-        if (event.aborted || assistant?.stopReason !== "stop") reject(new Error(assistant?.errorMessage || "这一轮没有完成，可在侧栏的会话里查看"));
-        else resolve(messagePlainText(assistant));
-      }
+        reject(new Error(`agent 在 ${turn.timeoutSecs ?? 300} 秒内没有答完，会话还在侧栏里跑着`));
+      }, (turn.timeoutSecs ?? 300) * 1000);
+      void sendPrompt({ type: "prompt", message: turn.prompt }, connectionId, false).catch(reject);
     });
-    const timer = setTimeout(() => {
-      unsubscribe();
-      reject(new Error(`agent 在 ${turn.timeoutSecs ?? 300} 秒内没有答完，会话还在侧栏里跑着`));
-    }, (turn.timeoutSecs ?? 300) * 1000);
-    void sendPrompt({ type: "prompt", message: turn.prompt }, connectionId, false).catch(reject);
-  });
+  } finally {
+    void closeWorkspaceConnection(connectionId, "一次性后台会话结束").catch(() => undefined);
+  }
 }
 
 /** 挂在 App 上一次；只在桌面窗口里干活（手机没有 Pi 连接）。 */

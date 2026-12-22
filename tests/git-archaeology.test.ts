@@ -95,5 +95,9 @@ describe("git_archaeology read-only cross-branch forensics", () => {
     expect(evaluateToolCall("git_archaeology", { op: "branches", repo: root }, policy)).toEqual({ block: false })
     expect(evaluateToolCall("git_archaeology", { op: "read_at_ref", repo: root, ref: "master", path: ".env" }, policy).block).toBe(true)
     expect(evaluateToolCall("git_archaeology", { op: "branches", repo: tmpdir() }, policy).block).toBe(true)
+    expect(evaluateToolCall("git_archaeology", { op: "branches", repo: root, fetch: true }, policy).block).toBe(true)
+
+    const skippedFetch = executeGitArchaeology({ op: "branches", fetch: true }, root, { allowFetch: false })
+    expect(skippedFetch).toContain("只读保护下已跳过远端 fetch")
   })
 })

@@ -58,7 +58,7 @@ export function resolveSkills(names: readonly string[], catalog: readonly Dingta
 export function autoSendBlocker(
   config: DingtalkConfig,
   binding: DingtalkBinding | undefined,
-  record: Pick<DingtalkRecord, "needsHuman" | "confidence" | "cwd" | "conversationId" | "status" | "ownerProfile" | "deliveryUncertain">,
+  record: Pick<DingtalkRecord, "needsHuman" | "confidence" | "cwd" | "conversationId" | "status" | "ownerProfile" | "deliveryUncertain" | "assignment">,
 ): string | null {
   if (!binding) return "这个群的绑定已经删除";
   if (!binding.enabled || binding.cwd !== record.cwd || binding.conversationId !== record.conversationId) return "这个群的项目绑定已变更";
@@ -67,7 +67,8 @@ export function autoSendBlocker(
   if (record.status !== "drafted") return "这条消息没有待发送的完整草稿";
   if (effectiveMode(config, binding) !== "auto") return "这个群没有开启自动回复";
   if (record.needsHuman) return "agent 判断这条需要你本人处理";
-  if (record.confidence == null || record.confidence < config.minConfidence) return `把握 ${(record.confidence ?? 0) * 100 | 0}% 不够（阈值 ${Math.round(config.minConfidence * 100)}%）`;
+  const workflowAutoSend = Boolean(record.assignment?.finished && record.assignment.autoSend);
+  if (!workflowAutoSend && (record.confidence == null || record.confidence < config.minConfidence)) return `把握 ${(record.confidence ?? 0) * 100 | 0}% 不够（阈值 ${Math.round(config.minConfidence * 100)}%）`;
   return null;
 }
 
@@ -560,9 +561,24 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication"
   const workflows: string[] = [];
   const taskSpecs: string[] = [];
   const learnedFacts: string[] = [];
+  // 只扫描正文之前的表头区：遇到表头之后的空行（或非表头正文行）立即停止，防止正文引用/示例里的 `FACT_LEARN:` 或 `REPLY_ACTION:` 伪造指令头。
+  let sawHeader = false;
   for (const line of source.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (sawHeader) break;
+      continue;
+    }
     const match = sendHeader(line);
-    if (!match) continue;
+    if (!match) {
+      if (HEADER_LINE.test(line)) {
+        sawHeader = true;
+        continue;
+      }
+      if (sawHeader) break;
+      continue;
+    }
+    sawHeader = true;
     const key = match[1].toUpperCase();
     const value = match[2].toLowerCase();
     if (key === "CONFIDENCE") scores.push(value);
