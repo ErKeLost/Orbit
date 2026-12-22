@@ -57,7 +57,7 @@ export async function taskParts(record: DingtalkRecord, binding: DingtalkBinding
   return {
     systemPrompt: withEvolvedSkills(buildDevelopmentSystemPrompt(skills, workspaces, Boolean(record.taskOriginId)), context.evolvedSkills),
     message: [
-      buildDevelopmentMessage({ ...record, quoted: context.quoted }, binding.taskInstructions, projects, context.thread, context.recentTask, workspaces),
+      buildDevelopmentMessage({ ...record, quoted: context.quoted, taskBrief: context.taskBrief || record.taskBrief }, binding.taskInstructions, projects, context.thread, context.recentTask, workspaces),
       ...(attachments?.lines ?? []),
       attachmentSection(attachments?.files),
       attachments?.notice,

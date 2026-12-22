@@ -165,6 +165,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       teamFacts: memory?.teamFacts,
       repoBranches: memory?.repoBranches,
       awaitingPlans: statusOnly ? undefined : memory?.awaitingPlans,
+      lastError: memory?.lastError,
       historyReviews: memory?.historyReviews,
       context: memory?.context ?? [],
       thread: memory?.thread,

@@ -233,6 +233,12 @@ export type DingtalkEmployeeAction =
 
 type MemoryReceiptItem = { sourceId: string; kind: string; title: string };
 
+export type DingtalkBaseBranchPrompt = {
+  requested: string;
+  defaultBranch?: string;
+  candidates?: string[];
+};
+
 export type DingtalkRecord = {
   id: string;
   eventKey: string;
@@ -260,6 +266,9 @@ export type DingtalkRecord = {
   targetRoots?: string[];
   requestedBaseBranch?: string;
   requestedTargetBranch?: string;
+  baseBranchPrompt?: DingtalkBaseBranchPrompt;
+  taskBrief?: string;
+  lastError?: string;
   awaitingConfirm?: boolean;
   /** 开发会话开工、收工时项目所在的分支。 */
   taskBranch?: string;
@@ -298,6 +307,7 @@ export type DingtalkRecordPatch = {
   orbitOnly?: true;
   requestedBaseBranch?: string;
   requestedTargetBranch?: string;
+  taskBrief?: string;
   targetRoots?: string[];
   awaitingConfirm?: boolean;
   status?: DingtalkStatus;
@@ -468,6 +478,7 @@ export type DingtalkMemoryRecall = {
   teamFacts?: DingtalkTeamFact[];
   repoBranches?: DingtalkRepoBranches[];
   awaitingPlans?: DingtalkAwaitingPlan[];
+  lastError?: string;
   historyReviews?: string[];
   persona?: DingtalkPersona;
   lessons?: DingtalkLearnedHit[];
@@ -556,9 +567,9 @@ export const dingtalkUpsertTeamFact = (bindingId: string, fact: DingtalkTeamFact
   invoke<DingtalkTeamFact>("dingtalk_team_facts", { action: { op: "upsert", bindingId, fact } });
 export const dingtalkRemoveTeamFact = (id: string) =>
   invoke<{ removed: boolean }>("dingtalk_team_facts", { action: { op: "remove", id } });
-export const dingtalkTaskPrepare = (id: string, expectedDraftRun?: string, extraRoots?: string[], baseBranch?: string) =>
-  invoke<DingtalkPreparedTask>("dingtalk_task_prepare", { id, ...(expectedDraftRun && { expectedDraftRun }), extraRoots: extraRoots ?? [], ...(baseBranch && { baseBranch }) });
-export type DingtalkTaskContext = { quoted: string; thread: DingtalkThreadTurn[]; recentTask?: DingtalkThreadTurn | null; evolvedSkills?: DingtalkEvolvedSkill[] };
+export const dingtalkTaskPrepare = (id: string, expectedDraftRun?: string, extraRoots?: string[], baseBranch?: string, confirmedBase?: boolean) =>
+  invoke<DingtalkPreparedTask>("dingtalk_task_prepare", { id, ...(expectedDraftRun && { expectedDraftRun }), extraRoots: extraRoots ?? [], ...(baseBranch && { baseBranch }), ...(confirmedBase && { confirmedBase }) });
+export type DingtalkTaskContext = { quoted: string; taskBrief?: string; thread: DingtalkThreadTurn[]; recentTask?: DingtalkThreadTurn | null; evolvedSkills?: DingtalkEvolvedSkill[] };
 export const dingtalkTaskContext = (id: string, expectedDraftRun?: string) =>
   invoke<DingtalkTaskContext>("dingtalk_task_context", { id, expectedDraftRun });
 export const dingtalkTaskRetryMr = (id: string, expectedDraftRun: string, roots: string[], intent: DingtalkPublicationIntent) =>

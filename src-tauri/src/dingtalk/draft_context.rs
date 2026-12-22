@@ -377,14 +377,27 @@ pub(crate) fn awaiting_plans(record: &Record, inbox: &[Record], now_ms: i64) -> 
 }
 
 pub(crate) fn work(record: &Record, inbox: &[Record], quoted_task: Option<&str>) -> Vec<WorkItem> {
+    const FAILED_DISPATCH_WINDOW_MS: i64 = 6 * 60 * 60 * 1000;
     let scope = Scope::from(record);
+    let is_recent_failed_dispatch = |other: &Record| {
+        !other.has_development()
+            && other.assignment.is_none()
+            && !other.owner_command
+            && other.orbit_only
+            && matches!(other.status.as_str(), status::NEEDS_YOU | status::FAILED)
+            && !other.error.trim().is_empty()
+            && record.received_at.saturating_sub(other.received_at) <= FAILED_DISPATCH_WINDOW_MS
+    };
     let mut items: Vec<_> = inbox
         .iter()
         .filter(|other| other.id != record.id && other.binding_id == record.binding_id
-            && (other.has_development() || other.assignment.is_some())
+            && (other.has_development() || other.assignment.is_some() || is_recent_failed_dispatch(other))
             && scope.matches(&other.owner_profile, &other.cwd, &other.conversation_id))
         .filter_map(|other| {
-            let state = if let Some(assignment) = &other.assignment {
+            let failed_dispatch = is_recent_failed_dispatch(other);
+            let state = if failed_dispatch {
+                "开单失败（未执行）"
+            } else if let Some(assignment) = &other.assignment {
                 if assignment.finished {
                     if other.status == status::SENT { "流程已回复" } else { "流程待确认" }
                 } else if !assignment.waiting.is_empty() {
@@ -414,7 +427,9 @@ pub(crate) fn work(record: &Record, inbox: &[Record], quoted_task: Option<&str>)
             let workflow_summary = other.assignment.as_ref().and_then(|work| {
                 work.history.last().map(|last| format!("流程「{}」阶段「{}」：{}", work.flow, last.stage, chars(last.text.trim(), 140)))
             });
-            let reply_text = if other.status == status::SENT {
+            let reply_text = if failed_dispatch {
+                format!("未开单，原因：{}", chars(other.error.trim(), 160))
+            } else if other.status == status::SENT {
                 chars(other.reply.trim(), 200)
             } else if !other.draft.trim().is_empty() {
                 chars(other.draft.trim(), 200)

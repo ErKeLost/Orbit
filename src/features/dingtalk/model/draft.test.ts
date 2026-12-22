@@ -583,3 +583,33 @@ test("Digital Employee 2.0 prompt includes teamFacts, repoBranches, awaitingPlan
   expect(devSys).toContain("git branch -m");
   expect(describeWorkspaces(ws)).toContain("基于 release/4.35（abcdef12），MR 目标：dev");
 });
+
+test("draft prompt guards against false duplicate claims and forwards converged taskBrief to development", () => {
+  const sys = buildDraftSystemPrompt({ group: "测试2027", readonly: true, maxChars: 1200 });
+  expect(sys).toContain("开单失败（未执行）");
+  expect(sys).toContain("绝不代表开单成功");
+
+  const draftMsg = buildDraftMessage({
+    sender: "俞波",
+    text: "我说的这个",
+    quoted: "",
+    context: [],
+    lastError: "无法从本条需求核实指定的基线分支",
+    work: [
+      { id: "r1", ask: "我说的这个", sender: "俞波", state: "开单失败（未执行）", reply: "未开单，原因：基线冲突", receivedAt: Date.now() - 60_000 },
+    ],
+  });
+  expect(draftMsg).toContain("【上次处理结果（重要）】");
+  expect(draftMsg).toContain("切勿误以为上一轮已经开过单");
+  expect(draftMsg).toContain("开单失败（未执行）");
+  expect(draftMsg).toContain("未开单，原因：基线冲突");
+  expect(draftMsg).not.toContain("草稿：未开单");
+
+  const devMsg = buildDevelopmentMessage({
+    text: "@俞波[图片]我说的这个",
+    quoted: "",
+    taskBrief: "调整 MessageItem.vue 用户气泡与发送时间戳间距，用 margin/padding 兼容 Chrome 69",
+  });
+  expect(devMsg).toContain("【起草阶段理解的需求要点】");
+  expect(devMsg).toContain("MessageItem.vue");
+});

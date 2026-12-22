@@ -17,6 +17,17 @@ pub(crate) const MODE_AUTO: &str = "auto";
 pub(crate) const SOURCE_DINGTALK: &str = "dingtalk";
 pub(crate) const SOURCE_DOUYIN: &str = "douyin";
 
+/// 当模型建议的基线分支无法自动核实时，保留候选分支供 Orbit 收件箱一键选分支开工。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BaseBranchPrompt {
+    pub requested: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Record {
@@ -71,6 +82,15 @@ pub struct Record {
     /// MR 合入的目标分支（允许与切出基线 `requested_base_branch` 分离，例如从某特性分支切出、合回 dev）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) requested_target_branch: Option<String>,
+    /// 当模型建议的基线分支无法自动核实时，向界面提供一键确认候选分支。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch_prompt: Option<BaseBranchPrompt>,
+    /// 起草阶段结合跨轮上下文与截图收敛出的内部需求要点（不发群，仅透传给开发会话承接）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) task_brief: String,
+    /// 本条记录上一次开单/处理失败原因（点击「重新处理」时保留，防止长会话脑补上一轮已成功开单）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) last_error: String,
     /// 多仓库项目中本任务单元实际需要检出 Worktree 的目标 root 子集；为空表示按全部绑定 root 处理。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) target_roots: Vec<String>,
@@ -202,6 +222,9 @@ impl Default for Record {
             task_origin_id: String::new(),
             requested_base_branch: None,
             requested_target_branch: None,
+            base_branch_prompt: None,
+            task_brief: String::new(),
+            last_error: String::new(),
             target_roots: Vec::new(),
             parent_id: String::new(),
             sub_task_ids: Vec::new(),
@@ -249,6 +272,7 @@ pub struct RecordPatch {
     pub orbit_only: Option<bool>,
     pub requested_base_branch: Option<String>,
     pub requested_target_branch: Option<String>,
+    pub task_brief: Option<String>,
     pub target_roots: Option<Vec<String>>,
     pub awaiting_confirm: Option<bool>,
     pub status: Option<String>,
@@ -314,6 +338,9 @@ impl Record {
         }
         if let Some(awaiting) = patch.awaiting_confirm {
             self.awaiting_confirm = awaiting;
+        }
+        if let Some(brief) = patch.task_brief {
+            self.task_brief = brief.trim().chars().take(2000).collect();
         }
         Ok(())
     }

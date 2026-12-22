@@ -378,8 +378,18 @@ pub(crate) fn recall(facts: &[TeamFact], scope: memory::Scope<'_>, query: &str, 
     always
 }
 
-/// 返回本群当前生效的发版/基线分支事实（供 `tasks.rs` 校验领导口语指代的发版分支）；本群词条优先覆盖跨群 `*` 词条。
-pub(crate) fn active_release_branches(facts: &[TeamFact], scope: memory::Scope<'_>, now_ms: i64) -> Vec<(String, String)> {
+/// 带权威等级的活跃发版/主线分支事实，供 `base_branch` 三层决策引擎按信任度分级核验。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReleaseBranchFact {
+    pub key: String,
+    pub value: String,
+    pub branch: String,
+    pub authority: String,
+    pub group_exact: bool,
+}
+
+/// 返回本群当前生效的发版/基线分支事实（本群词条优先覆盖跨群 `*` 词条）。
+pub(crate) fn active_release_branch_facts(facts: &[TeamFact], scope: memory::Scope<'_>, now_ms: i64) -> Vec<ReleaseBranchFact> {
     let mut scoped: Vec<&TeamFact> = facts
         .iter()
         .filter(|f| f.is_active(now_ms) && f.matches_scope(scope) && f.category == FactCategory::ReleaseBranch)
@@ -398,7 +408,13 @@ pub(crate) fn active_release_branches(facts: &[TeamFact], scope: memory::Scope<'
         }
         seen.push(norm);
         if let Some(branch) = &f.branch {
-            out.push((f.key.clone(), branch.clone()));
+            out.push(ReleaseBranchFact {
+                key: f.key.clone(),
+                value: f.value.clone(),
+                branch: branch.clone(),
+                authority: f.authority.clone(),
+                group_exact: f.conversation_id == scope.group,
+            });
         }
     }
     out

@@ -216,6 +216,9 @@ pub struct Recall {
     /// 本群正在等待群友/领导确认的排查方案（`propose_plan` / `clarify`）。
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub(crate) awaiting_plans: Vec<super::draft_context::AwaitingPlan>,
+    /// 本条记录上一次尝试处理/开单时的失败原因（重新处理时提醒长会话，绝不误判为已开单）。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub last_error: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub history_reviews: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

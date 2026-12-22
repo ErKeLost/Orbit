@@ -1,4 +1,5 @@
-use super::task_route::{continuation_origin, mentions_branch};
+use super::base_branch;
+use super::task_route::continuation_origin;
 use super::*;
 use crate::dingtalk::development::{PreparedTask, ProjectSession, PublicationDraft, Task, TaskWorkspace};
 use crate::gitlab::{task_mr::Repository, GitlabConfig};
@@ -28,64 +29,34 @@ pub struct SubTaskSpec {
     pub depends_on: Option<usize>,
 }
 
-/// 核实模型选出的基线分支：
-/// 1) 若原文或引用明确写出完整分支名，直接通过；
-/// 2) 若原文已经显式写了另一条完整分支（如 `release/qa`），拒绝把其中的片段（如 `qa`）当独立分支；
-/// 3) 支持匹配群内 L2 活跃发版分支事实（如「当前封版分支 -> release/4.35」）；
-/// 4) 支持将口语版本简称（如「35 分支」「4.35」）唯一映射到仓库中真实存在的分支。
+/// 兼容测试辅助：委托给 `base_branch::resolve` 核实模型选出的基线分支是否直接被认可（不含安全降级）。
+#[cfg(test)]
 pub(super) fn is_requested_base_with_context(
     record: &Record,
     branch: &str,
     release_branches: &[(String, String)],
     repo_branches: &[String],
 ) -> bool {
-    if !model::valid_branch_name(branch) || branch == "HEAD" {
-        return false;
-    }
-    if mentions_branch(&record.text, branch) || mentions_branch(&record.quoted, branch) {
-        return true;
-    }
-    // 若原文已点名另一条包含该名字的更长分支（例如原文写了 `release/qa`，却传入 `qa`），严格拒绝。
-    let text = &record.text;
-    if text.contains(&format!("/{branch}")) || text.contains(&format!("{branch}/")) {
-        return false;
-    }
-    let lower_text = text.to_lowercase();
-    let mentions_release_cue = ["发版", "封版", "版本", "热修", "线上", "hotfix", "release", "alpha", "内测"]
+    let facts_list: Vec<facts::ReleaseBranchFact> = release_branches
         .iter()
-        .any(|cue| lower_text.contains(cue));
-    if release_branches.iter().any(|(key, fact_branch)| {
-        fact_branch == branch
-            && (mentions_release_cue
-                || (!key.trim().is_empty() && lower_text.contains(&key.trim().to_lowercase())))
-    }) {
-        return true;
-    }
-    // 口语版本/后缀唯一匹配：例如原文说「合到 4.35 分支」且仓库中唯一匹配的真实分支是 `release/4.35`。
-    if repo_branches.iter().any(|b| b == branch) {
-        if let Some(tail) = branch.rsplit('/').next().filter(|t| t.len() >= 2) {
-            let matches_text = mentions_branch(text, tail)
-                || (tail.chars().any(|c| c.is_ascii_digit()) && text.contains(tail));
-            if matches_text {
-                let unique = repo_branches
-                    .iter()
-                    .filter(|candidate| {
-                        candidate.rsplit('/').next().is_some_and(|t| t == tail)
-                    })
-                    .count()
-                    == 1;
-                if unique {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-#[cfg(test)]
-pub(super) fn is_requested_base(record: &Record, branch: &str) -> bool {
-    is_requested_base_with_context(record, branch, &[], &[])
+        .map(|(key, fact_branch)| facts::ReleaseBranchFact {
+            key: key.clone(),
+            value: String::new(),
+            branch: fact_branch.clone(),
+            authority: "verified".into(),
+            group_exact: true,
+        })
+        .collect();
+    let ctx = base_branch::Context {
+        record,
+        configured_base: None,
+        repo_default_branch: None,
+        repo_branches,
+        release_facts: &facts_list,
+        awaiting_plans: &[],
+        recent_sender_texts: &[],
+    };
+    matches!(base_branch::resolve(branch, &ctx), base_branch::Resolution::Accepted { .. })
 }
 
 pub(super) fn scoped_record<'a>(inner: &'a Inner, id: &str, owner: &str) -> Result<&'a Record, String> {
@@ -350,18 +321,46 @@ impl Core {
         })
     }
 
-    pub(crate) fn prepare_project_session(&self, id: &str, run: Option<&str>, extra_roots: &[String], base_branch: Option<&str>) -> Result<PreparedTask, String> {
-        self.prepare_project_session_with_base(&crate::session_worktrees::storage()?, id, run, extra_roots, base_branch)
+    pub(crate) fn prepare_project_session(
+        &self,
+        id: &str,
+        run: Option<&str>,
+        extra_roots: &[String],
+        base_branch: Option<&str>,
+        confirmed_base: bool,
+    ) -> Result<PreparedTask, String> {
+        self.prepare_project_session_inner(
+            &crate::session_worktrees::storage()?,
+            id,
+            run,
+            extra_roots,
+            base_branch,
+            confirmed_base,
+        )
     }
 
     #[cfg(test)]
     pub(super) fn prepare_project_session_in(&self, storage: &Path, id: &str, run: Option<&str>, extra_roots: &[String]) -> Result<PreparedTask, String> {
-        self.prepare_project_session_with_base(storage, id, run, extra_roots, None)
+        self.prepare_project_session_inner(storage, id, run, extra_roots, None, false)
     }
 
+    #[cfg(test)]
     pub(super) fn prepare_project_session_with_base(&self, storage: &Path, id: &str, run: Option<&str>, extra_roots: &[String], base_branch: Option<&str>) -> Result<PreparedTask, String> {
+        self.prepare_project_session_inner(storage, id, run, extra_roots, base_branch, false)
+    }
+
+    pub(super) fn prepare_project_session_inner(
+        &self,
+        storage: &Path,
+        id: &str,
+        run: Option<&str>,
+        extra_roots: &[String],
+        base_branch: Option<&str>,
+        confirmed_base: bool,
+    ) -> Result<PreparedTask, String> {
         let claim = self.claim_task(id, run)?;
-        let base_branch = base_branch.or(claim.record.requested_base_branch.as_deref());
+        let owner_confirmed = run.is_none() && confirmed_base;
+        let requested_base = base_branch.or(claim.record.requested_base_branch.as_deref());
         let target_branch = claim.record.requested_target_branch.as_deref();
         let all_roots = Self::task_roots(&claim.record.cwd, extra_roots)?;
         // 多仓库懒检出：若子任务显式指定了 `target_roots`，仅在指定且属于本项目允许集合的 root 上创建 Worktree。
@@ -381,23 +380,60 @@ impl Core {
                 .collect();
             if filtered.is_empty() { all_roots.clone() } else { filtered }
         };
-        if let Some(branch) = base_branch {
-            // 子任务（`parent_id` 非空）已由规划阶段核验；普通消息同时支持原文、L2 活跃发版事实及仓库口语唯一别名。
-            if claim.record.parent_id.is_empty() {
-                let release_branches = {
-                    let inner = self.lock();
-                    facts::active_release_branches(&inner.facts, memory::Scope::from(&claim.record), now_ms())
-                };
-                let repo_branches: Vec<String> = roots
-                    .iter()
-                    .filter_map(|dir| draft_context::discover_repo_branches(dir, None))
-                    .flat_map(|info| info.branches)
-                    .collect();
-                if !is_requested_base_with_context(&claim.record, branch, &release_branches, &repo_branches) {
-                    return Err("无法从本条需求核实指定的基线分支，请在 Orbit 中确认。".into());
+        let now = now_ms();
+        let (release_facts, awaiting_plans, recent_texts, configured_primary) = {
+            let inner = self.lock();
+            let configured = inner.config.binding(&claim.record.binding_id)
+                .and_then(|b| roots.first().and_then(|r| b.base_branch_for(r)))
+                .map(str::to_owned);
+            (
+                facts::active_release_branch_facts(&inner.facts, memory::Scope::from(&claim.record), now),
+                draft_context::awaiting_plans(&claim.record, &inner.inbox, now),
+                base_branch::recent_sender_texts(&claim.record, &inner.inbox),
+                configured,
+            )
+        };
+        let discovered: Vec<draft_context::RepoBranches> = roots
+            .iter()
+            .filter_map(|dir| draft_context::discover_repo_branches(dir, None))
+            .collect();
+        let primary_default = discovered.first().map(|info| info.default_branch.as_str()).filter(|s| !s.is_empty());
+        let repo_branches: Vec<String> = discovered.iter().flat_map(|info| info.branches.iter().cloned()).collect();
+        let mut prep_notes = Vec::new();
+        let resolved_base: Option<String> = if let Some(branch) = requested_base {
+            if owner_confirmed {
+                let trimmed = branch.trim();
+                if !model::valid_branch_name(trimmed) || trimmed == "HEAD" {
+                    return Err(format!("所选基线分支名无效：{trimmed}"));
                 }
+                Some(trimmed.to_owned())
+            } else if claim.record.parent_id.is_empty() {
+                let ctx = base_branch::Context {
+                    record: &claim.record,
+                    configured_base: configured_primary.as_deref(),
+                    repo_default_branch: primary_default,
+                    repo_branches: &repo_branches,
+                    release_facts: &release_facts,
+                    awaiting_plans: &awaiting_plans,
+                    recent_sender_texts: &recent_texts,
+                };
+                match base_branch::resolve(branch, &ctx) {
+                    base_branch::Resolution::Accepted { branch: resolved, .. } => Some(resolved),
+                    base_branch::Resolution::FallbackToDefault { fallback, reason, .. } => {
+                        prep_notes.push(reason);
+                        Some(fallback)
+                    }
+                    base_branch::Resolution::NeedsConfirmation { message, .. } => {
+                        return Err(message);
+                    }
+                }
+            } else {
+                Some(branch.to_owned())
             }
-        }
+        } else {
+            None
+        };
+        let fact_default = base_branch::default_from_facts(&release_facts, &repo_branches);
         let (branches, continuation, stacked_branches) = {
             let inner = self.lock();
             let binding = inner.config.binding(&claim.record.binding_id).ok_or("找不到群绑定")?;
@@ -410,8 +446,13 @@ impl Core {
                 }
             }
             let branches: Vec<_> = roots.iter().enumerate().map(|(index, root)| {
-                if index == 0 || !claim.record.target_roots.is_empty() {
-                    base_branch.or_else(|| binding.base_branch_for(root))
+                if index == 0 {
+                    resolved_base
+                        .as_deref()
+                        .or_else(|| binding.base_branch_for(root))
+                        .or(fact_default.as_deref())
+                } else if !claim.record.target_roots.is_empty() {
+                    resolved_base.as_deref().or_else(|| binding.base_branch_for(root))
                 } else {
                     binding.base_branch_for(root)
                 }
@@ -444,7 +485,7 @@ impl Core {
             };
             (branches, continuation, stacked_branches)
         };
-        let mut notes = Vec::new();
+        let mut notes = prep_notes;
         let _gate = crate::session_worktree_remove::checkout_lock(&crate::git::expand_home(&claim.record.cwd));
         let _checkout = _gate.read().map_err(|e| e.to_string())?;
         let saved = continuation.as_ref().map(|task| &task.workspaces).or(claim.record.task_workspaces.as_ref());
@@ -561,6 +602,12 @@ impl Core {
                     row.task_session = Some(session.clone());
                     row.task_workspaces = Some(workspaces.clone());
                     row.task_started_at = Some(now_ms());
+                    row.base_branch_prompt = None;
+                    row.last_error.clear();
+                    if owner_confirmed {
+                        row.requested_base_branch = resolved_base.clone();
+                        row.error.clear();
+                    }
                     row.notes.extend(notes);
                 }) {
                     for wt in &newly_created_worktrees {
@@ -798,6 +845,8 @@ impl Core {
             row.needs_human = false;
             row.confidence = Some(confidence);
             row.development_completed = true;
+            row.base_branch_prompt = None;
+            row.last_error.clear();
             row.draft = reply.trim().to_owned();
             if let Some(basis) = basis.map(str::trim).filter(|text| !text.is_empty()) {
                 row.notes.push(format!("依据：{basis}"));

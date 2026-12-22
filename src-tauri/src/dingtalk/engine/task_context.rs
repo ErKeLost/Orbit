@@ -12,6 +12,8 @@ static WEB_URL: LazyLock<Regex> =
 #[serde(rename_all = "camelCase")]
 pub struct TaskContext {
     quoted: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    task_brief: String,
     thread: Vec<draft_context::Turn>,
     recent_task: Option<draft_context::Turn>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -153,6 +155,7 @@ impl Core {
                 .by_message(&record.quoted_message_id)
                 .map(draft_context::review_notice)
                 .unwrap_or_else(|| record.quoted.clone()),
+            task_brief: record.task_brief.clone(),
             thread: draft_context::turns(
                 record,
                 &inner.inbox,

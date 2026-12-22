@@ -641,3 +641,42 @@ test("回复先发正文再补附件，正文失败就不发附件", async () =>
   expect(order).toEqual([]);
   expect(adapter.sendFiles).toHaveBeenCalledTimes(2);
 });
+
+test("develop forwards converged taskBrief and stops cleanly when host pauses for base branch confirmation", async () => {
+  const run = await start("dingtalk", { auto: true });
+  run.update.mockImplementationOnce(async (_id, patch) => ({
+    ...run.record(),
+    ...patch,
+    requestedBaseBranch: "dev",
+  }));
+  assistant("stop", "CONFIDENCE: 0.9\nREPLY_ACTION: develop\nBASE_BRANCH: qa\n依据：MessageItem.vue:1094\n\n调大用户气泡与时间戳间距。");
+  emit({ type: "agent_settled" });
+  await flush();
+  expect(run.update).toHaveBeenCalledWith("record-1", expect.objectContaining({
+    taskBrief: "调大用户气泡与时间戳间距。",
+    requestedBaseBranch: "qa",
+  }));
+  // Honors Rust's resolved fallback branch (`dev`) and passes `taskBrief` to adapter.develop.
+  expect(run.develop).toHaveBeenCalledWith(
+    expect.objectContaining({ id: "record-1", taskBrief: "调大用户气泡与时间戳间距。", requestedBaseBranch: "dev" }),
+    undefined,
+    "dev",
+  );
+
+  // When Rust pauses into `needs_you` with `baseBranchPrompt`, runtime must NOT call adapter.develop.
+  const paused = await start("dingtalk", { auto: true });
+  paused.update.mockImplementationOnce(async (_id, patch) => ({
+    ...paused.record(),
+    ...patch,
+    status: "needs_you",
+    orbitOnly: true,
+    needsHuman: true,
+    error: "无法从本条需求核实指定的基线分支「qa」，请在 Orbit 中确认。",
+    baseBranchPrompt: { requested: "qa", defaultBranch: "dev", candidates: ["release/qa", "dev"] },
+  }));
+  assistant("stop", "CONFIDENCE: 0.9\nREPLY_ACTION: develop\nBASE_BRANCH: qa\n依据：无\n\n修复样式。");
+  emit({ type: "agent_settled" });
+  await flush();
+  expect(paused.develop).not.toHaveBeenCalled();
+  expect(paused.send).not.toHaveBeenCalled();
+});

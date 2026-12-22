@@ -132,3 +132,57 @@ test("a reopened task reuses its conversation and a fallback Pi session never re
   await expect(openDevelopmentSession(record, projectSession, api.open, status)).rejects.toThrow("选定的开发会话");
   expect(api.send).not.toHaveBeenCalled();
 });
+
+test("baseBranchPrompt renders one-click branch chips that invoke confirmed prepare", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const binding = { id: "b", conversationId: "cid", cwd: "/repo", enabled: true };
+  const status = { auth: { ownerProfile: record.ownerProfile, authenticated: true }, config: { enabled: true, bindings: [binding] },
+    dws: { installed: true }, install: {}, login: {}, listener: { state: "online" }, counts: { waiting: 1 } };
+  let stored: DingtalkRecord = {
+    ...record,
+    status: "needs_you",
+    orbitOnly: true,
+    needsHuman: true,
+    error: "无法从本条需求核实指定的基线分支「qa」（默认基线：dev），请在 Orbit 中确认。",
+    baseBranchPrompt: { requested: "qa", defaultBranch: "dev", candidates: ["release/qa", "dev"] },
+  };
+  api.invoke.mockImplementation(async (op) => {
+    switch (op) {
+      case "dingtalk_status": return status;
+      case "dingtalk_inbox": return [stored];
+      case "dingtalk_task_prepare":
+        stored = { ...stored, baseBranchPrompt: undefined, error: "", taskSession: { cwd: projectSession.cwd, sessionPath: projectSession.sessionPath }, taskWorkspaces: projectSession.workspaces };
+        return projectSession;
+      case "dingtalk_task_context": return { quoted: record.quoted, taskBrief: "调整气泡间距", thread: [] };
+      default: throw new Error(`unexpected ${op}`);
+    }
+  });
+  useProjects.setState({ projects: [{ path: record.cwd, name: "绑定项目", roots: ["/plugin"] }] });
+  api.cwd.mockReturnValue(projectSession.cwd);
+  api.state.mockResolvedValue({ sessionFile: projectSession.sessionPath, messageCount: 0, isStreaming: false });
+  api.send.mockImplementation(async (_cmd, _id, _running, check) => check());
+  const scroll = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  const original = useWorkspace.getState();
+  useWorkspace.setState({ runtimeTarget: "desktop", panel: "dingtalk", cwd: "/repo", workspaceMode: "project" });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  try {
+    await act(async () => root.render(<QueryClientProvider client={client}><Panels /></QueryClientProvider>));
+    await vi.waitFor(() => expect(button("按 dev 开工（默认）")).toBeTruthy());
+    expect(button("按 release/qa 开工")).toBeTruthy();
+    await click("按 dev 开工（默认）");
+    await vi.waitFor(() => expect(api.send).toHaveBeenCalledOnce());
+    expect(api.invoke).toHaveBeenCalledWith("dingtalk_task_prepare", {
+      id: record.id,
+      extraRoots: ["/plugin"],
+      baseBranch: "dev",
+      confirmedBase: true,
+    });
+    expect(api.send.mock.calls[0][0].message).toContain("调整气泡间距");
+  } finally {
+    await act(async () => root.unmount()); client.clear(); host.remove(); useWorkspace.setState(original);
+    HTMLElement.prototype.scrollIntoView = scroll;
+  }
+});

@@ -26,6 +26,7 @@ use super::{draft_context, facts, hindsight, learning, memory};
 use crate::channels::guard::{self, GuardOptions};
 use super::model::{self, status, Config, Record, RecordPatch, MODE_AUTO};
 
+pub(super) mod base_branch;
 mod employee_ops;
 pub(super) mod evolution;
 pub(super) mod files;
@@ -682,26 +683,107 @@ impl Core {
                 None
             };
             let mut record = inner.inbox[index].clone();
+            if patch.status.as_deref() == Some(status::QUEUED) {
+                if matches!(record.status.as_str(), status::NEEDS_YOU | status::FAILED)
+                    && !record.error.trim().is_empty()
+                {
+                    record.last_error = record.error.trim().chars().take(400).collect();
+                }
+                record.base_branch_prompt = None;
+                record.task_brief.clear();
+                if !record.has_development() && record.parent_id.is_empty() {
+                    record.requested_base_branch = None;
+                    record.requested_target_branch = None;
+                }
+            }
+            let mut base_branch_note: Option<String> = None;
             if let Some(branch) = &patch.requested_base_branch {
-                let release_branches = facts::active_release_branches(&inner.facts, memory::Scope::from(&record), now_ms());
                 let allowed_stage = patch.orbit_only == Some(true) || patch.awaiting_confirm == Some(true);
                 let is_child_task = !record.parent_id.is_empty();
                 let child_preserves_branch = is_child_task
                     && record.requested_base_branch.as_deref() == Some(branch.as_str());
-                let repo_branches = if !child_preserves_branch && !record.cwd.is_empty() {
-                    draft_context::discover_repo_branches(&record.cwd, None)
-                        .map(|info| info.branches)
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
                 if patch.expected_draft_run.is_none() || !allowed_stage
                     || record.assignment.is_some() || record.owner_command
-                    || (record.has_development() && !child_preserves_branch)
-                    || (!child_preserves_branch && !tasks::is_requested_base_with_context(&record, branch, &release_branches, &repo_branches)) {
+                    || (record.has_development() && !child_preserves_branch) {
                     return Err("无法从本条需求核实指定的基线分支，请在 Orbit 中确认。".into());
                 }
-                record.requested_base_branch = Some(branch.clone());
+                if child_preserves_branch {
+                    record.requested_base_branch = Some(branch.clone());
+                    record.base_branch_prompt = None;
+                } else {
+                    let now = now_ms();
+                    let release_facts = facts::active_release_branch_facts(&inner.facts, memory::Scope::from(&record), now);
+                    let configured = inner.config.binding(&record.binding_id).and_then(|b| b.base_branch_for(&record.cwd));
+                    let repo_info = if !record.cwd.is_empty() {
+                        draft_context::discover_repo_branches(&record.cwd, configured)
+                    } else {
+                        None
+                    };
+                    let repo_branches = repo_info.as_ref().map(|info| info.branches.as_slice()).unwrap_or(&[]);
+                    let repo_default = repo_info.as_ref().map(|info| info.default_branch.as_str()).filter(|s| !s.is_empty());
+                    let awaiting = draft_context::awaiting_plans(&record, &inner.inbox, now);
+                    let recent_texts = base_branch::recent_sender_texts(&record, &inner.inbox);
+                    let ctx = base_branch::Context {
+                        record: &record,
+                        configured_base: configured,
+                        repo_default_branch: repo_default,
+                        repo_branches,
+                        release_facts: &release_facts,
+                        awaiting_plans: &awaiting,
+                        recent_sender_texts: &recent_texts,
+                    };
+                    match base_branch::resolve(branch, &ctx) {
+                        base_branch::Resolution::Accepted { branch: resolved, source } => {
+                            record.requested_base_branch = Some(resolved.clone());
+                            record.base_branch_prompt = None;
+                            if !matches!(source, base_branch::BranchSource::ExplicitText | base_branch::BranchSource::ConfiguredBinding) {
+                                base_branch_note = Some(format!("基线分支已核验：{resolved}（{}）", source.label()));
+                            }
+                        }
+                        base_branch::Resolution::FallbackToDefault { fallback, reason, .. } => {
+                            record.requested_base_branch = Some(fallback);
+                            record.base_branch_prompt = None;
+                            base_branch_note = Some(reason);
+                        }
+                        base_branch::Resolution::NeedsConfirmation { requested, default_base, candidates, message } => {
+                            if let Some(notes) = patch.notes.clone() {
+                                record.notes = notes;
+                            }
+                            if let Some(brief) = patch.task_brief.as_deref() {
+                                record.task_brief = brief.trim().chars().take(2000).collect();
+                            }
+                            if let Some(confidence) = patch.confidence.filter(|c| c.is_finite()) {
+                                record.confidence = Some(confidence.clamp(0.0, 1.0));
+                            }
+                            record.status = status::NEEDS_YOU.into();
+                            record.orbit_only = true;
+                            record.needs_human = true;
+                            record.draft.clear();
+                            record.draft_run.clear();
+                            record.claimed_at = None;
+                            record.host_run = false;
+                            record.requested_base_branch = None;
+                            record.base_branch_prompt = Some(crate::channels::record::BaseBranchPrompt {
+                                requested,
+                                default_branch: default_base,
+                                candidates,
+                            });
+                            record.error = message;
+                            let previous = std::mem::replace(&mut inner.inbox[index], record.clone());
+                            if host {
+                                if let Err(error) = write_json(&self.dir.join("dingtalk-inbox.json"), &inner.inbox) {
+                                    inner.inbox[index] = previous;
+                                    return Err(error);
+                                }
+                            } else {
+                                self.persist_inbox(&mut inner);
+                            }
+                            drop(inner);
+                            self.sink.changed();
+                            return Ok(record);
+                        }
+                    }
+                }
             }
             if let Some(target) = &patch.requested_target_branch {
                 if !model::valid_branch_name(target) || target == "HEAD" {
@@ -735,11 +817,21 @@ impl Core {
                 return Err("该记录只在 Orbit 中处理".into());
             }
             record.apply(patch)?;
+            if let Some(note) = base_branch_note {
+                if !record.notes.iter().any(|existing| existing == &note) {
+                    record.notes.push(note);
+                }
+            }
+            if matches!(record.status.as_str(), status::DRAFTED | status::IGNORED) {
+                record.last_error.clear();
+                record.base_branch_prompt = None;
+            }
             if starting {
                 record.host_run = host;
                 record.draft_run = uuid::Uuid::new_v4().to_string();
                 record.claimed_at = Some(now_ms());
                 record.development_completed = false;
+                record.base_branch_prompt = None;
                 if !record.has_development() && record.parent_id.is_empty() {
                     record.requested_base_branch = None;
                     record.requested_target_branch = None;
@@ -868,7 +960,13 @@ impl Core {
         let mut work = self.work_ledger(&record);
         // 扫描各绑定仓库真实存在的活跃分支（锁外只读 git for-each-ref，不碰工作区）。
         let repo_branches = {
-            let binding = self.lock().config.binding(&record.binding_id).cloned();
+            let (binding, release_facts) = {
+                let inner = self.lock();
+                (
+                    inner.config.binding(&record.binding_id).cloned(),
+                    facts::active_release_branch_facts(&inner.facts, memory::Scope::from(&record), now_ms()),
+                )
+            };
             let mut dirs = vec![record.cwd.clone()];
             for extra in roots {
                 if !extra.trim().is_empty() && !dirs.iter().any(|d| d == extra) {
@@ -876,9 +974,16 @@ impl Core {
                 }
             }
             dirs.iter()
-                .filter_map(|dir| {
+                .enumerate()
+                .filter_map(|(index, dir)| {
                     let configured = binding.as_ref().and_then(|b| b.base_branch_for(dir));
-                    draft_context::discover_repo_branches(dir, configured)
+                    let mut info = draft_context::discover_repo_branches(dir, configured)?;
+                    if info.configured_base.is_empty() && index == 0 {
+                        if let Some(fact_default) = base_branch::default_from_facts(&release_facts, &info.branches) {
+                            info.configured_base = fact_default;
+                        }
+                    }
+                    Some(info)
                 })
                 .collect::<Vec<_>>()
         };
@@ -956,6 +1061,7 @@ impl Core {
             team_facts,
             repo_branches,
             awaiting_plans,
+            last_error: current.last_error.clone(),
             notes: context_notes,
             ..memory::Recall::default()
         };
@@ -1899,6 +2005,8 @@ impl Core {
                 stored.sent_at = Some(now_ms());
                 stored.auto = auto;
                 stored.error = String::new();
+                stored.last_error.clear();
+                stored.base_branch_prompt = None;
                 stored.notes.extend(sanitized.notes);
                 // 记进项目记忆：问的是 @ 我的那条，答的是真正发出去的这条。`record` 是发送前的
                 // 快照，它的 draft 还是 agent 的原稿——和你发出去的不一样，就是你改过它。

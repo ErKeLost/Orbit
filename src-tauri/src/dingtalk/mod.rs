@@ -315,8 +315,21 @@ pub fn dingtalk_team_facts(host: State<'_, DingtalkHost>, action: TeamFactsActio
 /// Reserve one Pi session per attributed task. Every Git root of the bound project
 /// gets its own checkout and branch so concurrent tasks never share a working tree.
 #[tauri::command(async)]
-pub fn dingtalk_task_prepare(host: State<'_, DingtalkHost>, id: String, expected_draft_run: Option<String>, extra_roots: Option<Vec<String>>, base_branch: Option<String>) -> Result<development::PreparedTask, String> {
-    host.core()?.prepare_project_session(&id, expected_draft_run.as_deref(), extra_roots.as_deref().unwrap_or(&[]), base_branch.as_deref())
+pub fn dingtalk_task_prepare(
+    host: State<'_, DingtalkHost>,
+    id: String,
+    expected_draft_run: Option<String>,
+    extra_roots: Option<Vec<String>>,
+    base_branch: Option<String>,
+    confirmed_base: Option<bool>,
+) -> Result<development::PreparedTask, String> {
+    host.core()?.prepare_project_session(
+        &id,
+        expected_draft_run.as_deref(),
+        extra_roots.as_deref().unwrap_or(&[]),
+        base_branch.as_deref(),
+        confirmed_base.unwrap_or(false),
+    )
 }
 
 #[tauri::command(async)]

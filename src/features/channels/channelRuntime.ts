@@ -465,7 +465,11 @@ export class ChannelRuntime {
       }
       const linked = await adapter.continueTask(record, resolvedTaskId);
       if (linked.action === "continue") {
-        await this.runDevelopment({ ...record, taskOriginId: linked.taskId }, { notes: [...record.notes, ...parsed.notes, ...guardNote], confidence: parsed.confidence });
+        const brief = parsed.body.trim();
+        await this.runDevelopment(
+          { ...record, taskOriginId: linked.taskId },
+          { notes: [...record.notes, ...parsed.notes, ...guardNote], confidence: parsed.confidence, ...(brief && { taskBrief: brief }) },
+        );
         return;
       }
       await update({ status: "needs_you", orbitOnly: true, draft: "", needsHuman: true, error: linked.action === "review" ? linked.reason : "无法续做目标任务，请在 Orbit 中确认", notes: [...record.notes, ...parsed.notes, ...guardNote] });
@@ -490,7 +494,8 @@ export class ChannelRuntime {
         toast.warning(`${adapter.placeOf(record)} 有一条消息需要处理`, { description: parsed.body, action: { label: "查看", onClick: adapter.openPanel } });
         return;
       }
-      await this.runDevelopment(record, { ...local, confidence: parsed.confidence }, parsed.publication, parsed.baseBranch, parsed.targetBranch);
+      const brief = parsed.action === "develop" ? parsed.body.trim() : "";
+      await this.runDevelopment(record, { ...local, confidence: parsed.confidence, ...(brief && { taskBrief: brief }) }, parsed.publication, parsed.baseBranch, parsed.targetBranch);
       return;
     }
     const status = needsHuman || parsed.confidence == null ? "needs_you" : "drafted";
@@ -526,11 +531,25 @@ export class ChannelRuntime {
     if (!adapter.develop) throw new Error("开发入口不可用");
     const update = (next: DingtalkRecordPatch) => adapter.update(record.id, workerPatch(record, next));
     const local = { ...patch, orbitOnly: true as const, draft: "", needsHuman: true };
-    await update({ ...local, error: "", ...(baseBranch && { requestedBaseBranch: baseBranch }), ...(targetBranch && { requestedTargetBranch: targetBranch }) });
+    const prepared = await update({ ...local, error: "", ...(baseBranch && { requestedBaseBranch: baseBranch }), ...(targetBranch && { requestedTargetBranch: targetBranch }) });
+    // 若宿主基线核验判定存在冲突/歧义并主动挂起为 needs_you（附带一键选分支提示），直接交由 Orbit 卡片确认，不再强行开单。
+    if (prepared?.status === "needs_you") {
+      toast.warning(
+        prepared.baseBranchPrompt ? `${adapter.placeOf(record)} 需要确认基线分支` : `${adapter.placeOf(record)} 的开发任务需要处理`,
+        { description: prepared.error || "请在 Orbit 中确认基线分支", action: { label: "去确认", onClick: adapter.openPanel } },
+      );
+      return;
+    }
+    const resolvedBase = prepared?.requestedBaseBranch ?? baseBranch;
+    const devRecord: DingtalkRecord = {
+      ...record,
+      ...(prepared?.taskBrief ? { taskBrief: prepared.taskBrief } : patch.taskBrief ? { taskBrief: patch.taskBrief } : {}),
+      ...(resolvedBase ? { requestedBaseBranch: resolvedBase } : {}),
+    };
     let result: DingtalkRecord;
     try {
-      result = baseBranch ? await adapter.develop(record, undefined, baseBranch)
-        : publication ? await adapter.develop(record, publication) : await adapter.develop(record);
+      result = resolvedBase ? await adapter.develop(devRecord, undefined, resolvedBase)
+        : publication ? await adapter.develop(devRecord, publication) : await adapter.develop(devRecord);
     } catch (error) {
       await update({ ...local, status: "needs_you", error: describe(error) });
       toast.warning(adapter.placeOf(record) + " 的开发任务需要处理", { description: describe(error), action: { label: "查看", onClick: adapter.openPanel } });

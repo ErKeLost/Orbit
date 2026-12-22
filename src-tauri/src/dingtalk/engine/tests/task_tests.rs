@@ -769,3 +769,117 @@ fn colloquial_release_alias_resolves_against_real_repo_branches_and_relabel_sync
     let latest = f.core.inbox().into_iter().find(|r| r.id == row.id).unwrap();
     assert_eq!(latest.task_branch, "fix/login-timeout");
 }
+
+#[test]
+fn trusted_owner_fact_accepts_base_branch_without_release_cue_and_conflict_emits_branch_prompt() {
+    let f = Fixture::new("base-branch-architectural-flow");
+    let storage = f.dir.join("worktrees");
+    git_checked(&f.project, &["init", "-b", "main"]).unwrap();
+    git_checked(&f.project, &["config", "user.name", "Orbit"]).unwrap();
+    git_checked(&f.project, &["config", "user.email", "orbit@example.com"]).unwrap();
+    fs::write(f.project.join("app.txt"), "main").unwrap();
+    git_checked(&f.project, &["add", "."]).unwrap();
+    git_checked(&f.project, &["commit", "-m", "main"]).unwrap();
+    git_checked(&f.project, &["branch", "dev"]).unwrap();
+    git_checked(&f.project, &["branch", "release/qa"]).unwrap();
+
+    let mut config = f.config();
+    config.bindings[0].allow_auto_develop = Some(true);
+    let saved = f.core.save_config(config).unwrap();
+    let binding_id = saved.bindings[0].id.clone();
+
+    // Owner records L2 fact: daily fixes go to `dev` (repo default is `main`).
+    f.core.upsert_team_fact(
+        &binding_id,
+        facts::FactUpsert {
+            category: facts::FactCategory::ReleaseBranch,
+            key: "v1 线上主线".into(),
+            value: "日常修复默认基于 origin/dev 切出并提向 dev".into(),
+            branch: Some("dev".into()),
+            project_wide: true,
+            ttl_days: Some(0),
+        },
+        None,
+    ).unwrap();
+
+    // 1. Casual follow-up without any "发版" keyword MUST succeed cleanly on `dev` and preserve `task_brief`.
+    let mut casual = incoming("casual-1", "cidBound");
+    casual.text = "@俞波[图片]我说的这个".into();
+    f.core.intake(casual);
+    let rec = f.core.inbox().into_iter().find(|r| r.message_id == "casual-1").unwrap();
+    let claimed = f.core.update_record(&rec.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).unwrap();
+    let updated = f.core.update_record(&rec.id, RecordPatch {
+        expected_draft_run: Some(claimed.draft_run.clone()),
+        orbit_only: Some(true),
+        requested_base_branch: Some("dev".into()),
+        task_brief: Some("调整 MessageItem.vue 用户气泡与发送时间戳间距".into()),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(updated.status, status::RUNNING);
+    assert_eq!(updated.requested_base_branch.as_deref(), Some("dev"));
+    assert_eq!(updated.task_brief, "调整 MessageItem.vue 用户气泡与发送时间戳间距");
+    let prepared = f.core.prepare_project_session_inner(&storage, &rec.id, Some(&claimed.draft_run), &[], Some("dev"), false).unwrap();
+    let _session = ReservedSession(PathBuf::from(&prepared.session.session_path));
+    assert_eq!(prepared.workspaces[0].base_branch, "dev");
+
+    // 2. Conflicting truncated branch ("release/qa" in text vs "qa" proposed) pauses into NEEDS_YOU with structured 1-click candidates.
+    let mut conflict = incoming("conflict-1", "cidBound");
+    conflict.text = "以 release/qa 分支为基线修复样式".into();
+    f.core.intake(conflict);
+    let rec2 = f.core.inbox().into_iter().find(|r| r.message_id == "conflict-1").unwrap();
+    let claimed2 = f.core.update_record(&rec2.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).unwrap();
+    let paused = f.core.update_record(&rec2.id, RecordPatch {
+        expected_draft_run: Some(claimed2.draft_run.clone()),
+        orbit_only: Some(true),
+        requested_base_branch: Some("qa".into()),
+        ..Default::default()
+    }).unwrap();
+    assert_eq!(paused.status, status::NEEDS_YOU);
+    assert!(paused.error.contains("无法从本条需求核实"));
+    let prompt = paused.base_branch_prompt.as_ref().expect("branch confirmation prompt");
+    assert_eq!(prompt.requested, "qa");
+    assert_eq!(prompt.default_branch.as_deref(), Some("dev"));
+    assert!(prompt.candidates.contains(&"release/qa".to_string()));
+    assert!(prompt.candidates.contains(&"dev".to_string()));
+
+    // 3. Failed dispatch appears in `draft_context::work()` for subsequent messages, AND re-queueing captures `last_error`.
+    let mut followup = incoming("followup-1", "cidBound");
+    followup.text = "你一个单子也没开啊？".into();
+    f.core.intake(followup);
+    let rec3 = f.core.inbox().into_iter().find(|r| r.message_id == "followup-1").unwrap();
+    let work_items = draft_context::work(&rec3, &f.core.inbox(), None);
+    let failed_item = work_items.iter().find(|item| item.id == rec2.id).expect("failed dispatch visible in work ledger");
+    assert_eq!(failed_item.state, "开单失败（未执行）");
+    assert!(failed_item.reply.contains("未开单"));
+
+    // Owner clicking confirmed branch opens the worktree directly and clears prompt + error.
+    let manual = f.core.prepare_project_session_inner(&storage, &rec2.id, None, &[], Some("release/qa"), true).unwrap();
+    let _session2 = ReservedSession(PathBuf::from(&manual.session.session_path));
+    assert_eq!(manual.workspaces[0].base_branch, "release/qa");
+    let after_manual = f.core.inbox().into_iter().find(|r| r.id == rec2.id).unwrap();
+    assert!(after_manual.base_branch_prompt.is_none());
+    assert!(after_manual.error.is_empty());
+
+    // Re-queueing a failed record preserves `last_error` in draft recall so the long-lived session knows no task was opened.
+    let mut retry_rec = incoming("retry-1", "cidBound");
+    retry_rec.text = "再试一次".into();
+    f.core.intake(retry_rec);
+    let rec4 = f.core.inbox().into_iter().find(|r| r.message_id == "retry-1").unwrap();
+    let c4 = f.core.update_record(&rec4.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).unwrap();
+    f.core.update_record(&rec4.id, RecordPatch {
+        expected_draft_run: Some(c4.draft_run),
+        orbit_only: Some(true),
+        status: Some(status::NEEDS_YOU.into()),
+        error: Some("权限校验未通过".into()),
+        ..Default::default()
+    }).unwrap();
+    f.core.update_record(&rec4.id, RecordPatch {
+        status: Some(status::QUEUED.into()),
+        error: Some(String::new()),
+        ..Default::default()
+    }).unwrap();
+    let c4_retry = f.core.update_record(&rec4.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).unwrap();
+    assert_eq!(c4_retry.last_error, "权限校验未通过");
+    let recalled = f.core.recall_for_draft_with_roots(&rec4.id, &[]);
+    assert_eq!(recalled.last_error, "权限校验未通过");
+}
