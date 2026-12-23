@@ -135,6 +135,18 @@ impl Core {
                     }) {
                         log::debug!("dingtalk: background skill review: {error}");
                     }
+                    let cfg = core.config();
+                    if let Err(error) = core.eval_next_pending_suggestion(|cwd, system, input| {
+                        crate::pi_session::eval_text_turn(
+                            &schedule_app,
+                            cwd,
+                            system,
+                            input,
+                            (&cfg.session_provider, &cfg.session_model, &cfg.session_thinking_level),
+                        )
+                    }) {
+                        log::debug!("dingtalk: background skill eval: {error}");
+                    }
                 }
                 drop(core);
                 thread::sleep(Duration::from_secs(30));

@@ -26,7 +26,7 @@ export function buildCurateSystemPrompt(group: string): string {
     "",
     "逐条判断值不值得留：",
     "- 留：以后同群同项目的人还可能问到的结论、做法、分支与进度的事实；排查方法；被纠正过的结论（人工改过的更可信）。群里的寒暄、致谢、确认、闲聊也是这个群的语境——谁在跟谁说什么、习惯怎么说——留着。",
-    "- 结合问题、引用和答复仍看不出有效信息的条目可以删除，明显错误且没有被后来纠正的答复也可以删除。重复的条目只留最新最完整的一条。",
+    "- 结合问题、引用和答复仍看不出有效信息的条目可以删除，明显错误且没有被后来纠正的答复也可以删除；重复条目只留最新最完整的一条。标有「低效（多次召回仍被改稿/纠偏）」且内容含糊或过时的条目优先清理。",
     "- 拿不准就留。删错的代价是下次答不上来，留错的代价只是多一条不会被用到的记录。",
     "",
     "## 输出格式（严格）",
@@ -41,10 +41,18 @@ function day(at: number): string {
   return `${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
 }
 
-/** 清单一条三项：谁、问、答；改过的标出来，引用原话一起给。 */
+function utilityTag(entry: DingtalkMemoryEntry): string {
+  const u = entry.utility;
+  if (!u || !u.recalled) return "";
+  const neg = u.edited + u.corrected;
+  const low = u.recalled >= 3 && neg > u.accepted ? "·低效" : "";
+  return ` · 命中 ${u.recalled} 次（直出 ${u.accepted}/改稿纠偏 ${neg}${low}）`;
+}
+
+/** 清单一条三项：谁、问、答；改过的和线上命中效用一起标出来，引用原话一起给。 */
 export function buildCurateMessage(group: string, entries: DingtalkMemoryEntry[]): string {
   const lines = entries.slice(-MAX_CURATE_ENTRIES).map((entry) => {
-    const who = `${day(entry.sentAt)} ${entry.sender}·${entry.auto ? "自动发送" : "人工确认"}${entry.edited ? "·改过" : ""}`;
+    const who = `${day(entry.sentAt)} ${entry.sender}·${entry.auto ? "自动发送" : "人工确认"}${entry.edited ? "·改过" : ""}${utilityTag(entry)}`;
     const subject = entry.threadSubject ? `（原需求：${clipOneLine(entry.threadSubject, 120)}）` : "";
     const quoted = entry.quoted ? `\n引用：${clipOneLine(entry.quoted, 120)}` : "";
     return `[${entry.id}] ${who}\n问：${clipOneLine(entry.question, 240)}${subject}${quoted}\n答：${clipOneLine(entry.answer, 300)}`;

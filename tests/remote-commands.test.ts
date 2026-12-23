@@ -243,6 +243,7 @@ const EXCLUDED: Record<string, string> = {
   dingtalk_inbox_claim: "claims queued turns for the local desktop Pi session worker",
   dingtalk_skill_evolution: "reviews evidence and applies local DingTalk skill revisions under the desktop account",
   dingtalk_skill_review: "runs the local Pi review of completed DingTalk tasks in the bound project",
+  dingtalk_skill_eval: "runs local desktop A/B regression evaluation for a pending DingTalk skill proposal",
   dingtalk_config_save: "names the executable this desktop spawns as its dws; local settings",
   dingtalk_persona: "reads and edits the verified DingTalk account's reply preferences on this desktop",
   // 项目记忆是这台电脑上的一个本地文件，起草只在这台机器上跑；手机既不需要也不该改它。

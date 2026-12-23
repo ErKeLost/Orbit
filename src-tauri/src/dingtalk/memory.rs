@@ -27,6 +27,37 @@ pub struct GroupCorrection {
     pub document_id: String,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MemoryUtility {
+    pub recalled: u32,
+    pub accepted: u32,
+    pub edited: u32,
+    pub corrected: u32,
+    pub last_recalled_at: i64,
+}
+
+impl MemoryUtility {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.recalled == 0 && self.accepted == 0 && self.edited == 0 && self.corrected == 0
+    }
+
+    /// 线上效用加权系数：高频召回却反复被人工大改/纠偏的记忆自动降权，稳定直出的记忆略微加权。
+    pub(crate) fn rank_multiplier(&self) -> f64 {
+        if self.recalled < 3 {
+            return 1.0;
+        }
+        let negative = self.edited.saturating_add(self.corrected);
+        if negative > self.accepted {
+            0.72
+        } else if self.accepted >= 3 && negative == 0 {
+            1.1
+        } else {
+            1.0
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Entry {
@@ -74,6 +105,9 @@ pub struct Entry {
     /// 已通过开发会话完成交付（如提 MR / 源码核验）的自动回复，可作为高可信工程记忆召回。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) verified_delivery: bool,
+    /// 线上召回效用统计：记录被召回后草稿是否直接发出、被改稿或被群内纠偏。
+    #[serde(default, skip_serializing_if = "MemoryUtility::is_empty")]
+    pub utility: MemoryUtility,
     #[serde(default)]
     pub received_at: i64,
 }
@@ -266,8 +300,13 @@ pub(super) fn read_receipts(recall: &Recall, scope: Scope<'_>, entries: &[Entry]
     reads
 }
 
-/// 追加一条；同 id 只留最新的；超了就丢最旧的。
-pub(crate) fn record(entry: Entry, entries: &mut Vec<Entry>) {
+/// 追加一条；同 id 只留最新的（保留已有线上效用统计）；超了就丢最旧的。
+pub(crate) fn record(mut entry: Entry, entries: &mut Vec<Entry>) {
+    if let Some(prev) = entries.iter().find(|kept| kept.id == entry.id) {
+        if entry.utility.is_empty() && !prev.utility.is_empty() {
+            entry.utility = prev.utility.clone();
+        }
+    }
     entries.retain(|kept| kept.id != entry.id);
     if !entry.thread_id.is_empty() && (entry.edited || entry.lesson.is_some()) {
         for old in entries.iter_mut().filter(|old| old.owner_profile == entry.owner_profile && old.cwd == entry.cwd
@@ -287,6 +326,52 @@ pub(crate) fn record(entry: Entry, entries: &mut Vec<Entry>) {
             ordinary <= MAX_ENTRIES
         });
     }
+}
+
+/// 发送成功后回写本次起草召回过的所有记忆条目的线上效用计数（不花额外 token）。
+pub(crate) fn observe_recall_delivery(
+    source_ids: &[String],
+    edited: bool,
+    now: i64,
+    entries: &mut [Entry],
+) -> bool {
+    if source_ids.is_empty() {
+        return false;
+    }
+    let set: HashSet<&str> = source_ids.iter().map(String::as_str).collect();
+    let mut changed = false;
+    for entry in entries.iter_mut() {
+        if !set.contains(entry.id.as_str()) {
+            continue;
+        }
+        entry.utility.recalled = entry.utility.recalled.saturating_add(1);
+        if edited {
+            entry.utility.edited = entry.utility.edited.saturating_add(1);
+        } else {
+            entry.utility.accepted = entry.utility.accepted.saturating_add(1);
+        }
+        entry.utility.last_recalled_at = now;
+        changed = true;
+    }
+    changed
+}
+
+/// 群内人工纠偏后，对原答复起草时召回的记忆条目记一次负反馈。
+pub(crate) fn observe_recall_correction(source_ids: &[String], entries: &mut [Entry]) -> bool {
+    if source_ids.is_empty() {
+        return false;
+    }
+    let set: HashSet<&str> = source_ids.iter().map(String::as_str).collect();
+    let mut changed = false;
+    for entry in entries.iter_mut() {
+        if !set.contains(entry.id.as_str()) {
+            continue;
+        }
+        entry.utility.corrected = entry.utility.corrected.saturating_add(1);
+        entry.utility.accepted = entry.utility.accepted.saturating_sub(1);
+        changed = true;
+    }
+    changed
 }
 
 /// 在当前群与项目的交集里找和 `query` 最像的几条过去问答。
@@ -328,7 +413,8 @@ pub(crate) fn recall(
     let mut hits: Vec<Hit> = docs
         .into_iter()
         .filter_map(|(index, question, answer)| {
-            let score = similarity(&query, &question, &answer, &idf);
+            let base = similarity(&query, &question, &answer, &idf);
+            let score = (base * bank[index].utility.rank_multiplier()).min(1.0);
             (score >= MIN_SCORE).then(|| Hit { score: (score * 1000.0).round() / 1000.0, entry: bank[index].clone() })
         })
         .collect();

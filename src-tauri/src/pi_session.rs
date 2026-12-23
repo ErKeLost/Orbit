@@ -270,6 +270,41 @@ pub(crate) fn review_from_evidence(app: &AppHandle, cwd: &str, system_prompt: &s
     channel_text_turn(app, cwd, system_prompt, evidence, None, Duration::from_secs(240))
 }
 
+/// 离线 A/B 回归评测使用的轻量单轮文本推理（无工具/无扩展/无会话落盘），遵循钉钉配置的模型与思考强度。
+pub(crate) fn eval_text_turn(
+    app: &AppHandle,
+    cwd: &str,
+    system_prompt: &str,
+    evidence: &str,
+    selection: (&str, &str, &str),
+) -> Result<String, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, cwd, system_prompt, evidence, selection);
+        Err("桌面端才支持离线 A/B 评测".into())
+    }
+    #[cfg(desktop)]
+    {
+        let path = project(cwd)?;
+        let runtime = RuntimePaths::resolve(app, &path)?;
+        let model = if !selection.0.is_empty() && !selection.1.is_empty() {
+            Some((selection.0, selection.1))
+        } else {
+            None
+        };
+        let thinking_level = (!selection.2.trim().is_empty()).then_some(selection.2.trim());
+        run_channel_text(
+            &runtime,
+            &path,
+            system_prompt,
+            evidence,
+            None,
+            Duration::from_secs(90),
+            ChannelModelOptions { model, thinking_level },
+        )
+    }
+}
+
 /// Serializes opening a Pi worker with a background writer in the same worktree.
 #[cfg(desktop)]
 static REVIEW_WORKTREES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());

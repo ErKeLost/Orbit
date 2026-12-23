@@ -21,10 +21,18 @@ test("the curation prompt lists every entry with who, when, question and answer,
   expect(prompt).toContain("拿不准就留");
   expect(prompt).toContain("寒暄、致谢、确认、闲聊也是这个群的语境", "ordinary group talk is kept");
   expect(prompt).toContain("结合问题、引用和答复仍看不出有效信息");
-  const message = buildCurateMessage("后端组", [entries[0]!, entry("e2", "分包超限", "图片挪到分包", { edited: true, quoted: "主包 2M", threadSubject: "分包大小超限" })]);
+  const message = buildCurateMessage("后端组", [
+    entries[0]!,
+    entry("e2", "分包超限", "图片挪到分包", {
+      edited: true,
+      quoted: "主包 2M",
+      threadSubject: "分包大小超限",
+      utility: { recalled: 4, accepted: 1, edited: 2, corrected: 1, lastRecalledAt: 100 },
+    }),
+  ]);
   expect(message).toContain("共 2 条");
   expect(message).toContain("[keep-1] 09-12 张三·人工确认\n问：登录接口 500 怎么回事\n答：是校验写反了，已修");
-  expect(message).toContain("[e2] 09-12 张三·人工确认·改过\n问：分包超限（原需求：分包大小超限）\n引用：主包 2M\n答：图片挪到分包");
+  expect(message).toContain("[e2] 09-12 张三·人工确认·改过 · 命中 4 次（直出 1/改稿纠偏 3·低效）\n问：分包超限（原需求：分包大小超限）\n引用：主包 2M\n答：图片挪到分包");
   expect(buildCurateMessage("后端组", Array.from({ length: MAX_CURATE_ENTRIES + 50 }, (_, i) => entry(`e${i}`, "q", "a")))).toContain(`共 ${MAX_CURATE_ENTRIES} 条`);
 });
 

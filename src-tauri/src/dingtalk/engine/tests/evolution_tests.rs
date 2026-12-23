@@ -250,3 +250,218 @@ fn human_edited_draft_triggers_negative_feedback_review_and_exports_skill_to_pro
     assert!(content.contains("name:"));
     assert!(content.contains("CheckoutModalV2"));
 }
+
+#[test]
+fn ab_eval_grades_suggestion_against_trigger_and_golden_history_and_blocks_duplicate_new_skill() {
+    let f = Fixture::new("evolution-ab-eval");
+    f.core.save_config(f.config()).unwrap();
+    command(&f, json!({"op":"setEnabled","enabled":true})).unwrap();
+
+    // 1. 先产生一条零改稿的常规历史问答作为同群 Golden 回归用例
+    f.core.intake(Incoming {
+        text: "这个超时参数默认是多少".into(),
+        ..incoming("golden-qa", "cidBound")
+    });
+    let golden_id = f
+        .core
+        .inbox()
+        .into_iter()
+        .find(|r| r.message_id == "golden-qa")
+        .unwrap()
+        .id;
+    {
+        let mut inner = f.core.lock();
+        let row = inner.inbox.iter_mut().find(|r| r.id == golden_id).unwrap();
+        row.draft = "默认超时是 600 秒。".into();
+    }
+    f.core.send(&golden_id, "默认超时是 600 秒。", false).unwrap();
+
+    // 2. 再产生一条人工改稿后的 Trigger 事故任务
+    f.core.intake(Incoming {
+        text: "支付弹窗白屏怎么查".into(),
+        ..incoming("trigger-qa", "cidBound")
+    });
+    let trigger_id = f
+        .core
+        .inbox()
+        .into_iter()
+        .find(|r| r.message_id == "trigger-qa")
+        .unwrap()
+        .id;
+    {
+        let mut inner = f.core.lock();
+        let row = inner.inbox.iter_mut().find(|r| r.id == trigger_id).unwrap();
+        row.draft = "去查旧版 LegacyPay 接口。".into();
+    }
+    f.core
+        .send(&trigger_id, "这是 CheckoutModalV2 引起的，查 src/pay.ts。", false)
+        .unwrap();
+
+    // 3. 复盘生成提案
+    assert!(f
+        .core
+        .review_skill(Some(OWNER), Some(trigger_id.clone()), |_cwd, _sys, prompt| {
+            let input: Value = serde_json::from_str(prompt).unwrap();
+            assert_eq!(input["evidence"]["admissionSignal"]["kind"], "human_edit");
+            assert_eq!(input["evidence"]["admissionSignal"]["highSignal"], true);
+            Ok(serde_json::to_string(&json!({
+                "skillId": null,
+                "baseVersion": null,
+                "reason": "人工纠正支付弹窗排查入口",
+                "content": {
+                    "name": "支付弹窗排查",
+                    "description": "排查支付弹窗白屏",
+                    "routingHint": "支付弹窗白屏优先排查 CheckoutModalV2 与 src/pay.ts",
+                    "instructions": "遇到支付弹窗白屏时直接检查 CheckoutModalV2 和 src/pay.ts，不要去查已下线的 LegacyPay 接口。"
+                }
+            }))
+            .unwrap())
+        })
+        .unwrap());
+
+    // 4. 运行上线前 A/B 回归评测（Before vs After，自动拉入 1 条原题 + 1 条 Golden）
+    let report = f
+        .core
+        .eval_suggestion(Some(OWNER), &trigger_id, |_cwd, sys, msg| {
+            if msg.contains("超时参数") {
+                return Ok("CONFIDENCE: 0.95\nREPLY_ACTION: answer\n\n默认超时是 600 秒。".into());
+            }
+            if sys.contains("CheckoutModalV2") {
+                Ok("CONFIDENCE: 0.92\nREPLY_ACTION: answer\n\n这是 CheckoutModalV2 引起的，查 src/pay.ts。".into())
+            } else {
+                Ok("CONFIDENCE: 0.6\nREPLY_ACTION: answer\n\n去查旧版 LegacyPay 接口。".into())
+            }
+        })
+        .unwrap();
+    assert_eq!(report.verdict, "pass");
+    assert_eq!(report.golden_count, 1);
+    assert_eq!(report.golden_passed, 1);
+    assert!(report.trigger_delta > 1.0);
+
+    // 评测结果已持久化到提案视图
+    let view = command(&f, json!({"op":"get"})).unwrap();
+    assert_eq!(view["suggestions"][0]["evalReport"]["verdict"], "pass");
+    assert_eq!(view["suggestions"][0]["signalLabel"], "人工改稿");
+
+    // 5. 采用后，再次尝试新建内容高度重叠的同名/不同名 Skill 应被准入门禁拦下
+    command(&f, json!({"op":"decide","taskId":trigger_id,"apply":true})).unwrap();
+    let dup_task = deliver(&f, "dup-check", "cidBound", true);
+    let dup_job = command(&f, json!({"op":"claim","taskId":dup_task})).unwrap();
+    let dup_token = dup_job["token"].as_str().unwrap();
+    command(
+        &f,
+        json!({
+            "op": "complete",
+            "token": dup_token,
+            "proposal": {
+                "skillId": null,
+                "baseVersion": null,
+                "reason": "重复排查",
+                "content": {
+                    "name": "支付弹窗排障副本",
+                    "description": "排查支付弹窗白屏",
+                    "instructions": "遇到支付弹窗白屏时直接检查 CheckoutModalV2 和 src/pay.ts，不要去查已下线的 LegacyPay 接口。"
+                }
+            }
+        }),
+    )
+    .unwrap();
+    let after_dup = command(&f, json!({"op":"get"})).unwrap();
+    assert_eq!(after_dup["suggestions"], json!([]));
+    assert!(after_dup["available"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["taskId"] == dup_task)
+        .unwrap()["outcome"]
+        .as_str()
+        .unwrap()
+        .contains("高度重叠"));
+}
+
+#[test]
+fn online_telemetry_tracks_skill_versions_and_alerts_on_v2_regression() {
+    let f = Fixture::new("evolution-telemetry-alert");
+    f.core.save_config(f.config()).unwrap();
+    command(&f, json!({"op":"setEnabled","enabled":true})).unwrap();
+
+    // 创建并采用 Skill v1
+    let seed = deliver(&f, "seed-v1", "cidBound", true);
+    let job = command(&f, json!({"op":"claim","taskId":seed})).unwrap();
+    command(
+        &f,
+        json!({"op":"complete","token":job["token"],"proposal":proposal(None, "v1 清晰步骤")}),
+    )
+    .unwrap();
+    let applied = command(&f, json!({"op":"decide","taskId":seed,"apply":true})).unwrap();
+    let skill_id = applied["skills"][0]["id"].as_str().unwrap().to_owned();
+
+    // v1 注入 3 次且全部零改稿直出（0% 问题率）
+    for idx in 0..3 {
+        let mid = format!("v1-ok-{idx}");
+        f.core.intake(incoming(&mid, "cidBound"));
+        let rid = f.core.inbox().into_iter().find(|r| r.message_id == mid).unwrap().id;
+        {
+            let mut inner = f.core.lock();
+            let row = inner.inbox.iter_mut().find(|r| r.id == rid).unwrap();
+            row.draft = "正常答复".into();
+            row.injected_skills = vec![crate::channels::record::InjectedSkillRef {
+                skill_id: skill_id.clone(),
+                version: 1,
+            }];
+        }
+        f.core.send(&rid, "正常答复", false).unwrap();
+    }
+
+    // 升级到 Skill v2
+    let seed2 = deliver(&f, "seed-v2", "cidBound", true);
+    let job2 = command(&f, json!({"op":"claim","taskId":seed2})).unwrap();
+    command(
+        &f,
+        json!({"op":"complete","token":job2["token"],"proposal":proposal(Some((&skill_id, 1)), "v2 过度激进步骤")}),
+    )
+    .unwrap();
+    command(&f, json!({"op":"decide","taskId":seed2,"apply":true})).unwrap();
+
+    // v2 注入 3 次，其中 1 次人工改稿 + 1 次群内纠偏（67% 问题率 vs v1 的 0%）
+    let mut v2_ids = Vec::new();
+    for idx in 0..3 {
+        let mid = format!("v2-run-{idx}");
+        f.core.intake(incoming(&mid, "cidBound"));
+        let rid = f.core.inbox().into_iter().find(|r| r.message_id == mid).unwrap().id;
+        {
+            let mut inner = f.core.lock();
+            let row = inner.inbox.iter_mut().find(|r| r.id == rid).unwrap();
+            row.draft = "v2 初稿".into();
+            row.injected_skills = vec![crate::channels::record::InjectedSkillRef {
+                skill_id: skill_id.clone(),
+                version: 2,
+            }];
+        }
+        if idx == 0 {
+            // 人工改稿
+            f.core.send(&rid, "人工改过的终稿", false).unwrap();
+        } else {
+            f.core.send(&rid, "v2 初稿", false).unwrap();
+        }
+        v2_ids.push(rid);
+    }
+    let binding_id = f.core.inbox().into_iter().find(|r| r.id == v2_ids[1]).unwrap().binding_id;
+    f.core
+        .group_correction(&v2_ids[1], &binding_id, Some("这句答错了，按新逻辑来。".into()))
+        .unwrap();
+
+    let view = command(&f, json!({"op":"get"})).unwrap();
+    let skill = &view["skills"][0];
+    assert_eq!(skill["revisions"][0]["telemetry"]["injected"], 3);
+    assert_eq!(skill["revisions"][0]["telemetry"]["accepted"], 3);
+    assert_eq!(skill["revisions"][1]["telemetry"]["injected"], 3);
+    assert_eq!(skill["revisions"][1]["telemetry"]["edited"], 1);
+    assert_eq!(skill["revisions"][1]["telemetry"]["corrected"], 1);
+    assert_eq!(skill["revisions"][1]["telemetry"]["accepted"], 1);
+    assert_eq!(skill["regressionAlert"]["rollbackVersion"], 1);
+    assert!(skill["regressionAlert"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("建议回滚"));
+}

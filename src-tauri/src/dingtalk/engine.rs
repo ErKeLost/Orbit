@@ -28,6 +28,7 @@ use super::model::{self, status, Config, Record, RecordPatch, MODE_AUTO};
 
 pub(super) mod base_branch;
 mod employee_ops;
+pub(super) mod eval;
 pub(super) mod evolution;
 pub(super) mod files;
 pub(super) mod images;
@@ -1147,9 +1148,22 @@ impl Core {
             result.facts = merged;
         }
         let reads = memory::read_receipts(&result, scope, &inner.memory);
-        if !reads.is_empty() {
+        let injected: Vec<crate::channels::record::InjectedSkillRef> = result
+            .evolved_skills
+            .iter()
+            .map(|skill| crate::channels::record::InjectedSkillRef {
+                skill_id: skill.id.clone(),
+                version: skill.version,
+            })
+            .collect();
+        if !reads.is_empty() || !injected.is_empty() {
             if let Some(row) = inner.inbox.iter_mut().find(|row| row.id == id) {
-                row.memory_receipt.get_or_insert_with(Default::default).reads = reads;
+                if !reads.is_empty() {
+                    row.memory_receipt.get_or_insert_with(Default::default).reads = reads;
+                }
+                if !injected.is_empty() {
+                    row.injected_skills = injected;
+                }
                 self.persist_inbox(&mut inner);
             }
         }
@@ -1578,9 +1592,24 @@ impl Core {
             text: cleaned.clone(), document_id: format!("{}-fix-{}", entry.id, uuid::Uuid::new_v4()),
         });
         if entry.lesson.take().is_some() { entry.lesson_retired = true; }
+        let (recalled_ids, injected_skills) = inner
+            .inbox
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| {
+                let ids = r
+                    .memory_receipt
+                    .as_ref()
+                    .map(|rec| rec.reads.iter().map(|item| item.source_id.clone()).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                (ids, r.injected_skills.clone())
+            })
+            .unwrap_or_default();
+        memory::observe_recall_correction(&recalled_ids, &mut saved);
         write_json(&self.dir.join(MEMORY_FILE), &saved)?;
         inner.memory = saved;
         drop(inner);
+        self.record_correction_telemetry(&owner, &injected_skills);
         self.schedule_hindsight_sync(&owner);
         self.sink.changed();
         Ok(Some(cleaned))
@@ -1987,6 +2016,16 @@ impl Core {
         } else {
             String::new()
         };
+        let parent_injected = if !record.task_origin_id.is_empty() {
+            inner
+                .inbox
+                .iter()
+                .find(|r| r.id == record.task_origin_id)
+                .map(|r| r.injected_skills.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let stored = inner.inbox.iter_mut().find(|r| r.id == record.id).ok_or("发送记录已变更，请到原群核对投递结果")?;
         stored.attempts = attempt;
         stored.delivery_uncertain = uncertain;
@@ -1996,6 +2035,7 @@ impl Core {
         }
         let mut remembered: Option<memory::Entry> = None;
         let mut sent_id: Option<String> = None;
+        let mut delivery_telemetry: Option<(String, Vec<crate::channels::record::InjectedSkillRef>, Vec<String>, bool)> = None;
         let result = match outcome {
             Ok(sent) => {
                 stored.reply_message_id.clone_from(&sent);
@@ -2014,6 +2054,17 @@ impl Core {
                 if edited && stored.original_draft.is_empty() {
                     stored.original_draft = record.draft.clone();
                 }
+                let recalled_ids: Vec<String> = stored
+                    .memory_receipt
+                    .as_ref()
+                    .map(|rec| rec.reads.iter().map(|item| item.source_id.clone()).collect())
+                    .unwrap_or_default();
+                delivery_telemetry = Some((
+                    stored.owner_profile.clone(),
+                    stored.injected_skills.clone(),
+                    recalled_ids,
+                    edited,
+                ));
                 let lesson = stored.pending_lesson.take().filter(|lesson| learn && !edited
                     && record.pending_lesson.as_ref() == Some(lesson)
                     && (lesson.matches_reply(text) || lesson.matches_reply(&stored.reply)));
@@ -2044,13 +2095,24 @@ impl Core {
         if let Some(id) = sent_id {
             inner.self_sent.insert(format!("{}\0{}\0{id}", record.owner_profile, record.conversation_id), Instant::now());
         }
+        let mut memory_dirty = false;
+        if let Some((_, _, ref recalled_ids, edited)) = delivery_telemetry {
+            memory_dirty = memory::observe_recall_delivery(recalled_ids, edited, now_ms(), &mut inner.memory);
+        }
         if let Some(entry) = remembered {
             memory::record(entry, &mut inner.memory);
             // 先写记忆并回填 memory_receipt.writes，再统一写一次收件箱，避免单次发送双重写盘。
             self.persist_memory_with_inbox(&mut inner, false);
+        } else if memory_dirty {
+            let _ = write_json(&self.dir.join(MEMORY_FILE), &inner.memory);
         }
         self.persist_inbox(&mut inner);
-        result.map(|sent| inner.inbox.iter().find(|row| row.id == sent.id).cloned().unwrap_or(sent))
+        let final_record = result.map(|sent| inner.inbox.iter().find(|row| row.id == sent.id).cloned().unwrap_or(sent));
+        drop(inner);
+        if let Some((owner, injected, _, edited)) = delivery_telemetry {
+            self.record_delivery_telemetry(&owner, &injected, edited, &parent_injected);
+        }
+        final_record
     }
 
     /// 给这条记录发附件（`--msg-type file`）：草稿发出之后单独补的文件消息。

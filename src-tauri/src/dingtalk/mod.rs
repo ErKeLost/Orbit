@@ -125,6 +125,22 @@ pub fn dingtalk_skill_review(app: AppHandle, host: State<'_, DingtalkHost>, owne
     })
 }
 
+#[tauri::command(async)]
+pub fn dingtalk_skill_eval(app: AppHandle, host: State<'_, DingtalkHost>, owner: Option<String>, task_id: String) -> Result<Value, String> {
+    let core = host.core()?;
+    let config = core.config();
+    let report = core.eval_suggestion(owner.as_deref(), &task_id, |cwd, system_prompt, prompt| {
+        crate::pi_session::eval_text_turn(
+            &app,
+            cwd,
+            system_prompt,
+            prompt,
+            (&config.session_provider, &config.session_model, &config.session_thinking_level),
+        )
+    })?;
+    serde_json::to_value(report).map_err(|e| e.to_string())
+}
+
 /// 群级数字员工：岗位、路由、流程、资料、计划，以及流程任务的推进 / 确认 / 重试。
 #[tauri::command(async)]
 pub fn dingtalk_employee(host: State<'_, DingtalkHost>, scope: employee::Scope, action: employee::Operation) -> Result<Value, String> {

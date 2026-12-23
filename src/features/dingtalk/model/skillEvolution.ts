@@ -1,4 +1,4 @@
-import { dingtalkSkillReview, type DingtalkEvolvedSkill } from "../../../lib/dingtalk";
+import { dingtalkSkillEval, dingtalkSkillReview, type DingtalkEvalReport, type DingtalkEvolvedSkill } from "../../../lib/dingtalk";
 
 /** Single flight across the timer and settings. Rust also reserves each review before running Pi. */
 let reviewing: Promise<boolean> | undefined;
@@ -7,6 +7,10 @@ export function reviewDingtalkSkill(taskId?: string, owner?: string): Promise<bo
   if (reviewing) return taskId ? Promise.reject(new Error("已有任务正在复盘")) : reviewing;
   reviewing = dingtalkSkillReview(taskId, owner).finally(() => { reviewing = undefined; });
   return reviewing;
+}
+
+export function evalDingtalkSkill(taskId: string, owner?: string): Promise<DingtalkEvalReport> {
+  return dingtalkSkillEval(taskId, owner);
 }
 
 export function withEvolvedSkills(systemPrompt: string, skills?: DingtalkEvolvedSkill[]): string {

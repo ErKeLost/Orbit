@@ -28,6 +28,14 @@ pub struct BaseBranchPrompt {
     pub candidates: Vec<String>,
 }
 
+/// 本条记录起草/开发时实际注入的自进化 Skill 引用，用于事后统计各版本采纳率与退化预警。
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InjectedSkillRef {
+    pub skill_id: String,
+    pub version: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Record {
@@ -166,6 +174,9 @@ pub struct Record {
     /// Local receipts scoped to this inbox record. They never enter the outgoing reply.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) memory_receipt: Option<crate::dingtalk::memory::Receipt>,
+    /// 本轮起草/开发实际注入的自进化 Skill 版本列表（零额外模型调用的线上效用归因依据）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) injected_skills: Vec<InjectedSkillRef>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) mr_follow_up: Option<crate::dingtalk::MrFollowUp>,
     pub error: String,
@@ -255,6 +266,7 @@ impl Default for Record {
             pending_lesson: None,
             learned_method: false,
             memory_receipt: None,
+            injected_skills: Vec::new(),
             mr_follow_up: None,
             error: String::new(),
             source: SOURCE_DINGTALK.into(),

@@ -334,6 +334,7 @@ export type DingtalkMemoryEntry = {
   edited: boolean;
   auto: boolean;
   sentAt: number;
+  utility?: { recalled: number; accepted: number; edited: number; corrected: number; lastRecalledAt: number };
 };
 
 /** 群聊里的一行。`highlight`：从更早的记录里按相似度找出来的那一行（不是它带的上下文）。 */
@@ -393,8 +394,50 @@ export const dingtalkPersona = (owner: string, update?: DingtalkPersona) =>
   invoke<DingtalkPersona>("dingtalk_persona", { owner, update });
 
 export type DingtalkSkillContent = { name: string; description: string; routingHint?: string; instructions: string };
-export type DingtalkEvolvedSkill = { version: number; content: DingtalkSkillContent };
-type DingtalkSkillRevision = DingtalkEvolvedSkill & { taskId: string; savedAt: number };
+export type DingtalkSkillTelemetry = {
+  injected: number;
+  accepted: number;
+  edited: number;
+  corrected: number;
+  reworked: number;
+  lastUsedAt: number;
+};
+type DingtalkEvalRunScore = {
+  action: string;
+  score: number;
+  confidence?: number | null;
+  replyPreview: string;
+  failures?: string[];
+  ms: number;
+};
+type DingtalkEvalCaseResult = {
+  caseId: string;
+  isTrigger: boolean;
+  label: string;
+  expectedAction: string;
+  before: DingtalkEvalRunScore;
+  after: DingtalkEvalRunScore;
+  delta: number;
+};
+export type DingtalkEvalReport = {
+  verdict: "pass" | "warn" | "fail" | string;
+  summary: string;
+  evaluatedAt: number;
+  triggerBefore: number;
+  triggerAfter: number;
+  triggerDelta: number;
+  goldenCount: number;
+  goldenPassed: number;
+  goldenBeforeMean: number;
+  goldenAfterMean: number;
+  goldenDelta: number;
+  actionRegressions: number;
+  deltaChars: number;
+  cases: DingtalkEvalCaseResult[];
+};
+export type DingtalkEvolvedSkill = { id?: string; version: number; content: DingtalkSkillContent };
+type DingtalkSkillRevision = DingtalkEvolvedSkill & { taskId: string; savedAt: number; telemetry?: DingtalkSkillTelemetry };
+type DingtalkSkillRegressionAlert = { message: string; rollbackVersion?: number | null };
 export type DingtalkEvolutionProposal = {
   skillId: string | null;
   baseVersion: number | null;
@@ -404,9 +447,36 @@ export type DingtalkEvolutionProposal = {
 export type DingtalkEvolutionView = {
   enabled: boolean;
   reviewing: boolean;
-  skills: { id: string; group: string; enabled: boolean; allowEvolution: boolean; revisions: DingtalkSkillRevision[] }[];
-  suggestions: { taskId: string; group: string; title: string; proposal: DingtalkEvolutionProposal; before: DingtalkSkillRevision | null }[];
-  available: { taskId: string; group: string; title: string; error: string | null; reviewed: boolean; outcome?: string | null }[];
+  skills: {
+    id: string;
+    group: string;
+    enabled: boolean;
+    allowEvolution: boolean;
+    revisions: DingtalkSkillRevision[];
+    regressionAlert?: DingtalkSkillRegressionAlert | null;
+  }[];
+  suggestions: {
+    taskId: string;
+    group: string;
+    title: string;
+    proposal: DingtalkEvolutionProposal;
+    before: DingtalkSkillRevision | null;
+    deltaChars?: number;
+    signalKind?: string;
+    signalLabel?: string;
+    evalReport?: DingtalkEvalReport | null;
+  }[];
+  available: {
+    taskId: string;
+    group: string;
+    title: string;
+    error: string | null;
+    reviewed: boolean;
+    outcome?: string | null;
+    signalKind?: string;
+    signalLabel?: string;
+    highSignal?: boolean;
+  }[];
 };
 export type DingtalkEvolutionAction =
   | { op: "get" }
@@ -420,6 +490,8 @@ export const dingtalkSkillEvolution = <T = DingtalkEvolutionView>(action: Dingta
   invoke<T>("dingtalk_skill_evolution", { owner, action });
 export const dingtalkSkillReview = (taskId?: string, owner?: string) =>
   invoke<boolean>("dingtalk_skill_review", { owner, taskId });
+export const dingtalkSkillEval = (taskId: string, owner?: string) =>
+  invoke<DingtalkEvalReport>("dingtalk_skill_eval", { owner, taskId });
 
 export type DingtalkTeamFact = {
   id: string;

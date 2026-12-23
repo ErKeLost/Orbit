@@ -880,6 +880,8 @@ pub fn run() {
             #[cfg(desktop)]
             dingtalk::dingtalk_skill_review,
             #[cfg(desktop)]
+            dingtalk::dingtalk_skill_eval,
+            #[cfg(desktop)]
             dingtalk::dingtalk_binding_mode,
             #[cfg(desktop)]
             dingtalk::dingtalk_binding_session,
