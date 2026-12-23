@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.182
+
+- **钉钉沉淀闭环升级：准入门禁 + 上线前 A/B 回归 Eval + 线上效用记分卡（[`eval.rs`](src-tauri/src/dingtalk/engine/eval.rs)、[`evolution.rs`](src-tauri/src/dingtalk/engine/evolution.rs)、[`memory.rs`](src-tauri/src/dingtalk/memory.rs)、[`engine.rs`](src-tauri/src/dingtalk/engine.rs)、[`curateMemory.ts`](src/features/dingtalk/model/curateMemory.ts)、[`DingtalkSkillEvolution.tsx`](src/features/settings/pages/DingtalkSkillEvolution.tsx)）**：
+  - **沉淀准入门禁**：复盘按信号价值排序（`群内纠偏` > `人工改稿` > `返工续做` > `常规交付`），常规无纠偏交付默认不硬凑 Skill；新建 Skill 与本群现有 Skill 重叠度 ≥ 85% 时自动拦截去重，并展示提示词字数增减（`deltaChars`）。
+  - **上线前 A/B 回归 Eval**：对每条待确认 Skill 提案自动拉取「1 条事故原题 + 最多 5 条同群近期零改稿 Golden 历史用例」，并行跑 `Before vs After` 真实推理并由确定性判官按 0–10 分（动作、终稿对齐、分支/契约、安全排版）给出 `建议采用 / 需人工复核 / 存在退化` 结论与逐题明细；后台复盘后自动评测，设置页也支持一键手动重跑（`dingtalk_skill_eval`）。
+  - **零额外 Token 线上效用追踪与退化预警**：按 Skill 版本自动归因注入次数、直出率、人工改稿、群内纠偏与返工次数；新版本问题率显著高于上一版时标红提示并支持一键回滚；项目记忆同步记录召回效用，在召回排序中对高频负反馈条目降权，并将效用标签透传给定时整理记忆流程。
+
 ## v1.0.181
 
 - **钉钉自动开发工作树默认放开全部工具并支持原生子 Agent 等待（[`session-guard.ts`](src-tauri/resources/session-guard.ts)、[`autoDevelopment.ts`](src/features/dingtalk/model/autoDevelopment.ts)、[`draft.ts`](src/features/dingtalk/model/draft.ts)）**：
