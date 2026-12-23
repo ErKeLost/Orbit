@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.185
+
+- **多目录项目 Worktree 根治幽灵会话、单任务懒检出与自动回收（[`session_worktrees.rs`](src-tauri/src/session_worktrees.rs)、[`sessions.rs`](src-tauri/src/sessions.rs)、[`tasks.rs`](src-tauri/src/dingtalk/engine/tasks.rs)、[`development.rs`](src-tauri/src/dingtalk/development.rs)、[`draft.ts`](src/features/dingtalk/model/draft.ts)、[`channelRuntime.ts`](src/features/channels/channelRuntime.ts)）**：
+  - **彻底消除附加仓 `(no messages)` 幽灵会话**：为 `SessionWorktree` 与 `SetupOptions` 增加 `attached` 标记；多目录任务中只有主开发仓生成独立会话 `.jsonl`，挂载的附加仓 Worktree 不再创建空会话文件，且 `list_project_sessions` 自动过滤 `attached` 附属工作树。
+  - **单任务 `develop` / `propose_plan` 支持 `ROOTS:` 按需懒检出**：起草阶段可通过 `ROOTS:` 指定实际需要改代码的仓库，仅对目标仓切出独立 Worktree，其余附加仓以 `reference_only: true` 原样挂载供读取参考，不再无脑全仓建分支与工作树。
+  - **收尾自动回收未改动附加 Worktree**：新增 `prune_if_untouched`，自动开发结束时对 0 提交、0 改动且未重命名分支的附加仓 Worktree 自动清理工作树、元数据与临时 `orbit/<uuid>` 分支；有实际改动的附加仓完整保留。
+
 ## v1.0.184
 
 - **钉钉零正则跨群实时消息路由、进行中会话 `steer` 插话与中途回复闭环（[`session_router.rs`](src-tauri/src/dingtalk/engine/session_router.rs)、[`dingtalk-reply.ts`](src-tauri/resources/dingtalk-reply.ts)、[`activeSessions.ts`](src/features/dingtalk/model/activeSessions.ts)、[`channelRuntime.ts`](src/features/channels/channelRuntime.ts)、[`useDingtalkBridge.ts`](src/features/dingtalk/useDingtalkBridge.ts)、[`DingtalkSettingsPage.tsx`](src/features/settings/pages/DingtalkSettingsPage.tsx)）**：
