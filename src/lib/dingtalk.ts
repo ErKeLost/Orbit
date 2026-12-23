@@ -276,6 +276,8 @@ export type DingtalkRecord = {
   steeredIntoId?: string;
   /** 该回复/草稿是否由目标进行中会话通过 `dingtalk_reply` 中途产出。 */
   midTurnReply?: boolean;
+  /** 是否已发出过一次非终态的「受理/进度」即时回执。 */
+  ackSent?: boolean;
   targetRoots?: string[];
   requestedBaseBranch?: string;
   requestedTargetBranch?: string;
@@ -655,8 +657,8 @@ export type DingtalkActiveSessionSummary = {
 };
 
 export type DingtalkIncomingRouteDecision =
-  | { action: "steer"; targetRecordId: string; confidence: number; reason: string }
-  | { action: "new_session"; confidence: number; reason: string };
+  | { action: "steer"; targetRecordId: string; confidence: number; reason: string; ack?: string }
+  | { action: "new_session"; confidence: number; reason: string; ack?: string };
 
 export type DingtalkMidTurnReplyOutcome = {
   delivered: "sent" | "drafted";
@@ -689,6 +691,11 @@ export const dingtalkReleaseSteered = (
   targetRecordId: string,
   note: string,
 ) => invoke<DingtalkRecord | null>("dingtalk_release_steered", { id, targetRecordId, note });
+
+export const dingtalkSendAck = (
+  id: string,
+  text: string,
+) => invoke<boolean>("dingtalk_send_ack", { id, text });
 
 export const dingtalkTaskRoute = (id: string, expectedDraftRun: string) =>
   invoke<DingtalkTaskRoute>("dingtalk_task_route", { id, expectedDraftRun });

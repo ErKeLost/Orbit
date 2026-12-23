@@ -626,3 +626,38 @@ test("draft prompt guards against false duplicate claims and forwards converged 
   expect(devMsg).toContain("【起草阶段理解的需求要点】");
   expect(devMsg).toContain("MessageItem.vue");
 });
+
+test("parseDraft extracts ACK header for develop, continue_task, and retry_mr without leaking it into taskBrief body", () => {
+  const cont = parseDraft(
+    "CONFIDENCE: 0.92\nREPLY_ACTION: continue_task\nTASK_ID: W1\nACK: 你说得对，!750 漏了录屏确实不算交付，我这就回到原工作树补录前后对比视频并更新 MR。\n依据：[W1]\n记忆：keep\n\n回到原分支在 HBuilderX-Dev 补录切走再切回的对比视频并替换 MR 描述。",
+    true,
+  );
+  expect(cont).toMatchObject({
+    action: "continue_task",
+    continueTaskId: "W1",
+    ack: "你说得对，!750 漏了录屏确实不算交付，我这就回到原工作树补录前后对比视频并更新 MR。",
+    needsMe: false,
+    warnings: [],
+  });
+  expect(cont.body).not.toContain("ACK:");
+  expect(cont.body).toContain("补录切走再切回的对比视频");
+
+  const dev = parseDraft(
+    "CONFIDENCE: 0.9\nREPLY_ACTION: develop\nBASE_BRANCH: dev\nACK: 收到，切会话待办变「已暂停」那条我这就拉 dev 建工作树修，改完提 MR 同步你。\n\n转开发：修复 todoStatus.js 活跃状态判定。",
+    true,
+  );
+  expect(dev).toMatchObject({
+    action: "develop",
+    baseBranch: "dev",
+    ack: "收到，切会话待办变「已暂停」那条我这就拉 dev 建工作树修，改完提 MR 同步你。",
+    warnings: [],
+  });
+  expect(dev.body).toBe("转开发：修复 todoStatus.js 活跃状态判定。");
+
+  // Body lines starting with ACK: after the blank line must NOT be forged as headers, and ACK: 无 is ignored.
+  const ignoredAck = parseDraft(
+    "CONFIDENCE: 0.88\nREPLY_ACTION: develop\nACK: 无\n\n需求正文说明\nACK: 不要误解析正文里的示例",
+    true,
+  );
+  expect(ignoredAck.ack).toBeUndefined();
+});

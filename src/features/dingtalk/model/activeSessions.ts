@@ -5,11 +5,13 @@ import {
   type DingtalkActiveSessionSummary,
   type DingtalkRecord,
 } from "../../../lib/dingtalk";
-import { messagePlainText, type UiRequest } from "../../../lib/protocol";
+import { messagePlainText, type DisplayMessage, type UiRequest } from "../../../lib/protocol";
 import { answerDialog, connectionSnapshot, queryClient, registerInternalDialogHandler } from "../../../lib/rpc";
 import { toast } from "../../../shared/ui/toast";
 
 const DINGTALK_REPLY_DIALOG_TITLE = "orbit:dingtalk-reply";
+const STEER_MESSAGE_PREFIX = "【钉钉实时插话（steer）";
+const MAX_REJECTED_RECORDS = 200;
 
 type PendingSteerReply = {
   recordId: string;
@@ -19,6 +21,7 @@ type PendingSteerReply = {
   sender: string;
   text: string;
   replied: boolean;
+  ackTimer?: ReturnType<typeof setTimeout>;
 };
 
 type ActiveDingtalkSession = {
@@ -37,22 +40,79 @@ type ActiveDingtalkSession = {
   taskBrief?: string;
   branch?: string;
   startedAt: number;
+  /** 本轮 prompt 发出前 transcript.messages 的长度，确保实时进度只截取当前轮次，绝不串读长期会话里的上一轮结论。 */
+  turnBaseMessageCount?: number;
   pendingReplies: Map<string, PendingSteerReply>;
   readyWaiters: Array<(ready: boolean) => void>;
 };
 
 const activeSessions = new Map<string, ActiveDingtalkSession>();
+/** 记录曾被某目标会话主动 `handoff` 退回的入站消息，避免重新入队后又被路由回同一个会话死循环。 */
+const rejectedSteerTargets = new Map<string, Set<string>>();
+
+export function rejectSteerTarget(incomingRecordId: string, targetRecordId: string): void {
+  if (!incomingRecordId || !targetRecordId) return;
+  let set = rejectedSteerTargets.get(incomingRecordId);
+  if (!set) {
+    if (rejectedSteerTargets.size >= MAX_REJECTED_RECORDS) {
+      const oldest = rejectedSteerTargets.keys().next().value;
+      if (oldest) rejectedSteerTargets.delete(oldest);
+    }
+    set = new Set();
+    rejectedSteerTargets.set(incomingRecordId, set);
+  }
+  set.add(targetRecordId);
+}
+
+export function isSteerTargetRejected(incomingRecordId: string, targetRecordId: string): boolean {
+  return Boolean(incomingRecordId && targetRecordId && rejectedSteerTargets.get(incomingRecordId)?.has(targetRecordId));
+}
 
 function clip(text: string, max: number): string {
   const flat = text.trim().replace(/\s+/g, " ");
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
 }
 
+function findCurrentTurnStart(messages: readonly DisplayMessage[], turnBaseMessageCount?: number): number {
+  if (typeof turnBaseMessageCount === "number" && turnBaseMessageCount >= 0 && turnBaseMessageCount <= messages.length) {
+    return turnBaseMessageCount;
+  }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]?.message;
+    if (msg?.role !== "user") continue;
+    const text = messagePlainText(msg).trim();
+    if (!text.startsWith(STEER_MESSAGE_PREFIX)) return i;
+  }
+  // 没有任何 user 消息时（如单轮合成快照）保留从 0 开始，兼容既有行为。
+  return 0;
+}
+
+function extractTurnToolNames(turnMessages: readonly DisplayMessage[]): string[] {
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const item of turnMessages) {
+    const msg = item?.message;
+    if (!msg) continue;
+    if (msg.role === "assistant" && Array.isArray(msg.content)) {
+      for (const part of msg.content) {
+        if (part.type === "toolCall" && part.name && !seen.has(part.name)) {
+          seen.add(part.name);
+          names.push(part.name);
+        }
+      }
+    } else if (msg.role === "toolResult" && msg.toolName && !seen.has(msg.toolName)) {
+      seen.add(msg.toolName);
+      names.push(msg.toolName);
+    }
+  }
+  return names;
+}
+
 /**
- * 从实时内存连接快照里摘出该会话此刻的最新状态（最近 assistant 输出 + 正在跑/刚跑完的工具），
- * 比读磁盘 JSONL 更快、更准确，不会漏掉流式进行中的步骤。
+ * 从实时内存连接快照里摘出该会话**当前这一轮**的最新状态（当前轮次 assistant 输出 + 正在跑/本轮调用过的工具），
+ * 严格按本轮起点隔离，绝不跨轮回退到群长期会话里上一条已结束消息的旧结论，避免误导路由器错配 steer。
  */
-export function extractLiveProgress(connectionId: string): string {
+export function extractLiveProgress(connectionId: string, turnBaseMessageCount?: number): string {
   const snapshot = connectionSnapshot(connectionId);
   if (!snapshot) return "";
   const parts: string[] = [];
@@ -60,16 +120,23 @@ export function extractLiveProgress(connectionId: string): string {
   if (transcript?.phase && transcript.phase !== "就绪") {
     parts.push(`阶段：${transcript.phase}`);
   }
-  const tools = Object.values(transcript?.tools ?? {});
-  const runningTools = tools.filter((t) => t.running).map((t) => t.name);
+  const messages = transcript?.messages ?? [];
+  const startIdx = findCurrentTurnStart(messages, turnBaseMessageCount);
+  const turnMessages = messages.slice(startIdx);
+  const allTools = Object.values(transcript?.tools ?? {});
+  const runningTools = allTools.filter((t) => t.running).map((t) => t.name);
   if (runningTools.length) {
     parts.push(`正在执行工具：${runningTools.slice(-3).join("、")}`);
-  } else if (tools.length) {
-    parts.push(`最近调用工具：${tools.slice(-3).map((t) => t.name).join("、")}`);
+  } else {
+    const turnTools = extractTurnToolNames(turnMessages);
+    if (turnTools.length) {
+      parts.push(`本轮调用工具：${turnTools.slice(-3).join("、")}`);
+    } else if (turnBaseMessageCount === undefined && !messages.some((item) => item?.message?.role === "user") && allTools.length) {
+      parts.push(`最近调用工具：${allTools.slice(-3).map((t) => t.name).join("、")}`);
+    }
   }
-  const messages = transcript?.messages ?? [];
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i]?.message;
+  for (let i = turnMessages.length - 1; i >= 0; i--) {
+    const msg = turnMessages[i]?.message;
     if (msg?.role !== "assistant") continue;
     const text = messagePlainText(msg).trim();
     if (text) {
@@ -137,7 +204,7 @@ export function markActiveSessionPreparing(
 /** 会话准备完毕并开始流式执行时唤醒所有等待 `steer` 的入站消息。 */
 export function markActiveSessionStreaming(
   recordId: string,
-  patch: { connectionId: string; sessionPath: string; kind?: "draft" | "develop"; branch?: string; taskBrief?: string },
+  patch: { connectionId: string; sessionPath: string; kind?: "draft" | "develop"; branch?: string; taskBrief?: string; turnBaseMessageCount?: number },
 ): void {
   const entry = activeSessions.get(recordId);
   if (!entry) return;
@@ -146,6 +213,7 @@ export function markActiveSessionStreaming(
   if (patch.kind) entry.kind = patch.kind;
   if (patch.branch !== undefined) entry.branch = patch.branch;
   if (patch.taskBrief !== undefined) entry.taskBrief = patch.taskBrief;
+  if (patch.turnBaseMessageCount !== undefined) entry.turnBaseMessageCount = patch.turnBaseMessageCount;
   entry.phase = "streaming";
   flushReadyWaiters(entry, true);
 }
@@ -181,9 +249,23 @@ export function updateActiveDingtalkSession(
   Object.assign(entry, patch);
 }
 
+function clearPendingAckTimer(pending: PendingSteerReply | undefined): void {
+  if (!pending?.ackTimer) return;
+  clearTimeout(pending.ackTimer);
+  pending.ackTimer = undefined;
+}
+
+function clearSessionAckTimers(session: ActiveDingtalkSession | undefined): void {
+  if (!session) return;
+  for (const pending of session.pendingReplies.values()) {
+    clearPendingAckTimer(pending);
+  }
+}
+
 export function unregisterActiveDingtalkSession(recordId: string): void {
   const entry = activeSessions.get(recordId);
   if (!entry) return;
+  clearSessionAckTimers(entry);
   flushReadyWaiters(entry, false);
   activeSessions.delete(recordId);
 }
@@ -212,12 +294,12 @@ export function listActiveDingtalkSessions(
   const out: DingtalkActiveSessionSummary[] = [];
   for (const session of activeSessions.values()) {
     if (ownerProfile && session.ownerProfile && session.ownerProfile !== ownerProfile) continue;
-    if (excludeRecordId && session.recordId === excludeRecordId) continue;
+    if (excludeRecordId && (session.recordId === excludeRecordId || isSteerTargetRejected(excludeRecordId, session.recordId))) continue;
     const snapshot = session.connectionId ? connectionSnapshot(session.connectionId) : undefined;
     if (session.phase === "streaming" && snapshot && snapshot.connection === "offline") continue;
     const liveProgress = session.phase === "preparing"
       ? (session.kind === "develop" ? "正在拉取分支并准备独立开发工作树…" : "正在准备上下文并启动起草会话…")
-      : extractLiveProgress(session.connectionId);
+      : extractLiveProgress(session.connectionId, session.turnBaseMessageCount);
     out.push({
       recordId: session.recordId,
       kind: session.kind,
@@ -265,7 +347,43 @@ export function registerPendingSteerReply(targetRecordId: string, pending: Omit<
 }
 
 export function removePendingSteerReply(targetRecordId: string, replyRecordId: string): void {
-  activeSessions.get(targetRecordId)?.pendingReplies.delete(replyRecordId);
+  const session = activeSessions.get(targetRecordId);
+  const pending = session?.pendingReplies.get(replyRecordId);
+  clearPendingAckTimer(pending);
+  session?.pendingReplies.delete(replyRecordId);
+}
+
+/**
+ * 为已 `steer` 插入运行中会话的消息设置自适应即时回执定时器：
+ * - 若目标会话在 `delayMs` 内快速调用 `dingtalk_reply`（回复真实进度）或 `handoff`（主动退回新会话），
+ *   定时器立即取消，零重复、零误报；
+ * - 若目标会话正忙于长耗时工具调用（单测/编译/录屏等），超过 `delayMs` 后立刻向钉钉群发一条自然受理回执，
+ *   避免用户在群里干等，同时不影响目标会话稍后通过 `dingtalk_reply` 发送具体进度。
+ */
+export function scheduleSteerAck(
+  targetRecordId: string,
+  replyRecordId: string,
+  ackText: string,
+  delayMs: number,
+  sendAck: (id: string, text: string) => Promise<boolean>,
+): void {
+  const session = activeSessions.get(targetRecordId);
+  const pending = session?.pendingReplies.get(replyRecordId);
+  const clean = ackText.trim();
+  if (!session || !pending || pending.replied || !clean) return;
+  clearPendingAckTimer(pending);
+  const fire = () => {
+    pending.ackTimer = undefined;
+    if (pending.replied || activeSessions.get(targetRecordId) !== session) return;
+    void sendAck(replyRecordId, clean).catch((error) => {
+      console.warn("dingtalk: steer progress ack skipped", replyRecordId, error);
+    });
+  };
+  if (delayMs <= 0) {
+    fire();
+    return;
+  }
+  pending.ackTimer = setTimeout(fire, delayMs);
 }
 
 /**
@@ -275,6 +393,7 @@ export function removePendingSteerReply(targetRecordId: string, replyRecordId: s
 export async function releaseUnrepliedSteers(targetRecordId: string, reason: string): Promise<number> {
   const session = activeSessions.get(targetRecordId);
   if (!session || session.pendingReplies.size === 0) return 0;
+  clearSessionAckTimers(session);
   const unreplied = [...session.pendingReplies.values()].filter((item) => !item.replied);
   session.pendingReplies.clear();
   if (!unreplied.length) return 0;
@@ -293,17 +412,22 @@ export async function releaseUnrepliedSteers(targetRecordId: string, reason: str
   return released;
 }
 
-/** 构造 `steer` 注入给正在运行会话的实时插话文案：清晰附带 replyRecordId、来源群、发送人及中途回复指引。 */
+/** 构造 `steer` 注入给正在运行会话的实时插话文案：清晰附带 replyRecordId、来源群、发送人及中途回复/移交指引。 */
 export function buildSteerMessage(
   incoming: Pick<DingtalkRecord, "id" | "title" | "conversationId" | "sender" | "text" | "quoted">,
-  target: Pick<ActiveDingtalkSession, "groupTitle" | "conversationId">,
+  target: Pick<ActiveDingtalkSession, "groupTitle" | "conversationId"> & Partial<Pick<ActiveDingtalkSession, "kind" | "ask">>,
   routeReason: string,
   attachmentLines: readonly string[] = [],
 ): string {
   const crossGroup = Boolean(incoming.conversationId && target.conversationId && incoming.conversationId !== target.conversationId);
   const fromGroup = incoming.title || "钉钉群";
+  const isDraft = target.kind === "draft";
+  const currentTaskHint = target.ask?.trim() ? `（当前主任务：「${clip(target.ask, 90)}」）` : "";
+  const handoffGuidance = isDraft
+    ? `2. **重要边界（当前为起草分析会话，非开发会话）**：本轮结束后只能对原主消息输出一次结论，**无法顺手替另一件事开第二张开发单**。如果这条插话实际上针对的是**另一件事**（例如引用更早的历史分析要求优化/开单、独立新需求、或与当前正在查的问题无关），**绝不要回复「我接了/查完就开单」**——请立刻调用 \`dingtalk_reply({ recordId: "${incoming.id}", action: "handoff", reason: "简短说明这是另一件事，需独立会话受理" })\` 把它退回 Orbit 立即新开独立会话处理！`
+    : `2. **独立任务边界**：如果对方追加/修改的是当前开发任务本身的细节，请直接融入当前代码改动中继续交付；如果对方明确叫停，按要求停下。如果这条插话其实是**另一件不相关的独立需求/需要另开分支和 MR 的新任务**，**绝不要口头承诺「改完这个一起改」或把两件事混在同一个分支里**——请立刻调用 \`dingtalk_reply({ recordId: "${incoming.id}", action: "handoff", reason: "简短说明需独立分支与会话处理" })\` 交回 Orbit 另开独立会话！`;
   return [
-    "【钉钉实时插话（steer）· 请先调用 dingtalk_reply 中途回复对方，再继续当前主任务】",
+    "【钉钉实时插话（steer）· 请先通过 dingtalk_reply 决定中途回复或移交独立会话，再继续当前主任务】",
     `replyRecordId: ${incoming.id}`,
     `来源群：${fromGroup}${crossGroup ? `（跨群消息；本会话主群为「${target.groupTitle || "原群"}」，调用 dingtalk_reply 会精准回复到「${fromGroup}」，不会发错群）` : ""}`,
     `发送人：${incoming.sender}`,
@@ -312,10 +436,10 @@ export function buildSteerMessage(
     `消息内容：${incoming.text.trim()}`,
     ...attachmentLines,
     "",
-    "处理要求：",
-    `1. 请立刻结合你当前真实进度或调整计划，调用 \`dingtalk_reply({ recordId: "${incoming.id}", text: "...", confidence: 0.9 })\` 给对方发一条简短、真实的中途回复（例如汇报你现在改到哪个文件/跑完什么测试、确认收到补充并马上按新要求调整、或说明情况）。`,
-    "2. 如果对方追加/修改了需求或给出了新方向，请把这些变化直接融入当前正在执行的工作中；如果对方明确叫停，再按要求停下。",
-    "3. **不要因为回复这条插话而提前终止你原本的主任务**——调完 `dingtalk_reply` 之后立刻继续把主任务做完并照常交付最终结果。",
+    `处理要求${currentTaskHint}：`,
+    `1. 若这条插话确实针对当前正在进行的同一件事（追问进度、补充细节、纠正方向、或叫停当前任务），请立刻调用 \`dingtalk_reply({ recordId: "${incoming.id}", action: "reply", text: "...", confidence: 0.9 })\` 发一条简短、真实的中途回复，然后把变化融入当前工作。`,
+    handoffGuidance,
+    "3. **不要因为处理这条插话而提前终止你原本的主任务**——调完 `dingtalk_reply` 之后立刻继续把主任务做完并照常交付最终结果。",
   ].join("\n");
 }
 
@@ -330,10 +454,12 @@ function findAuthorizedTarget(connectionId: string, replyRecordId: string): { se
 
 /**
  * 挂载 Orbit 内部的 `orbit:dingtalk-reply` 回执桥接器：
- * 接住运行中 Pi 会话调 `dingtalk_reply` 发出的内部 UI 请求，核验白名单并调用 Rust 安全发送/落草稿，
- * 然后把真实回执返回给工具，整个过程不会在聊天窗里弹窗。
+ * 接住运行中 Pi 会话调 `dingtalk_reply` 发出的内部 UI 请求，核验白名单并执行：
+ * - `action: "reply"`：走 Rust 安全发送/落草稿，返回真实投递回执；
+ * - `action: "handoff"`：将误入或独立的新事项退回队列（并排除当前会话防死循环），立即触发新会话受理。
+ * 整个过程不会在聊天窗里弹窗。
  */
-export function installDingtalkReplyBridge(openPanel: () => void): () => void {
+export function installDingtalkReplyBridge(openPanel: () => void, onHandoff?: () => void): () => void {
   return registerInternalDialogHandler((connectionId: string, req: UiRequest) => {
     if (req.method !== "input" || req.title !== DINGTALK_REPLY_DIALOG_TITLE) return false;
     void (async () => {
@@ -342,11 +468,13 @@ export function installDingtalkReplyBridge(openPanel: () => void): () => void {
       };
       try {
         const raw = typeof req.placeholder === "string" ? req.placeholder : "";
-        const parsed = JSON.parse(raw) as { recordId?: unknown; text?: unknown; confidence?: unknown };
+        const parsed = JSON.parse(raw) as { recordId?: unknown; action?: unknown; text?: unknown; reason?: unknown; confidence?: unknown };
         const recordId = typeof parsed.recordId === "string" ? parsed.recordId.trim() : "";
+        const action = typeof parsed.action === "string" && parsed.action.trim().toLowerCase() === "handoff" ? "handoff" : "reply";
         const text = typeof parsed.text === "string" ? parsed.text.trim() : "";
+        const reason = typeof parsed.reason === "string" ? parsed.reason.trim() : "";
         const confidence = typeof parsed.confidence === "number" && Number.isFinite(parsed.confidence) ? parsed.confidence : undefined;
-        if (!recordId || !text) {
+        if (!recordId || (action === "reply" && !text)) {
           await answer({ ok: false, error: "缺少 recordId 或回复正文" });
           return;
         }
@@ -355,10 +483,31 @@ export function installDingtalkReplyBridge(openPanel: () => void): () => void {
           await answer({ ok: false, error: "当前会话未获授权回复该钉钉消息 ID" });
           return;
         }
+        if (action === "handoff") {
+          if (match.pending.replied) {
+            await answer({ ok: true, handedOff: true, group: match.pending.groupTitle, reason: "该消息已处理" });
+            return;
+          }
+          clearPendingAckTimer(match.pending);
+          const why = reason || text || "当前会话判断为独立事项，已交由新会话处理";
+          rejectSteerTarget(recordId, match.session.recordId);
+          match.pending.replied = true;
+          match.session.pendingReplies.delete(recordId);
+          await dingtalkReleaseSteered(recordId, match.session.recordId, `运行中会话主动移交独立会话：${why}`);
+          void queryClient.invalidateQueries({ queryKey: DINGTALK_INBOX_KEY });
+          onHandoff?.();
+          toast.info(`已转独立会话处理 · ${match.pending.groupTitle || "钉钉群"}`, {
+            description: clip(why, 80),
+            action: { label: "查看", onClick: openPanel },
+          });
+          await answer({ ok: true, handedOff: true, group: match.pending.groupTitle, reason: why });
+          return;
+        }
         if (match.pending.replied) {
           await answer({ ok: true, delivered: "sent", group: match.pending.groupTitle, reason: "该消息已完成中途回复" });
           return;
         }
+        clearPendingAckTimer(match.pending);
         const outcome = await dingtalkMidTurnReply(recordId, match.session.recordId, text, confidence);
         match.pending.replied = true;
         void queryClient.invalidateQueries({ queryKey: DINGTALK_INBOX_KEY });
@@ -391,5 +540,9 @@ export function installDingtalkReplyBridge(openPanel: () => void): () => void {
 
 /** 仅供单测清理状态。 */
 export function resetActiveDingtalkSessions(): void {
+  for (const session of activeSessions.values()) {
+    clearSessionAckTimers(session);
+  }
   activeSessions.clear();
+  rejectedSteerTargets.clear();
 }

@@ -180,6 +180,7 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
       };
       unsubscribeSnapshot = subscribeSnapshot(id, check);
       check();
+      const turnBaseMessageCount = connectionSnapshot(id)?.transcript?.messages?.length ?? 0;
       void sendPrompt({ type: "prompt", message, ...(images?.length && { images }) }, id, false, () => {
         const view = connectionSnapshot(id);
         if (!ready() || view?.state?.isStreaming || view?.state?.isCompacting || view?.transcript?.running) {
@@ -187,7 +188,7 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
         }
       }).then(result => {
         if (result?.disposition && result.disposition !== "started") reject(new Error("开发会话未开始本轮任务"));
-        else markActiveSessionStreaming(record.id, { connectionId: id, sessionPath: file, kind: "develop", branch: activeBranch, taskBrief: record.taskBrief });
+        else markActiveSessionStreaming(record.id, { connectionId: id, sessionPath: file, kind: "develop", branch: activeBranch, taskBrief: record.taskBrief, turnBaseMessageCount });
       }, reject);
     });
     if (!ready()) throw new Error("开发会话或项目目录已变更");

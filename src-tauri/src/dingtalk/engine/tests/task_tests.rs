@@ -544,6 +544,7 @@ fn mr_follow_up_reuses_the_original_task_and_sends_only_one_update() {
                     Err(error) => panic!("missing GitLab request: {error}"),
                 }
             };
+            socket.set_nonblocking(false).unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut reader = BufReader::new(&socket);
             let mut request = String::new();
@@ -593,6 +594,123 @@ fn mr_follow_up_reuses_the_original_task_and_sends_only_one_update() {
     assert_eq!(delivery.status, status::SENT);
     assert!(delivery.reply.contains("CI failed"));
     assert!(!delivery.reply.contains("请检查回归测试"));
+}
+
+#[test]
+fn mr_follow_up_deduplicates_origin_and_continuation_records_sharing_the_same_mr() {
+    use crate::gitlab::task_mr::MergeRequest;
+    use std::sync::atomic::AtomicBool;
+    let f = Fixture::new("mr-follow-up-dedup");
+    let (record, task, _file) = setup(&f);
+    let mut cfg = f.core.config();
+    cfg.enabled = true;
+    cfg.mode = MODE_AUTO.into();
+    f.core.save_config(cfg).unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let host = format!("http://{}", server.local_addr().unwrap());
+    let url = format!("{host}/team/chat/-/merge_requests/17");
+    let config: GitlabConfig = serde_json::from_value(json!({"url":host,"token":"fixture-token"})).unwrap();
+
+    // 1. Original task + a continuation record (`task_origin_id`) + an independent duplicate record
+    //    all pointing to the exact same MR !17 in the same group.
+    let mut cont_in = incoming("cont-17", "cidBound");
+    cont_in.text = "顺便自己做一遍 code review".into();
+    let cont = claim(&f.core, cont_in);
+    let mut extra_in = incoming("extra-17", "cidBound");
+    extra_in.text = "另一个指向同一 MR 的记录".into();
+    let extra = claim(&f.core, extra_in);
+    {
+        let mut inner = f.core.lock();
+        let mr = MergeRequest { repo: "team/chat".into(), number: 17, url: url.clone() };
+        for id in [&record.id, &cont.id, &extra.id] {
+            let row = inner.inbox.iter_mut().find(|row| row.id == *id).unwrap();
+            row.status = status::SENT.into();
+            row.orbit_only = false;
+            row.draft_run.clear();
+            row.reply = format!("已提交 {url}");
+            let mut dev = task.clone();
+            dev.mr = Some(mr.clone());
+            row.dev_task = Some(dev);
+        }
+        let cont_row = inner.inbox.iter_mut().find(|row| row.id == cont.id).unwrap();
+        cont_row.task_origin_id = record.id.clone();
+        f.core.persist_inbox(&mut inner);
+    }
+
+    let merged = Arc::new(AtomicBool::new(false));
+    let merged_flag = merged.clone();
+    let branch = task.branch.clone();
+    // 2 baseline polls (record + extra; cont is shadowed by origin!) + 2 post-merge polls = 4 * 3 = 12 HTTP requests.
+    let worker = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for _ in 0..12 {
+            let mut socket = loop {
+                match server.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+                    Err(error) => panic!("missing GitLab request: {error}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut reader = BufReader::new(&socket);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line.trim().is_empty() { break; }
+            }
+            let head = "0123456789012345678901234567890123456789";
+            let state = if merged_flag.load(Ordering::SeqCst) { "merged" } else { "opened" };
+            let body = if request.starts_with("GET /api/v4/projects/team%2Fchat ") {
+                json!({"id":31,"path_with_namespace":"team/chat","web_url":format!("{host}/team/chat"),"ssh_url_to_repo":FETCH})
+            } else if request.starts_with("GET /api/v4/projects/31/merge_requests/17 ") {
+                json!({"iid":17,"state":state,"source_project_id":31,"target_project_id":31,"source_branch":branch,
+                    "target_branch":BASE,"web_url":url,"sha":head,"head_pipeline":{"sha":head,"id":9,"status":"success"}})
+            } else if request.starts_with("GET /api/v4/projects/31/merge_requests/17/notes?") {
+                json!([])
+            } else {
+                panic!("unexpected request {request}");
+            }.to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+
+    let mut cursor = None;
+    let reviews = Arc::new(AtomicUsize::new(0));
+    let review_count = reviews.clone();
+    // Tick 1 & 2: baseline for original and extra (cont is skipped because shadowed by origin!).
+    f.core.follow_merge_requests(&config, &mut cursor, |_, _, _, _| panic!("baseline must not run Pi"));
+    f.core.follow_merge_requests(&config, &mut cursor, |_, _, _, _| panic!("baseline must not run Pi"));
+
+    // Now MR transitions to merged!
+    merged.store(true, Ordering::SeqCst);
+    // Tick 3: original detects merged -> runs Pi review ONCE, updates original + cont, sends ONE DingTalk notification!
+    f.core.follow_merge_requests(&config, &mut cursor, |_, _, _, _| {
+        review_count.fetch_add(1, Ordering::SeqCst);
+        Ok("MR 已合入。".into())
+    });
+    // Tick 4: extra polls the same MR !17 -> sees same (conversation_id, mr_url, fingerprint) already notified ->
+    // MUST NOT call Pi review again and MUST NOT send a second DingTalk notification!
+    f.core.follow_merge_requests(&config, &mut cursor, |_, _, _, _| {
+        panic!("duplicate MR notification must not trigger a second Pi review")
+    });
+    worker.join().unwrap();
+
+    assert_eq!(reviews.load(Ordering::SeqCst), 1);
+    let inbox = f.core.inbox();
+    let notifications: Vec<_> = inbox.iter().filter(|r| r.text == "GitLab MR !17 有更新").collect();
+    assert_eq!(notifications.len(), 1, "same MR update must only send once across origin, continuation, and sibling records");
+    assert_eq!(notifications[0].status, status::SENT);
+    // Both origin and continuation got synced with the merged follow-up state.
+    let origin_after = inbox.iter().find(|r| r.id == record.id).unwrap();
+    let cont_after = inbox.iter().find(|r| r.id == cont.id).unwrap();
+    let extra_after = inbox.iter().find(|r| r.id == extra.id).unwrap();
+    assert_eq!(origin_after.mr_follow_up.as_ref().unwrap().state, "merged");
+    assert_eq!(cont_after.mr_follow_up.as_ref().unwrap().state, "merged");
+    assert_eq!(extra_after.mr_follow_up.as_ref().unwrap().state, "merged");
 }
 
 #[test]

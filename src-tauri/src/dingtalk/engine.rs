@@ -1881,6 +1881,147 @@ impl Core {
         self.send_inner(id, text, auto, false)
     }
 
+    /// 在任务转入开发/续做、实时 `steer` 或长耗时起草期间，向钉钉群同步发送一条简短自然的非终态受理回执，
+    /// 避免用户干等。强制经过账号归属、自动模式、自动开发开关、内容脱敏与小时限流校验；
+    /// 不改变记录的 `status`/`draft_run`/`attempts`，使用独立幂等键 `orbit-dingtalk-ack-{id}`，
+    /// 且每条记录至多发出一次。未满足自动发送条件时静默返回 `Ok(false)`。
+    pub(crate) fn send_progress_ack(self: &Arc<Self>, id: &str, text: &str) -> Result<bool, String> {
+        let now = now_ms();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Ok(false);
+        }
+        let (record, config, resolved, sanitized_text, quote, to_myself) = {
+            let (mut inner, owner) = self.verified_owner()?;
+            if !inner.config.enabled {
+                return Ok(false);
+            }
+            let Some(index) = inner.inbox.iter().position(|r| r.id == id && r.owner_profile == owner) else {
+                return Ok(false);
+            };
+            let existing = &inner.inbox[index];
+            if existing.status != status::RUNNING
+                || existing.ack_sent
+                || existing.owner_command
+                || existing.assignment.is_some()
+                || !existing.parent_id.is_empty()
+                || inner.sending.contains_key(id)
+            {
+                return Ok(false);
+            }
+            let Some(binding) = inner.config.binding(&existing.binding_id) else {
+                return Ok(false);
+            };
+            if !binding.enabled
+                || binding.cwd != existing.cwd
+                || binding.conversation_id != existing.conversation_id
+                || (!binding.allowed_senders.is_empty() && !binding.allowed_senders.contains(&existing.sender_id))
+                || inner.config.effective_mode(binding) != MODE_AUTO
+                || (existing.orbit_only && !binding.allow_auto_develop.unwrap_or(false))
+            {
+                return Ok(false);
+            }
+            let reserved = inner
+                .sending
+                .iter()
+                .filter(|(rid, group)| group.as_deref() == Some(&binding.id) && !inner.rates.delivered(rid))
+                .count();
+            if inner.rates.sent(&binding.id, now) + reserved >= inner.config.max_replies_per_hour as usize {
+                return Ok(false);
+            }
+            let cwd = if existing.cwd.is_empty() { binding.cwd.clone() } else { existing.cwd.clone() };
+            let quote = inner.config.reply_style == "quote" && !existing.message_id.is_empty();
+            let sanitized = guard::sanitize(
+                trimmed,
+                &GuardOptions {
+                    cwd: &cwd,
+                    allow_code: false,
+                    preserve_markdown: !quote,
+                    max_chars: 280,
+                },
+            );
+            let clean = sanitized.text.trim().to_owned();
+            if clean.is_empty() {
+                return Ok(false);
+            }
+            let resolved = dws::resolve(&inner.config.dws_path, &self.dir)?;
+            let me = inner
+                .auth
+                .as_ref()
+                .filter(|(_, auth)| auth.owner_profile == existing.owner_profile)
+                .map(|(_, auth)| auth.user_name.clone())
+                .unwrap_or_default();
+            let to_myself = !me.is_empty() && me == existing.sender;
+            let config = inner.config.clone();
+            // 先在内存占位，防止并发定时器或多次触发重复发送两条回执。
+            inner.inbox[index].ack_sent = true;
+            let record = inner.inbox[index].clone();
+            (record, config, resolved, clean, quote, to_myself)
+        };
+
+        let key = format!("orbit-dingtalk-ack-{}", record.id);
+        let ai_tag = match config.ai_tag.as_str() {
+            "always" => true,
+            "never" => false,
+            _ => true,
+        };
+        let args = dws::send_args(&SendRequest {
+            conversation_id: &record.conversation_id,
+            message_id: &record.message_id,
+            sender_id: &record.sender_id,
+            text: &sanitized_text,
+            quote,
+            at_sender: config.at_sender && !to_myself,
+            ai_tag,
+            idempotency_key: &key,
+            profile: &record.owner_profile,
+        });
+        let mut uncertain = false;
+        let outcome = run(&resolved.path, &args, None, Duration::from_secs(30)).and_then(|output| {
+            if output.success() && !stdout_reports_failure(&output.stdout) {
+                return dws::delivery_id(&output.stdout, &record.conversation_id, &key).ok_or_else(|| {
+                    uncertain = true;
+                    "受理回执已提交，投递回执待核对".to_string()
+                });
+            }
+            let detail = describe_failure(&output);
+            uncertain = output.timed_out
+                || dws::is_duplicate_send(&detail)
+                || detail.contains("回执")
+                || detail.contains("投递");
+            Err(detail)
+        });
+
+        let mut inner = self.lock();
+        match outcome {
+            Ok(sent_id) => {
+                inner.self_sent.insert(
+                    format!("{}\0{}\0{sent_id}", record.owner_profile, record.conversation_id),
+                    Instant::now(),
+                );
+                if let Some(stored) = inner.inbox.iter_mut().find(|r| r.id == record.id) {
+                    stored.ack_sent = true;
+                    let preview: String = sanitized_text.chars().take(80).collect();
+                    stored.notes.push(format!("已同步发出受理回执：{preview}"));
+                }
+                self.persist_inbox(&mut inner);
+                drop(inner);
+                self.sink.changed();
+                Ok(true)
+            }
+            Err(error) => {
+                if !uncertain {
+                    if let Some(stored) = inner.inbox.iter_mut().find(|r| r.id == record.id) {
+                        stored.ack_sent = false;
+                    }
+                } else {
+                    self.persist_inbox(&mut inner);
+                }
+                Err(error)
+            }
+        }
+    }
+
     fn send_background(self: &Arc<Self>, id: &str, text: &str) -> Result<Record, String> {
         self.send_inner(id, text, true, true)
     }

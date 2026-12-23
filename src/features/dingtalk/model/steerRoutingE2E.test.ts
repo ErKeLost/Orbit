@@ -49,7 +49,9 @@ const rpcState = vi.hoisted(() => ({
     taskContext: vi.fn(),
     taskPrepare: vi.fn(),
     taskFinish: vi.fn(),
+    taskContinue: vi.fn(),
     send: vi.fn(),
+    sendAck: vi.fn(),
     markSteered: vi.fn(),
     midTurnReply: vi.fn(),
     releaseSteered: vi.fn(),
@@ -71,7 +73,9 @@ vi.mock("../../../lib/dingtalk", async (original) => ({
   dingtalkTaskContext: rpcState.api.taskContext,
   dingtalkTaskPrepare: rpcState.api.taskPrepare,
   dingtalkTaskFinish: rpcState.api.taskFinish,
+  dingtalkTaskContinue: rpcState.api.taskContinue,
   dingtalkSend: rpcState.api.send,
+  dingtalkSendAck: rpcState.api.sendAck,
   dingtalkMarkSteered: rpcState.api.markSteered,
   dingtalkMidTurnReply: rpcState.api.midTurnReply,
   dingtalkReleaseSteered: rpcState.api.releaseSteered,
@@ -168,6 +172,7 @@ function makeRecord(overrides: Partial<DingtalkRecord> & Pick<DingtalkRecord, "i
 }
 
 afterEach(() => {
+  delete dingtalkDraftAdapter.ackDelays;
   resetActiveDingtalkSessions();
   queryClient.clear();
   snapshots.clear();
@@ -330,6 +335,7 @@ test("multi-session cross-group E2E: steers into BOTH developing and drafting se
     inbox.set(id, next);
     return next;
   });
+  rpcState.api.sendAck.mockResolvedValue(true);
   rpcState.api.send.mockImplementation(async (id: string, text: string, auto: boolean) => {
     const cur = inbox.get(id)!;
     const next: DingtalkRecord = { ...cur, status: "sent", reply: text, auto, sentAt: Date.now(), orbitOnly: false, needsHuman: false, draftRun: "" };
@@ -615,8 +621,317 @@ test("real Pi extension harness: dingtalk_reply is hidden in normal chats, activ
   };
   expect(uiInputs).toHaveLength(1);
   expect(uiInputs[0].title).toBe(DINGTALK_REPLY_DIALOG_TITLE);
-  expect(JSON.parse(uiInputs[0].placeholder)).toEqual({ recordId: "rec-9", text: "正在排查，预计 1 分钟答复", confidence: 0.9 });
+  expect(JSON.parse(uiInputs[0].placeholder)).toEqual({ recordId: "rec-9", action: "reply", text: "正在排查，预计 1 分钟答复", confidence: 0.9 });
   expect(result.content[0].text).toContain("已中途直接回复到钉钉群「测试2027」");
   expect(result.content[0].text).toContain("继续完成你原本的主任务");
   expect(result.details).toMatchObject({ delivered: "sent", group: "测试2027" });
+
+  // Execute real `dingtalk_reply` tool with `action: "handoff"` (bouncing an unrelated task to a fresh session)!
+  const handoffCtx = {
+    ...fakeCtx,
+    ui: {
+      setStatus: () => undefined,
+      input: async (title: string, placeholder: string) => {
+        uiInputs.push({ title, placeholder });
+        return JSON.stringify({ ok: true, handedOff: true, group: "测试2027", reason: "另一件独立开单需求" });
+      },
+    },
+  };
+  const handoffResult = await tool.execute(
+    "call-2",
+    { recordId: "rec-10", action: "handoff", reason: "另一件独立开单需求" },
+    undefined,
+    undefined,
+    handoffCtx,
+  ) as {
+    content: Array<{ text: string }>;
+    details: { handedOff: boolean; group: string; reason: string };
+  };
+  expect(uiInputs).toHaveLength(2);
+  expect(JSON.parse(uiInputs[1].placeholder)).toEqual({ recordId: "rec-10", action: "handoff", reason: "另一件独立开单需求" });
+  expect(handoffResult.content[0].text).toContain("移交 Orbit 立即新开独立会话受理");
+  expect(handoffResult.content[0].text).toContain("请勿在当前回复里承诺替它开单");
+  expect(handoffResult.details).toMatchObject({ handedOff: true, group: "测试2027", reason: "另一件独立开单需求" });
+});
+
+test("instant feedback E2E: immediate ack on develop & continue_task, adaptive ack on busy steer & slow new_session, zero spam on fast reply or handoff", async () => {
+  const bindingDev = makeBinding("bind-dev", "cid-dev", "测试2027", "/repo/hbuilderx-ai-chat", "auto");
+  const inbox = new Map<string, DingtalkRecord>();
+  const ackLog: Array<{ id: string; text: string }> = [];
+  const sentLog: Array<{ id: string; text: string; midTurn?: boolean }> = [];
+  let connSeq = 0;
+
+  const emitTo = (connectionId: string, event: Event) => dispatchRemoteEvent(connectionId, event);
+  const openFakeSession = (cwd: string, sessionPath?: string) => {
+    const id = `ack-conn-${++connSeq}`;
+    const file = sessionPath || `/sessions/${id}.jsonl`;
+    const state = { sessionFile: file, sessionId: id, isStreaming: false, isCompacting: false, messageCount: 0 } as RpcSessionState;
+    connections.set(id, { cwd, token: Symbol() });
+    snapshots.set(id, {
+      ...fresh(),
+      state,
+      connection: "online",
+      statuses: { "gui-tools": JSON.stringify({ active: ["read", "bash", "edit", "write"], tools: [{ name: "read" }, { name: "bash" }, { name: "edit" }, { name: "write" }] }) },
+    });
+    rpcState.owners.set(file, id);
+    rpcState.streaming.set(id, false);
+    return { id, file };
+  };
+
+  vi.spyOn(workspaceTabsModule.workspaceTabs, "openBackground").mockImplementation(async (cwd, opts) => {
+    return openFakeSession(cwd, opts?.sessionPath).id;
+  });
+
+  rpcState.request.mockImplementation(async (cmd: { type?: string; message?: string; images?: unknown[] }, _timeout?: number, id?: string) => {
+    const connId = id ?? "";
+    const snap = snapshots.get(connId);
+    if (cmd.type === "get_state") {
+      return { ...(snap?.state ?? {}), isStreaming: rpcState.streaming.get(connId) === true, isCompacting: false, messageCount: snap?.state?.messageCount ?? 0 };
+    }
+    if (cmd.type === "get_available_models") return { models: [] };
+    if (cmd.type === "steer") {
+      rpcState.steers.push({ connectionId: connId, message: cmd.message ?? "", images: cmd.images });
+      return {};
+    }
+    if (cmd.type === "prompt" && cmd.message?.startsWith("/gui-session-guard")) {
+      const args = JSON.parse(cmd.message.slice("/gui-session-guard ".length));
+      if (snap) snapshots.set(connId, { ...snap, statuses: { ...snap.statuses, "gui-session-guard": JSON.stringify({ armed: true, ...args }) } });
+      return {};
+    }
+    if (cmd.type === "prompt" && cmd.message?.startsWith("/gui-channel-context")) {
+      const args = JSON.parse(cmd.message.slice("/gui-channel-context ".length));
+      if (snap) snapshots.set(connId, { ...snap, statuses: { ...snap.statuses, "gui-channel-context": JSON.stringify({ armed: true, dingtalkReply: args.dingtalkReply === true }) } });
+      return {};
+    }
+    return {};
+  });
+
+  rpcState.sendPrompt.mockImplementation(async (cmd: { message?: string }, id: string) => {
+    rpcState.prompts.push({ connectionId: id, message: cmd.message ?? "" });
+    rpcState.streaming.set(id, true);
+    const snap = snapshots.get(id);
+    if (snap?.state) snapshots.set(id, { ...snap, state: { ...snap.state, isStreaming: true } });
+    emitTo(id, { type: "agent_start" });
+    return { disposition: "started" };
+  });
+  rpcState.answerDialog.mockResolvedValue(undefined);
+
+  rpcState.api.status.mockImplementation(async () => ({
+    supported: true,
+    dws: { installed: true, path: "dws", managed: false, version: "1.0", error: "" },
+    auth: { authenticated: true, ownerProfile: "org:me", message: "", who: "俞波", failed: false },
+    login: { state: "idle", message: "" },
+    install: { state: "idle", message: "" },
+    listener: { state: "online", since: 0, lastEventAt: Date.now(), error: "", retryIn: null, pid: 1 },
+    counts: { waiting: 0, working: 0, unbound: 0 },
+    config: {
+      enabled: true, dwsPath: "", profile: "", mode: "auto", replyStyle: "plain", atSender: true, aiTag: "auto",
+      contextMessages: 8, maxMessageAgeSecs: 600, maxRunsPerHour: 50, maxRepliesPerHour: 50, minConfidence: 0.6,
+      maxReplyChars: 1200, turnTimeoutSecs: 600, unbound: "inbox", memory: false, bindings: [bindingDev],
+    },
+  }));
+  rpcState.api.inbox.mockImplementation(async () => [...inbox.values()]);
+  rpcState.api.inboxClaim.mockImplementation(async (busy: string[], attempted: string[]) => {
+    const next = [...inbox.values()]
+      .filter((r) => r.status === "queued" && !attempted.includes(r.id) && !busy.includes(r.bindingId))
+      .sort((a, b) => a.receivedAt - b.receivedAt)[0];
+    if (!next) return null;
+    const claimed: DingtalkRecord = { ...next, status: "running", draftRun: `run-${next.id}-${Date.now()}` };
+    inbox.set(claimed.id, claimed);
+    return claimed;
+  });
+  rpcState.api.inboxUpdate.mockImplementation(async (id: string, patch: DingtalkRecordPatch) => {
+    const cur = inbox.get(id)!;
+    const next: DingtalkRecord = { ...cur, ...patch, ...(patch.status && patch.status !== "running" ? { draftRun: "" } : {}) };
+    inbox.set(id, next);
+    return next;
+  });
+  rpcState.api.bindingSession.mockResolvedValue(undefined);
+  rpcState.api.memoryRecall.mockImplementation(async () => ({
+    replies: [], facts: [], thread: [], context: [], personal: [], notes: [], quoted: "",
+    work: [{ id: "rec-dev-1", ask: "修复切会话待办已暂停", sender: "俞波", state: "已回复", branch: "fix/todo-active", reply: "MR !750", receivedAt: 100 }],
+  }));
+  rpcState.api.images.mockResolvedValue({ images: [], notes: [] });
+  rpcState.api.files.mockResolvedValue({ files: [], notes: [] });
+  rpcState.api.skills.mockResolvedValue([]);
+  rpcState.api.taskContext.mockResolvedValue({ quoted: "", thread: [] });
+  rpcState.api.taskContinue.mockImplementation(async (id: string, _run: string, taskId: string) => {
+    const cur = inbox.get(id)!;
+    inbox.set(id, { ...cur, taskOriginId: taskId });
+    return { action: "continue", taskId };
+  });
+  rpcState.api.taskPrepare.mockImplementation(async (id: string) => {
+    const rec = inbox.get(id)!;
+    const originId = rec.taskOriginId || id;
+    const worktreeCwd = `/worktrees/${originId}`;
+    const sessionPath = `/sessions/dev-${originId}.jsonl`;
+    const updated: DingtalkRecord = {
+      ...rec,
+      taskSession: { cwd: worktreeCwd, sessionPath },
+      taskWorkspaces: [{
+        root: rec.cwd,
+        baseBranch: "dev",
+        worktree: { id: `wt-${originId}`, project: rec.cwd, source: rec.cwd, tree: worktreeCwd, cwd: worktreeCwd, branch: "fix/todo-active", base: "abc123", sessionPath },
+      }],
+    };
+    inbox.set(id, updated);
+    return { cwd: worktreeCwd, sessionPath, workspaces: updated.taskWorkspaces };
+  });
+  rpcState.api.taskFinish.mockImplementation(async (id: string, _run: string, _session: string, reply: string, confidence: number) => {
+    const cur = inbox.get(id)!;
+    const next: DingtalkRecord = { ...cur, status: "drafted", orbitOnly: false, needsHuman: false, draft: reply, confidence, draftRun: "" };
+    inbox.set(id, next);
+    return next;
+  });
+  rpcState.api.sendAck.mockImplementation(async (id: string, text: string) => {
+    const cur = inbox.get(id);
+    if (!cur || cur.status !== "running" || cur.ackSent) return false;
+    inbox.set(id, { ...cur, ackSent: true });
+    ackLog.push({ id, text });
+    return true;
+  });
+  rpcState.api.send.mockImplementation(async (id: string, text: string) => {
+    const cur = inbox.get(id)!;
+    const next: DingtalkRecord = { ...cur, status: "sent", reply: text, sentAt: Date.now() };
+    inbox.set(id, next);
+    sentLog.push({ id, text });
+    return next;
+  });
+  rpcState.api.markSteered.mockImplementation(async (id: string, _run: string, targetRecordId: string) => {
+    const cur = inbox.get(id)!;
+    const next: DingtalkRecord = { ...cur, steeredIntoId: targetRecordId };
+    inbox.set(id, next);
+    return next;
+  });
+  rpcState.api.midTurnReply.mockImplementation(async (id: string, _targetRecordId: string, text: string) => {
+    const cur = inbox.get(id)!;
+    const next: DingtalkRecord = { ...cur, status: "sent", reply: text, midTurnReply: true, draftRun: "" };
+    inbox.set(id, next);
+    sentLog.push({ id, text, midTurn: true });
+    return { delivered: "sent", reason: "", record: next };
+  });
+  rpcState.api.releaseSteered.mockImplementation(async (id: string) => {
+    const cur = inbox.get(id)!;
+    const next: DingtalkRecord = { ...cur, status: "queued", steeredIntoId: "", draftRun: "" };
+    inbox.set(id, next);
+    return next;
+  });
+
+  // Short adaptive delays for deterministic fast testing.
+  dingtalkDraftAdapter.ackDelays = { steerMs: 45, parallelDraftMs: 50, slowDraftMs: 500 };
+
+  rpcState.api.routeIncoming.mockImplementation(async (id: string, _run: string, active: Array<{ recordId: string }>) => {
+    const rec = inbox.get(id)!;
+    if (rec.text.includes("录屏进度") && active.some((a) => a.recordId === "rec-cont-1")) {
+      return {
+        action: "steer",
+        targetRecordId: "rec-cont-1",
+        confidence: 0.94,
+        reason: "追问正在补录视频的任务进度",
+        ack: "收到，已经把你这条追问同步进正在补录视频的开发会话里了，跑完当前步骤马上回复进度。",
+      };
+    }
+    if (rec.text.includes("误判的新问题") && active.some((a) => a.recordId === "rec-cont-1")) {
+      return {
+        action: "steer",
+        targetRecordId: "rec-cont-1",
+        confidence: 0.85,
+        reason: "误判为相关",
+        ack: "不应发出的误报回执",
+      };
+    }
+    return {
+      action: "new_session",
+      confidence: 0.91,
+      reason: "独立新排查问题",
+      ack: "收到，这个和手上在补录屏的不是同一件事，我另开一个会话马上帮你查。",
+    };
+  });
+
+  const runtime = new ChannelRuntime(dingtalkDraftAdapter);
+  const uninstallBridge = installDingtalkReplyBridge(() => undefined, () => runtime.notify());
+  try {
+    // 1. Reproduces exact 19:34 screenshot: continue_task opens dev worktree AND immediately sends natural ACK!
+    inbox.set("rec-cont-1", makeRecord({
+      id: "rec-cont-1", conversationId: "cid-dev", bindingId: "bind-dev", title: "测试2027",
+      cwd: "/repo/hbuilderx-ai-chat", sender: "俞波", text: "你为啥不录屏 必须录屏或者截图不然不算交付！", receivedAt: 100,
+    }));
+    await runtime.pump();
+    const draftConn1 = rpcState.prompts.at(-1)!.connectionId;
+    rpcState.streaming.set(draftConn1, false);
+    emitTo(draftConn1, {
+      type: "message_end",
+      message: {
+        role: "assistant",
+        stopReason: "stop",
+        content: [{
+          type: "text",
+          text: "CONFIDENCE: 0.92\nREPLY_ACTION: continue_task\nTASK_ID: W1\nACK: 你说得对，!750 漏了录屏确实不算交付，我已经切回原工作树补录前后对比视频并更新 MR。\n\n去 HBuilderX-Dev 补录切走再切回的对比视频并更新 MR !750 描述。",
+        }],
+      },
+    });
+    emitTo(draftConn1, { type: "agent_settled", aborted: false });
+    await vi.waitFor(() => expect(ackLog.some((a) => a.id === "rec-cont-1")).toBe(true));
+    expect(ackLog.find((a) => a.id === "rec-cont-1")?.text).toContain("已经切回原工作树补录前后对比视频");
+    const devConn1 = rpcState.prompts.find((p) => p.connectionId !== draftConn1)!.connectionId;
+
+    // 2. Live steer while devConn1 is busy (> 45ms) → fires adaptive steer ACK so user doesn't wait, THEN mid-turn reply still succeeds!
+    inbox.set("rec-steer-busy", makeRecord({
+      id: "rec-steer-busy", conversationId: "cid-dev", bindingId: "bind-dev", title: "测试2027",
+      cwd: "/repo/hbuilderx-ai-chat", sender: "俞波", text: "录屏进度怎么样了？", receivedAt: 200,
+    }));
+    await runtime.pump();
+    await vi.waitFor(() => expect(ackLog.some((a) => a.id === "rec-steer-busy")).toBe(true));
+    expect(ackLog.find((a) => a.id === "rec-steer-busy")?.text).toContain("同步进正在补录视频的开发会话");
+    // Later devConn1 finishes its tool call and calls dingtalk_reply with concrete progress.
+    dispatchRemoteEvent(devConn1, {
+      type: "extension_ui_request",
+      id: "req-busy-midturn",
+      method: "input",
+      title: "orbit:dingtalk-reply",
+      placeholder: JSON.stringify({ recordId: "rec-steer-busy", action: "reply", text: "刚录完切走再切回的视频，正在上传更新 MR !750。", confidence: 0.93 }),
+    });
+    await vi.waitFor(() => expect(sentLog.some((s) => s.id === "rec-steer-busy" && s.midTurn)).toBe(true));
+
+    // 3. Misrouted steer gets bounced via fast `action: "handoff"` (< 45ms) → ZERO false ack, immediately opens independent session!
+    inbox.set("rec-handoff-fast", makeRecord({
+      id: "rec-handoff-fast", conversationId: "cid-dev", bindingId: "bind-dev", title: "测试2027",
+      cwd: "/repo/hbuilderx-ai-chat", sender: "俞波", text: "误判的新问题：帮我看下打包脚本", receivedAt: 300,
+    }));
+    await runtime.pump();
+    dispatchRemoteEvent(devConn1, {
+      type: "extension_ui_request",
+      id: "req-fast-handoff-e2e",
+      method: "input",
+      title: "orbit:dingtalk-reply",
+      placeholder: JSON.stringify({ recordId: "rec-handoff-fast", action: "handoff", reason: "打包脚本是独立问题" }),
+    });
+    // Handoff immediately wakes runtime.notify() and opens a brand-new independent session (without re-routing back into devConn1!).
+    await vi.waitFor(() => expect(rpcState.prompts.some((p) => p.message.includes("帮我看下打包脚本"))).toBe(true));
+    // Wait past 45ms and confirm the cancelled steer ack NEVER fired!
+    await new Promise((r) => setTimeout(r, 70));
+    expect(ackLog.some((a) => a.id === "rec-handoff-fast")).toBe(false);
+
+    // 4. Independent parallel new_session takes > 50ms → fires router's contextual new_session ACK!
+    inbox.set("rec-parallel-slow", makeRecord({
+      id: "rec-parallel-slow", conversationId: "cid-dev", bindingId: "bind-dev", title: "测试2027",
+      cwd: "/repo/hbuilderx-ai-chat", sender: "俞波", text: "分析一下 chat 区域 markdown 是怎么渲染的", receivedAt: 400,
+    }));
+    await runtime.pump();
+    await vi.waitFor(() => expect(ackLog.some((a) => a.id === "rec-parallel-slow")).toBe(true));
+    expect(ackLog.find((a) => a.id === "rec-parallel-slow")?.text).toContain("另开一个会话马上帮你查");
+
+    // 5. Complete rec-cont-1 dev session → final delivery STILL sends cleanly even though ack was already sent!
+    rpcState.streaming.set(devConn1, false);
+    emitTo(devConn1, {
+      type: "message_end",
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "CONFIDENCE: 0.95\nREPLY_ACTION: answer\n\n切换前后录屏已补齐并更新到 MR !750。" }] },
+    });
+    emitTo(devConn1, { type: "agent_settled", aborted: false });
+    await vi.waitFor(() => expect(sentLog.some((s) => s.id === "rec-cont-1")).toBe(true));
+    expect(sentLog.find((s) => s.id === "rec-cont-1")?.text).toContain("MR !750");
+    expect(rpcState.errors).toEqual([]);
+  } finally {
+    uninstallBridge();
+  }
 });

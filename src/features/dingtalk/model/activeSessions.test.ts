@@ -14,6 +14,7 @@ import {
   registerPendingSteerReply,
   releaseUnrepliedSteers,
   resetActiveDingtalkSessions,
+  scheduleSteerAck,
   waitForActiveSessionStreaming,
 } from "./activeSessions";
 
@@ -208,4 +209,258 @@ test("preparing sessions remain visible to router and wake steer waiters as soon
   });
   await expect(waiting).resolves.toBe(true);
   unregister();
+});
+
+test("extractLiveProgress strictly isolates current turn and never leaks prior turn output from a reused group session", () => {
+  connections.set("conn-shared", { cwd: "/repo/hbuilderx-ai-chat", token: Symbol() });
+  snapshots.set("conn-shared", {
+    ...fresh(),
+    connection: "online",
+    transcript: {
+      ...fresh().transcript,
+      running: true,
+      phase: "执行 codemode",
+      tools: {
+        oldTool: { name: "read", running: false },
+        curTool: { name: "codemode", running: true },
+      },
+      messages: [
+        { id: "u1", message: { role: "user", content: "切换会话待办变「已暂停」是怎么回事" } },
+        {
+          id: "a1",
+          message: {
+            role: "assistant",
+            content: [{ type: "text", text: "看了代码，待办项的显示状态规则是 todoStatus.js 的 resolveTodoDisplayStatus 判成已暂停。" }],
+          },
+        },
+        { id: "u2", message: { role: "user", content: "更新后变暗色不能输入命令，宽度调大可以，变窄不行" } },
+        {
+          id: "a2",
+          message: {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "curTool", name: "codemode", arguments: { code: "git grep 正在激活中" } }],
+          },
+        },
+      ],
+    },
+  });
+
+  const unregister = registerActiveDingtalkSession({
+    recordId: "draft-narrow",
+    kind: "draft",
+    ownerProfile: "org:me",
+    bindingId: "bind-1",
+    conversationId: "cid-1",
+    groupTitle: "测试2027",
+    cwd: "/repo/hbuilderx-ai-chat",
+    connectionId: "conn-shared",
+    sessionPath: "/sessions/shared.jsonl",
+    sender: "俞波",
+    ask: "更新后变暗色不能输入命令，宽度调大可以，变窄不行",
+    startedAt: Date.now(),
+    turnBaseMessageCount: 2,
+  });
+
+  // Both with explicit turnBaseMessageCount and automatic user-turn boundary detection,
+  // previous turn's `todoStatus.js / 已暂停` reply and old `read` tool MUST NOT leak!
+  const withBase = extractLiveProgress("conn-shared", 2);
+  const autoDetected = extractLiveProgress("conn-shared");
+  for (const progress of [withBase, autoDetected]) {
+    expect(progress).toContain("正在执行工具：codemode");
+    expect(progress).not.toContain("todoStatus");
+    expect(progress).not.toContain("已暂停");
+    expect(progress).not.toContain("read");
+  }
+
+  const active = listActiveDingtalkSessions("org:me", "incoming-todo-fix");
+  expect(active).toHaveLength(1);
+  expect(active[0].liveProgress).not.toContain("已暂停");
+  expect(active[0].liveProgress).not.toContain("todoStatus");
+
+  // Once the current turn itself produces assistant text, that text IS reported.
+  const snap = snapshots.get("conn-shared")!;
+  snapshots.set("conn-shared", {
+    ...snap,
+    transcript: {
+      ...snap.transcript,
+      messages: [
+        ...snap.transcript.messages,
+        { id: "a3", message: { role: "assistant", content: [{ type: "text", text: "定位到 feat/vscode-v2 启动待发队列逻辑。" }] } },
+      ],
+    },
+  });
+  expect(extractLiveProgress("conn-shared", 2)).toContain("feat/vscode-v2");
+  expect(extractLiveProgress("conn-shared", 2)).not.toContain("已暂停");
+
+  unregister();
+});
+
+test("dingtalk_reply action=handoff releases misrouted steer, excludes rejecting session from re-routing, and triggers pump", async () => {
+  connections.set("conn-draft", { cwd: "/repo/app", token: Symbol() });
+  snapshots.set("conn-draft", { ...fresh(), connection: "online" });
+
+  registerActiveDingtalkSession({
+    recordId: "draft-topic-b",
+    kind: "draft",
+    ownerProfile: "org:me",
+    bindingId: "bind-1",
+    conversationId: "cid-1",
+    groupTitle: "测试2027",
+    cwd: "/repo/app",
+    connectionId: "conn-draft",
+    sessionPath: "/sessions/shared.jsonl",
+    sender: "俞波",
+    ask: "窄宽度输入框变暗不能输入",
+    startedAt: Date.now(),
+  });
+  registerPendingSteerReply("draft-topic-b", {
+    recordId: "msg-topic-a-opt",
+    bindingId: "bind-1",
+    conversationId: "cid-1",
+    groupTitle: "测试2027",
+    sender: "俞波",
+    text: "待办已暂停文案删掉，切会话不能直接变暂停",
+  });
+
+  // Draft steer prompt explicitly warns against empty promises and teaches handoff.
+  const steerPrompt = buildSteerMessage(
+    { id: "msg-topic-a-opt", title: "测试2027", conversationId: "cid-1", sender: "俞波", text: "把待办已暂停优化一下", quoted: "" },
+    { kind: "draft", groupTitle: "测试2027", conversationId: "cid-1", ask: "窄宽度输入框变暗不能输入" },
+    "误判关联",
+  );
+  expect(steerPrompt).toContain('action: "handoff"');
+  expect(steerPrompt).toContain("无法顺手替另一件事开第二张开发单");
+
+  const answerSpy = vi.spyOn(rpcSession, "answerDialog").mockResolvedValue(undefined);
+  const midTurnSpy = vi.spyOn(dingtalk, "dingtalkMidTurnReply");
+  const releaseSpy = vi.spyOn(dingtalk, "dingtalkReleaseSteered").mockResolvedValue({ id: "msg-topic-a-opt", status: "queued" } as dingtalk.DingtalkRecord);
+  const onHandoff = vi.fn();
+
+  const uninstall = installDingtalkReplyBridge(() => undefined, onHandoff);
+  try {
+    dispatchRemoteEvent("conn-draft", {
+      type: "extension_ui_request",
+      id: "req-handoff",
+      method: "input",
+      title: "orbit:dingtalk-reply",
+      placeholder: JSON.stringify({
+        recordId: "msg-topic-a-opt",
+        action: "handoff",
+        reason: "这是另一件事（待办已暂停优化开单），需独立会话受理",
+      }),
+    });
+    await vi.waitFor(() => expect(answerSpy).toHaveBeenCalledTimes(1));
+
+    // Must NOT send an empty mid-turn reply; MUST release back to queue and notify runtime!
+    expect(midTurnSpy).not.toHaveBeenCalled();
+    expect(releaseSpy).toHaveBeenCalledExactlyOnceWith(
+      "msg-topic-a-opt",
+      "draft-topic-b",
+      "运行中会话主动移交独立会话：这是另一件事（待办已暂停优化开单），需独立会话受理",
+    );
+    expect(onHandoff).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(answerSpy.mock.calls[0][1].value!)).toMatchObject({
+      ok: true,
+      handedOff: true,
+      group: "测试2027",
+    });
+
+    // Critical loop prevention: when msg-topic-a-opt re-enters routing while draft-topic-b is still running,
+    // draft-topic-b is excluded from candidate active sessions!
+    expect(listActiveDingtalkSessions("org:me", "msg-topic-a-opt")).toEqual([]);
+    // Other incoming messages still see draft-topic-b normally.
+    expect(listActiveDingtalkSessions("org:me", "unrelated-other")).toHaveLength(1);
+  } finally {
+    uninstall();
+  }
+});
+
+test("scheduleSteerAck fires when target session is busy, and cancels cleanly on fast reply or handoff", async () => {
+  connections.set("conn-dev", { cwd: "/repo/app", token: Symbol() });
+  snapshots.set("conn-dev", { ...fresh(), connection: "online" });
+
+  registerActiveDingtalkSession({
+    recordId: "dev-1",
+    kind: "develop",
+    ownerProfile: "org:me",
+    bindingId: "bind-1",
+    conversationId: "cid-1",
+    groupTitle: "测试2027",
+    cwd: "/repo/app",
+    connectionId: "conn-dev",
+    sessionPath: "/sessions/dev-1.jsonl",
+    sender: "俞波",
+    ask: "修复待办已暂停",
+    startedAt: Date.now(),
+  });
+
+  const sendAck = vi.fn(async () => true);
+  const answerSpy = vi.spyOn(rpcSession, "answerDialog").mockResolvedValue(undefined);
+  const midTurnSpy = vi.spyOn(dingtalk, "dingtalkMidTurnReply").mockResolvedValue({
+    delivered: "sent",
+    reason: "",
+    record: { id: "steer-fast", status: "sent" } as dingtalk.DingtalkRecord,
+  });
+  const releaseSpy = vi.spyOn(dingtalk, "dingtalkReleaseSteered").mockResolvedValue({ id: "steer-handoff", status: "queued" } as dingtalk.DingtalkRecord);
+  const uninstall = installDingtalkReplyBridge(() => undefined);
+
+  try {
+    // 1. Busy target (> 25ms) fires the adaptive ack ONCE so the user does not wait in silence.
+    registerPendingSteerReply("dev-1", {
+      recordId: "steer-busy",
+      bindingId: "bind-1",
+      conversationId: "cid-1",
+      groupTitle: "测试2027",
+      sender: "俞波",
+      text: "顺便把录屏也补上",
+    });
+    scheduleSteerAck("dev-1", "steer-busy", "收到，已同步进正在处理的开发任务，跑完当前步骤马上跟进。", 25, sendAck);
+    await vi.waitFor(() => expect(sendAck).toHaveBeenCalledTimes(1));
+    expect(sendAck).toHaveBeenCalledWith("steer-busy", "收到，已同步进正在处理的开发任务，跑完当前步骤马上跟进。");
+
+    // 2. Fast mid-turn reply cancels the ack timer (ZERO duplicate ack!).
+    registerPendingSteerReply("dev-1", {
+      recordId: "steer-fast",
+      bindingId: "bind-1",
+      conversationId: "cid-1",
+      groupTitle: "测试2027",
+      sender: "俞波",
+      text: "做到哪了？",
+    });
+    scheduleSteerAck("dev-1", "steer-fast", "不应该发出的重复回执", 60, sendAck);
+    dispatchRemoteEvent("conn-dev", {
+      type: "extension_ui_request",
+      id: "req-fast-reply",
+      method: "input",
+      title: "orbit:dingtalk-reply",
+      placeholder: JSON.stringify({ recordId: "steer-fast", action: "reply", text: "单测全过，马上提 MR", confidence: 0.92 }),
+    });
+    await vi.waitFor(() => expect(midTurnSpy).toHaveBeenCalledTimes(1));
+
+    // 3. Fast handoff cancels the ack timer (ZERO false "already steered" ack!).
+    registerPendingSteerReply("dev-1", {
+      recordId: "steer-handoff",
+      bindingId: "bind-1",
+      conversationId: "cid-1",
+      groupTitle: "测试2027",
+      sender: "俞波",
+      text: "顺便帮我查下另一个仓库的问题",
+    });
+    scheduleSteerAck("dev-1", "steer-handoff", "不应该发出的误报回执", 60, sendAck);
+    dispatchRemoteEvent("conn-dev", {
+      type: "extension_ui_request",
+      id: "req-fast-handoff",
+      method: "input",
+      title: "orbit:dingtalk-reply",
+      placeholder: JSON.stringify({ recordId: "steer-handoff", action: "handoff", reason: "另一个仓库的独立问题" }),
+    });
+    await vi.waitFor(() => expect(releaseSpy).toHaveBeenCalledTimes(1));
+
+    // Wait past the 60ms window and verify neither cancelled timer ever fired!
+    await new Promise((r) => setTimeout(r, 90));
+    expect(sendAck).toHaveBeenCalledTimes(1);
+    expect(answerSpy).toHaveBeenCalledTimes(2);
+  } finally {
+    uninstall();
+  }
 });

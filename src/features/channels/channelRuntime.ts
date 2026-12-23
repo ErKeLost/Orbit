@@ -17,7 +17,7 @@ import { configuredExtraRoots, sessionPathKey } from "../../lib/projects";
 import type { DingtalkImage, DingtalkPublicationIntent, DingtalkRecord, DingtalkRecordPatch, DingtalkSubTaskSpec, DingtalkTaskRoute, DingtalkWorkItem, DingtalkWorkflowPlan } from "../../lib/dingtalk";
 import { workspaceTabs } from "../shell/use-workspace-tabs";
 import { toast } from "../../shared/ui/toast";
-import { parseDraft, draftSummary } from "../dingtalk/model/draft";
+import { defaultDevAck, parseDraft, draftSummary } from "../dingtalk/model/draft";
 import { armContext } from "./channelContext";
 import { widenConfiguredTools } from "./channelTools";
 import { applySessionProvider } from "./sessionProvider";
@@ -54,6 +54,10 @@ export type ChannelAdapter = {
   claimNext?: (busy: string[], attempted: string[]) => Promise<DingtalkRecord | null>;
   update: (id: string, patch: DingtalkRecordPatch) => Promise<DingtalkRecord>;
   send: (id: string, text: string, auto: boolean) => Promise<DingtalkRecord>;
+  /** 发送一条非终态的即时受理/进度回执（不改 status，每条记录至多发一次；不满足自动发送条件时 Rust 静默跳过）。 */
+  sendAck?: (id: string, text: string) => Promise<boolean>;
+  /** 自适应回执等待窗口覆盖（仅单测/调优用；默认 steer 6s、并行新起草 8s、长耗时起草 25s）。 */
+  ackDelays?: { steerMs?: number; parallelDraftMs?: number; slowDraftMs?: number };
   /** 正文之外补发附件（一份附件一条文件消息）；频道不支持就不给。 */
   sendFiles?: (id: string, paths: string[]) => Promise<DingtalkRecord>;
   /** 记下某个绑定的专属会话文件。 */
@@ -61,11 +65,11 @@ export type ChannelAdapter = {
   /** 允许同一群绑定并发认领消息，由独立路由模型决定 steer 插入进行中会话还是开新会话起草，不再因同群串行锁卡在排队中。 */
   allowConcurrentSameBinding?: boolean;
   /** 实时跨群路由：若当前存在正在运行的会话，调路由模型判断是否 steer 插入目标会话或开新会话。 */
-  routeIncoming?: (record: DingtalkRecord) => Promise<{ action: "steered"; targetRecordId: string; reason: string } | { action: "new_session"; reason?: string }>;
+  routeIncoming?: (record: DingtalkRecord) => Promise<{ action: "steered"; targetRecordId: string; reason: string; ack?: string } | { action: "new_session"; reason?: string; ack?: string }>;
   /** 登记一个正在准备/运行中的起草会话，返回取消登记回调。 */
   onDraftPreparing?: (record: DingtalkRecord) => () => void;
-  /** 起草会话正式开始流式执行时上报连接与会话路径。 */
-  onDraftStarted?: (info: { record: DingtalkRecord; connectionId: string; sessionPath: string }) => () => void;
+  /** 起草会话正式开始流式执行时上报连接、会话路径与本轮起始消息下标（防跨轮串读旧历史）。 */
+  onDraftStarted?: (info: { record: DingtalkRecord; connectionId: string; sessionPath: string; turnBaseMessageCount: number }) => () => void;
   /** 起草转入开发时无缝切换活跃会话状态为开发准备中，避免 git fetch / 建工作树窗口出现路由盲区。 */
   onDraftHandingOffToDev?: (record: DingtalkRecord) => void;
   /** 开发交接在进入 adapter.develop 之前被挂起（如基线分支待确认）或出错时清理准备态登记。 */
@@ -186,7 +190,7 @@ export class ChannelRuntime {
     this.adapter = adapter;
   }
 
-  private async start(claimed: DingtalkRecord, route?: DingtalkTaskRoute, extraNotes: string[] = []) {
+  private async start(claimed: DingtalkRecord, route?: DingtalkTaskRoute, extraNotes: string[] = [], routeAck?: string) {
     const { adapter } = this;
     let unregisterActive = adapter.onDraftPreparing?.(claimed);
     const { target, systemPrompt, prompt, images, notes: preparedNotes = [], timeoutSecs = 600, capture, allowIgnore, allowGroupClarify, work } = await adapter.prepare(claimed, route).catch((error) => {
@@ -272,6 +276,13 @@ export class ChannelRuntime {
     if (claimed.draftRun || sessionPathKey(file) !== sessionPathKey(claimed.sessionPath ?? "")) await adapter.update(claimed.id, workerPatch(claimed, { sessionPath: file }));
 
     let assistant: PiMessage | undefined;
+    let ackTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancelAckTimer = () => {
+      if (ackTimer !== undefined) {
+        clearTimeout(ackTimer);
+        ackTimer = undefined;
+      }
+    };
     const constructed: InFlight = {
       record: { ...claimed, sessionPath: file, notes },
       connectionId,
@@ -283,6 +294,7 @@ export class ChannelRuntime {
       capture: file ? capture : undefined,
       unregisterActive,
       stop: () => {
+        cancelAckTimer();
         window.clearTimeout(timer);
         unsubscribe();
         unsubscribeSnapshot();
@@ -321,11 +333,28 @@ export class ChannelRuntime {
     // 准备期间进程可能已经没了：这时发出去的 prompt 不会有回音，直接按失败收尾。
     offline();
     try {
+      const turnBaseMessageCount = connectionSnapshot(connectionId)?.transcript?.messages?.length ?? 0;
       const submitted = await sendPrompt({ type: "prompt", message: prompt, ...(images?.length && { images }) }, connectionId, false);
       if (submitted?.disposition && submitted.disposition !== "started") throw new Error("Pi 没有开始起草");
       // 确认 Pi 真正开始流式执行后再对外广播 streaming，避免等待 steer 的入站消息提前唤醒看到 isStreaming=false。
-      const nextUnregister = adapter.onDraftStarted?.({ record: constructed.record, connectionId, sessionPath: constructed.record.sessionPath });
+      const nextUnregister = adapter.onDraftStarted?.({ record: constructed.record, connectionId, sessionPath: constructed.record.sessionPath, turnBaseMessageCount });
       if (nextUnregister) constructed.unregisterActive = nextUnregister;
+      // 自适应慢起草回执：快速问答（<8s / <25s）直接回最终结果不发多余回执；
+      // 深度排查或并行新会话耗时较长时自动发一句自然受理回执，避免群友干等。
+      if (adapter.sendAck && !claimed.assignment && !claimed.ownerCommand && !claimed.parentId) {
+        const ackText = routeAck?.trim() || "收到，正在结合代码库排查核实，查完第一时间回复你。";
+        const ackDelay = routeAck?.trim()
+          ? (adapter.ackDelays?.parallelDraftMs ?? 8_000)
+          : (adapter.ackDelays?.slowDraftMs ?? 25_000);
+        const sendAck = adapter.sendAck;
+        const triggerAck = () => {
+          ackTimer = undefined;
+          if (this.inFlight.get(connectionId) !== constructed) return;
+          void sendAck(claimed.id, ackText).catch((error) => console.warn("channel: draft progress ack skipped", error));
+        };
+        if (ackDelay <= 0) triggerAck();
+        else ackTimer = setTimeout(triggerAck, ackDelay);
+      }
     } catch (error) {
       if (this.release(constructed)) {
         constructed.releaseBusy();
@@ -358,9 +387,10 @@ export class ChannelRuntime {
     baseBranch?: string,
     targetBranch?: string,
     targetRoots?: string[],
+    ack?: string,
   ) {
     const { adapter } = this;
-    void this.runDevelopment(record, patch, publication, baseBranch, targetBranch, targetRoots)
+    void this.runDevelopment(record, patch, publication, baseBranch, targetBranch, targetRoots, ack)
       .catch(async (error) => {
         report(error);
         await adapter.update(record.id, workerPatch(record, failedTurn(adapter.source, describe(error)))).catch(() => undefined);
@@ -422,7 +452,7 @@ export class ChannelRuntime {
             const incoming = claimed;
             const decision = await adapter.routeIncoming(incoming).catch((error) => {
               console.warn("channel: incoming router fell back to new_session", error);
-              return { action: "new_session" as const, reason: undefined as string | undefined };
+              return { action: "new_session" as const, reason: undefined as string | undefined, ack: undefined as string | undefined };
             }).finally(() => {
               this.routing--;
             });
@@ -431,16 +461,32 @@ export class ChannelRuntime {
             }
             const route = await adapter.routeTask?.(incoming);
             if (route?.action === "continue") {
-              this.launchDevelopment({ ...incoming, taskOriginId: route.taskId }, { notes: incoming.notes });
+              this.launchDevelopment(
+                { ...incoming, taskOriginId: route.taskId },
+                { notes: incoming.notes },
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                decision.ack?.trim() || defaultDevAck("continue"),
+              );
               continue;
             }
             const routeNotes = decision.reason ? [`路由判断（新开会话）：${decision.reason}`] : [];
-            await this.start(incoming, route, routeNotes);
+            await this.start(incoming, route, routeNotes, decision.ack);
             continue;
           }
           const route = await adapter.routeTask?.(claimed);
           if (route?.action === "continue") {
-            this.launchDevelopment({ ...claimed, taskOriginId: route.taskId }, { notes: claimed.notes });
+            this.launchDevelopment(
+              { ...claimed, taskOriginId: route.taskId },
+              { notes: claimed.notes },
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              defaultDevAck("continue"),
+            );
           } else {
             await this.start(claimed, route);
           }
@@ -571,6 +617,11 @@ export class ChannelRuntime {
         this.launchDevelopment(
           nextRecord,
           { notes: [...record.notes, ...parsed.notes, ...guardNote], confidence: parsed.confidence, ...(brief && { taskBrief: brief }) },
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          parsed.ack || defaultDevAck("continue"),
         );
         return;
       }
@@ -599,7 +650,8 @@ export class ChannelRuntime {
       const brief = parsed.action === "develop" ? parsed.body.trim() : "";
       entry.handedOffToDev = true;
       adapter.onDraftHandingOffToDev?.({ ...record, ...(brief && { taskBrief: brief }) });
-      this.launchDevelopment(record, { ...local, confidence: parsed.confidence, ...(brief && { taskBrief: brief }) }, parsed.publication, parsed.baseBranch, parsed.targetBranch, parsed.targetRoots);
+      const devAck = parsed.ack || defaultDevAck(parsed.action === "retry_mr" ? "retry_mr" : "develop", parsed.baseBranch);
+      this.launchDevelopment(record, { ...local, confidence: parsed.confidence, ...(brief && { taskBrief: brief }) }, parsed.publication, parsed.baseBranch, parsed.targetBranch, parsed.targetRoots, devAck);
       return;
     }
     const status = needsHuman || parsed.confidence == null ? "needs_you" : "drafted";
@@ -631,7 +683,7 @@ export class ChannelRuntime {
     await this.deliver(updated);
   }
 
-  private async runDevelopment(record: DingtalkRecord, patch: DingtalkRecordPatch, publication?: DingtalkPublicationIntent, baseBranch?: string, targetBranch?: string, targetRoots?: string[]) {
+  private async runDevelopment(record: DingtalkRecord, patch: DingtalkRecordPatch, publication?: DingtalkPublicationIntent, baseBranch?: string, targetBranch?: string, targetRoots?: string[], ack?: string) {
     const { adapter } = this;
     if (!adapter.develop) throw new Error("开发入口不可用");
     const update = (next: DingtalkRecordPatch) => adapter.update(record.id, workerPatch(record, next));
@@ -664,6 +716,10 @@ export class ChannelRuntime {
       ...(prepared?.taskBrief ? { taskBrief: prepared.taskBrief } : patch.taskBrief ? { taskBrief: patch.taskBrief } : {}),
       ...(resolvedBase ? { requestedBaseBranch: resolvedBase } : {}),
     };
+    // 开单/续做已通过基线核验并正式进入开发工作树，立刻同步发一句自然受理回执给群友，避免长达几十分钟无声等待。
+    if (ack && adapter.sendAck && !record.parentId) {
+      void adapter.sendAck(record.id, ack).catch((error) => console.warn("channel: dev progress ack skipped", error));
+    }
     let result: DingtalkRecord;
     try {
       result = resolvedBase ? await adapter.develop(devRecord, undefined, resolvedBase)

@@ -70,6 +70,7 @@ fn cross_group_router_steers_delivers_mid_turn_reply_to_origin_group_and_enforce
             target_record_id: active_a.id.clone(),
             confidence: 0.93,
             reason: "跨群追问正在开发的分支图标任务".into(),
+            ack: None,
         }
     );
 
@@ -284,6 +285,7 @@ fn concurrent_multi_group_stress_routes_multiple_steers_into_draft_and_dev_sessi
                 target_record_id: expected_target.clone(),
                 confidence: 0.92,
                 reason: "命中对应运行中会话".into(),
+                ack: None,
             }
         );
         f.core

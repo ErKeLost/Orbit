@@ -924,6 +924,8 @@ pub fn run() {
             #[cfg(desktop)]
             dingtalk::dingtalk_release_steered,
             #[cfg(desktop)]
+            dingtalk::dingtalk_send_ack,
+            #[cfg(desktop)]
             dingtalk::dingtalk_task_route,
             #[cfg(desktop)]
             dingtalk::dingtalk_task_continue,

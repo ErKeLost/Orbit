@@ -19,13 +19,16 @@ export const DINGTALK_REPLY_DIALOG_TITLE = "orbit:dingtalk-reply"
 
 type ReplyInput = {
   recordId?: unknown
+  action?: unknown
   text?: unknown
+  reason?: unknown
   confidence?: unknown
 }
 
 type HostReceipt = {
   ok?: boolean
   delivered?: "sent" | "drafted"
+  handedOff?: boolean
   group?: string
   reason?: string
   error?: string
@@ -36,10 +39,12 @@ export function registerDingtalkReply(pi: ExtensionAPI): void {
     name: DINGTALK_REPLY_TOOL,
     label: "钉钉中途回复",
     description:
-      "在钉钉任务执行中途，针对被实时插话（steer）进来的钉钉消息立刻向对方原群发一条中途回复（不中止当前主任务）。仅在收到带 replyRecordId 的钉钉插话消息时调用。",
+      "在钉钉任务执行中途，处理被实时插话（steer）进来的钉钉消息：若确实属于当前正在做的同一件事，可立即向对方原群发中途回复（action=\"reply\"）；若插话其实是另一件独立事项或需要另开开发单/分支，可立即交回 Orbit 新开独立会话受理（action=\"handoff\"），不中止当前主任务。仅在收到带 replyRecordId 的钉钉插话消息时调用。",
     promptGuidelines: [
-      "只有当对话中出现带有 replyRecordId 的【钉钉实时插话】时，才调用 dingtalk_reply 传入对应的 recordId 与简短准确的回复正文；调用成功后请立即继续完成原本的主任务，不要因为回复插话而提前结束主任务。",
-      "绝不要在回复里泄露本机绝对路径、密钥、内网地址或未经核实的结果。",
+      "只有当对话中出现带有 replyRecordId 的【钉钉实时插话】时，才调用 dingtalk_reply。",
+      "若插话确实针对当前正在进行的同一件事（追问本任务进度、补充本任务细节、修改当前方向），调用 dingtalk_reply({ recordId, action: \"reply\", text, confidence }) 中途回复并把变化融入当前工作。",
+      "若插话其实是另一件独立话题（例如引用更早的历史回复要求开单修改、或需要另开独立分支/开发单），绝不要在回复里空口承诺「我接了/查完再开单」，必须立刻调用 dingtalk_reply({ recordId, action: \"handoff\", reason }) 退回 Orbit 新开独立会话真实受理。",
+      "调用成功后请立即继续完成原本的主任务，不要因为处理插话而提前结束主任务，也不要泄露本机绝对路径、密钥或未经核实的结果。",
     ],
     defaultActive: false,
     parameters: {
@@ -49,31 +54,47 @@ export function registerDingtalkReply(pi: ExtensionAPI): void {
           type: "string",
           description: "被插话消息中给出的 replyRecordId。",
         },
+        action: {
+          type: "string",
+          enum: ["reply", "handoff"],
+          description: "处理方式：\"reply\"（默认）由当前会话承接并中途回复原群；\"handoff\" 判定与当前会话主任务无关或需另开独立开发单，立即移交 Orbit 新开独立会话处理（不发送空头承诺）。",
+        },
         text: {
           type: "string",
-          description: "发给对方的简短、直接、真实的回复正文（按需用 Markdown，不含密钥或本机绝对路径）。",
+          description: "action=\"reply\" 时必填：发给对方的简短、直接、真实的回复正文（按需用 Markdown，不含密钥或本机绝对路径）。",
+        },
+        reason: {
+          type: "string",
+          description: "action=\"handoff\" 时填写：简短说明为何应交由独立新会话处理。",
         },
         confidence: {
           type: "number",
-          description: "0 到 1 之间的把握值，默认 0.85。",
+          description: "action=\"reply\" 时 0 到 1 之间的把握值，默认 0.85。",
         },
       },
-      required: ["recordId", "text"],
+      required: ["recordId"],
     },
     async execute(_toolCallId: string, params: unknown, _signal: AbortSignal | undefined, _onUpdate: unknown, ctx: ExtensionContext) {
       const input = (params && typeof params === "object" ? params : {}) as ReplyInput
       const recordId = typeof input.recordId === "string" ? input.recordId.trim() : ""
+      const action = typeof input.action === "string" && input.action.trim().toLowerCase() === "handoff" ? "handoff" : "reply"
       const text = typeof input.text === "string" ? input.text.trim() : ""
+      const reason = typeof input.reason === "string" ? input.reason.trim() : ""
       const confidence =
         typeof input.confidence === "number" && Number.isFinite(input.confidence)
           ? Math.min(1, Math.max(0, input.confidence > 1 && input.confidence <= 100 ? input.confidence / 100 : input.confidence))
           : 0.85
       if (!recordId) throw new Error("缺少 replyRecordId，无法定位要回复的钉钉消息")
-      if (!text) throw new Error("中途回复正文不能为空")
+      if (action === "reply" && !text) throw new Error("中途回复正文不能为空")
+
+      const payload =
+        action === "handoff"
+          ? { recordId, action: "handoff", reason: reason || text || "与当前会话主任务不同，需独立会话受理" }
+          : { recordId, action: "reply", text, confidence }
 
       const raw = await ctx.ui.input(
         DINGTALK_REPLY_DIALOG_TITLE,
-        JSON.stringify({ recordId, text, confidence }),
+        JSON.stringify(payload),
       )
       if (!raw || !raw.trim()) {
         throw new Error("Orbit 未处理这条钉钉中途回复请求")
@@ -85,7 +106,21 @@ export function registerDingtalkReply(pi: ExtensionAPI): void {
         throw new Error(`无法解析钉钉中途回复回执：${raw.slice(0, 120)}`)
       }
       if (!receipt.ok) {
-        throw new Error(receipt.error || "钉钉中途回复发送失败")
+        throw new Error(receipt.error || (action === "handoff" ? "移交独立会话失败" : "钉钉中途回复发送失败"))
+      }
+      if (action === "handoff" || receipt.handedOff) {
+        return {
+          content: [{
+            type: "text",
+            text: "已将该插话移交 Orbit 立即新开独立会话受理。请勿在当前回复里承诺替它开单或代为处理，立刻继续完成你原本的主任务。",
+          }],
+          details: {
+            recordId,
+            handedOff: true,
+            group: receipt.group ?? "",
+            reason: receipt.reason ?? reason,
+          },
+        }
       }
       const where = receipt.group ? `钉钉群「${receipt.group}」` : "对应钉钉群"
       const summary =

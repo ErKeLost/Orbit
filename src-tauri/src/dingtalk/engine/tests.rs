@@ -1660,3 +1660,70 @@ fn an_attachment_that_cannot_be_shared_is_refused_before_dws_sees_it() {
     assert!(record.attachments.is_empty(), "nothing was delivered: {record:#?}");
     assert!(record.error.contains("附件发送失败"), "{}", record.error);
 }
+
+#[cfg(unix)]
+#[test]
+fn progress_ack_sends_once_preserves_running_status_respects_mode_and_allows_final_delivery() {
+    let f = Fixture::new("progress-ack");
+    let mut cfg = f.config();
+    cfg.enabled = true;
+    cfg.mode = "draft".into();
+    cfg.bindings[0].allow_auto_develop = Some(false);
+    cfg = f.core.save_config(cfg).unwrap();
+
+    f.core.intake(incoming("ack-1", "cidBound"));
+    let claimed = f.core.claim_frontend(&[], &[]).unwrap().expect("claimed");
+    let run = claimed.draft_run.clone();
+    assert_eq!(claimed.status, status::RUNNING);
+
+    // 1. In manual-confirm (draft) mode, progress ack is silently skipped and dws send is never called.
+    assert!(!f.core.send_progress_ack(&claimed.id, "收到，正在处理").unwrap());
+    assert!(!f.calls().contains("orbit-dingtalk-ack-"), "draft mode must never auto-send ack: {}", f.calls());
+
+    // 2. In auto mode, an orbit_only dev task with allow_auto_develop=false must NOT promise work started.
+    cfg.mode = MODE_AUTO.into();
+    f.core.save_config(cfg.clone()).unwrap();
+    f.core.update_record(&claimed.id, RecordPatch { expected_draft_run: Some(run.clone()), orbit_only: Some(true), ..Default::default() }).unwrap();
+    assert!(!f.core.send_progress_ack(&claimed.id, "收到，已开单").unwrap());
+    assert!(!f.calls().contains("orbit-dingtalk-ack-"), "disabled allow_auto_develop must not send dev ack: {}", f.calls());
+
+    // 3. With auto mode + allow_auto_develop=true, progress ack sends ONCE with independent idempotency key,
+    //    preserves RUNNING status & draft_run, records self_sent, and blocks a second duplicate ack.
+    cfg.bindings[0].allow_auto_develop = Some(true);
+    f.core.save_config(cfg).unwrap();
+    assert!(f.core.send_progress_ack(&claimed.id, "你说得对，!750 漏了录屏，我这就回到原工作树补录并更新 MR。").unwrap());
+    let after_ack = f.core.inbox().into_iter().find(|r| r.id == claimed.id).unwrap();
+    assert_eq!(after_ack.status, status::RUNNING, "ack must be non-terminal");
+    assert_eq!(after_ack.draft_run, run, "ack must preserve active draft_run");
+    assert!(after_ack.ack_sent);
+    assert!(after_ack.notes.iter().any(|n| n.contains("已同步发出受理回执")));
+    assert!(f.calls().contains(&format!("orbit-dingtalk-ack-{}", claimed.id)));
+
+    // Calling send_progress_ack a second time on the same record is strictly a no-op (at-most-once).
+    assert!(!f.core.send_progress_ack(&claimed.id, "重复回执").unwrap());
+    assert_eq!(f.calls().matches(&format!("orbit-dingtalk-ack-{}", claimed.id)).count(), 1);
+
+    // 4. Final delivery later succeeds normally with its own idempotency key and transitions to SENT.
+    f.core.update_record(&claimed.id, RecordPatch {
+        expected_draft_run: Some(run),
+        status: Some(status::DRAFTED.into()),
+        orbit_only: Some(false),
+        needs_human: Some(false),
+        confidence: Some(0.92),
+        draft: Some("录屏已补齐并更新到 MR !750。".into()),
+        ..Default::default()
+    }).unwrap();
+    let final_sent = f.core.send(&claimed.id, "录屏已补齐并更新到 MR !750。", true).unwrap();
+    assert_eq!(final_sent.status, status::SENT);
+    assert!(f.calls().contains(&format!("orbit-dingtalk-{}", claimed.id)));
+
+    // 5. Child subtasks of multi_dispatch (parent_id non-empty) never emit individual acks.
+    f.core.intake(incoming("ack-child", "cidBound"));
+    let child = f.core.claim_frontend(&[], &[]).unwrap().expect("claimed child");
+    {
+        let mut inner = f.core.lock();
+        let row = inner.inbox.iter_mut().find(|r| r.id == child.id).unwrap();
+        row.parent_id = claimed.id.clone();
+    }
+    assert!(!f.core.send_progress_ack(&child.id, "子任务不该重复发回执").unwrap());
+}

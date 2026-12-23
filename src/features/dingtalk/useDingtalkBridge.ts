@@ -16,6 +16,7 @@ import {
   dingtalkReleaseSteered,
   dingtalkRouteIncoming,
   dingtalkSend,
+  dingtalkSendAck,
   dingtalkSendFiles,
   dingtalkSkills,
   dingtalkStatus,
@@ -44,6 +45,7 @@ import {
   registerPendingSteerReply,
   releaseUnrepliedSteers,
   removePendingSteerReply,
+  scheduleSteerAck,
   unregisterActiveDingtalkSession,
   updateActiveDingtalkSession,
   waitForActiveSessionStreaming,
@@ -119,13 +121,14 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   claimNext: dingtalkInboxClaim,
   update: dingtalkInboxUpdate,
   send: dingtalkSend,
+  sendAck: dingtalkSendAck,
   sendFiles: dingtalkSendFiles,
   develop: developRequest,
   continueTask: (record, taskId) => dingtalkTaskContinue(record.id, record.draftRun ?? "", taskId),
   dispatchMulti: (record, tasks, summary, confidence) => dingtalkDispatchTasks(record.id, record.draftRun ?? "", tasks, summary, confidence),
   learnFacts: (record, lines) => dingtalkLearnTeamFacts(record.id, lines),
   onDraftPreparing: (record) => markActiveSessionPreparing(record, "draft"),
-  onDraftStarted: ({ record, connectionId, sessionPath }) =>
+  onDraftStarted: ({ record, connectionId, sessionPath, turnBaseMessageCount }) =>
     registerActiveDingtalkSession({
       recordId: record.id,
       kind: "draft",
@@ -141,6 +144,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       ask: record.text,
       taskBrief: record.taskBrief,
       startedAt: Date.now(),
+      turnBaseMessageCount,
     }),
   onDraftHandingOffToDev: (record) => {
     markActiveSessionPreparing(record, "develop");
@@ -159,7 +163,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
     if (!active.length) return { action: "new_session" };
     const decision = await dingtalkRouteIncoming(record.id, record.draftRun, active);
     if (decision.action !== "steer") {
-      return { action: "new_session", reason: decision.reason };
+      return { action: "new_session", reason: decision.reason, ack: decision.ack };
     }
     let target = getActiveDingtalkSession(decision.targetRecordId);
     if (!target) {
@@ -207,8 +211,13 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
     // 若在 steer 往返的毫秒窗口里目标会话已经注销，立刻兜底释放回独立会话。
     if (!getActiveDingtalkSession(target.recordId)) {
       await dingtalkReleaseSteered(record.id, target.recordId, "目标会话在引导送达时已结束，自动转独立会话处理").catch(() => undefined);
+    } else {
+      const steerAck = decision.ack?.trim() || "收到，这条补充已经实时同步进正在处理的任务里了，当前步骤跑完马上接着处理并回复你。";
+      const steerAckDelayMs = dingtalkDraftAdapter.ackDelays?.steerMs ?? 6_000;
+      const sendAck = dingtalkDraftAdapter.sendAck ?? dingtalkSendAck;
+      scheduleSteerAck(target.recordId, record.id, steerAck, steerAckDelayMs, sendAck);
     }
-    return { action: "steered", targetRecordId: target.recordId, reason: decision.reason };
+    return { action: "steered", targetRecordId: target.recordId, reason: decision.reason, ack: decision.ack };
   },
   async routeTask(record) {
     if (!record.draftRun || record.assignment || (!record.quotedMessageId && !record.taskOriginId && !record.text.includes("orbit/"))) return { action: "standard" };
@@ -356,7 +365,7 @@ export function useDingtalkBridge() {
   const runtime = useMemo(() => new ChannelRuntime(dingtalkDraftAdapter), []);
   useEffect(() => {
     if (runtimeTarget !== "desktop") return;
-    return installDingtalkReplyBridge(dingtalkDraftAdapter.openPanel);
-  }, [runtimeTarget]);
+    return installDingtalkReplyBridge(dingtalkDraftAdapter.openPanel, () => runtime.notify());
+  }, [runtime, runtimeTarget]);
   useChannelBridge(runtime, dingtalkDraftAdapter, subscribe);
 }

@@ -333,6 +333,15 @@ pub(crate) fn dingtalk_release_steered(
         .map(|record| record.map(reply_record))
 }
 
+#[tauri::command(async)]
+pub(crate) fn dingtalk_send_ack(
+    host: State<'_, DingtalkHost>,
+    id: String,
+    text: String,
+) -> Result<bool, String> {
+    host.core()?.send_progress_ack(&id, &text)
+}
+
 #[tauri::command]
 pub(crate) async fn dingtalk_task_route(host: State<'_, DingtalkHost>, id: String, expected_draft_run: String) -> Result<engine::task_route::TaskRoute, String> {
     let core = host.core()?.clone();

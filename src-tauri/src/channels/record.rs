@@ -117,6 +117,9 @@ pub struct Record {
     /// 该回复/草稿是否由目标进行中会话通过 `dingtalk_reply` 工具中途产出。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mid_turn_reply: bool,
+    /// 是否已针对本条消息发出过一次非终态的「受理/进度」即时回执（不改变 status，每条记录至多发一次）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ack_sent: bool,
     /// 数字员工发出诊断方案/澄清问题后等待群内拍板确认的状态标记。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_confirm: bool,
@@ -248,6 +251,7 @@ impl Default for Record {
             depends_on_id: String::new(),
             steered_into_id: String::new(),
             mid_turn_reply: false,
+            ack_sent: false,
             awaiting_confirm: false,
             original_draft: String::new(),
             claimed_at: None,

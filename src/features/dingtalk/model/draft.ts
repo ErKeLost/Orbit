@@ -213,6 +213,7 @@ export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSys
     "如果本条消息包含群负责人宣布的发版分支、跨组黑话↔模块映射或职责边界，可在空行前附加 1~2 行 `FACT_LEARN: release_branch|glossary|ownership|convention | 名称 => 内容`（不会发到群里）。",
     "选择 develop 时：若走【仓库可用分支】里已标出的默认开发基线，可直接省略 BASE_BRANCH；只有在需要选用或切换到特定基线（来自原文、引用、本群动态事实里的主线/发版分支、待确认方案或 git_archaeology 污染分支）时，才在空行前写 BASE_BRANCH: <分支原名>（必须取自仓库真实存在的分支名）；若 MR 目标分支与切出基线不同（例如基于他人分支切出、合回 dev），再写 TARGET_BRANCH: <目标分支>。多仓库项目下，请在空行前另写一行 ROOTS: <实际需要改代码的仓库名，逗号分隔>（例如只改主仓写 ROOTS: hbuilderx-ai-chat；未列出的附加仓库仍会原样挂载供读取参考，不必为不改动的仓库开工作树）。",
     "选择 continue_task 时，在空行前写 TASK_ID: <W1..W5 或原任务 ID>。",
+    "选择 develop、continue_task 或 retry_mr 时，请在空行前另写一行 ACK: <一句 15~100 字给群友的自然口语即时回执>（会在开工瞬间同步发到群里避免对方干等，例如「收到，切会话待办变「已暂停」那条我这就拉 dev 建工作树修，改完提 MR 同步你」或「你说得对，!750 漏了录屏确实不算交付，我这就回到原分支补录前后对比视频并更新 MR」；不要写本机路径、内部指令或「转开发：」字样）。正文仍然写给 Orbit 开发会话的完整需求与验收要点。",
     "选择 multi_dispatch 时，在空行前写一行 TASKS: <JSON 数组>，每项含 title（必填）、prompt、sourceBranch、targetBranch、roots（可选目标仓库名/路径数组）、dependsOn（可选前序任务 0-based 下标）。",
     "选择 retry_mr 时，在空行前另写一行 TASK_ID: <候选任务 ID>，并在需要补充目标时另写 TARGET_BRANCH: <目标分支>。正文简短说明将续接哪项发布。",
     ...(workflow ? [workflowFormat] : []),
@@ -471,6 +472,8 @@ export type ParsedDraft = {
   /** 没按要求写就是 null：不会自动发。 */
   confidence: number | null;
   action?: "answer" | "develop" | "continue_task" | "multi_dispatch" | "propose_plan" | "retry_mr" | "owner_review" | "ignore" | "workflow";
+  /** 转入 develop / continue_task / retry_mr 时同步发给群友的一句自然受理回执（非终态，不阻塞开发）。 */
+  ack?: string;
   publication?: DingtalkPublicationIntent;
   continueTaskId?: string;
   baseBranch?: string;
@@ -498,8 +501,8 @@ const NEEDS_ME_LINE = /^[ \t>]*\*{0,2}NEEDS_ME\*{0,2}[ \t]*[:：]\*{0,2}[ \t]*(t
 const MEMORY_LINE = /^[ \t>]*\*{0,2}(?:记忆|MEMORY)\*{0,2}[ \t]*[:：]\*{0,2}[ \t]*(keep|skip|记|不记|yes|no|true|false)/im;
 /** 「依据：…」/「BASIS: …」：可有可无，正文里不要。 */
 const BASIS_LINE = /^[ \t>]*\*{0,2}(?:依据|BASIS)\*{0,2}[ \t]*[:：]\*{0,2}[ \t]*(.*)$/im;
-/** 单行的表头（`CONFIDENCE: …` / `NEEDS_ME: …` / `依据：…` / `记忆：…` / `ROOTS:` / `TASKS:` / `FACT_LEARN:`），用来从正文里把这些行摘掉。 */
-const HEADER_LINE = /^[ \t>]*\*{0,2}(CONFIDENCE|NEEDS_ME|REPLY_ACTION|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN|依据|BASIS|记忆|MEMORY)\*{0,2}[ \t]*[:：]/i;
+/** 单行的表头（`CONFIDENCE: …` / `NEEDS_ME: …` / `ACK: …` / `依据：…` / `记忆：…` / `ROOTS:` / `TASKS:` / `FACT_LEARN:`），用来从正文里把这些行摘掉。 */
+const HEADER_LINE = /^[ \t>]*\*{0,2}(CONFIDENCE|NEEDS_ME|REPLY_ACTION|ACK|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN|依据|BASIS|记忆|MEMORY)\*{0,2}[ \t]*[:：]/i;
 /** 「无」「没有」「none」：等于没写。 */
 const NO_BASIS = /^(?:无|没有|没了|暂无|none|n\/a|-)$/i;
 
@@ -514,7 +517,16 @@ function normalizeConfidence(raw: number): number {
 const LEGACY_ACTION = new Map(["true", "yes", "false", "no"].map(value => [value, "owner_review"]));
 
 function sendHeader(line: string) {
-  return /^[ \t>]*(CONFIDENCE|REPLY_ACTION|NEEDS_ME|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN)\s*[:：]\s*(.*?)\s*$/i.exec(line.replaceAll("**", ""));
+  return /^[ \t>]*(CONFIDENCE|REPLY_ACTION|NEEDS_ME|ACK|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN)\s*[:：]\s*(.*?)\s*$/i.exec(line.replaceAll("**", ""));
+}
+
+/** 当起草模型省略 `ACK:` 表头，或走快捷续做绕过起草时，补一句简短自然的受理回执。 */
+export function defaultDevAck(kind: "develop" | "continue" | "retry_mr", branch?: string): string {
+  if (kind === "continue") return "收到，已经切回原开发分支和工作树继续补齐，完成后第一时间在群里同步你。";
+  if (kind === "retry_mr") return "收到，正在续接之前的 MR 发布，完成后马上发你链接。";
+  return branch
+    ? `收到，已基于 ${branch} 新开独立工作树开始处理，改完提 MR 后在群里同步你。`
+    : "收到，已新开独立工作树开始处理，改完提 MR 后在群里同步你。";
 }
 
 function readTargetRoots(values: string[]): string[] {
@@ -582,9 +594,10 @@ function readWorkflow(source: string): DingtalkWorkflowPlan | undefined {
 }
 
 /** A DingTalk auto-send needs one score and one unambiguous decision about the reply. */
-function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication" | "continueTaskId" | "baseBranch" | "targetBranch" | "targetRoots" | "subTasks" | "learnedFacts" | "workflow" | "confidence" | "needsMe" | "warnings"> {
+function sendHeaders(source: string): Pick<ParsedDraft, "action" | "ack" | "publication" | "continueTaskId" | "baseBranch" | "targetBranch" | "targetRoots" | "subTasks" | "learnedFacts" | "workflow" | "confidence" | "needsMe" | "warnings"> {
   const scores: string[] = [];
   const actions: (string | undefined)[] = [];
+  const acks: string[] = [];
   const taskIds: string[] = [];
   const baseBranches: string[] = [];
   const targetBranches: string[] = [];
@@ -613,6 +626,10 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication"
     const key = match[1].toUpperCase();
     const value = match[2].toLowerCase();
     if (key === "CONFIDENCE") scores.push(value);
+    else if (key === "ACK") {
+      const clean = match[2].trim();
+      if (clean && !NO_BASIS.test(clean)) acks.push(clean.slice(0, 140));
+    }
     else if (key === "TASK_ID") taskIds.push(match[2]);
     else if (key === "BASE_BRANCH") baseBranches.push(match[2]);
     else if (key === "TARGET_BRANCH") targetBranches.push(match[2]);
@@ -625,6 +642,7 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication"
     else actions.push(key === "NEEDS_ME" ? LEGACY_ACTION.get(value) : value);
   }
   const factsField = learnedFacts.length ? { learnedFacts } : {};
+  const ackField = acks[0] ? { ack: acks[0] } : {};
   const targetRoots = readTargetRoots(rawRoots);
   const rootsField = targetRoots.length ? { targetRoots } : {};
   const score = scores[0] ?? "";
@@ -656,7 +674,7 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication"
       warnings.push("agent 选择续做已有任务但未提供有效的原任务 ID");
       return { confidence, needsMe: true, warnings, ...factsField };
     }
-    return { confidence, action, continueTaskId, needsMe: false, warnings, ...factsField };
+    return { confidence, action, continueTaskId, needsMe: false, warnings, ...ackField, ...factsField };
   }
   if (action === "multi_dispatch") {
     const subTasks = taskSpecs.length === 1 ? readSubTasks(taskSpecs[0]) : undefined;
@@ -690,6 +708,7 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication"
       ...(baseBranch && { baseBranch }),
       ...(targetBranch && { targetBranch }),
       ...rootsField,
+      ...(action === "develop" ? ackField : {}),
       needsMe: false,
       warnings,
       ...factsField,
@@ -709,12 +728,13 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication"
       warnings.push("agent 没有明确给出 MR 对应的原任务或目标分支");
       return { confidence, needsMe: true, warnings, ...factsField };
     }
-    return { confidence, action, publication: { taskId, ...(targetBranch && { targetBranch }) }, needsMe: false, warnings, ...factsField };
+    return { confidence, action, publication: { taskId, ...(targetBranch && { targetBranch }) }, needsMe: false, warnings, ...ackField, ...factsField };
   }
   return {
     confidence,
     action,
     ...(action === "develop" || action === "propose_plan" ? rootsField : {}),
+    ...(action === "develop" ? ackField : {}),
     needsMe: action === "owner_review",
     warnings,
     ...factsField,
@@ -749,6 +769,7 @@ export function parseDraft(text: string, requireSendHeaders = false): ParsedDraf
   if (confidenceMatch && !body) warnings.push("agent 只给了表头，没有正文");
   return { confidence, needsMe, body, basis, memoryWorth, notes: [], warnings,
     ...(strict?.action && { action: strict.action }),
+    ...(strict?.ack && { ack: strict.ack }),
     ...(strict?.publication && { publication: strict.publication }),
     ...(strict?.continueTaskId && { continueTaskId: strict.continueTaskId }),
     ...(strict?.baseBranch && { baseBranch: strict.baseBranch }),
