@@ -12,7 +12,6 @@ import {
   draftSummary,
   effectiveMode,
   effectiveSkills,
-  isRetrospectiveRequest,
   listenerText,
   memoryLines,
   parseDraft,
@@ -26,14 +25,13 @@ import type { DingtalkBinding, DingtalkConfig, DingtalkMemoryHit, DingtalkRecord
  * 的输出读成「把握 / 要不要我本人 / 正文」，以及界面别对能不能自动发说谎。
  */
 
-test("an inquiry about changes, UI test results and lessons stays a retrospective", () => {
-  const inquiry = "具体优化了什么 改动了什么 UI 测试的效果怎么样 你从中学习到了什么 可以沉淀下去";
-  expect(isRetrospectiveRequest(inquiry)).toBe(true);
-  expect(isRetrospectiveRequest("请主动沉淀这次的做法")).toBe(true);
-  expect(isRetrospectiveRequest("@俞波 每个文件的改动都给我讲解一遍")).toBe(true);
-  expect(isRetrospectiveRequest("解释一下这次的 diff")).toBe(true);
-  expect(isRetrospectiveRequest("每个文件的改动都给我讲解一遍，并修复刚才说的问题")).toBe(false);
-  expect(isRetrospectiveRequest(`${inquiry}，然后补跑 UI 集成测试并提交`)).toBe(false);
+test("full-tool draft prompt exposes full investigative tools while keeping repo edits in develop worktrees", () => {
+  const fullPrompt = buildDraftSystemPrompt({ group: "测试2027", readonly: false, maxChars: 1200, learn: true });
+  expect(fullPrompt).toContain("已启用全部工具");
+  expect(fullPrompt).toContain("bash/glab/git");
+  expect(fullPrompt).not.toContain("只能 read/grep/find/ls/git_archaeology");
+  const readonlyPrompt = buildDraftSystemPrompt({ group: "测试2027", readonly: true, maxChars: 1200, learn: true });
+  expect(readonlyPrompt).toContain("这个会话是只读的");
 });
 
 const config: DingtalkConfig = {
@@ -136,7 +134,8 @@ test("the system prompt carries the norms: chat vs requirement vs owner, reply r
 
 test("a full-permission session is told not to edit instead of being told it is readonly", () => {
   const prompt = system({ readonly: false });
-  expect(prompt).toContain("不要改文件、不要提交");
+  expect(prompt).toContain("已启用全部工具");
+  expect(prompt).toContain("不要直接改写或提交主仓库分支");
   expect(prompt).not.toContain("只读的");
 });
 

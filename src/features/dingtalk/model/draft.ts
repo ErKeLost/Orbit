@@ -124,18 +124,6 @@ function indent(text: string): string {
  * 规范 + 技能的中位数 10、只有规范 10、只有契约 5——技能那 2000 字没按预注册规则高出 2 分，
  * 只有「需求」一类有 +1 的信号，不够证明。要再测就把 `skills` 打开；技能本身仍由开发会话读。
  */
-// Match explicit requests to inspect an existing diff, including short follow-ups.
-export function isChangeExplanationRequest(text: string): boolean {
-  return /(?:每个|各个|逐个|逐一|逐)\s*(?:文件)?[^，。！？\n]{0,20}(?:讲解|解释|说明|改了什么|改了哪些|怎么改的)|(?:讲解|解释|说明|看看|列出)[^，。！？\n]{0,16}(?:改动|变更|diff)|(?:哪些文件|每个文件|具体)\s*(?:分别)?(?:改了什么|有哪些改动)/iu.test(text);
-}
-
-export function isRetrospectiveRequest(text: string): boolean {
-  const requestsRepoWork = /(?:写进|写入|加入|落到|放到|更新|提交到)\s*(?:仓库|项目|代码|[^\s，。]{0,100}\/(?:skills|SKILL\.md))|(?:请|帮我|再|然后|顺手|接着|并且|并|同时|继续)\s*(?:修改|实现|修复|补跑|补上|补充|添加|加上|写个|建个|更新|提交|推送|提\s*MR)/iu;
-  const asksForLessons = /(?:学(?:到|了)(?:了)?什么|有什么(?:经验|教训)|主动沉淀|(?:沉淀|总结|整理|保存|记下|复盘)(?:一下|下)?\s*(?:.{0,12}(?:经验|教训|心得|做法|方法)|(?:下去|一下|下来)(?:[，。！？?\s]|$)))/u;
-  const asksForResults = /(?:测试|验证)(?:的)?(?:结果|效果)(?:怎么样|如何)|具体(?:优化|改动)了什么/u;
-  return !requestsRepoWork.test(text) && (isChangeExplanationRequest(text) || asksForLessons.test(text) || asksForResults.test(text));
-}
-
 export type DraftSystemLayers = { norms: boolean; skills: boolean };
 
 export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSystemLayers = { norms: true, skills: false }): string {
@@ -192,7 +180,9 @@ export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSys
           `- 按需使用 Markdown 排版，不超过 ${input.maxChars} 字。`,
           "- 不要写本机的绝对路径、密钥、内网地址或日志原文。不能核实的结果不能发。",
           "- 经验、本人偏好和自进化建议由 Orbit 保存。项目文件只能作为依据。复盘答复区分已验证结果、尚未运行的测试和可复用方法，不能承诺执行未被要求的开发操作。",
-          input.readonly ? "- 这个会话是只读的：只能 read/grep/find/ls/git_archaeology，不要尝试改文件或运行有副作用的命令。" : "- 不要改文件、不要提交；这条回复只需要你读代码和只读 Git 历史。",
+          input.readonly
+            ? "- 这个会话是只读的：只能 read/grep/find/ls/git_archaeology，不要尝试改文件或运行有副作用的命令。"
+            : "- 当前群起草会话已启用全部工具（可使用 bash/glab/git、浏览器、联网搜索、MCP 与子 agent 做调研、核实与分析沉淀）；真正需要修改仓库代码与提 MR 时走 develop 独立工作树，起草阶段不要直接改写或提交主仓库分支。",
         ]
       : []),
     ...(persona && (persona.replyStyle || persona.replyExample) ? [

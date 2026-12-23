@@ -109,9 +109,8 @@ fn is_trusted_authority(authority: &str) -> bool {
     matches!(authority, "owner" | "lead")
 }
 
-/// 从活跃的 `owner`/`lead` 权威发版事实中推断项目默认日常开发基线：
-/// 1) 优先选用明确标注「默认 / default / 日常」且在仓库真实存在的事实（本群词条优先于跨群 `*`）；
-/// 2) 否则仅当活跃权威事实唯一指向同一分支时返回，多条并行主线（如 v1 + v2）不盲猜。
+/// 从活跃的 `owner`/`lead` 权威发版事实中推断项目默认开发基线：
+/// 仅当本群（或全局）权威事实唯一指向同一条真实存在的分支时返回，多条并行主线时不靠猜文字盲选，交给群显式配置或 `origin/HEAD`。
 pub(crate) fn default_from_facts(
     release_facts: &[facts::ReleaseBranchFact],
     repo_branches: &[String],
@@ -128,27 +127,23 @@ pub(crate) fn default_from_facts(
     if eligible.is_empty() {
         return None;
     }
-    let has_default_cue = |fact: &facts::ReleaseBranchFact| {
-        let lower_val = fact.value.to_lowercase();
-        let lower_key = fact.key.to_lowercase();
-        ["默认", "default", "日常"].iter().any(|cue| lower_val.contains(cue) || lower_key.contains(cue))
-    };
-    if let Some(exact_default) = eligible.iter().find(|f| f.group_exact && has_default_cue(f)) {
-        return Some(exact_default.branch.clone());
-    }
-    if let Some(any_default) = eligible.iter().find(|f| has_default_cue(f)) {
-        return Some(any_default.branch.clone());
-    }
-    let mut unique: Vec<&str> = Vec::new();
-    for fact in &eligible {
-        if !unique.contains(&fact.branch.as_str()) {
-            unique.push(fact.branch.as_str());
+    let unique_branch = |list: &[&facts::ReleaseBranchFact]| -> Option<String> {
+        let mut unique: Vec<&str> = Vec::new();
+        for fact in list {
+            if !unique.contains(&fact.branch.as_str()) {
+                unique.push(fact.branch.as_str());
+            }
         }
+        (unique.len() == 1).then(|| unique[0].to_owned())
+    };
+    let exact: Vec<&facts::ReleaseBranchFact> = eligible.iter().copied().filter(|f| f.group_exact).collect();
+    if !exact.is_empty() {
+        return unique_branch(&exact);
     }
-    (unique.len() == 1).then(|| unique[0].to_owned())
+    unique_branch(&eligible)
 }
 
-/// 计算当前上下文的权威默认基线：群绑定显式配置 > 权威 L2 默认主线事实 > 仓库远端默认分支。
+/// 计算当前上下文的权威默认基线：群绑定显式配置 > 唯一活跃的权威 L2 分支事实 > 仓库远端默认分支。
 pub(crate) fn default_base(ctx: &Context<'_>) -> Option<String> {
     if let Some(configured) = ctx
         .configured_base
@@ -164,23 +159,6 @@ pub(crate) fn default_base(ctx: &Context<'_>) -> Option<String> {
         .map(str::trim)
         .filter(|b| !b.is_empty() && *b != "HEAD" && model::valid_branch_name(b))
         .map(str::to_owned)
-}
-
-fn mentions_release_cue(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    ["发版", "封版", "版本", "热修", "线上", "hotfix", "release", "alpha", "内测"]
-        .iter()
-        .any(|cue| lower.contains(cue))
-}
-
-fn text_cares_about_branch(text: &str) -> bool {
-    if mentions_release_cue(text) {
-        return true;
-    }
-    let lower = text.to_lowercase();
-    ["分支", "基线", "branch", "切出", "合入", "合到", "提向", "提给"]
-        .iter()
-        .any(|cue| lower.contains(cue))
 }
 
 fn matches_colloquial_alias(text: &str, branch: &str, repo_branches: &[String]) -> bool {
@@ -327,12 +305,11 @@ pub(crate) fn resolve(requested: &str, ctx: &Context<'_>) -> Resolution {
         };
     }
 
-    // 4. 命中活跃 L2 发版/主线事实：
-    //    - owner/lead 权威录入且仓库真实存在：无需原文念「发版/封版」咒语，直接信任放行；
-    //    - verified 自动提取级：仍需命中发版线索词或事实名称，防止低权限注入。
+    // 4. 命中活跃 L2 分支事实：
+    //    - owner/lead 权威录入且仓库真实存在：直接信任放行；
+    //    - verified 自动提取级：需原文直接提及该事实名称（key），防止低权限静默劫持。
     if explicit_other.is_none() {
         let lower_text = text.to_lowercase();
-        let release_cue = mentions_release_cue(text);
         if ctx.release_facts.iter().any(|fact| {
             fact.branch == requested
                 && is_trusted_authority(&fact.authority)
@@ -346,8 +323,8 @@ pub(crate) fn resolve(requested: &str, ctx: &Context<'_>) -> Resolution {
         if ctx.release_facts.iter().any(|fact| {
             fact.branch == requested
                 && branch_exists_or_unchecked(requested, ctx.repo_branches)
-                && (release_cue
-                    || (!fact.key.trim().is_empty() && lower_text.contains(&fact.key.trim().to_lowercase())))
+                && !fact.key.trim().is_empty()
+                && lower_text.contains(&fact.key.trim().to_lowercase())
         }) {
             return Resolution::Accepted {
                 branch: requested.to_owned(),
@@ -401,13 +378,10 @@ pub(crate) fn resolve(requested: &str, ctx: &Context<'_>) -> Resolution {
         };
     }
 
-    // 9. 无法直接核实时的安全分流：
-    //    - 若原文明确提及了其他分支或包含分支/发版意图词，必须交由 Orbit 人工确认；
-    //    - 若原文完全没有分支意图且存在可信默认基线，安全回退默认基线开工并留痕，避免死锁。
-    let cares_about_branch = explicit_other.is_some()
-        || text_cares_about_branch(text)
-        || text_cares_about_branch(quoted);
-    if !cares_about_branch {
+    // 9. 无法直接核实时的确定性分流（不靠自然语言词表猜意图）：
+    //    - 若原文/引用明确提及了仓库里另一条真实存在的分支，必须交由 Orbit 人工确认；
+    //    - 否则只要存在可信默认基线，安全回退默认基线开工并留痕，避免死锁。
+    if explicit_other.is_none() {
         if let Some(fallback) = default {
             return Resolution::FallbackToDefault {
                 requested: requested.to_owned(),
@@ -477,12 +451,13 @@ mod tests {
             resolve("feat/opencode-v2", &ctx),
             Resolution::Accepted { branch: "feat/opencode-v2".into(), source: BranchSource::TrustedTeamFact }
         );
-        assert_eq!(default_base(&ctx).as_deref(), Some("dev"));
+        // 多条并行权威主线且未在群设置显式指定默认基线时，不靠猜文案中文词，回落到仓库默认分支。
+        assert_eq!(default_base(&ctx).as_deref(), Some("main"));
     }
 
     #[test]
-    fn guards_verified_fact_against_prompt_injection_without_cue() {
-        let record = Record { text: "把按钮间距调大一点".into(), ..Default::default() };
+    fn guards_verified_fact_by_exact_fact_key_and_never_blocks_on_casual_words() {
+        let record = Record { text: "线上有个按钮间距太小，帮我调大一点".into(), ..Default::default() };
         let branches = vec!["dev".into(), "release/4.35".into()];
         let release_facts = vec![fact("封版", "封版走 release/4.35", "release/4.35", "verified", true)];
         let ctx = Context {
@@ -494,12 +469,12 @@ mod tests {
             awaiting_plans: &[],
             recent_sender_texts: &[],
         };
-        // Verified fact without cue falls back safely to configured default `dev` instead of deadlocking.
+        // 原文仅顺口提到「线上」但未点名封版词条或真实分支：安全回退默认基线 dev，不再被中文词表误拦。
         assert!(matches!(
             resolve("release/4.35", &ctx),
             Resolution::FallbackToDefault { ref fallback, .. } if fallback == "dev"
         ));
-        // With release cue, verified fact is accepted.
+        // 原文明确点名该事实词条名（key = "封版"）时放行。
         let record2 = Record { text: "这个 bug 急，走当前封版分支修".into(), ..Default::default() };
         let ctx2 = Context { record: &record2, ..ctx };
         assert_eq!(

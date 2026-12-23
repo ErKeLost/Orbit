@@ -30,7 +30,7 @@ import { messagePlainText, type PiMessage } from "../../lib/protocol";
 import { employeeScope } from "./employeeScope";
 import { developRequest } from "./model/autoDevelopment";
 import { DraftReads } from "./model/learning";
-import { autoSendBlocker, bindingOf, buildDraftMessage, buildDraftSystemPrompt, effectiveSkills, isChangeExplanationRequest, isRetrospectiveRequest, resolveSkills } from "./model/draft";
+import { autoSendBlocker, bindingOf, buildDraftMessage, buildDraftSystemPrompt, effectiveSkills, resolveSkills } from "./model/draft";
 import { buildStagePrompt, buildStageSystemPrompt, stageQuestion } from "./model/employee";
 import { curateBindingMemory } from "./model/curateMemory";
 import { attachmentSection, loadInboundAttachments } from "./model/inboundAttachments";
@@ -104,7 +104,6 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   dispatchMulti: (record, tasks, summary, confidence) => dingtalkDispatchTasks(record.id, record.draftRun ?? "", tasks, summary, confidence),
   learnFacts: (record, lines) => dingtalkLearnTeamFacts(record.id, lines),
   async routeTask(record) {
-    if (!record.assignment && isRetrospectiveRequest(record.text)) return { action: "retrospective" };
     if (!record.draftRun || record.assignment || (!record.quotedMessageId && !record.taskOriginId && !record.text.includes("orbit/"))) return { action: "standard" };
     return dingtalkTaskRoute(record.id, record.draftRun);
   },
@@ -126,10 +125,8 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
     if (record.assignment && !planning) return prepareStage(record, binding, config);
 
     const roots = extraRootsOf(record.cwd);
-    const retrospective = route?.action === "retrospective";
-    const explainChanges = retrospective && isChangeExplanationRequest(record.text);
     const [memory, attachments] = await Promise.all([
-      (explainChanges ? dingtalkMemoryRecall(record.id, roots, record.draftRun) : dingtalkMemoryRecall(record.id, roots)).catch(() => null),
+      dingtalkMemoryRecall(record.id, roots).catch(() => null),
       loadInboundAttachments(record),
     ]);
     if (planning && !memory?.workflows?.required) throw new Error("无法读取这件任务的阶段条件，请在收件箱重试");
@@ -143,8 +140,9 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       },
     };
     const progressOnly = route?.action === "progress";
-    const statusOnly = progressOnly || retrospective || route?.action === "review";
-    const readonly = statusOnly || planning || binding.permission !== "full";
+    const statusOnly = progressOnly || route?.action === "review";
+    // 权限完全尊重群绑定配置：配了「全部工具」就不暗中降级锁只读；仅只读群或独立空会话规划阶段才挂只读守卫。
+    const readonly = planning || binding.permission !== "full";
     const work = memory?.work ?? [];
     const allowIgnore = config.junkFilter !== false;
     // 规范进系统提示；用户消息只有这一条 @ 的数据。
@@ -174,19 +172,17 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       memories: memory?.replies,
       facts: memory?.facts,
       work,
-      changeReview: explainChanges ? memory?.changeReview ?? "这次未能读取 Git 差异。只说明可核实的信息。" : undefined,
-      publications: progressOnly || retrospective ? undefined : memory?.publications,
+      publications: progressOnly ? undefined : memory?.publications,
       workflows: statusOnly ? undefined : memory?.workflows,
     });
     const guidance = route?.action === "progress"
       ? "本轮是查询已引用开发任务的进展。只根据台账中标为「被引用任务」的条目回答。缺少对应证据时说明无法确认。"
-      : retrospective ? "这轮只做复盘与经验整理。回答改动、验证结果和可复用方法，只写 answer 或 owner_review。讲解文件时用【本轮核对的 Git 改动】为依据，区分已读到差异和只有文件名的情况。引用的源码是依据，经验由 Orbit 记录。不要承诺改项目、追加测试或更新 MR。"
       : route?.action === "review" ? "本轮先回答能核实的问题。要求继续开发、数据不全或目标有歧义时，输出 owner_review。" : "";
     const readRoots = [...new Set((attachments?.files ?? []).map((f) => f.path.replace(/[\\/][^\\/]+$/, "")).filter(Boolean))];
     return {
       // 一个群一个长期会话：每条 @ 都接着它起草，所以数字员工记得之前群里让它做过什么。
       // 本群最近的工作（分支、状态、进度）由 Rust 按作用域选取，补上会话里没有的开发进度。
-      target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", provider: config.sessionProvider, modelId: config.sessionModel, thinkingLevel: config.sessionThinkingLevel, readonly, singleTurnGuard: statusOnly && binding.permission === "full", ...(readRoots.length > 0 && { readRoots }), bindingId: binding.id },
+      target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", provider: config.sessionProvider, modelId: config.sessionModel, thinkingLevel: config.sessionThinkingLevel, readonly, ...(readRoots.length > 0 && { readRoots }), bindingId: binding.id },
       allowIgnore,
       allowGroupClarify: Boolean(binding.allowGroupClarify),
       // 普通起草会话只注入精简 routingHint（避免把最多 10,000 字的完整开发步骤塞进每轮只读起草系统提示）；完整步骤留给开发与岗位阶段会话。

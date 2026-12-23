@@ -48,13 +48,40 @@ vi.mock("../../lib/native", () => ({
 vi.mock("../shell/use-workspace-tabs", () => ({ workspaceTabs: { openBackground: async () => "background" } }));
 vi.mock("../../shared/ui/toast", () => ({ toast: { info: vi.fn(), warning: vi.fn(), success: vi.fn() } }));
 
-test("a retrospective cannot send a mistaken development classification to the workspace", async () => {
-  const f = await start("dingtalk", { route: { action: "retrospective" } });
-  assistant("stop", "CONFIDENCE: 0.8\nREPLY_ACTION: develop\n\n补测试并把经验写进项目 Skill。");
-  emit({ type: "agent_settled" });
-  await vi.waitFor(() => expect(f.update).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ status: "needs_you", orbitOnly: true, error: expect.stringContaining("复盘") })));
-  expect(f.develop).not.toHaveBeenCalled();
-  expect(f.send).not.toHaveBeenCalled();
+test("a full-tool DingTalk group never forces readonly even when a message mentions 沉淀/复盘 or progress", async () => {
+  const statusSpy = vi.spyOn(dingtalk, "dingtalkStatus").mockResolvedValue({
+    auth: { authenticated: true, ownerProfile: "org:me" },
+    config: {
+      enabled: true, dwsPath: "", profile: "", mode: "auto", replyStyle: "plain", aiTag: "auto", atSender: true,
+      contextMessages: 8, maxRunsPerHour: 20, maxRepliesPerHour: 12, maxMessageAgeSecs: 600, maxReplyChars: 1200,
+      minConfidence: 0.7, turnTimeoutSecs: 600, unbound: "inbox", memory: false,
+      bindings: [{
+        id: "binding-1", conversationId: "conversation-1", title: "测试2027", cwd: "/project", enabled: true,
+        mode: "auto", permission: "full", allowedSenders: [], allowCode: true, sessionPath: "",
+      }],
+    },
+  } as Awaited<ReturnType<typeof dingtalk.dingtalkStatus>>);
+  const recallSpy = vi.spyOn(dingtalk, "dingtalkMemoryRecall").mockResolvedValue({
+    evolvedSkills: [], teamFacts: [], repoBranches: [], awaitingPlans: [], lastError: "",
+    historyReviews: [], replies: [], facts: [], work: [], notes: [], thread: [], context: [], personal: [], lessons: [], quoted: "",
+  } as unknown as Awaited<ReturnType<typeof dingtalk.dingtalkMemoryRecall>>);
+  try {
+    const record: DingtalkRecord = {
+      ...currentRecord(),
+      text: "@俞波 去 gitlab 看看我这三天所有 MR，顺便沉淀一下规范",
+      draftRun: "run-1",
+    };
+    const route = await dingtalkDraftAdapter.routeTask!(record);
+    expect(route).toEqual({ action: "standard" });
+    const prepared = await dingtalkDraftAdapter.prepare(record, route);
+    expect(prepared.target.readonly).toBe(false);
+    expect(prepared.target.singleTurnGuard).toBeUndefined();
+    const progressPrepared = await dingtalkDraftAdapter.prepare(record, { action: "progress" });
+    expect(progressPrepared.target.readonly).toBe(false);
+  } finally {
+    statusSpy.mockRestore();
+    recallSpy.mockRestore();
+  }
 });
 
 const connectionId = "background";

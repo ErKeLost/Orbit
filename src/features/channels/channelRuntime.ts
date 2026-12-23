@@ -421,10 +421,6 @@ export class ChannelRuntime {
       return;
     }
     const memoryWorth = parsed.memoryWorth ?? undefined;
-    if (entry.route?.action === "retrospective" && parsed.action !== "answer" && parsed.action !== "owner_review") {
-      await update(failedTurn(adapter.source, "这条消息是复盘和经验整理，请重新起草答复。"));
-      return;
-    }
     if ((entry.route?.action === "progress" && parsed.action === "retry_mr") ||
       ((entry.route?.action === "progress" || entry.route?.action === "review")
         && (parsed.action === "develop" || parsed.action === "workflow" || parsed.action === "continue_task" || parsed.action === "multi_dispatch"))) {

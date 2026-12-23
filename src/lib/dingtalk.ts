@@ -175,7 +175,7 @@ export type DingtalkTaskWorkspace = {
 /** `dingtalk_task_prepare` 的结果：主 root 的会话，以及每个 root 的工作目录（第一项是主 root）。 */
 export type DingtalkPreparedTask = DingtalkProjectSession & { workspaces: DingtalkTaskWorkspace[] };
 export type DingtalkTaskRoute =
-  | { action: "standard" | "progress" | "retrospective" }
+  | { action: "standard" | "progress" }
   | { action: "continue"; taskId: string }
   | { action: "review"; reason: string };
 
