@@ -165,6 +165,14 @@ pub struct Config {
     /// Optional Effort / thinking level override for DingTalk sessions (`off|minimal|low|medium|high|xhigh|max`).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub session_thinking_level: String,
+    /// Dedicated fast model for cross-group real-time incoming message routing (`steer` vs `new_session`).
+    /// Empty falls back to the main DingTalk session model with low thinking effort.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub router_provider: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub router_model: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub router_thinking_level: String,
     /// 默认直接发送；`draft` 让你确认草稿再发。
     pub mode: String,
     /// `plain` 普通消息；`quote` 引用原消息回复。
@@ -218,6 +226,9 @@ impl Default for Config {
             session_provider: String::new(),
             session_model: String::new(),
             session_thinking_level: String::new(),
+            router_provider: String::new(),
+            router_model: String::new(),
+            router_thinking_level: String::new(),
             mode: MODE_AUTO.into(),
             reply_style: "plain".into(),
             at_sender: true,
@@ -321,6 +332,21 @@ impl Config {
             )
         {
             return Err("思考强度只能是 off、minimal、low、medium、high、xhigh 或 max".into());
+        }
+        self.router_provider = self.router_provider.trim().to_owned();
+        self.router_model = if self.router_provider.is_empty() {
+            String::new()
+        } else {
+            self.router_model.trim().to_owned()
+        };
+        self.router_thinking_level = self.router_thinking_level.trim().to_ascii_lowercase();
+        if !self.router_thinking_level.is_empty()
+            && !matches!(
+                self.router_thinking_level.as_str(),
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            )
+        {
+            return Err("路由模型思考强度只能是 off、minimal、low、medium、high、xhigh 或 max".into());
         }
         self.context_messages = clamp(self.context_messages, 0, 30);
         self.context_before = clamp(self.context_before, 0, 20);

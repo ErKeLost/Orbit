@@ -38,6 +38,7 @@ mod command_receipt;
 mod owner_watch;
 pub(super) mod owner_command;
 mod owner_history;
+pub(crate) mod session_router;
 pub(crate) mod tasks;
 pub(super) mod task_context;
 pub(super) mod task_route;
@@ -532,15 +533,22 @@ impl Core {
     /* -------------------------------------------------------- 收件箱 */
 
     /// 回收因前端 WebView 刷新或异常中断滞留在 `RUNNING` 超过租约时限的普通起草记录。
-    /// 正在跑长耗时开发会话（`has_development()`）或本地电脑指令的记录不在此回收。
+    /// 正在跑长耗时开发会话（`has_development()`）、已 `steer` 挂接到仍在进行中会话的记录，或本地电脑指令不在此回收。
     fn recover_expired_leases(&self, inner: &mut Inner, now: i64) -> bool {
         let lease_ms = (inner.config.turn_timeout_secs.max(120) as i64 + 120) * 1000;
+        let active_running_ids: HashSet<String> = inner
+            .inbox
+            .iter()
+            .filter(|r| r.status == status::RUNNING)
+            .map(|r| r.id.clone())
+            .collect();
         let mut recovered = false;
         for row in &mut inner.inbox {
             if row.status != status::RUNNING
                 || row.host_run
                 || row.owner_command
                 || row.has_development()
+                || (!row.steered_into_id.is_empty() && active_running_ids.contains(&row.steered_into_id))
                 || inner.task_busy.contains(&row.id)
                 || inner.sending.contains_key(&row.id)
             {
@@ -551,6 +559,7 @@ impl Core {
                 continue;
             }
             row.draft_run.clear();
+            row.steered_into_id.clear();
             row.claimed_at = None;
             if row.claim_attempts < MAX_LEASE_RECOVERIES {
                 row.claim_attempts += 1;
@@ -692,6 +701,8 @@ impl Core {
                 }
                 record.base_branch_prompt = None;
                 record.task_brief.clear();
+                record.steered_into_id.clear();
+                record.mid_turn_reply = false;
                 if !record.has_development() && record.parent_id.is_empty() {
                     record.requested_base_branch = None;
                     record.requested_target_branch = None;
@@ -1897,7 +1908,12 @@ impl Core {
                     return Err("群或项目绑定已变更，不能发送".into());
                 }
             }
-            if record.orbit_only { return Err("这条任务的处理说明仅在 Orbit 中显示".into()); }
+            if auto && record.orbit_only {
+                return Err("这条任务的处理说明仅在 Orbit 中显示".into());
+            }
+            if record.orbit_only && record.status == status::RUNNING {
+                return Err("这条开发任务还在执行中，请等执行完成后再发送".into());
+            }
             if record.status == status::IGNORED { return Err("这条消息已忽略".into()); }
             if record.status == status::UNBOUND {
                 return Err("这个群还没有绑定项目".into());
@@ -2041,6 +2057,8 @@ impl Core {
                 stored.reply_message_id.clone_from(&sent);
                 sent_id = Some(sent);
                 stored.status = status::SENT.into();
+                stored.orbit_only = false;
+                stored.needs_human = false;
                 stored.reply = sanitized.text;
                 stored.sent_at = Some(now_ms());
                 stored.auto = auto;
@@ -2130,10 +2148,10 @@ impl Core {
             if record.owner_command || record.source != crate::channels::record::SOURCE_DINGTALK {
                 return Err("只有钉钉群消息可以带附件".into());
             }
-            if record.orbit_only || record.status == status::IGNORED || record.status == status::UNBOUND {
+            if record.status == status::IGNORED || record.status == status::UNBOUND {
                 return Err("这条记录不能发送附件".into());
             }
-            if !matches!(record.status.as_str(), status::DRAFTED | status::FAILED | status::SENT) {
+            if !matches!(record.status.as_str(), status::DRAFTED | status::NEEDS_YOU | status::FAILED | status::SENT) {
                 return Err("回复还没起草好，暂时不能带附件".into());
             }
             if inner.sending.contains_key(id) {

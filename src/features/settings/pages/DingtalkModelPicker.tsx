@@ -65,6 +65,9 @@ export const DingtalkModelPicker = memo(function DingtalkModelPicker({
   thinkingLevel,
   loading = false,
   error = false,
+  ariaLabel = "会话模型与思考强度",
+  defaultLabel = "跟随 Pi 会话设置",
+  defaultDescription = "使用项目会话默认模型与思考强度",
   onChange,
 }: {
   profiles: readonly ProviderProfile[];
@@ -73,6 +76,9 @@ export const DingtalkModelPicker = memo(function DingtalkModelPicker({
   thinkingLevel: string;
   loading?: boolean;
   error?: boolean;
+  ariaLabel?: string;
+  defaultLabel?: string;
+  defaultDescription?: string;
   onChange: (next: DingtalkModelSelection) => void;
 }) {
   const recalledCatalog = useRecalledCatalog();
@@ -140,8 +146,8 @@ export const DingtalkModelPicker = memo(function DingtalkModelPicker({
   const showFollowDefault = useMemo(() => {
     const query = search.trim().toLowerCase();
     if (!query) return true;
-    return "跟随 pi 会话设置 默认 自动".includes(query);
-  }, [search]);
+    return `${defaultLabel} ${defaultDescription} 跟随 pi 会话设置 复用 主模型 默认 自动`.toLowerCase().includes(query);
+  }, [search, defaultLabel, defaultDescription]);
 
   const effortLevels = selectedModel?.effortLevels ?? [];
   const showEffort = effortLevels.some((level) => level !== "off") || (effortLevels.length > 0 && Boolean(selectedModel?.reasoning));
@@ -184,7 +190,7 @@ export const DingtalkModelPicker = memo(function DingtalkModelPicker({
   };
 
   const triggerText = !provider
-    ? "跟随 Pi 会话设置"
+    ? defaultLabel
     : selectedModel
       ? modelId
         ? formatModelName(selectedModel.id, selectedModel.name)
@@ -194,7 +200,7 @@ export const DingtalkModelPicker = memo(function DingtalkModelPicker({
         : `${provider}（不可用）`;
 
   const triggerTitle = !provider
-    ? "跟随 Pi 会话设置"
+    ? defaultLabel
     : `${provider}${modelId ? ` · ${modelId}` : ""}${parsedLevel ? ` · Effort ${effortLabel(parsedLevel)}` : ""}`;
 
   return (
@@ -203,7 +209,7 @@ export const DingtalkModelPicker = memo(function DingtalkModelPicker({
         ref={triggerRef}
         type="button"
         data-model-control
-        aria-label="会话模型与思考强度"
+        aria-label={ariaLabel}
         aria-expanded={open}
         aria-haspopup="dialog"
         title={triggerTitle}
@@ -255,8 +261,8 @@ export const DingtalkModelPicker = memo(function DingtalkModelPicker({
                   onClick={selectFollowDefault}
                 >
                   <span className="composer-model-row-copy">
-                    <strong>跟随 Pi 会话设置</strong>
-                    <small>使用项目会话默认模型与思考强度</small>
+                    <strong>{defaultLabel}</strong>
+                    <small>{defaultDescription}</small>
                   </span>
                   {!provider ? <Check className="composer-model-check" strokeWidth={1.75} /> : null}
                 </button>

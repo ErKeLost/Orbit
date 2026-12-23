@@ -408,6 +408,18 @@ export function suspendRemoteConnection(message='电脑连接已断开，正在�
  for(const id of ids){clearEvents(id);failPending(id,message);patch(id,{connection:'connecting',error:null})}
  queryClient.cancelQueries()
 }
+type InternalDialogHandler = (connectionId: string, request: UiRequest) => boolean | void
+const internalDialogHandlers = new Set<InternalDialogHandler>()
+
+/**
+ * 拦截 Orbit 内部受控扩展 UI 请求（例如钉钉运行中会话调用 `dingtalk_reply` 发来的
+ * `orbit:dingtalk-reply`），由宿主直接异步回执，绝不弹到用户输入框，也不会被频道起草误判为提问。
+ */
+export function registerInternalDialogHandler(handler: InternalDialogHandler): () => void {
+ internalDialogHandlers.add(handler)
+ return () => { internalDialogHandlers.delete(handler) }
+}
+
 function applyEvent(event:Event,project:string){
  if(event.type==='response'){
   const response=event as unknown as RpcResponse;if(!response.id)return;const p=pending.get(response.id)
@@ -420,7 +432,12 @@ function applyEvent(event:Event,project:string){
  const s=current(project)
  if(event.type==='extension_ui_request'){
   const request=event as unknown as UiRequest
-  if(['select','confirm','input','editor'].includes(request.method))patch(project,{dialogs:[...s.dialogs,request]})
+  if(['select','confirm','input','editor'].includes(request.method)){
+   for(const handler of internalDialogHandlers){
+    try{ if(handler(project,request)===true)return }catch(error){ console.warn('[rpc] internal dialog handler failed',error) }
+   }
+   patch(project,{dialogs:[...s.dialogs,request]})
+  }
   else if(request.method==='notify')patch(project,{notices:[...s.notices,request.message].slice(-5)})
   else if(request.method==='set_editor_text')patch(project,{draft:request.text})
   else if(request.method==='setStatus'){

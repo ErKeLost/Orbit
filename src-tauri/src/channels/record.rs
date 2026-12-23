@@ -111,6 +111,12 @@ pub struct Record {
     /// 串行/堆叠分支（Stacked Worktree）任务依赖的上游兄弟子任务 ID。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub depends_on_id: String,
+    /// 由消息路由模型判定并 `steer` 插入到某个正在运行的钉钉会话时，记录目标主任务 ID。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub steered_into_id: String,
+    /// 该回复/草稿是否由目标进行中会话通过 `dingtalk_reply` 工具中途产出。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mid_turn_reply: bool,
     /// 数字员工发出诊断方案/澄清问题后等待群内拍板确认的状态标记。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub awaiting_confirm: bool,
@@ -240,6 +246,8 @@ impl Default for Record {
             parent_id: String::new(),
             sub_task_ids: Vec::new(),
             depends_on_id: String::new(),
+            steered_into_id: String::new(),
+            mid_turn_reply: false,
             awaiting_confirm: false,
             original_draft: String::new(),
             claimed_at: None,
@@ -286,6 +294,7 @@ pub struct RecordPatch {
     pub requested_target_branch: Option<String>,
     pub task_brief: Option<String>,
     pub target_roots: Option<Vec<String>>,
+    pub steered_into_id: Option<String>,
     pub awaiting_confirm: Option<bool>,
     pub status: Option<String>,
     pub draft: Option<String>,
@@ -353,6 +362,9 @@ impl Record {
         }
         if let Some(brief) = patch.task_brief {
             self.task_brief = brief.trim().chars().take(2000).collect();
+        }
+        if let Some(steered) = patch.steered_into_id {
+            self.steered_into_id = steered.trim().to_owned();
         }
         Ok(())
     }

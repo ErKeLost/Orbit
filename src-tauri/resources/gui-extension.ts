@@ -15,6 +15,7 @@ import {registerWorkspace} from './workspace.ts'
 import {registerSessionGuard} from './session-guard.ts'
 import {registerGitArchaeology} from './git-archaeology.ts'
 import {registerChannelContext} from './channel-context.ts'
+import {DINGTALK_REPLY_TOOL,registerDingtalkReply} from './dingtalk-reply.ts'
 import {COMPUTER_USE_TOOL_NAMES,registerComputerUseMode} from './computer-use/mode.ts'
 import {BROWSER_USE_TOOL_NAMES,registerBrowserUseMode} from './browser-use/mode.ts'
 import {providerToolChars} from './context-payload.ts'
@@ -32,7 +33,7 @@ import {QUESTION_DESCRIPTION,QUESTION_DISMISSED,QUESTION_TITLE,answersFromValue,
 export const SESSION_META_TYPE='pi-gui-session-meta'
 export const SESSION_ICONS=['file-script','bug','palette','search','file','terminal','globe','image-plus','film-strip','music-note','database','internet','list-checks','calendar','rocket','bulb','message-multiple','message-square'] as const
 // Both modes own their own gating commands, so neither belongs in the generic tool list.
-const COMPUTER_USE_TOOLS=new Set<string>([...COMPUTER_USE_TOOL_NAMES,...BROWSER_USE_TOOL_NAMES])
+const COMPUTER_USE_TOOLS=new Set<string>([...COMPUTER_USE_TOOL_NAMES,...BROWSER_USE_TOOL_NAMES,DINGTALK_REPLY_TOOL])
 type SessionIcon=(typeof SESSION_ICONS)[number]
 export function parseSessionMetadata(raw:string):{title:string;icon:SessionIcon}|null{
   const match=raw.match(/\{[\s\S]*\}/)
@@ -1171,6 +1172,7 @@ export default async function (pi: ExtensionAPI) {
   registerWorkspace(pi)
   const sessionGuard = registerSessionGuard(pi)
   const channelContext = registerChannelContext(pi)
+  registerDingtalkReply(pi)
   registerGitArchaeology(pi, { isReadOnly: () => sessionGuard.isReadOnly() })
   registerWorkspaceLearn(pi, { isDisabled: () => sessionGuard.isActive() || channelContext.isActive() })
   registerImages(pi)

@@ -288,6 +288,9 @@ export function DingtalkSettingsPage() {
   const sessionProvider = draft.sessionProvider ?? "";
   const sessionModel = draft.sessionModel ?? "";
   const sessionThinkingLevel = draft.sessionThinkingLevel ?? "";
+  const routerProvider = draft.routerProvider ?? "";
+  const routerModel = draft.routerModel ?? "";
+  const routerThinkingLevel = draft.routerThinkingLevel ?? "";
   // 新建绑定默认落在项目列表的第一个；当前目录只有在它本身是个项目时才算（家目录不算）。
   const fallbackCwd = activeProjects(projects).find((item) => item.path === cwd)?.path ?? activeProjects(projects)[0]?.path ?? cwd;
 
@@ -373,6 +376,24 @@ export function DingtalkSettingsPage() {
             loading={providers.isLoading}
             error={providers.isError}
             onChange={(next) => patch(next)}
+          />
+        </Row>
+        <Row label="消息路由模型" anchorId="dingtalk-router-provider" description={providers.isError ? "读取模型端点失败。" : "存在正在运行的钉钉会话时，由该独立模型跨群判断新消息应作为 steer 插进哪个活跃会话并中途回复，还是新开独立会话。推荐选响应快的模型；留空则复用主模型（低思考强度）。"}>
+          <DingtalkModelPicker
+            profiles={providers.data ?? []}
+            provider={routerProvider}
+            modelId={routerModel}
+            thinkingLevel={routerThinkingLevel}
+            loading={providers.isLoading}
+            error={providers.isError}
+            ariaLabel="消息路由模型"
+            defaultLabel="复用主会话模型（低思考）"
+            defaultDescription="未单独指定时沿用上面的主模型并降到低思考强度"
+            onChange={(next) => patch({
+              routerProvider: next.sessionProvider,
+              routerModel: next.sessionModel,
+              routerThinkingLevel: next.sessionThinkingLevel,
+            })}
           />
         </Row>
         <Row label="后台起草" description="Orbit 在后台仍可处理普通文字问答。需要 Pi 扩展的模型（如 OpenCode）和复杂任务会转到桌面项目会话。">

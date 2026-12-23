@@ -278,10 +278,32 @@ pub(crate) fn eval_text_turn(
     evidence: &str,
     selection: (&str, &str, &str),
 ) -> Result<String, String> {
+    lightweight_text_turn(app, cwd, system_prompt, evidence, selection, Duration::from_secs(90))
+}
+
+/// 钉钉实时消息路由使用的轻量无工具单轮推理（短超时、无会话落盘），遵循独立的路由模型配置。
+pub(crate) fn route_text_turn(
+    app: &AppHandle,
+    cwd: &str,
+    system_prompt: &str,
+    evidence: &str,
+    selection: (&str, &str, &str),
+) -> Result<String, String> {
+    lightweight_text_turn(app, cwd, system_prompt, evidence, selection, Duration::from_secs(35))
+}
+
+fn lightweight_text_turn(
+    app: &AppHandle,
+    cwd: &str,
+    system_prompt: &str,
+    evidence: &str,
+    selection: (&str, &str, &str),
+    timeout: Duration,
+) -> Result<String, String> {
     #[cfg(mobile)]
     {
-        let _ = (app, cwd, system_prompt, evidence, selection);
-        Err("桌面端才支持离线 A/B 评测".into())
+        let _ = (app, cwd, system_prompt, evidence, selection, timeout);
+        Err("桌面端才支持轻量文本推理".into())
     }
     #[cfg(desktop)]
     {
@@ -299,7 +321,7 @@ pub(crate) fn eval_text_turn(
             system_prompt,
             evidence,
             None,
-            Duration::from_secs(90),
+            timeout,
             ChannelModelOptions { model, thinking_level },
         )
     }

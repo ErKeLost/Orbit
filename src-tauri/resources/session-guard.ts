@@ -169,6 +169,8 @@ function deny(reason: string): GuardVerdict {
 export function evaluateToolCall(toolName: string, input: unknown, policy: GuardPolicy): GuardVerdict {
   // 工作树开发会话默认启用全部工具、不做工具或路径拦截；只读守卫用于外部群消息起草。
   if (policy.level === "worktree") return { block: false }
+  // 钉钉中途回复工具由 Orbit 宿主与 Rust 安全闸门严格校权，不访问本机文件。
+  if (toolName === "dingtalk_reply") return { block: false }
   if (!(ALL_READONLY_TOOLS as readonly string[]).includes(toolName)) {
     return deny(`只读模式：钉钉触发的会话不能使用 ${toolName}。只能用 read / grep / find / ls / git_archaeology 读取项目内的文件与只读 Git 历史。`)
   }
@@ -230,10 +232,10 @@ export function evaluateToolCall(toolName: string, input: unknown, policy: Guard
   return { block: false }
 }
 
-export type GuardArgs = { level: "off" } | { level: "readonly" | "worktree"; root: string; roots: string[]; readRoots?: string[]; once?: boolean }
+export type GuardArgs = { level: "off" } | { level: "readonly" | "worktree"; root: string; roots: string[]; readRoots?: string[]; once?: boolean; allowDingtalkReply?: boolean }
 
 export function parseGuardArgs(raw: string, cwd: string): GuardArgs {
-  let value: { level?: unknown; root?: unknown; roots?: unknown; readRoots?: unknown; once?: unknown }
+  let value: { level?: unknown; root?: unknown; roots?: unknown; readRoots?: unknown; once?: unknown; allowDingtalkReply?: unknown }
   try {
     value = JSON.parse(raw || "{}")
   } catch {
@@ -255,7 +257,7 @@ export function parseGuardArgs(raw: string, cwd: string): GuardArgs {
   if (rawReadRoots.some((entry) => typeof entry !== "string" || entry === "")) throw new Error("Expected readRoots to be non-empty strings")
   const readRoots = [...new Set(rawReadRoots.map((entry) => canonicalPath(resolve(entry))))].filter((entry) => entry !== root && !extraRoots.includes(entry))
   if (value.level === "worktree" && root !== base) throw new Error("Expected the task worktree root to match session cwd")
-  return { level: value.level, root, roots: extraRoots, ...(readRoots.length > 0 && { readRoots }), ...(value.once === true && { once: true }) }
+  return { level: value.level, root, roots: extraRoots, ...(readRoots.length > 0 && { readRoots }), ...(value.once === true && { once: true }), ...(value.allowDingtalkReply === true && { allowDingtalkReply: true }) }
 }
 
 /** `blocked` 是这一回合拦下了几次工具调用：提示词里「只读」那句有没有被听进去，看这个数，不看嘴。 */
@@ -278,9 +280,12 @@ export function registerSessionGuard(pi: ExtensionAPI): SessionGuardHandle {
   }
   const arm = (input: Exclude<GuardArgs, { level: "off" }>, ctx: Pick<ExtensionCommandContext, "ui">) => {
     const available = new Set(pi.getAllTools().map((tool) => tool.name))
+    const readonlySet = input.allowDingtalkReply && available.has("dingtalk_reply")
+      ? [...ALL_READONLY_TOOLS, "dingtalk_reply"]
+      : [...ALL_READONLY_TOOLS]
     const tools = input.level === "worktree"
       ? [...available]
-      : ALL_READONLY_TOOLS.filter((name) => available.has(name))
+      : readonlySet.filter((name) => available.has(name))
     if (input.level === "worktree" && (!tools.includes("edit") || !tools.includes("write"))) throw new Error("任务编辑工具不可用")
     if (!tools.length) throw new Error("No read-only tools are available")
     // 单轮只读（进度查询、复盘、评审这类回合）不收窄激活集：边界在 `tool_call`，模型试一次

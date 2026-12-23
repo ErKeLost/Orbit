@@ -139,11 +139,30 @@ function matches(record: DingtalkRecord, filter: Filter): boolean {
   return record.status === "drafted" || record.status === "needs_you";
 }
 
+const TRAILING_PARSE_WARNINGS = [
+  "agent 没有给出有效的把握值，不会自动发送",
+  "回复处理方式缺失或不明确，请确认草稿",
+];
+
+/** 从 `orbitOnly` 兜底卡片中提取可编辑的手动回复初稿（保留正文、剥掉尾部的纯系统提示行）。 */
+function initialManualDraft(record: DingtalkRecord): string {
+  if (record.draft.trim()) return record.draft;
+  const raw = record.error.trim();
+  if (!raw) return "";
+  const lines = raw.split("\n");
+  while (lines.length > 0 && TRAILING_PARSE_WARNINGS.includes(lines[lines.length - 1]!.trim())) {
+    lines.pop();
+  }
+  const cleaned = lines.join("\n").trim();
+  return cleaned || raw;
+}
+
 function Detail({ record, records, onSelect, adapter, channel }: { record: DingtalkRecord; records: readonly DingtalkRecord[]; onSelect: (id: string) => void; channel: ChannelStatusLike; adapter: InboxAdapter }) {
   const { config } = channel;
   // 用户改过的回复；没改过就显示 agent 的草稿。组件按记录 id 重建，切换记录时自然清掉。
   const [edited, setEdited] = useState<string | null>(null);
-  const draft = edited ?? record.draft;
+  const [manualReplyOpen, setManualReplyOpen] = useState(false);
+  const draft = edited ?? (manualReplyOpen && !record.draft ? initialManualDraft(record) : record.draft);
   const [busy, setBusy] = useState(false);
   const tabs = useWorkspaceTabs();
   const queryClient = useQueryClient();
@@ -187,7 +206,9 @@ function Detail({ record, records, onSelect, adapter, channel }: { record: Dingt
     toast.success(sent.sentFiles ? `回复已发送，附带 ${sent.sentFiles} 个附件` : "已发送");
   });
   const localOnly = adapter.source === "dingtalk" && record.orbitOnly;
-  const editable = !localOnly && (record.status === "drafted" || record.status === "needs_you" || record.status === "failed");
+  const canManualReplyLocal = localOnly && (record.status === "needs_you" || record.status === "failed") && !record.ownerCommand && !record.assignment;
+  const editable = (!localOnly && (record.status === "drafted" || record.status === "needs_you" || record.status === "failed")) || (canManualReplyLocal && manualReplyOpen);
+  const steeredTarget = record.steeredIntoId ? records.find((item) => item.id === record.steeredIntoId) : undefined;
   const ignore = () => void run("忽略", () => adapter.update(record.id, { status: "ignored" }));
   const status = STATUS[record.status];
   const project = record.cwd.split("/").filter(Boolean).at(-1) || record.cwd;
@@ -215,7 +236,7 @@ function Detail({ record, records, onSelect, adapter, channel }: { record: Dingt
             <span className="min-w-0 truncate">{adapter.where(record)}</span>
             <span className={`inline-flex shrink-0 items-center gap-1 ${status.className}`}>
               <status.Icon className={`size-3.5 ${record.status === "running" ? "animate-spin" : ""}`} strokeWidth={1.75} />
-              {record.ownerCommand && record.status === "running" ? "正在执行电脑指令" : localOnly && record.status === "running" ? "正在开发" : STATUS_LABEL[record.status]}
+              {record.ownerCommand && record.status === "running" ? "正在执行电脑指令" : record.steeredIntoId && record.status === "running" ? "已插话 · 等待中途回复" : localOnly && record.status === "running" ? "正在开发" : STATUS_LABEL[record.status]}
             </span>
             <span className="shrink-0 tabular-nums">{relativeFromNow(record.createdAt)}</span>
           </div>
@@ -233,6 +254,7 @@ function Detail({ record, records, onSelect, adapter, channel }: { record: Dingt
               </button>
             ) : null}
             {record.taskBranch ? <Pill title="开发会话所在的分支；群里问「在哪个分支做的」时起草会话据此回答">分支 {record.taskBranch}</Pill> : null}
+            {record.midTurnReply ? <Pill tone="accent">中途回复</Pill> : null}
             {record.auto ? <Pill>自动发送</Pill> : null}
             <button
               type="button"
@@ -249,6 +271,24 @@ function Detail({ record, records, onSelect, adapter, channel }: { record: Dingt
         </header>
 
         {adapter.replySettings?.(record, channel)}
+
+        {record.steeredIntoId ? (
+          <div className="flex flex-wrap items-center gap-2 rounded-md border border-line bg-fill-weak px-3 py-2 text-xs">
+            <CornerDownRight className="size-3.5 shrink-0 text-accent" strokeWidth={1.75} />
+            <span className="text-ink-2">
+              {record.status === "running" ? "已作为 steer 插入进行中的会话，等待中途回复" : "已关联到原进行中会话"}
+            </span>
+            {steeredTarget ? (
+              <button
+                type="button"
+                onClick={() => onSelect(steeredTarget.id)}
+                className="ml-auto inline-flex min-w-0 max-w-80 items-center gap-1 font-medium text-accent hover:underline"
+              >
+                <span className="truncate">查看会话：{steeredTarget.title ? `${steeredTarget.title} · ` : ""}{steeredTarget.text.split("\n")[0]}</span>
+              </button>
+            ) : null}
+          </div>
+        ) : null}
 
         {links.parent ? (
           <div className="flex flex-wrap items-center gap-2 rounded-md border border-line bg-fill-weak px-3 py-2 text-xs">
@@ -345,7 +385,18 @@ function Detail({ record, records, onSelect, adapter, channel }: { record: Dingt
         {localOnly && <section className="grid gap-1.5 text-xs">
           <span className="font-medium text-ink-2">仅在 Orbit 中处理</span>
           {record.error && <p className="whitespace-pre-wrap break-words leading-relaxed text-ink-2">{record.error}</p>}
-          {record.status === "needs_you" && <div className="flex gap-2">
+          {(record.status === "needs_you" || record.status === "failed") && <div className="flex flex-wrap gap-2">
+            {canManualReplyLocal && !manualReplyOpen ? (
+              <button
+                type="button"
+                disabled={busy}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md bg-ink-1 px-3 text-xs font-medium text-background-base hover:bg-ink-1/70 disabled:opacity-40"
+                onClick={() => setManualReplyOpen(true)}
+              >
+                <PenLine className="size-3" strokeWidth={1.75} />
+                手动回复并发送
+              </button>
+            ) : null}
             {!record.ownerCommand && !record.devTask && !record.taskSession && !record.assignment && <button type="button" disabled={busy} className={OUTLINE} onClick={() => void run("重新处理", () => adapter.update(record.id, { status: "queued", draft: "", error: "", needsHuman: false, notes: [] }))}>重新处理</button>}
             <button type="button" disabled={busy} className={OUTLINE} onClick={ignore}>忽略</button>
           </div>}
@@ -439,7 +490,7 @@ function Detail({ record, records, onSelect, adapter, channel }: { record: Dingt
           <div className="flex flex-wrap items-center gap-2 text-xs text-ink-3">
             {record.status === "running" ? (
               <span className="inline-flex items-center gap-1.5">
-                <Loader className="size-3.5 animate-spin text-accent" /> {record.ownerCommand ? "正在电脑上执行指令…" : localOnly ? `Pi 正在处理 ${project} 的开发需求…` : `Pi 正在 ${project} 里起草…`}
+                <Loader className="size-3.5 animate-spin text-accent" /> {record.ownerCommand ? "正在电脑上执行指令…" : record.steeredIntoId ? "已插入进行中的会话，等待对方中途回复…" : localOnly ? `Pi 正在处理 ${project} 的开发需求…` : `Pi 正在 ${project} 里起草…`}
               </span>
             ) : null}
             {record.status === "queued" ? <span>排队中</span> : null}
@@ -617,7 +668,7 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
                             <span className="flex min-w-0 flex-1 items-center gap-1.5 text-2xs text-ink-3">
                               <rowStatus.Icon className={`size-3 shrink-0 ${rowStatus.className} ${record.status === "running" ? "animate-spin" : ""}`} strokeWidth={1.75} />
                               <span className="min-w-0 truncate">
-                                {record.title || adapter.title} · {record.ownerCommand && record.status === "running" ? "正在执行电脑指令" : record.orbitOnly && record.status === "running" ? "正在开发" : STATUS_LABEL[record.status]}
+                                {record.title || adapter.title} · {record.ownerCommand && record.status === "running" ? "正在执行电脑指令" : record.steeredIntoId && record.status === "running" ? "已插话" : record.orbitOnly && record.status === "running" ? "正在开发" : STATUS_LABEL[record.status]}
                               </span>
                             </span>
                             <span className={`shrink-0 tabular-nums${adapter.source === "dingtalk" ? " text-2xs text-ink-3" : ""}`}>{relativeFromNow(record.createdAt)}</span>
@@ -635,7 +686,8 @@ export function ChannelInbox({ adapter }: { adapter: InboxAdapter }) {
                             {group?.rollup && group.rollup.status !== "sent" ? <Pill tone="warning">总汇报待发</Pill> : null}
                             {record.confidence != null && record.status !== "sent" && !group ? <Pill tone={confidenceTone}>{confidencePercent(record.confidence)}</Pill> : null}
                             {taskLabel ? <span className="shrink-0 text-2xs text-ink-2">{taskLabel}</span> : null}
-                            {record.status === "running" && !record.orbitOnly ? <Pill tone="accent">起草中</Pill> : null}
+                            {record.status === "running" && record.steeredIntoId ? <Pill tone="accent">已插话</Pill> : record.status === "running" && !record.orbitOnly ? <Pill tone="accent">起草中</Pill> : null}
+                            {record.midTurnReply && record.status !== "running" ? <Pill tone="accent">中途回复</Pill> : null}
                           </span>
                         </button>
                       </div>

@@ -6,7 +6,7 @@ import type { DingtalkBinding, DingtalkMode, DingtalkRecord } from "../../lib/di
 import { useWorkspace } from "../../lib/store";
 import { DingtalkView } from "./DingtalkView";
 
-const api = vi.hoisted(() => ({ status: vi.fn(), inbox: vi.fn(), bindingMode: vi.fn(), learnedMethod: vi.fn(), personalMemory: vi.fn(), groupCorrection: vi.fn() }));
+const api = vi.hoisted(() => ({ status: vi.fn(), inbox: vi.fn(), bindingMode: vi.fn(), learnedMethod: vi.fn(), personalMemory: vi.fn(), groupCorrection: vi.fn(), send: vi.fn() }));
 vi.mock("../../lib/dingtalk", async (original) => ({
   ...await original<typeof import("../../lib/dingtalk")>(),
   dingtalkStatus: api.status,
@@ -15,6 +15,7 @@ vi.mock("../../lib/dingtalk", async (original) => ({
   dingtalkLearnedMethod: api.learnedMethod,
   dingtalkPersonalMemory: api.personalMemory,
   dingtalkGroupCorrection: api.groupCorrection,
+  dingtalkSend: api.send,
 }));
 vi.mock("../shell/chrome", () => ({ TrafficLightSpacer: () => null }));
 vi.mock("../shell/use-workspace-tabs", () => ({ useWorkspaceTabs: () => ({ openSession: vi.fn() }) }));
@@ -140,6 +141,57 @@ test("a sent message allows changing its group's mode and saving reusable person
     await vi.waitFor(() => expect(host.textContent).toContain("旧版记录未保存钉钉账号，仅供查看。"));
     expect(host.textContent).toContain("旧版问答");
     expect(host.querySelector('button[title="/sessions/legacy.jsonl"], button[aria-label="删除这条记录"], textarea')).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    queryClient.clear();
+    useWorkspace.getState().set({ panel, runtimeTarget });
+    host.remove();
+    vi.resetAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
+test("an orbitOnly needs_you record provides a manual reply button that prefills and sends via dingtalkSend", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const { panel, runtimeTarget } = useWorkspace.getState();
+  const host = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(host);
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: Infinity } } });
+  const stuckRecord: DingtalkRecord = {
+    ...sent,
+    id: "stuck-mr",
+    status: "needs_you",
+    orbitOnly: true,
+    needsHuman: true,
+    draft: "",
+    reply: "",
+    sentAt: null,
+    error: "MR: http://git.example/mr/744\n已完成修改并全量通过单测。\nagent 没有给出有效的把握值，不会自动发送",
+  };
+  api.inbox.mockResolvedValue([stuckRecord]);
+  api.status.mockResolvedValue({
+    dws: { installed: true }, auth: { authenticated: true, ownerProfile: sent.ownerProfile }, listener: { state: "online" },
+    login: { state: "idle" }, install: { state: "idle" }, counts: { waiting: 1 },
+    config: { enabled: true, memory: true, mode: "auto", minConfidence: 0.6, bindings: [binding] },
+  });
+  api.send.mockResolvedValue({ ...stuckRecord, status: "sent", orbitOnly: false, reply: "MR: http://git.example/mr/744\n已完成修改并全量通过单测。" });
+  try {
+    useWorkspace.getState().set({ panel: "dingtalk", runtimeTarget: "desktop" });
+    await act(async () => root.render(<QueryClientProvider client={queryClient}><DingtalkView /></QueryClientProvider>));
+    const manualBtn = await vi.waitFor(() => {
+      const button = [...host.querySelectorAll("button")].find((item) => item.textContent?.includes("手动回复并发送"));
+      expect(button).toBeDefined();
+      return button!;
+    });
+    await act(async () => manualBtn.click());
+    const textarea = host.querySelector<HTMLTextAreaElement>("textarea#channel-draft");
+    expect(textarea).not.toBeNull();
+    expect(textarea!.value).toContain("MR: http://git.example/mr/744");
+    expect(textarea!.value).not.toContain("不会自动发送");
+    const sendBtn = [...host.querySelectorAll("button")].find((item) => item.textContent?.trim() === "发送");
+    expect(sendBtn).toBeDefined();
+    await act(async () => sendBtn!.click());
+    expect(api.send).toHaveBeenCalledExactlyOnceWith("stuck-mr", "MR: http://git.example/mr/744\n已完成修改并全量通过单测。", false);
   } finally {
     await act(async () => root.unmount());
     queryClient.clear();

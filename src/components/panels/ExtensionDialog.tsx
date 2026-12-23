@@ -23,6 +23,7 @@ export function ExtensionDialog({ dialog, embedded = false }: { dialog: UiReques
     if (questions) return <QuestionDialog dialog={dialog} questions={questions} />;
   }
   const rawTitle = "title" in dialog && dialog.title ? dialog.title : "Pi 扩展";
+  if (rawTitle === "orbit:dingtalk-reply") return null;
   const secret = rawTitle.startsWith("orbit:secret");
   const title = secret ? rawTitle.slice("orbit:secret".length).replace(/^[:\s]+/, "") || "需要一个密钥" : rawTitle;
 

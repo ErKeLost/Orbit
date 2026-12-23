@@ -886,6 +886,10 @@ fn required_resources(
             "Channel context helper",
         ),
         (
+            resources_dir.join("dingtalk-reply.ts"),
+            "DingTalk mid-turn reply tool",
+        ),
+        (
             resources_dir.join("lifecycle-hooks.ts"),
             "Lifecycle hooks engine",
         ),

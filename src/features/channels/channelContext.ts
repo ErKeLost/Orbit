@@ -9,9 +9,10 @@ export const CONTEXT_STATUS = "gui-channel-context";
  *
  * 返回它有没有真的生效：没生效就不能提交回合——没有规范的起草等于让模型自己决定怎么回群。
  */
-export async function armContext(connectionId: string, text: string): Promise<boolean> {
+export async function armContext(connectionId: string, text: string, options?: { dingtalkReply?: boolean }): Promise<boolean> {
   try {
-    await request({ type: "prompt", message: `/gui-channel-context ${JSON.stringify({ text })}` }, 30_000, connectionId);
+    const payload = options?.dingtalkReply ? { text, dingtalkReply: true } : { text };
+    await request({ type: "prompt", message: `/gui-channel-context ${JSON.stringify(payload)}` }, 30_000, connectionId);
     const status = connectionSnapshot(connectionId)?.statuses?.[CONTEXT_STATUS];
     const context = status ? JSON.parse(status) : null;
     return context?.armed === true;

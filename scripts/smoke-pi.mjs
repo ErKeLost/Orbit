@@ -29,6 +29,7 @@ cpSync(resolve(root,'src-tauri/resources/workspace.ts'),resolve(resources,'works
 cpSync(resolve(root,'src-tauri/resources/session-guard.ts'),resolve(resources,'session-guard.ts'))
 cpSync(resolve(root,'src-tauri/resources/git-archaeology.ts'),resolve(resources,'git-archaeology.ts'))
 cpSync(resolve(root,'src-tauri/resources/channel-context.ts'),resolve(resources,'channel-context.ts'))
+cpSync(resolve(root,'src-tauri/resources/dingtalk-reply.ts'),resolve(resources,'dingtalk-reply.ts'))
 cpSync(resolve(root,'src-tauri/resources/lifecycle-hooks.ts'),resolve(resources,'lifecycle-hooks.ts'))
 cpSync(resolve(root,'src-tauri/resources/goal-mode.ts'),resolve(resources,'goal-mode.ts'))
 cpSync(resolve(root,'src-tauri/resources/workflow-runner.ts'),resolve(resources,'workflow-runner.ts'))

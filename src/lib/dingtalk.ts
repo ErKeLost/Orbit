@@ -95,6 +95,10 @@ export type DingtalkConfig = {
   sessionModel?: string;
   /** Optional Effort / thinking level for DingTalk sessions (`off|minimal|low|medium|high|xhigh|max`). */
   sessionThinkingLevel?: string;
+  /** 独立的跨群消息路由模型（判断新消息 steer 插入哪个正在运行的会话或开新会话）。留空复用主模型 + 低思考强度。 */
+  routerProvider?: string;
+  routerModel?: string;
+  routerThinkingLevel?: string;
   mode: DingtalkMode;
   replyStyle: "plain" | "quote";
   atSender: boolean;
@@ -265,6 +269,10 @@ export type DingtalkRecord = {
   parentId?: string;
   subTaskIds?: string[];
   dependsOnId?: string;
+  /** 被消息路由模型引导 `steer` 插入到某个进行中会话时，指向目标主记录 ID。 */
+  steeredIntoId?: string;
+  /** 该回复/草稿是否由目标进行中会话通过 `dingtalk_reply` 中途产出。 */
+  midTurnReply?: boolean;
   targetRoots?: string[];
   requestedBaseBranch?: string;
   requestedTargetBranch?: string;
@@ -311,6 +319,7 @@ export type DingtalkRecordPatch = {
   requestedTargetBranch?: string;
   taskBrief?: string;
   targetRoots?: string[];
+  steeredIntoId?: string;
   awaitingConfirm?: boolean;
   status?: DingtalkStatus;
   draft?: string;
@@ -627,6 +636,57 @@ export const dingtalkMemoryEntries = (bindingId: string) => invoke<DingtalkMemor
 /** 按 agent 的判断删掉这个群账本里的问答；返回删了几条。 */
 export const dingtalkMemoryForget = (bindingId: string, ids: string[]) => invoke<number>("dingtalk_memory_forget", { bindingId, ids });
 export const dingtalkTaskGitlab = (cwd: string) => invoke<string>("dingtalk_task_gitlab", { cwd });
+export type DingtalkActiveSessionSummary = {
+  recordId: string;
+  kind: "draft" | "develop";
+  groupTitle: string;
+  conversationId: string;
+  bindingId: string;
+  cwd: string;
+  sender: string;
+  ask: string;
+  taskBrief?: string;
+  branch?: string;
+  liveProgress: string;
+  elapsedSecs: number;
+};
+
+export type DingtalkIncomingRouteDecision =
+  | { action: "steer"; targetRecordId: string; confidence: number; reason: string }
+  | { action: "new_session"; confidence: number; reason: string };
+
+export type DingtalkMidTurnReplyOutcome = {
+  delivered: "sent" | "drafted";
+  reason: string;
+  record: DingtalkRecord;
+};
+
+export const dingtalkRouteIncoming = (
+  id: string,
+  expectedDraftRun: string,
+  activeSessions: DingtalkActiveSessionSummary[],
+) => invoke<DingtalkIncomingRouteDecision>("dingtalk_route_incoming", { id, expectedDraftRun, activeSessions });
+
+export const dingtalkMarkSteered = (
+  id: string,
+  expectedDraftRun: string,
+  targetRecordId: string,
+  reason: string,
+) => invoke<DingtalkRecord>("dingtalk_mark_steered", { id, expectedDraftRun, targetRecordId, reason });
+
+export const dingtalkMidTurnReply = (
+  id: string,
+  targetRecordId: string,
+  text: string,
+  confidence?: number,
+) => invoke<DingtalkMidTurnReplyOutcome>("dingtalk_mid_turn_reply", { id, targetRecordId, text, ...(confidence != null && { confidence }) });
+
+export const dingtalkReleaseSteered = (
+  id: string,
+  targetRecordId: string,
+  note: string,
+) => invoke<DingtalkRecord | null>("dingtalk_release_steered", { id, targetRecordId, note });
+
 export const dingtalkTaskRoute = (id: string, expectedDraftRun: string) =>
   invoke<DingtalkTaskRoute>("dingtalk_task_route", { id, expectedDraftRun });
 export const dingtalkTaskContinue = (id: string, expectedDraftRun: string, taskId: string) =>
@@ -653,11 +713,12 @@ export const dingtalkTaskFinish = (
   expectedDraftRun: string,
   sessionPath: string,
   reply: string,
-  confidence: number,
+  confidence: number | null,
   basis: string | null,
   notes: string[] = [],
   candidate?: DingtalkLessonCandidate | null,
   roots?: string[],
+  options?: { needsHuman?: boolean; warning?: string },
 ) =>
   invoke<DingtalkRecord>("dingtalk_task_finish", {
     id,
@@ -665,6 +726,8 @@ export const dingtalkTaskFinish = (
     sessionPath,
     reply,
     confidence,
+    ...(options?.needsHuman && { needsHuman: true }),
+    ...(options?.warning && { warning: options.warning }),
     basis,
     notes,
     ...(candidate && { candidate, roots: roots ?? [] }),

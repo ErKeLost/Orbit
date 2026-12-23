@@ -335,4 +335,34 @@ test("waits for active review subagents before settling and applies configured s
   );
 });
 
+test("malformed confidence header in dev reply preserves the reply draft for manual sending instead of locking orbitOnly", async () => {
+  reply = "CONFIDIENCE: 0.88\nREPLY_ACTION: answer\n\nMR: https://git.example/mr/744\n已完成实心图标改造并通过全部单测。";
+  f.finish.mockResolvedValue({
+    ...record,
+    status: "needs_you",
+    orbitOnly: false,
+    needsHuman: true,
+    draft: "CONFIDIENCE: 0.88\n\nMR: https://git.example/mr/744\n已完成实心图标改造并通过全部单测。",
+    error: "agent 没有给出有效的把握值，不会自动发送",
+  });
+  const finished = await developRequest(record);
+  expect(finished.status).toBe("needs_you");
+  expect(finished.orbitOnly).toBe(false);
+  expect(f.finish).toHaveBeenCalledWith(
+    record.id,
+    record.draftRun,
+    task.sessionPath,
+    expect.stringContaining("https://git.example/mr/744"),
+    null,
+    null,
+    [],
+    null,
+    expect.any(Array),
+    expect.objectContaining({
+      needsHuman: true,
+      warning: expect.stringContaining("把握值"),
+    }),
+  );
+});
+
 afterEach(() => { vi.useRealTimers(); useWorktreeProjects.setState(new Map(), true); });

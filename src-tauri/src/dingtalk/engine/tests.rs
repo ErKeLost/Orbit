@@ -13,6 +13,8 @@ mod owner_command_tests;
 #[cfg(unix)]
 mod learned_tests;
 #[cfg(unix)]
+mod router_tests;
+#[cfg(unix)]
 mod task_tests;
 use std::sync::atomic::{AtomicUsize, Ordering};
 

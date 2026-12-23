@@ -707,3 +707,75 @@ test("develop forwards converged taskBrief and stops cleanly when host pauses fo
   expect(paused.develop).not.toHaveBeenCalled();
   expect(paused.send).not.toHaveBeenCalled();
 });
+
+test("development handoff releases draft concurrency immediately and concurrent same-group messages route without queuing", async () => {
+  let resolveDev!: (record: DingtalkRecord) => void;
+  const devPromise = new Promise<DingtalkRecord>((resolve) => { resolveDev = resolve; });
+  const records: DingtalkRecord[] = [
+    { ...currentRecord(), id: "rec-dev", text: "把图标改成实心的", receivedAt: 100 },
+    { ...currentRecord(), id: "rec-ask", text: "分析一下 chat 区域 markdown 怎么做的", receivedAt: 200 },
+    { ...currentRecord(), id: "rec-steer", text: "顺便也看看深色主题图标", receivedAt: 300 },
+  ];
+  const opened: string[] = [];
+  let openSeq = 0;
+  vi.spyOn(dingtalkTabs.workspaceTabs, "openBackground").mockImplementation(async () => {
+    const id = `bg-${++openSeq}`;
+    opened.push(id);
+    const state = { sessionFile: `/sessions/${id}.jsonl`, sessionId: id, isStreaming: false, isCompacting: false } as RpcSessionState;
+    connections.set(id, { cwd: "/project", token: Symbol() });
+    snapshots.set(id, { ...fresh(), state, connection: "online" });
+    return id;
+  });
+
+  const routeIncoming = vi.fn(async (record: DingtalkRecord) => {
+    if (record.id === "rec-steer") return { action: "steered" as const, targetRecordId: "rec-dev", reason: "追补同一个图标改动" };
+    return { action: "new_session" as const, reason: "独立分析任务" };
+  });
+  const develop = vi.fn(() => devPromise);
+  const runtime = new ChannelRuntime({
+    source: "dingtalk",
+    allowConcurrentSameBinding: true,
+    statusKey: ["dingtalk", "status"],
+    inboxKey: ["dingtalk", "inbox"],
+    inbox: async () => records,
+    update: async (id, patch) => {
+      const idx = records.findIndex((r) => r.id === id);
+      records[idx] = { ...records[idx], ...patch, ...(patch.status === "running" ? { draftRun: `run-${id}` } : {}) };
+      return records[idx];
+    },
+    send: async (id) => records.find((r) => r.id === id)!,
+    bindingSession: async () => undefined,
+    routeIncoming,
+    develop,
+    prepare: async (record) => ({
+      target: { cwd: record.cwd, sessionPath: "/sessions/shared-group.jsonl", readonly: false, bindingId: record.bindingId },
+      prompt: `处理：${record.text}`,
+    }),
+    autoSendBlocker: async () => "等你确认",
+    openPanel: () => undefined,
+    placeOf: (r) => r.title,
+  });
+
+  await runtime.pump();
+  // All 3 messages in the SAME group were claimed immediately without blocking on each other:
+  // rec-dev & rec-ask opened 2 concurrent independent sessions; rec-steer was routed via steer without opening a 3rd session!
+  expect(routeIncoming).toHaveBeenCalledTimes(3);
+  expect(opened).toEqual(["bg-1", "bg-2"]);
+
+  // Transition rec-dev into a long-running development session: finish() must NOT block while devPromise is pending.
+  dispatchRemoteEvent("bg-1", {
+    type: "message_end",
+    message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "CONFIDENCE: 0.9\nREPLY_ACTION: develop\n\n改图标。" }] },
+  });
+  dispatchRemoteEvent("bg-1", { type: "agent_settled", aborted: false });
+  await flush();
+  expect(develop).toHaveBeenCalledTimes(1);
+
+  // Even while rec-dev's development is still running (devPromise unresolved), a 4th message in the SAME group starts immediately!
+  records.push({ ...currentRecord(), id: "rec-4", text: "再查一下快捷键配置", receivedAt: 400 });
+  await runtime.pump();
+  expect(opened).toEqual(["bg-1", "bg-2", "bg-3"]);
+
+  resolveDev({ ...records[0], status: "drafted", draft: "已完成", confidence: 0.9, orbitOnly: false });
+  await flush();
+});

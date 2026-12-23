@@ -785,17 +785,19 @@ impl Core {
         basis: Option<&str>,
         notes: Vec<String>,
     ) -> Result<Record, String> {
-        self.finish_automatic_task_with_lesson(id, run, session, reply, confidence, basis, notes, None, &[])
+        self.finish_automatic_task_with_lesson(id, run, session, reply, Some(confidence), false, None, basis, notes, None, &[])
     }
 
-    #[allow(clippy::too_many_arguments, reason = "extends finish_automatic_task with optional verified dev lesson capture")]
+    #[allow(clippy::too_many_arguments, reason = "extends finish_automatic_task with optional verified dev lesson capture and manual-review handoff")]
     pub(crate) fn finish_automatic_task_with_lesson(
         &self,
         id: &str,
         run: &str,
         session: &str,
         reply: &str,
-        confidence: f64,
+        confidence: Option<f64>,
+        needs_human: bool,
+        warning: Option<&str>,
         basis: Option<&str>,
         notes: Vec<String>,
         candidate: Option<learning::Candidate>,
@@ -805,9 +807,14 @@ impl Core {
         if claim.record.task_session.as_ref().map(|s| s.session_path.as_str()) != Some(session) {
             return Err("开发会话已变更".into());
         }
-        if reply.trim().is_empty() || !confidence.is_finite() || !(0.0..=1.0).contains(&confidence) {
+        let valid_confidence = confidence.filter(|c| c.is_finite() && (0.0..=1.0).contains(c));
+        if reply.trim().is_empty() {
+            return Err("开发会话尚无完整的回复内容".into());
+        }
+        if !needs_human && valid_confidence.is_none() {
             return Err("开发会话尚无完整的回复或有效的把握值".into());
         }
+        let require_manual = needs_human || valid_confidence.is_none();
         // 同步开发会话中可能按 `uniapp.md` 重命名的合规分支名回 Worktree 元数据与台账。
         let synced_workspaces = claim.record.task_workspaces.as_ref().map(|list| {
             let _gate = crate::session_worktree_remove::checkout_lock(&crate::git::expand_home(&claim.record.cwd));
@@ -841,12 +848,13 @@ impl Core {
             row.orbit_only = false;
             row.draft_run.clear();
             row.claimed_at = None;
-            row.status = status::DRAFTED.into();
-            row.needs_human = false;
-            row.confidence = Some(confidence);
+            row.status = if require_manual { status::NEEDS_YOU } else { status::DRAFTED }.into();
+            row.needs_human = require_manual;
+            row.confidence = valid_confidence;
             row.development_completed = true;
             row.base_branch_prompt = None;
             row.last_error.clear();
+            row.error = warning.map(str::trim).unwrap_or_default().to_owned();
             row.draft = reply.trim().to_owned();
             if let Some(basis) = basis.map(str::trim).filter(|text| !text.is_empty()) {
                 row.notes.push(format!("依据：{basis}"));

@@ -100,6 +100,7 @@
       "resources/session-guard.ts",
       "resources/git-archaeology.ts",
       "resources/channel-context.ts",
+      "resources/dingtalk-reply.ts",
       "resources/lifecycle-hooks.ts",
       "resources/goal-mode.ts",
       "resources/workflow-runner.ts",

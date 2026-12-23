@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useEffect, useMemo } from "react";
 import { useWorkspace } from "../../lib/store";
 import {
   DINGTALK_INBOX_KEY,
@@ -11,7 +11,10 @@ import {
   dingtalkInboxClaim,
   dingtalkInboxUpdate,
   dingtalkLearnTeamFacts,
+  dingtalkMarkSteered,
   dingtalkMemoryRecall,
+  dingtalkReleaseSteered,
+  dingtalkRouteIncoming,
   dingtalkSend,
   dingtalkSendFiles,
   dingtalkSkills,
@@ -25,9 +28,26 @@ import {
   type DingtalkStageBrief,
   dingtalkTaskRoute,
 } from "../../lib/dingtalk";
+import { connectionSnapshot, request } from "../../lib/rpc";
 import { ChannelRuntime, extraRootsOf, useChannelBridge, type ChannelAdapter, type DraftCapture } from "../channels/channelRuntime";
-import { messagePlainText, type PiMessage } from "../../lib/protocol";
+import { messagePlainText, type PiMessage, type RpcSessionState } from "../../lib/protocol";
 import { employeeScope } from "./employeeScope";
+import {
+  buildSteerMessage,
+  formatLiveActiveSessionsForPrompt,
+  getActiveDingtalkSession,
+  installDingtalkReplyBridge,
+  isSessionPathBusy,
+  listActiveDingtalkSessions,
+  markActiveSessionPreparing,
+  registerActiveDingtalkSession,
+  registerPendingSteerReply,
+  releaseUnrepliedSteers,
+  removePendingSteerReply,
+  unregisterActiveDingtalkSession,
+  updateActiveDingtalkSession,
+  waitForActiveSessionStreaming,
+} from "./model/activeSessions";
 import { developRequest } from "./model/autoDevelopment";
 import { DraftReads } from "./model/learning";
 import { autoSendBlocker, bindingOf, buildDraftMessage, buildDraftSystemPrompt, effectiveSkills, resolveSkills } from "./model/draft";
@@ -92,6 +112,7 @@ async function prepareStage(record: DingtalkRecord, binding: DingtalkBinding, co
 
 export const dingtalkDraftAdapter: ChannelAdapter = {
   source: "dingtalk",
+  allowConcurrentSameBinding: true,
   statusKey: DINGTALK_STATUS_KEY,
   inboxKey: DINGTALK_INBOX_KEY,
   inbox: dingtalkInbox,
@@ -103,6 +124,92 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   continueTask: (record, taskId) => dingtalkTaskContinue(record.id, record.draftRun ?? "", taskId),
   dispatchMulti: (record, tasks, summary, confidence) => dingtalkDispatchTasks(record.id, record.draftRun ?? "", tasks, summary, confidence),
   learnFacts: (record, lines) => dingtalkLearnTeamFacts(record.id, lines),
+  onDraftPreparing: (record) => markActiveSessionPreparing(record, "draft"),
+  onDraftStarted: ({ record, connectionId, sessionPath }) =>
+    registerActiveDingtalkSession({
+      recordId: record.id,
+      kind: "draft",
+      phase: "streaming",
+      ownerProfile: record.ownerProfile ?? "",
+      bindingId: record.bindingId,
+      conversationId: record.conversationId,
+      groupTitle: record.title,
+      cwd: record.cwd,
+      connectionId,
+      sessionPath,
+      sender: record.sender,
+      ask: record.text,
+      taskBrief: record.taskBrief,
+      startedAt: Date.now(),
+    }),
+  onDraftHandingOffToDev: (record) => {
+    markActiveSessionPreparing(record, "develop");
+  },
+  onDevAborted: async (recordId) => {
+    await releaseUnrepliedSteers(recordId, "开发交接已暂停等待确认，已转独立会话处理");
+    unregisterActiveDingtalkSession(recordId);
+  },
+  onDraftSessionPath: (recordId, sessionPath) => updateActiveDingtalkSession(recordId, { sessionPath }),
+  onDraftSettled: async (recordId) => {
+    await releaseUnrepliedSteers(recordId, "关联起草会话已结束且未发出中途回复，已转独立会话补发答复");
+  },
+  async routeIncoming(record) {
+    if (!record.draftRun || !record.ownerProfile) return { action: "new_session" };
+    const active = listActiveDingtalkSessions(record.ownerProfile, record.id);
+    if (!active.length) return { action: "new_session" };
+    const decision = await dingtalkRouteIncoming(record.id, record.draftRun, active);
+    if (decision.action !== "steer") {
+      return { action: "new_session", reason: decision.reason };
+    }
+    let target = getActiveDingtalkSession(decision.targetRecordId);
+    if (!target) {
+      return { action: "new_session", reason: "目标会话刚结束，转开独立会话处理" };
+    }
+    // 若目标会话正处于「起草准备」或「刚从起草转开发、正在建 Worktree」的几秒窗口，无缝等到其开始流式运行再 steer，零盲区！
+    if (target.phase === "preparing" || !target.connectionId) {
+      const becameReady = await waitForActiveSessionStreaming(target.recordId, 25_000);
+      target = becameReady ? getActiveDingtalkSession(target.recordId) : undefined;
+      if (!target || !target.connectionId) {
+        return { action: "new_session", reason: "目标会话未进入运行状态，转开独立会话处理" };
+      }
+    }
+    // 竞态核验：向 Pi 实时确认目标会话此刻仍在流式运行中，避免把 steer 塞进已结束的死队列。
+    const state = await request<RpcSessionState>({ type: "get_state" }, 10_000, target.connectionId).catch(() => null);
+    if (!state?.isStreaming || !getActiveDingtalkSession(target.recordId)) {
+      return { action: "new_session", reason: "目标会话刚好收尾，转开独立会话处理" };
+    }
+    const attachments = await loadInboundAttachments(record).catch(() => null);
+    const targetModel = state.model ?? connectionSnapshot(target.connectionId)?.state?.model;
+    const canSendImages = !targetModel?.input || targetModel.input.includes("image");
+    const images = canSendImages ? attachments?.images : undefined;
+    const attachmentLines = [
+      ...(attachments?.lines ?? []),
+      ...(attachmentSection(attachments?.files) ? [attachmentSection(attachments?.files)!] : []),
+      ...(attachments?.images?.length && !canSendImages ? ["（对方附带了图片，但当前会话模型不支持图片输入）"] : []),
+    ];
+    await dingtalkMarkSteered(record.id, record.draftRun, target.recordId, decision.reason);
+    registerPendingSteerReply(target.recordId, {
+      recordId: record.id,
+      bindingId: record.bindingId,
+      conversationId: record.conversationId,
+      groupTitle: record.title,
+      sender: record.sender,
+      text: record.text,
+    });
+    const steerText = buildSteerMessage(record, target, decision.reason, attachmentLines);
+    try {
+      await request({ type: "steer", message: steerText, ...(images?.length && { images }) }, 30_000, target.connectionId);
+    } catch (error) {
+      removePendingSteerReply(target.recordId, record.id);
+      await dingtalkReleaseSteered(record.id, target.recordId, `steer 投递失败（${error instanceof Error ? error.message : String(error)}），自动转独立会话处理`).catch(() => undefined);
+      return { action: "steered", targetRecordId: target.recordId, reason: "已触发回退重新入队" };
+    }
+    // 若在 steer 往返的毫秒窗口里目标会话已经注销，立刻兜底释放回独立会话。
+    if (!getActiveDingtalkSession(target.recordId)) {
+      await dingtalkReleaseSteered(record.id, target.recordId, "目标会话在引导送达时已结束，自动转独立会话处理").catch(() => undefined);
+    }
+    return { action: "steered", targetRecordId: target.recordId, reason: decision.reason };
+  },
   async routeTask(record) {
     if (!record.draftRun || record.assignment || (!record.quotedMessageId && !record.taskOriginId && !record.text.includes("orbit/"))) return { action: "standard" };
     return dingtalkTaskRoute(record.id, record.draftRun);
@@ -179,15 +286,17 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       ? "本轮是查询已引用开发任务的进展。只根据台账中标为「被引用任务」的条目回答。缺少对应证据时说明无法确认。"
       : route?.action === "review" ? "本轮先回答能核实的问题。要求继续开发、数据不全或目标有歧义时，输出 owner_review。" : "";
     const readRoots = [...new Set((attachments?.files ?? []).map((f) => f.path.replace(/[\\/][^\\/]+$/, "")).filter(Boolean))];
+    const liveActiveSection = formatLiveActiveSessionsForPrompt(record.ownerProfile ?? "", record.id);
+    const preferredSessionPath = planning || isSessionPathBusy(binding.sessionPath ?? "") ? "" : binding.sessionPath ?? "";
     return {
-      // 一个群一个长期会话：每条 @ 都接着它起草，所以数字员工记得之前群里让它做过什么。
-      // 本群最近的工作（分支、状态、进度）由 Rust 按作用域选取，补上会话里没有的开发进度。
-      target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", provider: config.sessionProvider, modelId: config.sessionModel, thinkingLevel: config.sessionThinkingLevel, readonly, ...(readRoots.length > 0 && { readRoots }), bindingId: binding.id },
+      // 群的长期会话空闲时可复用；若此刻正被另一条消息占用，则自动开全新独立会话并发起草分析，绝不排队阻塞。
+      // 同时带入跨群所有正在运行的钉钉会话实时进展，让 agent 对全局进行中任务一目了然。
+      target: { cwd: record.cwd, sessionPath: preferredSessionPath, provider: config.sessionProvider, modelId: config.sessionModel, thinkingLevel: config.sessionThinkingLevel, readonly, ...(readRoots.length > 0 && { readRoots }), bindingId: binding.id },
       allowIgnore,
       allowGroupClarify: Boolean(binding.allowGroupClarify),
       // 普通起草会话只注入精简 routingHint（避免把最多 10,000 字的完整开发步骤塞进每轮只读起草系统提示）；完整步骤留给开发与岗位阶段会话。
       systemPrompt: withEvolvedRoutingHints([systemPrompt, guidance].filter(Boolean).join("\n\n"), memory?.evolvedSkills),
-      prompt: [prompt, ...(attachments?.lines ?? []), attachmentSection(attachments?.files), attachments?.notice].filter(Boolean).join("\n\n"),
+      prompt: [prompt, liveActiveSection, ...(attachments?.lines ?? []), attachmentSection(attachments?.files), attachments?.notice].filter(Boolean).join("\n\n"),
       images: attachments?.images,
       capture,
       work,
@@ -243,6 +352,11 @@ async function subscribe(onChange: () => void, onMessage: () => void) {
 }
 
 export function useDingtalkBridge() {
+  const runtimeTarget = useWorkspace((state) => state.runtimeTarget);
   const runtime = useMemo(() => new ChannelRuntime(dingtalkDraftAdapter), []);
+  useEffect(() => {
+    if (runtimeTarget !== "desktop") return;
+    return installDingtalkReplyBridge(dingtalkDraftAdapter.openPanel);
+  }, [runtimeTarget]);
   useChannelBridge(runtime, dingtalkDraftAdapter, subscribe);
 }

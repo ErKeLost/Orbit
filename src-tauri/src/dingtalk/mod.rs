@@ -276,6 +276,64 @@ pub fn dingtalk_learned_method(host: State<'_, DingtalkHost>, id: String, withdr
 }
 
 #[tauri::command]
+pub(crate) async fn dingtalk_route_incoming(
+    app: AppHandle,
+    host: State<'_, DingtalkHost>,
+    id: String,
+    expected_draft_run: String,
+    active_sessions: Vec<engine::session_router::ActiveSessionSummary>,
+) -> Result<engine::session_router::IncomingRouteDecision, String> {
+    let core = host.core()?.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        core.route_incoming_session_with(&id, &expected_draft_run, &active_sessions, |cwd, system, input, selection| {
+            crate::pi_session::route_text_turn(&app, cwd, system, input, selection)
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(async)]
+pub(crate) fn dingtalk_mark_steered(
+    host: State<'_, DingtalkHost>,
+    id: String,
+    expected_draft_run: String,
+    target_record_id: String,
+    reason: String,
+) -> Result<Record, String> {
+    host.core()?
+        .mark_steered(&id, &expected_draft_run, &target_record_id, &reason)
+        .map(reply_record)
+}
+
+#[tauri::command(async)]
+pub(crate) fn dingtalk_mid_turn_reply(
+    host: State<'_, DingtalkHost>,
+    id: String,
+    target_record_id: String,
+    text: String,
+    confidence: Option<f64>,
+) -> Result<engine::session_router::MidTurnReplyOutcome, String> {
+    let mut outcome = host
+        .core()?
+        .deliver_mid_turn_reply(&id, &target_record_id, &text, confidence)?;
+    outcome.record = reply_record(outcome.record);
+    Ok(outcome)
+}
+
+#[tauri::command(async)]
+pub(crate) fn dingtalk_release_steered(
+    host: State<'_, DingtalkHost>,
+    id: String,
+    target_record_id: String,
+    note: String,
+) -> Result<Option<Record>, String> {
+    host.core()?
+        .release_steered_fallback(&id, &target_record_id, &note)
+        .map(|record| record.map(reply_record))
+}
+
+#[tauri::command]
 pub(crate) async fn dingtalk_task_route(host: State<'_, DingtalkHost>, id: String, expected_draft_run: String) -> Result<engine::task_route::TaskRoute, String> {
     let core = host.core()?.clone();
     core.route_task(id, expected_draft_run).await
@@ -359,14 +417,16 @@ pub fn dingtalk_task_retry_mr(app: AppHandle, host: State<'_, DingtalkHost>, id:
 }
 
 #[tauri::command(async)]
-#[allow(clippy::too_many_arguments, reason = "the Tauri command mirrors the finish_draft arguments plus optional dev lesson")]
+#[allow(clippy::too_many_arguments, reason = "the Tauri command mirrors the finish_draft arguments plus optional dev lesson and manual-review handoff")]
 pub fn dingtalk_task_finish(
     host: State<'_, DingtalkHost>,
     id: String,
     expected_draft_run: String,
     session_path: String,
     reply: String,
-    confidence: f64,
+    confidence: Option<f64>,
+    needs_human: Option<bool>,
+    warning: Option<String>,
     basis: Option<String>,
     notes: Option<Vec<String>>,
     candidate: Option<learning::Candidate>,
@@ -379,6 +439,8 @@ pub fn dingtalk_task_finish(
             &session_path,
             &reply,
             confidence,
+            needs_human.unwrap_or(false),
+            warning.as_deref(),
             basis.as_deref(),
             notes.unwrap_or_default(),
             candidate,

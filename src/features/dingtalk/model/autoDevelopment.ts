@@ -11,6 +11,7 @@ import { DraftReads } from "./learning";
 import { attachTaskRoots, rootsAttached, taskParts, taskRoots, workspaceBelongsTo, workspaceRoots } from "./taskWorkspace";
 import { armContext } from "../../channels/channelContext";
 import { applySessionProvider } from "../../channels/sessionProvider";
+import { markActiveSessionPreparing, markActiveSessionStreaming, releaseUnrepliedSteers } from "./activeSessions";
 
 /**
  * 开发轮不设时限：做多久由会话决定，这里只看它的状态。等 `agent_settled`；Pi 进程退出或连接被关，
@@ -68,23 +69,17 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
   if (!run || !record.ownerProfile) throw new Error("找不到这次需求所属的账号或处理轮次");
   const extraRoots = taskRoots(record);
   if (publication) return dingtalkTaskRetryMr(record.id, run, extraRoots, publication);
-  const context = await dingtalkTaskContext(record.id, run);
-  // 宿主为每个 Git root 开一份独立工作树，会话在自己的检出里改。续做使用已记录的工作树。
-  const task = await (baseBranch
-    ? dingtalkTaskPrepare(record.id, run, extraRoots, baseBranch)
-    : dingtalkTaskPrepare(record.id, run, extraRoots));
-  const { cwd, sessionPath: file } = task;
-  if (!workspaceBelongsTo(task.workspaces[0], record.cwd, extraRoots)) throw new Error("开发会话与群绑定的项目不一致");
-  const roots = workspaceRoots(task.workspaces);
-  // 侧栏、标签页和分支标签按原项目归集这个会话。
-  rememberWorktreeProjects(task.workspaces.flatMap((workspace) => workspace.worktree ? [{ cwd: workspace.worktree.cwd, project: workspace.root }] : []));
-  const fileKey = sessionPathKey(file);
-  const cwdKey = normalizeProjectPath(cwd);
-  const existingId = connectionOwningSession(file);
-  const id = existingId || await workspaceTabs.openBackground(cwd, { sessionPath: file, isolateModes: true });
-  const closeIfLeaked = () => {
-    if (!existingId) void closeWorkspaceConnection(id, "自动开发启动取消").catch(() => undefined);
-  };
+  // 从进入开发准备阶段就持续登记活跃会话，确保建 Worktree / 拉取分支的几秒内路由器也能看见它、无缝衔接 steer。
+  const unregisterActive = markActiveSessionPreparing(record, "develop");
+  let task: Awaited<ReturnType<typeof dingtalkTaskPrepare>>;
+  let context: Awaited<ReturnType<typeof dingtalkTaskContext>>;
+  let cwd = "";
+  let file = "";
+  let roots: string[] = [];
+  let fileKey = "";
+  let cwdKey = "";
+  let existingId = "";
+  let id = "";
   let binding!: DingtalkBinding;
   let config!: DingtalkConfig;
   let systemPrompt = "";
@@ -93,6 +88,9 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
   let skillPaths: string[] = [];
   let readRoots: string[] | undefined;
   let state!: RpcSessionState;
+  const closeIfLeaked = () => {
+    if (id && !existingId) void closeWorkspaceConnection(id, "自动开发启动取消").catch(() => undefined);
+  };
   const ownsSession = () => normalizeProjectPath(connectionCwd(id) ?? "") === cwdKey && connectionOwningSession(file) === id && sessionPathKey(connectionSnapshot(id)?.state?.sessionFile ?? "") === fileKey;
   const ready = () => ownsSession() && rootsAttached(id, roots);
   const liveBinding = async () => {
@@ -106,6 +104,20 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
     return { binding: b, config: status.config };
   };
   try {
+    context = await dingtalkTaskContext(record.id, run);
+    // 宿主为每个 Git root 开一份独立工作树，会话在自己的检出里改。续做使用已记录的工作树。
+    task = await (baseBranch
+      ? dingtalkTaskPrepare(record.id, run, extraRoots, baseBranch)
+      : dingtalkTaskPrepare(record.id, run, extraRoots));
+    ({ cwd, sessionPath: file } = task);
+    if (!workspaceBelongsTo(task.workspaces[0], record.cwd, extraRoots)) throw new Error("开发会话与群绑定的项目不一致");
+    roots = workspaceRoots(task.workspaces);
+    // 侧栏、标签页和分支标签按原项目归集这个会话。
+    rememberWorktreeProjects(task.workspaces.flatMap((workspace) => workspace.worktree ? [{ cwd: workspace.worktree.cwd, project: workspace.root }] : []));
+    fileKey = sessionPathKey(file);
+    cwdKey = normalizeProjectPath(cwd);
+    existingId = connectionOwningSession(file);
+    id = existingId || await workspaceTabs.openBackground(cwd, { sessionPath: file, isolateModes: true });
     state = await request<RpcSessionState>({ type: "get_state" }, 15_000, id);
     if (!ownsSession() || sessionPathKey(state.sessionFile ?? "") !== fileKey || state.isStreaming || state.isCompacting || (!record.taskOriginId && state.messageCount !== 0)) {
       throw new Error("这条需求的开发会话已有活动或已切换，请在 Orbit 中查看");
@@ -124,8 +136,8 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
     if (guardState?.armed !== true || guardState.level !== "worktree") {
       throw new Error("自动开发工作树安全守卫未就绪，已停止这次开发");
     }
-    // 规范进系统提示，用户消息只有需求；装不上就不开工。
-    if (!(await armContext(id, systemPrompt))) throw new Error("开发回合的规范没有装进系统提示，已停止这次开发");
+    // 规范进系统提示，用户消息只有需求；装不上就不开工。同时激活 `dingtalk_reply` 供中途实时插话回复。
+    if (!(await armContext(id, systemPrompt, { dingtalkReply: true }))) throw new Error("开发回合的规范没有装进系统提示，已停止这次开发");
     // Settings may have changed during skill discovery, repository lookup or session setup.
     await liveBinding();
     if (record.taskOriginId) {
@@ -136,12 +148,15 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
     }
   } catch (setupError) {
     closeIfLeaked();
+    await releaseUnrepliedSteers(record.id, "关联开发会话启动未完成，已转独立会话补发答复").catch(() => undefined);
+    unregisterActive();
     throw setupError;
   }
   let unsubscribe = () => {};
   let unsubscribeSnapshot = () => {};
   const reads = new Set<string>();
   const devReads = config.memory && config.learnFromDrafts !== false ? new DraftReads(cwd, roots) : undefined;
+  const activeBranch = task.workspaces[0]?.worktree?.branch || record.taskBranch || "";
   try {
     const output = await new Promise<string>((resolve, reject) => {
       let last: PiMessage | undefined;
@@ -172,23 +187,32 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
         }
       }).then(result => {
         if (result?.disposition && result.disposition !== "started") reject(new Error("开发会话未开始本轮任务"));
+        else markActiveSessionStreaming(record.id, { connectionId: id, sessionPath: file, kind: "develop", branch: activeBranch, taskBrief: record.taskBrief });
       }, reject);
     });
     if (!ready()) throw new Error("开发会话或项目目录已变更");
     const result = parseDraft(output.replace(/^([ \t]*REPLY_ACTION[ \t]*[:：][ \t]*)回答[ \t]*$/im, "$1answer"), true);
-    if (result.action !== "answer" || result.warnings.length || !result.body || result.confidence == null) {
+    const hasBody = Boolean(result.body.trim());
+    if (result.action === "owner_review" || !hasBody) {
       throw new Error([result.body, ...result.warnings].filter(Boolean).join("\n") || "请在开发会话中查看处理结果");
     }
+    const needsManual = result.action !== "answer" || result.warnings.length > 0 || result.confidence == null;
+    const warning = needsManual ? (result.warnings.join("\n") || "开发结果需要你确认后手动发送") : undefined;
     const unread = skillPaths.filter((path) => !reads.has(path));
     const skillNotes = skillPaths.length
       ? [unread.length ? `开发会话没有读取技能：${unread.map((path) => path.split("/").at(-2) ?? path).join("、")}` : `开发会话读取了全部 ${skillPaths.length} 个技能`]
       : [];
     const candidate = devReads?.candidate(result.basis) ?? null;
+    if (needsManual) {
+      return await dingtalkTaskFinish(record.id, run, file, result.body, result.confidence, result.basis, skillNotes, candidate, roots, { needsHuman: true, warning });
+    }
     return candidate
       ? await dingtalkTaskFinish(record.id, run, file, result.body, result.confidence, result.basis, skillNotes, candidate, roots)
       : await dingtalkTaskFinish(record.id, run, file, result.body, result.confidence, result.basis, skillNotes);
   } finally {
     unsubscribe();
     unsubscribeSnapshot();
+    await releaseUnrepliedSteers(record.id, "关联开发会话已结束且未发出中途回复，已转独立会话补发答复").catch(() => undefined);
+    unregisterActive();
   }
 }

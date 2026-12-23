@@ -22,8 +22,8 @@ import { armContext } from "./channelContext";
 import { widenConfiguredTools } from "./channelTools";
 import { applySessionProvider } from "./sessionProvider";
 
-/** 同时最多起草/并发推进几条（每个频道）：支持领导一次委派 3 件并行任务同时起跑。 */
-const MAX_IN_FLIGHT = 3;
+/** 同时最多起草/并发推进几条（每个频道）：支持多群/同群不相关消息并行起草，与独立 Worktree 开发并发上限解耦。 */
+const MAX_IN_FLIGHT = 6;
 /** 兜底轮询：事件丢了（窗口刚起来、监听重连）也不能让排队的消息一直等。 */
 const SWEEP_MS = 30_000;
 
@@ -58,6 +58,22 @@ export type ChannelAdapter = {
   sendFiles?: (id: string, paths: string[]) => Promise<DingtalkRecord>;
   /** 记下某个绑定的专属会话文件。 */
   bindingSession: (bindingId: string, sessionPath: string) => Promise<unknown>;
+  /** 允许同一群绑定并发认领消息，由独立路由模型决定 steer 插入进行中会话还是开新会话起草，不再因同群串行锁卡在排队中。 */
+  allowConcurrentSameBinding?: boolean;
+  /** 实时跨群路由：若当前存在正在运行的会话，调路由模型判断是否 steer 插入目标会话或开新会话。 */
+  routeIncoming?: (record: DingtalkRecord) => Promise<{ action: "steered"; targetRecordId: string; reason: string } | { action: "new_session"; reason?: string }>;
+  /** 登记一个正在准备/运行中的起草会话，返回取消登记回调。 */
+  onDraftPreparing?: (record: DingtalkRecord) => () => void;
+  /** 起草会话正式开始流式执行时上报连接与会话路径。 */
+  onDraftStarted?: (info: { record: DingtalkRecord; connectionId: string; sessionPath: string }) => () => void;
+  /** 起草转入开发时无缝切换活跃会话状态为开发准备中，避免 git fetch / 建工作树窗口出现路由盲区。 */
+  onDraftHandingOffToDev?: (record: DingtalkRecord) => void;
+  /** 开发交接在进入 adapter.develop 之前被挂起（如基线分支待确认）或出错时清理准备态登记。 */
+  onDevAborted?: (recordId: string) => Promise<void>;
+  /** 起草会话文件落盘或变化时更新登记路径。 */
+  onDraftSessionPath?: (recordId: string, sessionPath: string) => void;
+  /** 起草会话收尾/退出时释放任何未完成中途回复的被引导消息。 */
+  onDraftSettled?: (recordId: string) => Promise<void>;
   /** 起草前的准备：取上下文和配置，定在哪个目录开 会话、规范（系统提示）和这一条的数据（用户消息）各是什么。`timeoutSecs` 只对抖音有意义。 */
   routeTask?: (record: DingtalkRecord) => Promise<DingtalkTaskRoute>;
   prepare: (record: DingtalkRecord, route?: DingtalkTaskRoute) => Promise<{ target: DraftTarget; systemPrompt?: string; prompt: string; images?: DingtalkImage[]; notes?: string[]; timeoutSecs?: number; capture?: DraftCapture; allowIgnore?: boolean; allowGroupClarify?: boolean; work?: DingtalkWorkItem[] }>;
@@ -104,7 +120,7 @@ export async function deliverReply(
   return { sentText: Boolean(body), sentFiles };
 }
 
-type InFlight = { record: DingtalkRecord; connectionId: string; timeoutSecs: number; stop: () => void; releaseBusy: () => void; capture?: DraftCapture; allowIgnore?: boolean; allowGroupClarify?: boolean; route?: DingtalkTaskRoute; work?: DingtalkWorkItem[] };
+type InFlight = { record: DingtalkRecord; connectionId: string; timeoutSecs: number; stop: () => void; releaseBusy: () => void; unregisterActive?: () => void; handedOffToDev?: boolean; capture?: DraftCapture; allowIgnore?: boolean; allowGroupClarify?: boolean; route?: DingtalkTaskRoute; work?: DingtalkWorkItem[] };
 
 /** Pi 进程退出或连接被关后快照就没了；只要快照还在且在线，这一轮就还可能收尾。 */
 function gone(snapshot: ReturnType<typeof connectionSnapshot>): string | null {
@@ -118,10 +134,10 @@ function gone(snapshot: ReturnType<typeof connectionSnapshot>): string | null {
  */
 export const extraRootsOf = configuredExtraRoots;
 
-/** 上只读 guard：工具收成 read/grep/find/ls/git_archaeology，路径圈在项目（含附加 root 与入站附件只读目录）里。返回它有没有真的生效。 */
-async function armGuard(connectionId: string, cwd: string, roots: string[], once = false, readRoots: string[] = []): Promise<boolean> {
+/** 上只读 guard：工具收成 read/grep/find/ls/git_archaeology（钉钉会话同时放行受控中途回复 dingtalk_reply），路径圈在项目（含附加 root 与入站附件只读目录）里。返回它有没有真的生效。 */
+async function armGuard(connectionId: string, cwd: string, roots: string[], once = false, readRoots: string[] = [], allowDingtalkReply = false): Promise<boolean> {
   try {
-    await request({ type: "prompt", message: `/gui-session-guard ${JSON.stringify({ level: "readonly", root: cwd, roots, ...(readRoots.length > 0 && { readRoots }), ...(once && { once: true }) })}` }, 30_000, connectionId);
+    await request({ type: "prompt", message: `/gui-session-guard ${JSON.stringify({ level: "readonly", root: cwd, roots, ...(readRoots.length > 0 && { readRoots }), ...(once && { once: true }), ...(allowDingtalkReply && { allowDingtalkReply: true }) })}` }, 30_000, connectionId);
     const status = connectionSnapshot(connectionId)?.statuses?.["gui-session-guard"];
     const guard = status ? JSON.parse(status) : null;
     return guard?.armed === true && guard.level === "readonly" && (!once || guard.once === true);
@@ -157,35 +173,64 @@ async function waitIdle(connectionId: string, timeoutMs = 180_000): Promise<RpcS
 export class ChannelRuntime {
   private readonly adapter: ChannelAdapter;
   private readonly inFlight = new Map<string, InFlight>();
-  /** 正在起草的群（按绑定）：同一个群的几条 @ 排队进同一个会话，上一轮 settle 之后再发下一条。 */
+  /** 正在起草的群（按绑定）：未开启同群并发路由的频道（如抖音）仍按绑定串行进同一会话。 */
   private readonly busy = new Set<string>();
+  /** 正在执行路由判断或异步启动起草的数量，不阻塞 pump 认领后续消息。 */
+  private routing = 0;
   private finishing = 0;
   private pumping = false;
+  /** `pump()` 正在跑时如果又收到新消息/状态变化通知，记录一次补扫，本轮结束立刻重跑不等 30s 轮询。 */
+  private repump = false;
 
   constructor(adapter: ChannelAdapter) {
     this.adapter = adapter;
   }
 
-  private async start(claimed: DingtalkRecord, route?: DingtalkTaskRoute) {
+  private async start(claimed: DingtalkRecord, route?: DingtalkTaskRoute, extraNotes: string[] = []) {
     const { adapter } = this;
-    const { target, systemPrompt, prompt, images, notes: preparedNotes = [], timeoutSecs = 600, capture, allowIgnore, allowGroupClarify, work } = await adapter.prepare(claimed, route);
-    if (!target.cwd) throw new Error("这条来话还没有可起草的目录");
-    const notes = [...claimed.notes, ...preparedNotes];
+    let unregisterActive = adapter.onDraftPreparing?.(claimed);
+    const { target, systemPrompt, prompt, images, notes: preparedNotes = [], timeoutSecs = 600, capture, allowIgnore, allowGroupClarify, work } = await adapter.prepare(claimed, route).catch((error) => {
+      unregisterActive?.();
+      throw error;
+    });
+    if (!target.cwd) {
+      unregisterActive?.();
+      throw new Error("这条来话还没有可起草的目录");
+    }
+    const notes = [...claimed.notes, ...extraNotes, ...preparedNotes];
     const bindingKey = claimed.bindingId || claimed.id;
-    const unlock = () => this.busy.delete(bindingKey);
+    const lockBinding = !adapter.allowConcurrentSameBinding;
+    const unlock = () => { if (lockBinding) this.busy.delete(bindingKey); };
     let entry: InFlight | undefined;
     let temporaryGuardConnection: string | undefined;
-    this.busy.add(bindingKey);
+    if (lockBinding) this.busy.add(bindingKey);
     try {
-    // 群的长期会话已经开着（侧栏里、或使用者正在里面聊）就接着用，不再开第二个进程写同一个文件。
-    let connectionId = target.sessionPath ? connectionOwningSession(target.sessionPath) : "";
+    // 若群的默认长期会话正被另一条并发起草占用，则直接开全新独立会话（不排队、不污染上下文）；
+    // 空闲且已打开时才接着复用。
+    let requestedSessionPath = target.sessionPath;
+    let connectionId = requestedSessionPath ? connectionOwningSession(requestedSessionPath) : "";
+    const existingSnap = connectionId ? connectionSnapshot(connectionId) : undefined;
+    if (
+      connectionId &&
+      (this.inFlight.has(connectionId) ||
+        (adapter.allowConcurrentSameBinding && (existingSnap?.state?.isStreaming || existingSnap?.transcript?.running)))
+    ) {
+      connectionId = "";
+      requestedSessionPath = "";
+    }
+    let spawnedFreshForConcurrency = false;
     if (!connectionId) {
-      try {
-        connectionId = await workspaceTabs.openBackground(target.cwd, { ...(target.sessionPath ? { sessionPath: target.sessionPath } : {}), isolateModes: true });
-      } catch (error) {
-        if (!target.sessionPath) throw error;
-        notes.push(`群的会话打不开，这一轮用了新会话：${describe(error)}`);
+      if (requestedSessionPath) {
+        try {
+          connectionId = await workspaceTabs.openBackground(target.cwd, { sessionPath: requestedSessionPath, isolateModes: true });
+        } catch (error) {
+          notes.push(`群的会话打不开，这一轮用了新会话：${describe(error)}`);
+          connectionId = await workspaceTabs.openBackground(target.cwd, { isolateModes: true });
+          requestedSessionPath = "";
+        }
+      } else {
         connectionId = await workspaceTabs.openBackground(target.cwd, { isolateModes: true });
+        spawnedFreshForConcurrency = Boolean(target.sessionPath);
       }
     }
     const state = await waitIdle(connectionId);
@@ -193,12 +238,13 @@ export class ChannelRuntime {
     if (images?.length && model?.input && !model.input.includes("image")) {
       throw new Error("当前 Pi 模型不支持图片输入，请换成支持图片的模型后重新起草");
     }
-    const sessionPath = target.sessionPath;
+    const sessionPath = requestedSessionPath;
     const roots = extraRootsOf(target.cwd);
     if (adapter.source === "dingtalk") await setSessionRoots(roots, connectionId);
     else if (roots.length) await setSessionRoots(roots, connectionId).catch((error) => console.warn("channel: extra roots not attached", error));
     if (target.singleTurnGuard) temporaryGuardConnection = connectionId;
-    if (target.readonly && !(await armGuard(connectionId, target.cwd, roots, target.singleTurnGuard, target.readRoots))) {
+    const allowDingtalkReply = adapter.source === "dingtalk";
+    if (target.readonly && !(await armGuard(connectionId, target.cwd, roots, target.singleTurnGuard, target.readRoots, allowDingtalkReply))) {
       if (adapter.source === "dingtalk") throw new Error("钉钉只读保护未就绪，已停止本轮起草");
       notes.push("只读 guard 没有生效：这一轮 agent 没有被限制成只读");
     }
@@ -215,12 +261,12 @@ export class ChannelRuntime {
       if (added.length) notes.push(`补回会话被收窄掉的工具：${added.join("/")}`);
     }
     // 规范进系统提示，用户消息只剩数据。装不上就不提交：没有规范的起草等于让模型自己决定怎么回群。
-    if (systemPrompt && !(await armContext(connectionId, systemPrompt))) {
+    if (systemPrompt && !(await armContext(connectionId, systemPrompt, allowDingtalkReply ? { dingtalkReply: true } : undefined))) {
       throw new Error(`${adapter.source === "dingtalk" ? "钉钉" : "抖音"}回合的规范没有装进系统提示，已停止本轮起草`);
     }
 
     const file = connectionSnapshot(connectionId)?.state?.sessionFile || sessionPath;
-    if (!claimed.draftRun && file && target.bindingId && sessionPathKey(target.sessionPath) !== sessionPathKey(file)) {
+    if (!claimed.draftRun && !spawnedFreshForConcurrency && file && target.bindingId && sessionPathKey(target.sessionPath) !== sessionPathKey(file)) {
       void adapter.bindingSession(target.bindingId, file).catch(() => undefined);
     }
     if (claimed.draftRun || sessionPathKey(file) !== sessionPathKey(claimed.sessionPath ?? "")) await adapter.update(claimed.id, workerPatch(claimed, { sessionPath: file }));
@@ -235,6 +281,7 @@ export class ChannelRuntime {
       route,
       work,
       capture: file ? capture : undefined,
+      unregisterActive,
       stop: () => {
         window.clearTimeout(timer);
         unsubscribe();
@@ -246,7 +293,10 @@ export class ChannelRuntime {
     // 从本轮的 message_end 拿正文，续会话时也能把草稿限定在当前一轮。
     const unsubscribe = subscribeSessionEvents(connectionId, ({ sessionFile, event }) => {
       if (constructed.record.sessionPath && sessionPathKey(sessionFile) !== sessionPathKey(constructed.record.sessionPath)) return;
-      if (sessionFile) constructed.record.sessionPath = sessionFile;
+      if (sessionFile) {
+        constructed.record.sessionPath = sessionFile;
+        adapter.onDraftSessionPath?.(claimed.id, sessionFile);
+      }
       constructed.capture?.observe(event);
       if (event.type === "message_end" && event.message?.role === "assistant") assistant = event.message;
       if (event.type === "agent_settled") {
@@ -273,9 +323,14 @@ export class ChannelRuntime {
     try {
       const submitted = await sendPrompt({ type: "prompt", message: prompt, ...(images?.length && { images }) }, connectionId, false);
       if (submitted?.disposition && submitted.disposition !== "started") throw new Error("Pi 没有开始起草");
+      // 确认 Pi 真正开始流式执行后再对外广播 streaming，避免等待 steer 的入站消息提前唤醒看到 isStreaming=false。
+      const nextUnregister = adapter.onDraftStarted?.({ record: constructed.record, connectionId, sessionPath: constructed.record.sessionPath });
+      if (nextUnregister) constructed.unregisterActive = nextUnregister;
     } catch (error) {
       if (this.release(constructed)) {
         constructed.releaseBusy();
+        await adapter.onDraftSettled?.(claimed.id).catch(() => undefined);
+        constructed.unregisterActive?.();
         throw error;
       }
     }
@@ -284,6 +339,10 @@ export class ChannelRuntime {
       if (temporaryGuardConnection) {
         await request({ type: "prompt", message: '/gui-session-guard {"level":"off"}' }, 5_000, temporaryGuardConnection).catch(() => undefined);
       }
+      if (!entry && unregisterActive) {
+        await adapter.onDraftSettled?.(claimed.id).catch(() => undefined);
+        unregisterActive();
+      }
       throw error;
     } finally {
       // 没进 inFlight（准备阶段出错）时这里还没有人释放锁；进了就由 stop() 释放。
@@ -291,18 +350,46 @@ export class ChannelRuntime {
     }
   }
 
-  /** 一条一条地把排队的来话送去起草。 */
+  /** 将开发任务独立放到后台推进，不占用起草会话的 `busy` 锁或起草并发槽位。 */
+  private launchDevelopment(
+    record: DingtalkRecord,
+    patch: DingtalkRecordPatch,
+    publication?: DingtalkPublicationIntent,
+    baseBranch?: string,
+    targetBranch?: string,
+  ) {
+    const { adapter } = this;
+    void this.runDevelopment(record, patch, publication, baseBranch, targetBranch)
+      .catch(async (error) => {
+        report(error);
+        await adapter.update(record.id, workerPatch(record, failedTurn(adapter.source, describe(error)))).catch(() => undefined);
+      })
+      .finally(() => {
+        void this.pump();
+      });
+  }
+
+  /** 外部事件（新消息到达、收件箱变更）触发的唤醒：若正在 pump，记一次补扫，本轮结束立刻重跑不等 30s 轮询。 */
+  notify() {
+    if (this.pumping) {
+      this.repump = true;
+      return;
+    }
+    void this.pump();
+  }
+
+  /** 一条一条地把来话认领并交由路由器决定 steer 插入还是新开会话起草。 */
   async pump() {
     const { adapter } = this;
     if (this.pumping) return;
     this.pumping = true;
     const attempted = new Set<string>();
     try {
-      while (this.inFlight.size + this.finishing < MAX_IN_FLIGHT) {
-        // 正在起草的群先跳过：它的下一条 @ 等这一轮 settle 后（finish 里会再 pump）再进同一个会话，别的群不受影响。
+      while (this.inFlight.size + this.finishing + this.routing < MAX_IN_FLIGHT) {
+        const busyBindings = adapter.allowConcurrentSameBinding ? [] : [...this.busy.keys()];
         let claimed: DingtalkRecord;
         if (adapter.claimNext) {
-          const next = await adapter.claimNext([...this.busy.keys()], [...attempted]).catch((error) => {
+          const next = await adapter.claimNext(busyBindings, [...attempted]).catch((error) => {
             report(error);
             return null;
           });
@@ -311,7 +398,7 @@ export class ChannelRuntime {
           claimed = next;
         } else {
           const next = (await adapter.inbox())
-            .filter((record) => record.status === "queued" && !attempted.has(record.id) && !this.busy.has(record.bindingId || record.id))
+            .filter((record) => record.status === "queued" && !attempted.has(record.id) && (adapter.allowConcurrentSameBinding || !this.busy.has(record.bindingId || record.id)))
             .sort((a, b) => a.receivedAt - b.receivedAt)[0];
           if (!next) return;
           attempted.add(next.id);
@@ -325,26 +412,34 @@ export class ChannelRuntime {
         try {
           // 「一拆多」拆出来的子任务已经确定了需求、目标仓库和分支，直接进入独立 Worktree 开发，不浪费一次起草回合。
           if (claimed.parentId && adapter.develop) {
-            this.finishing++;
-            void this.runDevelopment(claimed, { notes: claimed.notes }, undefined, claimed.requestedBaseBranch, claimed.requestedTargetBranch).catch(async (error) => {
-              report(error);
-              await adapter.update(claimed.id, workerPatch(claimed, failedTurn(adapter.source, describe(error)))).catch(() => undefined);
+            this.launchDevelopment(claimed, { notes: claimed.notes }, undefined, claimed.requestedBaseBranch, claimed.requestedTargetBranch);
+            continue;
+          }
+          // 若配置了跨群实时路由器，优先交由路由模型判断是 steer 插入正在跑的会话，还是新开独立会话起草分析。
+          if (adapter.routeIncoming && !claimed.assignment && !claimed.ownerCommand) {
+            this.routing++;
+            const incoming = claimed;
+            const decision = await adapter.routeIncoming(incoming).catch((error) => {
+              console.warn("channel: incoming router fell back to new_session", error);
+              return { action: "new_session" as const, reason: undefined as string | undefined };
             }).finally(() => {
-              this.finishing--;
-              void this.pump();
+              this.routing--;
             });
+            if (decision.action === "steered") {
+              continue;
+            }
+            const route = await adapter.routeTask?.(incoming);
+            if (route?.action === "continue") {
+              this.launchDevelopment({ ...incoming, taskOriginId: route.taskId }, { notes: incoming.notes });
+              continue;
+            }
+            const routeNotes = decision.reason ? [`路由判断（新开会话）：${decision.reason}`] : [];
+            await this.start(incoming, route, routeNotes);
             continue;
           }
           const route = await adapter.routeTask?.(claimed);
           if (route?.action === "continue") {
-            this.finishing++;
-            void this.runDevelopment({ ...claimed, taskOriginId: route.taskId }, { notes: claimed.notes }).catch(async (error) => {
-              report(error);
-              await adapter.update(claimed.id, workerPatch(claimed, failedTurn(adapter.source, describe(error)))).catch(() => undefined);
-            }).finally(() => {
-              this.finishing--;
-              void this.pump();
-            });
+            this.launchDevelopment({ ...claimed, taskOriginId: route.taskId }, { notes: claimed.notes });
           } else {
             await this.start(claimed, route);
           }
@@ -355,6 +450,10 @@ export class ChannelRuntime {
       }
     } finally {
       this.pumping = false;
+      if (this.repump) {
+        this.repump = false;
+        void this.pump();
+      }
     }
   }
 
@@ -374,6 +473,8 @@ export class ChannelRuntime {
       report(error);
       await this.adapter.update(entry.record.id, workerPatch(entry.record, failedTurn(this.adapter.source, describe(error)))).catch(() => undefined);
     } finally {
+      await this.adapter.onDraftSettled?.(entry.record.id).catch(() => undefined);
+      if (!entry.handedOffToDev) entry.unregisterActive?.();
       entry.releaseBusy();
       this.finishing--;
       void this.pump();
@@ -463,8 +564,11 @@ export class ChannelRuntime {
       const linked = await adapter.continueTask(record, resolvedTaskId);
       if (linked.action === "continue") {
         const brief = parsed.body.trim();
-        await this.runDevelopment(
-          { ...record, taskOriginId: linked.taskId },
+        const nextRecord = { ...record, taskOriginId: linked.taskId, ...(brief && { taskBrief: brief }) };
+        entry.handedOffToDev = true;
+        adapter.onDraftHandingOffToDev?.(nextRecord);
+        this.launchDevelopment(
+          nextRecord,
           { notes: [...record.notes, ...parsed.notes, ...guardNote], confidence: parsed.confidence, ...(brief && { taskBrief: brief }) },
         );
         return;
@@ -492,7 +596,9 @@ export class ChannelRuntime {
         return;
       }
       const brief = parsed.action === "develop" ? parsed.body.trim() : "";
-      await this.runDevelopment(record, { ...local, confidence: parsed.confidence, ...(brief && { taskBrief: brief }) }, parsed.publication, parsed.baseBranch, parsed.targetBranch);
+      entry.handedOffToDev = true;
+      adapter.onDraftHandingOffToDev?.({ ...record, ...(brief && { taskBrief: brief }) });
+      this.launchDevelopment(record, { ...local, confidence: parsed.confidence, ...(brief && { taskBrief: brief }) }, parsed.publication, parsed.baseBranch, parsed.targetBranch);
       return;
     }
     const status = needsHuman || parsed.confidence == null ? "needs_you" : "drafted";
@@ -528,9 +634,16 @@ export class ChannelRuntime {
     if (!adapter.develop) throw new Error("开发入口不可用");
     const update = (next: DingtalkRecordPatch) => adapter.update(record.id, workerPatch(record, next));
     const local = { ...patch, orbitOnly: true as const, draft: "", needsHuman: true };
-    const prepared = await update({ ...local, error: "", ...(baseBranch && { requestedBaseBranch: baseBranch }), ...(targetBranch && { requestedTargetBranch: targetBranch }) });
+    let prepared: DingtalkRecord;
+    try {
+      prepared = await update({ ...local, error: "", ...(baseBranch && { requestedBaseBranch: baseBranch }), ...(targetBranch && { requestedTargetBranch: targetBranch }) });
+    } catch (error) {
+      await adapter.onDevAborted?.(record.id).catch(() => undefined);
+      throw error;
+    }
     // 若宿主基线核验判定存在冲突/歧义并主动挂起为 needs_you（附带一键选分支提示），直接交由 Orbit 卡片确认，不再强行开单。
     if (prepared?.status === "needs_you") {
+      await adapter.onDevAborted?.(record.id).catch(() => undefined);
       toast.warning(
         prepared.baseBranchPrompt ? `${adapter.placeOf(record)} 需要确认基线分支` : `${adapter.placeOf(record)} 的开发任务需要处理`,
         { description: prepared.error || "请在 Orbit 中确认基线分支", action: { label: "去确认", onClick: adapter.openPanel } },
@@ -632,9 +745,9 @@ export function useChannelBridge(runtime: ChannelRuntime, adapter: Pick<ChannelA
       () => {
         void queryClient.invalidateQueries({ queryKey: adapter.statusKey });
         void queryClient.invalidateQueries({ queryKey: adapter.inboxKey });
-        void runtime.pump();
+        runtime.notify();
       },
-      () => void runtime.pump(),
+      () => runtime.notify(),
     );
     const sweep = window.setInterval(() => void runtime.pump(), SWEEP_MS);
     void runtime.pump();

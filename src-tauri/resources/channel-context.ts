@@ -17,10 +17,10 @@ export const CONTEXT_STATUS = "gui-channel-context"
 /** 上限只是防呆：稳定层超过这个数，说明把数据写进规范里了。 */
 export const MAX_CONTEXT_CHARS = 24_000
 
-export type ContextArgs = { off: true } | { text: string }
+export type ContextArgs = { off: true } | { text: string; dingtalkReply?: boolean }
 
 export function parseContextArgs(raw: string): ContextArgs {
-  let value: { text?: unknown; off?: unknown }
+  let value: { text?: unknown; off?: unknown; dingtalkReply?: unknown }
   try {
     value = JSON.parse(raw || "{}")
   } catch {
@@ -29,7 +29,7 @@ export function parseContextArgs(raw: string): ContextArgs {
   if (value.off === true) return { off: true }
   if (typeof value.text !== "string" || !value.text.trim()) throw new Error("Expected a non-empty text")
   if (value.text.length > MAX_CONTEXT_CHARS) throw new Error(`Context is too long (${value.text.length} > ${MAX_CONTEXT_CHARS} chars)`)
-  return { text: value.text }
+  return { text: value.text, ...(value.dingtalkReply === true && { dingtalkReply: true }) }
 }
 
 export type ChannelContextHandle = {
@@ -44,8 +44,15 @@ export function registerChannelContext(pi: ExtensionAPI): ChannelContextHandle {
   const publish = (ctx: Pick<ExtensionCommandContext, "ui">) => {
     ctx.ui.setStatus(CONTEXT_STATUS, JSON.stringify(text ? { armed: true, chars: text.length } : { armed: false }))
   }
-  const set = (next: string | undefined, ctx: Pick<ExtensionCommandContext, "ui">) => {
+  const set = (next: string | undefined, ctx: Pick<ExtensionCommandContext, "ui">, dingtalkReply = false) => {
     text = next
+    if (dingtalkReply) {
+      const available = pi.getAllTools().some((tool) => tool.name === "dingtalk_reply")
+      const active = pi.getActiveTools()
+      if (available && !active.includes("dingtalk_reply")) {
+        pi.setActiveTools([...active, "dingtalk_reply"])
+      }
+    }
     publish(ctx)
   }
 
@@ -54,7 +61,7 @@ export function registerChannelContext(pi: ExtensionAPI): ChannelContextHandle {
     handler: async (args, ctx) => {
       await ctx.waitForIdle()
       const input = parseContextArgs(args)
-      set("off" in input ? undefined : input.text, ctx)
+      set("off" in input ? undefined : input.text, ctx, "dingtalkReply" in input && input.dingtalkReply === true)
     },
   })
 

@@ -916,6 +916,14 @@ pub fn run() {
             #[cfg(desktop)]
             dingtalk::dingtalk_learned_method,
             #[cfg(desktop)]
+            dingtalk::dingtalk_route_incoming,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_mark_steered,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_mid_turn_reply,
+            #[cfg(desktop)]
+            dingtalk::dingtalk_release_steered,
+            #[cfg(desktop)]
             dingtalk::dingtalk_task_route,
             #[cfg(desktop)]
             dingtalk::dingtalk_task_continue,
