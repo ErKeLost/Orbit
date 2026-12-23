@@ -6,6 +6,10 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.180
+
+- **本轮改动胶囊与文件列表浮层样式重构（[`TurnChanges.tsx`](src/features/chat/TurnChanges.tsx)）**：恢复居中紧凑单行胶囊（`w-fit`、`h-7`、`rounded-control`），去掉嵌套双边框并用 1px 细竖线分隔「文件改动统计」与「查看改动」；展开箭头与向上弹出方向对齐；文件列表浮层改为按内容自适应宽度（320–460px 并钳在容器宽内）与同心圆角（外 `rounded-lg` 12px / 内 `rounded-sm` 8px），单文件不再拉成大药丸；每行补齐原生 `FileTypeIcon` 文件图标、目录/文件名双层视觉区分，并支持点击外部或按 `Esc` 自动收起。
+
 ## v1.0.179
 
 - **钉钉数字员工基线分支三层决策架构与防“假装已开单”闭环重构（[`base_branch.rs`](src-tauri/src/dingtalk/engine/base_branch.rs)、[`engine.rs`](src-tauri/src/dingtalk/engine.rs)、[`tasks.rs`](src-tauri/src/dingtalk/engine/tasks.rs)、[`draft_context.rs`](src-tauri/src/dingtalk/draft_context.rs)、[`draft.ts`](src/features/dingtalk/model/draft.ts)、[`channelRuntime.ts`](src/features/channels/channelRuntime.ts)、[`DevelopmentTask.tsx`](src/features/dingtalk/DevelopmentTask.tsx)）**：
