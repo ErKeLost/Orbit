@@ -6,6 +6,17 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.184
+
+- **钉钉零正则跨群实时消息路由、进行中会话 `steer` 插话与中途回复闭环（[`session_router.rs`](src-tauri/src/dingtalk/engine/session_router.rs)、[`dingtalk-reply.ts`](src-tauri/resources/dingtalk-reply.ts)、[`activeSessions.ts`](src/features/dingtalk/model/activeSessions.ts)、[`channelRuntime.ts`](src/features/channels/channelRuntime.ts)、[`useDingtalkBridge.ts`](src/features/dingtalk/useDingtalkBridge.ts)、[`DingtalkSettingsPage.tsx`](src/features/settings/pages/DingtalkSettingsPage.tsx)）**：
+  - **解除排队阻塞与全生命周期零盲区**：将长耗时独立 Worktree 开发与起草并发槽、群 `busy` 锁彻底解耦；起草准备、起草流式、起草转开发建 Worktree 准备窗口以及开发流式全过程持续登记在跨群活跃会话表中，新消息到达立刻认领路由，不再被卡死在「排队中」。
+  - **独立「消息路由模型」纯 LLM 跨群路由**：设置页新增独立「消息路由模型」选择器（支持搜索与思考强度，留空默认复用主模型低思考强度）；有进行中钉钉会话时调用轻量无工具单轮推理，结合各进行中起草/开发会话的实时进度纯语义决定 `steer` 插入目标会话或直接新开独立会话起草分析（同时注入跨群实时进展）。
+  - **原生 `dingtalk_reply` 中途回复工具与双兜底**：新增受控 `dingtalk_reply` Pi 扩展工具（仅钉钉会话启用，经无弹窗内部 `orbit:dingtalk-reply` 回执桥接与 Rust 安全闸门校权），支持正在起草或正在开发的会话在不中断主任务的前提下按来源群跨群中途直接发送或落草稿；附带 `isStreaming` 竞态核验与 `agent_settled` 未回复自动释放重排双兜底。
+- **钉钉「需要你本人 / 仅在 Orbit 中处理」卡片补齐手动编辑与发送能力（[`autoDevelopment.ts`](src/features/dingtalk/model/autoDevelopment.ts)、[`tasks.rs`](src-tauri/src/dingtalk/engine/tasks.rs)、[`engine.rs`](src-tauri/src/dingtalk/engine.rs)、[`ChannelInbox.tsx`](src/features/channels/ChannelInbox.tsx)）**：
+  - 自动开发结束时若模型输出完整正文但把握值或格式有告警（如拼写误差导致不自动发送），保留可编辑草稿而非清空并锁死 `orbitOnly`；Rust 与收件箱卡片对 `orbitOnly` 待处理记录同步提供「手动回复并发送」入口（自动发送仍严格拦截）。
+- **Intelligent UI 与子 Agent 体验升级（[`src/features/iui/`](src/features/iui)、[`Markdown.tsx`](src/components/Markdown.tsx)、[`SubagentSessionView.tsx`](src/features/shell/files/SubagentSessionView.tsx)、[`runtime.ts`](src-tauri/resources/subagents/runtime.ts)）**：
+  - Intelligent UI 控件接入 shadcn Base UI 原生组件体系，优化 Markdown UI 围栏拆分渲染，并修复子 Agent 流式思考与正文切换时的残留问题。
+
 ## v1.0.183
 
 - **钉钉群聊路由与基线分支决策彻底去硬编码词表、严格尊重「全部工具」配置（[`draft.ts`](src/features/dingtalk/model/draft.ts)、[`useDingtalkBridge.ts`](src/features/dingtalk/useDingtalkBridge.ts)、[`channelRuntime.ts`](src/features/channels/channelRuntime.ts)、[`channelTools.ts`](src/features/channels/channelTools.ts)、[`base_branch.rs`](src-tauri/src/dingtalk/engine/base_branch.rs)）**：
