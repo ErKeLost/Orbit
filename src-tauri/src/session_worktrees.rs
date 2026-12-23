@@ -14,6 +14,10 @@ use std::{
 };
 use uuid::Uuid;
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct SessionWorktree {
@@ -27,6 +31,10 @@ pub(crate) struct SessionWorktree {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_ref: Option<String>,
     pub session_path: PathBuf,
+    /// True when this worktree is mounted as an auxiliary extra-root for another project's session
+    /// (it has no standalone Pi conversation of its own and must not create or list ghost sessions).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub attached: bool,
 }
 
 fn canonical(path: &Path) -> Result<PathBuf, String> {
@@ -215,7 +223,9 @@ pub(crate) fn sync_branch_any_non_protected(record: &SessionWorktree) -> Option<
 /// Atomically tear down a freshly-created worktree (checkout + ref + json + session file)
 /// when a downstream step (e.g. fork JSONL write or multi-root task save) fails.
 pub(crate) fn rollback_created(record: &SessionWorktree) {
-    let _ = fs::remove_file(&record.session_path);
+    if !record.session_path.as_os_str().is_empty() {
+        let _ = fs::remove_file(&record.session_path);
+    }
     let _ = fs::remove_file(record.tree.with_extension("json"));
     if let Some(path) = record.tree.to_str() {
         if git_checked(&record.source, &["worktree", "remove", "--force", "--", path]).is_err()
@@ -228,6 +238,46 @@ pub(crate) fn rollback_created(record: &SessionWorktree) {
         let reference = format!("refs/heads/{}", record.branch);
         let _ = git_checked(&record.source, &["update-ref", "-d", &reference, &record.base]);
     }
+}
+
+/// Prune an auxiliary worktree that received zero commits, zero tracked/untracked changes,
+/// and kept its original branch name. Returns `true` when cleaned up.
+pub(crate) fn prune_if_untouched(record: &SessionWorktree) -> bool {
+    if record.base.is_empty() || is_protected_branch(&record.branch) {
+        return false;
+    }
+    let Ok(tree) = crate::session_worktree_remove::verify_checkout_location(record) else {
+        return false;
+    };
+    let Some(current_branch) = git_stdout(&tree, &["symbolic-ref", "--quiet", "--short", "HEAD"]) else {
+        return false;
+    };
+    if current_branch != record.branch {
+        return false;
+    }
+    let Some(head) = git_stdout(&tree, &["rev-parse", "--verify", "HEAD^{commit}"]) else {
+        return false;
+    };
+    if head != record.base {
+        return false;
+    }
+    let Some(status) = git_run(
+        &tree,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=normal",
+            "--ignore-submodules=none",
+        ],
+    ) else {
+        return false;
+    };
+    if !status.is_empty() {
+        return false;
+    }
+    rollback_created(record);
+    true
 }
 
 pub(crate) fn project_worktrees(project: &Path) -> Result<Vec<SessionWorktree>, String> {
@@ -358,6 +408,10 @@ pub(crate) struct SetupOptions {
     /// Pre-fetched commit SHA resolved outside the checkout lock so slow network fetches
     /// never stall concurrent project operations.
     pub(crate) prefetched_base: Option<String>,
+    /// Auxiliary extra-root worktree mounted into another project's session: skip creating
+    /// an empty standalone `orbit-<id>.jsonl` session file so the auxiliary project's sidebar
+    /// never accumulates `(no messages)` ghost sessions.
+    pub(crate) attached: bool,
 }
 
 /// Pre-fetch the requested revision outside any checkout lock.
@@ -475,12 +529,13 @@ pub(crate) fn create(
         if !cwd.starts_with(&tree) {
             return Err("起始版本中的子目录指向工作树外部".to_owned());
         }
-        let sessions = session_dir(&cwd);
-        fs::create_dir_all(&sessions).map_err(|e| e.to_string())?;
-        let timestamp = time::OffsetDateTime::now_utc()
-            .format(&time::format_description::well_known::Rfc3339)
-            .map_err(|e| e.to_string())?;
-        let session_path = sessions.join(format!("orbit-{id}.jsonl"));
+        let session_path = if options.attached {
+            PathBuf::new()
+        } else {
+            let sessions = session_dir(&cwd);
+            fs::create_dir_all(&sessions).map_err(|e| e.to_string())?;
+            sessions.join(format!("orbit-{id}.jsonl"))
+        };
         let record = SessionWorktree {
             id: id.clone(),
             project,
@@ -497,16 +552,24 @@ pub(crate) fn create(
             branch,
             tree: tree.clone(),
             session_path,
+            attached: options.attached,
         };
-        write_new(
-            &record.session_path,
-            &serde_json::json!({
-                "type": "session", "version": 3, "id": id, "timestamp": timestamp, "cwd": record.cwd,
-            }),
-        )?;
+        if !options.attached {
+            let timestamp = time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .map_err(|e| e.to_string())?;
+            write_new(
+                &record.session_path,
+                &serde_json::json!({
+                    "type": "session", "version": 3, "id": id, "timestamp": timestamp, "cwd": record.cwd,
+                }),
+            )?;
+        }
         if let Err(error) = write_new(&tree.with_extension("json"), &record) {
-            fs::remove_file(&record.session_path)
-                .map_err(|e| format!("{error}；清理会话失败：{e}"))?;
+            if !record.session_path.as_os_str().is_empty() {
+                fs::remove_file(&record.session_path)
+                    .map_err(|e| format!("{error}；清理会话失败：{e}"))?;
+            }
             return Err(error);
         }
         Ok(record)
@@ -606,6 +669,7 @@ pub(crate) async fn create_session_worktree(
                 fetch_latest: false,
                 branch_slug,
                 prefetched_base,
+                attached: false,
             },
             crate::sessions::encoded_sessions_dir,
         )
@@ -1064,5 +1128,84 @@ mod tests {
         } else {
             assert!(same_worktree_path("/tmp/wt/", "/tmp/wt"));
         }
+    }
+
+    #[test]
+    fn attached_worktree_omits_session_file_and_prune_if_untouched_protects_modified_checkouts() {
+        let (dir, repo, storage) = fixture();
+        let sessions = dir.path().join("sessions");
+
+        // 1. Attached worktree creates zero session files and cleans up cleanly when untouched.
+        let clean = create(
+            &storage,
+            &repo,
+            &repo,
+            "HEAD",
+            SetupOptions {
+                attached: true,
+                ..Default::default()
+            },
+            |_| sessions.clone(),
+        )
+        .unwrap();
+        assert!(clean.attached);
+        assert!(clean.session_path.as_os_str().is_empty());
+        assert!(!sessions.exists(), "attached worktree must not create a sessions directory");
+        assert!(prune_if_untouched(&clean));
+        assert!(!clean.tree.exists());
+        assert!(!clean.tree.with_extension("json").exists());
+        assert!(git_stdout(&repo, &["show-ref", "--verify", &format!("refs/heads/{}", clean.branch)]).is_none());
+
+        // 2. Untracked file prevents pruning.
+        let dirty = create(
+            &storage,
+            &repo,
+            &repo,
+            "HEAD",
+            SetupOptions {
+                attached: true,
+                ..Default::default()
+            },
+            |_| sessions.clone(),
+        )
+        .unwrap();
+        fs::write(dirty.cwd.join("new-file.txt"), "keep me").unwrap();
+        assert!(!prune_if_untouched(&dirty));
+        assert!(dirty.tree.exists());
+
+        // 3. New commit prevents pruning.
+        let committed = create(
+            &storage,
+            &repo,
+            &repo,
+            "HEAD",
+            SetupOptions {
+                attached: true,
+                ..Default::default()
+            },
+            |_| sessions.clone(),
+        )
+        .unwrap();
+        fs::write(committed.cwd.join("sub/file"), "v3").unwrap();
+        git_checked(&committed.cwd, &["commit", "-am", "real work"]).unwrap();
+        assert!(!prune_if_untouched(&committed));
+        assert!(committed.tree.exists());
+
+        // 4. Renamed branch prevents pruning even with 0 commits.
+        let renamed = create(
+            &storage,
+            &repo,
+            &repo,
+            "HEAD",
+            SetupOptions {
+                attached: true,
+                ..Default::default()
+            },
+            |_| sessions.clone(),
+        )
+        .unwrap();
+        git_checked(&renamed.cwd, &["branch", "-m", "fix/keep-branch"]).unwrap();
+        assert!(!prune_if_untouched(&renamed));
+        assert!(renamed.tree.exists());
     }
 }

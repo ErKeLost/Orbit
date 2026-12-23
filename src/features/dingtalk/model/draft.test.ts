@@ -528,14 +528,28 @@ test("Digital Employee 2.0 parses continue_task, multi_dispatch, propose_plan, T
   expect(badCycle.warnings.join("|")).toContain("TASKS");
 
   const plan = parseDraft(
-    "CONFIDENCE: 0.85\nREPLY_ACTION: propose_plan\nBASE_BRANCH: release/4.35\nTARGET_BRANCH: dev\n\n我定位到是合并 c1234 引起的，拟基于 release/4.35 修复并合入 dev，确认后我立刻开干。",
+    "CONFIDENCE: 0.85\nREPLY_ACTION: propose_plan\nBASE_BRANCH: release/4.35\nTARGET_BRANCH: dev\nROOTS: hbuilderx-ai-chat, uni-agent\n\n我定位到是合并 c1234 引起的，拟基于 release/4.35 修复并合入 dev，确认后我立刻开干。",
     true,
   );
   expect(plan).toMatchObject({
     action: "propose_plan",
     baseBranch: "release/4.35",
     targetBranch: "dev",
+    targetRoots: ["hbuilderx-ai-chat", "uni-agent"],
     needsMe: false,
+    warnings: [],
+  });
+  expect(plan.body).not.toContain("ROOTS");
+
+  const devWithRoots = parseDraft(
+    "CONFIDENCE: 0.91\nREPLY_ACTION: develop\nROOTS: hbuilderx-ai-chat\n\n仅修改 hbuilderx-ai-chat 前端图标样式。",
+    true,
+  );
+  expect(devWithRoots).toMatchObject({
+    action: "develop",
+    targetRoots: ["hbuilderx-ai-chat"],
+    needsMe: false,
+    body: "仅修改 hbuilderx-ai-chat 前端图标样式。",
     warnings: [],
   });
 });

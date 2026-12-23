@@ -391,7 +391,7 @@ fn non_git_project_accepts_only_its_agent_result_and_retains_its_confidence() {
     let task = f.core.prepare_project_session_in(&storage, &id, Some(run), &[]).unwrap();
     let _session = ReservedSession(PathBuf::from(&task.session.session_path));
     assert_eq!(Path::new(&task.session.cwd), f.project);
-    assert_eq!(task.workspaces, [TaskWorkspace { root: f.project.to_string_lossy().into_owned(), base_branch: String::new(), target_branch: None, worktree: None }]);
+    assert_eq!(task.workspaces, [TaskWorkspace { root: f.project.to_string_lossy().into_owned(), base_branch: String::new(), target_branch: None, worktree: None, reference_only: false }]);
     assert!(f.core.inbox()[0].notes.iter().any(|note| note.contains("不是 Git 仓库")));
     assert!(f.core.inbox()[0].dev_task.is_none());
     assert!(!storage.exists());
@@ -882,4 +882,90 @@ fn trusted_owner_fact_accepts_base_branch_without_release_cue_and_conflict_emits
     assert_eq!(c4_retry.last_error, "权限校验未通过");
     let recalled = f.core.recall_for_draft_with_roots(&rec4.id, &[]);
     assert_eq!(recalled.last_error, "权限校验未通过");
+}
+
+#[test]
+fn multi_root_attached_worktrees_skip_ghost_sessions_support_lazy_roots_and_prune_when_untouched() {
+    let f = Fixture::new("devtask-lazy-prune");
+    let (record, _task, _file) = setup(&f);
+    let storage = f.dir.join("worktrees");
+    offline(&f);
+    let extra = f.dir.join("uni-agent");
+    fs::create_dir_all(&extra).unwrap();
+    git_checked(&extra, &["init", "-q", "-b", "main"]).unwrap();
+    git_checked(&extra, &["config", "user.name", "Orbit test"]).unwrap();
+    git_checked(&extra, &["config", "user.email", "orbit@example.invalid"]).unwrap();
+    fs::write(extra.join("lib.txt"), "v1").unwrap();
+    git_checked(&extra, &["add", "."]).unwrap();
+    git_checked(&extra, &["commit", "-qm", "init"]).unwrap();
+
+    let mut config = f.core.config();
+    config.enabled = true;
+    config.bindings[0].allow_auto_develop = Some(true);
+    f.core.save_config(config).unwrap();
+
+    let main_root = f.project.to_string_lossy().into_owned();
+    let extra_root = extra.to_string_lossy().into_owned();
+    let extra_trees_before = git_stdout(&extra, &["worktree", "list", "--porcelain"]).unwrap();
+
+    // 1. Lazy target_roots=["project"] only creates a worktree on the main repo; extra repo stays reference_only with zero worktrees.
+    let main_name = f.project.file_name().unwrap().to_string_lossy().into_owned();
+    f.core.update_record(&record.id, RecordPatch {
+        target_roots: Some(vec![main_name]),
+        ..Default::default()
+    }).unwrap();
+    let lazy = f.core.prepare_project_session_in(&storage, &record.id, None, &[extra_root.clone()]).unwrap();
+    let _keep_lazy = ReservedSession(PathBuf::from(&lazy.session.session_path));
+    assert_eq!(lazy.workspaces.len(), 2);
+    assert!(lazy.workspaces[0].worktree.is_some());
+    assert!(!lazy.workspaces[0].worktree.as_ref().unwrap().attached);
+    assert!(lazy.workspaces[1].worktree.is_none());
+    assert!(lazy.workspaces[1].reference_only);
+    assert_eq!(lazy.workspaces[1].root, extra_root);
+    assert_eq!(
+        git_stdout(&extra, &["worktree", "list", "--porcelain"]).unwrap(),
+        extra_trees_before,
+        "reference_only extra repo must not create a worktree or branch",
+    );
+
+    // 2. Without target_roots, auxiliary extra worktree is marked attached (no ghost session file) and auto-pruned on finish if untouched.
+    f.core.intake(incoming("all-roots-untouched", "cidBound"));
+    let rec2 = f.core.inbox().into_iter().find(|r| r.message_id == "all-roots-untouched").unwrap();
+    let claimed2 = f.core.update_record(&rec2.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).unwrap();
+    f.core.update_record(&rec2.id, RecordPatch {
+        expected_draft_run: Some(claimed2.draft_run.clone()),
+        orbit_only: Some(true),
+        ..Default::default()
+    }).unwrap();
+    let prepared2 = f.core.prepare_project_session_in(&storage, &rec2.id, Some(&claimed2.draft_run), &[extra_root.clone()]).unwrap();
+    let _keep2 = ReservedSession(PathBuf::from(&prepared2.session.session_path));
+    let extra_wt2 = prepared2.workspaces[1].worktree.as_ref().expect("extra worktree created");
+    assert!(extra_wt2.attached, "auxiliary worktree must be marked attached");
+    assert!(extra_wt2.session_path.as_os_str().is_empty(), "auxiliary worktree must not create an empty ghost .jsonl");
+    assert!(extra_wt2.tree.exists());
+
+    // Finish task without modifying extra worktree -> automatically pruned.
+    let finished2 = f.core.finish_automatic_task(&rec2.id, &claimed2.draft_run, &prepared2.session.session_path, "已修复主仓", 0.9, None, Vec::new()).unwrap();
+    assert!(!extra_wt2.tree.exists(), "untouched auxiliary worktree must be auto-pruned on finish");
+    assert!(finished2.task_workspaces.as_ref().unwrap()[1].worktree.is_none());
+    assert!(finished2.task_workspaces.as_ref().unwrap()[1].reference_only);
+    assert_eq!(git_stdout(&extra, &["worktree", "list", "--porcelain"]).unwrap(), extra_trees_before);
+
+    // 3. If the auxiliary worktree WAS modified, finish must keep it intact.
+    f.core.intake(incoming("all-roots-modified", "cidBound"));
+    let rec3 = f.core.inbox().into_iter().find(|r| r.message_id == "all-roots-modified").unwrap();
+    let claimed3 = f.core.update_record(&rec3.id, RecordPatch { status: Some(status::RUNNING.into()), ..Default::default() }).unwrap();
+    f.core.update_record(&rec3.id, RecordPatch {
+        expected_draft_run: Some(claimed3.draft_run.clone()),
+        orbit_only: Some(true),
+        ..Default::default()
+    }).unwrap();
+    let prepared3 = f.core.prepare_project_session_in(&storage, &rec3.id, Some(&claimed3.draft_run), &[extra_root.clone()]).unwrap();
+    let _keep3 = ReservedSession(PathBuf::from(&prepared3.session.session_path));
+    let extra_wt3 = prepared3.workspaces[1].worktree.as_ref().expect("extra worktree created");
+    fs::write(extra_wt3.cwd.join("lib.txt"), "changed").unwrap();
+    let finished3 = f.core.finish_automatic_task(&rec3.id, &claimed3.draft_run, &prepared3.session.session_path, "双仓联调修复", 0.9, None, Vec::new()).unwrap();
+    assert!(extra_wt3.tree.exists(), "modified auxiliary worktree must be preserved");
+    assert!(finished3.task_workspaces.as_ref().unwrap()[1].worktree.is_some());
+    assert_eq!(main_root, prepared3.workspaces[0].root);
 }

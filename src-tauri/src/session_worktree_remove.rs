@@ -536,6 +536,7 @@ mod tests {
             base: git_stdout(&source, &["rev-parse", "HEAD"]).unwrap(),
             base_ref: None,
             session_path: root.join("session.jsonl"),
+            attached: false,
         };
         fs::write(&record.session_path, "history").unwrap();
         assert!(remove(&record, &[tree.join("src")]).is_err());

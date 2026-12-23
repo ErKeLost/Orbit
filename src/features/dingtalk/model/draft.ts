@@ -211,7 +211,7 @@ export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSys
       ? ["如果这轮实际 read 了支持结论的源码、规范或用例，并有可复用的做法，第三行写成「依据：相对路径:行号 | 适用条件和排查步骤」。最多两个位置，用顿号分隔，多目录时加仓库名。用确实读取的行号；群名、人名、聊天原话和未经验证的结果不要写入做法。寒暄、信息不足或仅依赖历史时沿用普通依据格式。"]
       : []),
     "如果本条消息包含群负责人宣布的发版分支、跨组黑话↔模块映射或职责边界，可在空行前附加 1~2 行 `FACT_LEARN: release_branch|glossary|ownership|convention | 名称 => 内容`（不会发到群里）。",
-    "选择 develop 时：若走【仓库可用分支】里已标出的默认开发基线，可直接省略 BASE_BRANCH；只有在需要选用或切换到特定基线（来自原文、引用、本群动态事实里的主线/发版分支、待确认方案或 git_archaeology 污染分支）时，才在空行前写 BASE_BRANCH: <分支原名>（必须取自仓库真实存在的分支名）；若 MR 目标分支与切出基线不同（例如基于他人分支切出、合回 dev），再写 TARGET_BRANCH: <目标分支>。",
+    "选择 develop 时：若走【仓库可用分支】里已标出的默认开发基线，可直接省略 BASE_BRANCH；只有在需要选用或切换到特定基线（来自原文、引用、本群动态事实里的主线/发版分支、待确认方案或 git_archaeology 污染分支）时，才在空行前写 BASE_BRANCH: <分支原名>（必须取自仓库真实存在的分支名）；若 MR 目标分支与切出基线不同（例如基于他人分支切出、合回 dev），再写 TARGET_BRANCH: <目标分支>。多仓库项目下，请在空行前另写一行 ROOTS: <实际需要改代码的仓库名，逗号分隔>（例如只改主仓写 ROOTS: hbuilderx-ai-chat；未列出的附加仓库仍会原样挂载供读取参考，不必为不改动的仓库开工作树）。",
     "选择 continue_task 时，在空行前写 TASK_ID: <W1..W5 或原任务 ID>。",
     "选择 multi_dispatch 时，在空行前写一行 TASKS: <JSON 数组>，每项含 title（必填）、prompt、sourceBranch、targetBranch、roots（可选目标仓库名/路径数组）、dependsOn（可选前序任务 0-based 下标）。",
     "选择 retry_mr 时，在空行前另写一行 TASK_ID: <候选任务 ID>，并在需要补充目标时另写 TARGET_BRANCH: <目标分支>。正文简短说明将续接哪项发布。",
@@ -439,7 +439,9 @@ export function buildDevelopmentSystemPrompt(skills: DevelopmentSkill[], workspa
 export function describeWorkspaces(workspaces: readonly DingtalkTaskWorkspace[]): string {
   return workspaces.map((workspace) => workspace.worktree
     ? `${workspace.root} → ${workspace.worktree.cwd}：分支 ${workspace.worktree.branch}，基于 ${workspace.baseBranch}（${workspace.worktree.base.slice(0, 8)}）${workspace.targetBranch && workspace.targetBranch !== workspace.baseBranch ? `，MR 目标：${workspace.targetBranch}` : ""}`
-    : `${workspace.root} → 原目录（不是 Git 仓库，直接在里面改）`).join("\n");
+    : workspace.referenceOnly
+      ? `${workspace.root} → 原目录（参考目录，未开独立工作树，仅供读取参考）`
+      : `${workspace.root} → 原目录（不是 Git 仓库，直接在里面改）`).join("\n");
 }
 
 /**
@@ -473,6 +475,7 @@ export type ParsedDraft = {
   continueTaskId?: string;
   baseBranch?: string;
   targetBranch?: string;
+  targetRoots?: string[];
   subTasks?: DingtalkSubTaskSpec[];
   learnedFacts?: string[];
   workflow?: DingtalkWorkflowPlan;
@@ -495,8 +498,8 @@ const NEEDS_ME_LINE = /^[ \t>]*\*{0,2}NEEDS_ME\*{0,2}[ \t]*[:：]\*{0,2}[ \t]*(t
 const MEMORY_LINE = /^[ \t>]*\*{0,2}(?:记忆|MEMORY)\*{0,2}[ \t]*[:：]\*{0,2}[ \t]*(keep|skip|记|不记|yes|no|true|false)/im;
 /** 「依据：…」/「BASIS: …」：可有可无，正文里不要。 */
 const BASIS_LINE = /^[ \t>]*\*{0,2}(?:依据|BASIS)\*{0,2}[ \t]*[:：]\*{0,2}[ \t]*(.*)$/im;
-/** 单行的表头（`CONFIDENCE: …` / `NEEDS_ME: …` / `依据：…` / `记忆：…` / `TASKS:` / `FACT_LEARN:`），用来从正文里把这些行摘掉。 */
-const HEADER_LINE = /^[ \t>]*\*{0,2}(CONFIDENCE|NEEDS_ME|REPLY_ACTION|TASK_ID|BASE_BRANCH|TARGET_BRANCH|WORKFLOW|TASKS|FACT_LEARN|依据|BASIS|记忆|MEMORY)\*{0,2}[ \t]*[:：]/i;
+/** 单行的表头（`CONFIDENCE: …` / `NEEDS_ME: …` / `依据：…` / `记忆：…` / `ROOTS:` / `TASKS:` / `FACT_LEARN:`），用来从正文里把这些行摘掉。 */
+const HEADER_LINE = /^[ \t>]*\*{0,2}(CONFIDENCE|NEEDS_ME|REPLY_ACTION|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN|依据|BASIS|记忆|MEMORY)\*{0,2}[ \t]*[:：]/i;
 /** 「无」「没有」「none」：等于没写。 */
 const NO_BASIS = /^(?:无|没有|没了|暂无|none|n\/a|-)$/i;
 
@@ -511,7 +514,31 @@ function normalizeConfidence(raw: number): number {
 const LEGACY_ACTION = new Map(["true", "yes", "false", "no"].map(value => [value, "owner_review"]));
 
 function sendHeader(line: string) {
-  return /^[ \t>]*(CONFIDENCE|REPLY_ACTION|NEEDS_ME|TASK_ID|BASE_BRANCH|TARGET_BRANCH|WORKFLOW|TASKS|FACT_LEARN)\s*[:：]\s*(.*?)\s*$/i.exec(line.replaceAll("**", ""));
+  return /^[ \t>]*(CONFIDENCE|REPLY_ACTION|NEEDS_ME|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN)\s*[:：]\s*(.*?)\s*$/i.exec(line.replaceAll("**", ""));
+}
+
+function readTargetRoots(values: string[]): string[] {
+  const result: string[] = [];
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    let items: string[];
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        items = Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+      } catch {
+        items = [];
+      }
+    } else {
+      items = trimmed.split(/[,，、;；]+/);
+    }
+    for (const item of items) {
+      const clean = item.trim().replace(/^`+|`+$/g, "").trim();
+      if (clean && clean.length <= 240 && !result.includes(clean)) result.push(clean);
+    }
+  }
+  return result;
 }
 
 function readSubTasks(source: string): DingtalkSubTaskSpec[] | undefined {
@@ -555,12 +582,13 @@ function readWorkflow(source: string): DingtalkWorkflowPlan | undefined {
 }
 
 /** A DingTalk auto-send needs one score and one unambiguous decision about the reply. */
-function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication" | "continueTaskId" | "baseBranch" | "targetBranch" | "subTasks" | "learnedFacts" | "workflow" | "confidence" | "needsMe" | "warnings"> {
+function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication" | "continueTaskId" | "baseBranch" | "targetBranch" | "targetRoots" | "subTasks" | "learnedFacts" | "workflow" | "confidence" | "needsMe" | "warnings"> {
   const scores: string[] = [];
   const actions: (string | undefined)[] = [];
   const taskIds: string[] = [];
   const baseBranches: string[] = [];
   const targetBranches: string[] = [];
+  const rawRoots: string[] = [];
   const workflows: string[] = [];
   const taskSpecs: string[] = [];
   const learnedFacts: string[] = [];
@@ -588,6 +616,7 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication"
     else if (key === "TASK_ID") taskIds.push(match[2]);
     else if (key === "BASE_BRANCH") baseBranches.push(match[2]);
     else if (key === "TARGET_BRANCH") targetBranches.push(match[2]);
+    else if (key === "ROOTS" || key === "TARGET_ROOTS") rawRoots.push(match[2]);
     else if (key === "WORKFLOW") workflows.push(match[2]);
     else if (key === "TASKS") taskSpecs.push(match[2]);
     else if (key === "FACT_LEARN") {
@@ -596,6 +625,8 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication"
     else actions.push(key === "NEEDS_ME" ? LEGACY_ACTION.get(value) : value);
   }
   const factsField = learnedFacts.length ? { learnedFacts } : {};
+  const targetRoots = readTargetRoots(rawRoots);
+  const rootsField = targetRoots.length ? { targetRoots } : {};
   const score = scores[0] ?? "";
   const numeric = Number.parseFloat(score);
   const valid = scores.length === 1 && /^(?:\d+(?:\.\d+)?|\.\d+)%?$/.test(score) && Number.isFinite(numeric) && numeric <= 100;
@@ -658,6 +689,7 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication"
       action,
       ...(baseBranch && { baseBranch }),
       ...(targetBranch && { targetBranch }),
+      ...rootsField,
       needsMe: false,
       warnings,
       ...factsField,
@@ -679,7 +711,14 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "publication"
     }
     return { confidence, action, publication: { taskId, ...(targetBranch && { targetBranch }) }, needsMe: false, warnings, ...factsField };
   }
-  return { confidence, action, needsMe: action === "owner_review", warnings, ...factsField };
+  return {
+    confidence,
+    action,
+    ...(action === "develop" || action === "propose_plan" ? rootsField : {}),
+    needsMe: action === "owner_review",
+    warnings,
+    ...factsField,
+  };
 }
 
 /** 从 agent 的最后一条回复里读出把握、是否需要本人、正文。 */
@@ -714,6 +753,7 @@ export function parseDraft(text: string, requireSendHeaders = false): ParsedDraf
     ...(strict?.continueTaskId && { continueTaskId: strict.continueTaskId }),
     ...(strict?.baseBranch && { baseBranch: strict.baseBranch }),
     ...(strict?.targetBranch && { targetBranch: strict.targetBranch }),
+    ...(strict?.targetRoots?.length && { targetRoots: strict.targetRoots }),
     ...(strict?.subTasks && { subTasks: strict.subTasks }),
     ...(strict?.learnedFacts && { learnedFacts: strict.learnedFacts }),
     ...(strict?.workflow && { workflow: strict.workflow }) };

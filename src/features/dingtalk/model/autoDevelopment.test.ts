@@ -365,4 +365,25 @@ test("malformed confidence header in dev reply preserves the reply draft for man
   );
 });
 
+test("lazy target_roots mounts unedited extra git repos as reference-only without worktree registration", async () => {
+  const lazyTask: DingtalkPreparedTask = {
+    cwd: "/worktrees/blue/project",
+    sessionPath: "/worktrees/blue/sessions/task",
+    workspaces: [
+      { root: record.cwd, baseBranch: "dev", worktree: checkout("blue", record.cwd, "/worktrees/blue/project") },
+      { root: "/plugin", baseBranch: "", referenceOnly: true },
+    ],
+  };
+  f.prepare.mockResolvedValue(lazyTask);
+  f.inbox.mockResolvedValue([{ ...record, status: "running", orbitOnly: true, taskSession: lazyTask }]);
+
+  await developRequest(record);
+
+  expect(f.roots).toHaveBeenCalledExactlyOnceWith(["/plugin"], "project-connection");
+  expect(owningProject("/worktrees/blue/project")).toBe(record.cwd);
+  expect(owningProject("/plugin")).toBe("/plugin");
+  const message = f.prompt.mock.calls[0][0].message as string;
+  expect(message).toContain("/plugin → 原目录（参考目录，未开独立工作树，仅供读取参考）");
+});
+
 afterEach(() => { vi.useRealTimers(); useWorktreeProjects.setState(new Map(), true); });

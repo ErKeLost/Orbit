@@ -173,7 +173,10 @@ export type DingtalkTaskWorkspace = {
     /** 基线提交。 */
     base: string;
     sessionPath: string;
+    attached?: boolean;
   };
+  /** 按需懒检出后未开独立工作树、仅作读取参考的附加 Git 仓库。 */
+  referenceOnly?: boolean;
 };
 
 /** `dingtalk_task_prepare` 的结果：主 root 的会话，以及每个 root 的工作目录（第一项是主 root）。 */

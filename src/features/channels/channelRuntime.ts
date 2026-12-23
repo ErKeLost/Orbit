@@ -357,9 +357,10 @@ export class ChannelRuntime {
     publication?: DingtalkPublicationIntent,
     baseBranch?: string,
     targetBranch?: string,
+    targetRoots?: string[],
   ) {
     const { adapter } = this;
-    void this.runDevelopment(record, patch, publication, baseBranch, targetBranch)
+    void this.runDevelopment(record, patch, publication, baseBranch, targetBranch, targetRoots)
       .catch(async (error) => {
         report(error);
         await adapter.update(record.id, workerPatch(record, failedTurn(adapter.source, describe(error)))).catch(() => undefined);
@@ -598,7 +599,7 @@ export class ChannelRuntime {
       const brief = parsed.action === "develop" ? parsed.body.trim() : "";
       entry.handedOffToDev = true;
       adapter.onDraftHandingOffToDev?.({ ...record, ...(brief && { taskBrief: brief }) });
-      this.launchDevelopment(record, { ...local, confidence: parsed.confidence, ...(brief && { taskBrief: brief }) }, parsed.publication, parsed.baseBranch, parsed.targetBranch);
+      this.launchDevelopment(record, { ...local, confidence: parsed.confidence, ...(brief && { taskBrief: brief }) }, parsed.publication, parsed.baseBranch, parsed.targetBranch, parsed.targetRoots);
       return;
     }
     const status = needsHuman || parsed.confidence == null ? "needs_you" : "drafted";
@@ -612,6 +613,7 @@ export class ChannelRuntime {
         awaitingConfirm: true,
         ...(parsed.baseBranch && { requestedBaseBranch: parsed.baseBranch }),
         ...(parsed.targetBranch && { requestedTargetBranch: parsed.targetBranch }),
+        ...(parsed.targetRoots?.length && { targetRoots: parsed.targetRoots }),
       }),
       sessionPath: record.sessionPath,
       error: "",
@@ -629,14 +631,20 @@ export class ChannelRuntime {
     await this.deliver(updated);
   }
 
-  private async runDevelopment(record: DingtalkRecord, patch: DingtalkRecordPatch, publication?: DingtalkPublicationIntent, baseBranch?: string, targetBranch?: string) {
+  private async runDevelopment(record: DingtalkRecord, patch: DingtalkRecordPatch, publication?: DingtalkPublicationIntent, baseBranch?: string, targetBranch?: string, targetRoots?: string[]) {
     const { adapter } = this;
     if (!adapter.develop) throw new Error("开发入口不可用");
     const update = (next: DingtalkRecordPatch) => adapter.update(record.id, workerPatch(record, next));
     const local = { ...patch, orbitOnly: true as const, draft: "", needsHuman: true };
     let prepared: DingtalkRecord;
     try {
-      prepared = await update({ ...local, error: "", ...(baseBranch && { requestedBaseBranch: baseBranch }), ...(targetBranch && { requestedTargetBranch: targetBranch }) });
+      prepared = await update({
+        ...local,
+        error: "",
+        ...(baseBranch && { requestedBaseBranch: baseBranch }),
+        ...(targetBranch && { requestedTargetBranch: targetBranch }),
+        ...(targetRoots?.length && { targetRoots }),
+      });
     } catch (error) {
       await adapter.onDevAborted?.(record.id).catch(() => undefined);
       throw error;

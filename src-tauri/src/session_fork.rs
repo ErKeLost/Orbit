@@ -533,6 +533,7 @@ pub(crate) fn fork_session_impl(
                         fetch_latest: false,
                         branch_slug: None,
                         prefetched_base: None,
+                        attached: false,
                     },
                     crate::sessions::encoded_sessions_dir,
                 )?;

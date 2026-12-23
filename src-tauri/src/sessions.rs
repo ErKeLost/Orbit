@@ -999,52 +999,67 @@ pub(crate) fn repair_missing_session_cwd(
 /// 列出某个项目的全部会话（与 SDK `SessionManager.list(cwd)` 同源同序）。
 pub(crate) fn list_project_sessions(cwd: &Path) -> Result<Vec<SessionSummary>, String> {
     #[cfg(desktop)]
-    let cwd = dunce::simplified(cwd);
-    let list = list_checkout_sessions(cwd)?;
+    let worktrees = crate::session_worktrees::project_worktrees(dunce::simplified(cwd))?;
     #[cfg(desktop)]
-    let list = {
-        let mut list = list;
-        for record in crate::session_worktrees::project_worktrees(cwd)? {
-            let missing = !record.tree.exists();
-            let live_branch = if missing {
-                record.branch.clone()
-            } else {
-                crate::git::read_current_branch(&record.tree).unwrap_or_else(|| record.branch.clone())
-            };
-            let base = WorktreeBase {
-                reference: record.base_ref.clone(),
-                commit: record.base.clone(),
-            };
-            let meta = SessionWorktreeMeta {
-                id: record.id.clone(),
-                project: record.project.to_string_lossy().into_owned(),
-                cwd: record.cwd.to_string_lossy().into_owned(),
-                branch: live_branch,
-                base: record.base.clone(),
-                base_ref: record.base_ref.clone(),
-                missing,
-            };
-            let cwd_str = cwd.to_string_lossy();
-            let rec_cwd_str = record.cwd.to_string_lossy();
-            let rec_proj_str = record.project.to_string_lossy();
-            if crate::session_worktrees::same_worktree_path(&rec_cwd_str, &cwd_str) {
-                // The list can also be requested directly for this checkout.
-                for summary in &mut list {
-                    summary.worktree_base = Some(base.clone());
-                    summary.worktree = Some(meta.clone());
-                }
-            } else if crate::session_worktrees::same_worktree_path(&rec_proj_str, &cwd_str) {
-                let mut sessions = list_checkout_sessions(&record.cwd)?;
-                for summary in &mut sessions {
-                    summary.worktree_base = Some(base.clone());
-                    summary.worktree = Some(meta.clone());
-                }
-                list.extend(sessions);
-            }
+    {
+        list_project_sessions_with_worktrees(cwd, &worktrees)
+    }
+    #[cfg(not(desktop))]
+    {
+        list_checkout_sessions(cwd)
+    }
+}
+
+#[cfg(desktop)]
+fn list_project_sessions_with_worktrees(
+    cwd: &Path,
+    worktrees: &[crate::session_worktrees::SessionWorktree],
+) -> Result<Vec<SessionSummary>, String> {
+    let cwd = dunce::simplified(cwd);
+    let mut list = list_checkout_sessions(cwd)?;
+    for record in worktrees {
+        // 多仓库任务中挂载为附加 root 的工作树没有独立会话，避免在附加项目侧栏里冒出 `(no messages)` 幽灵会话。
+        if record.attached {
+            continue;
         }
-        list.sort_by_key(|summary| std::cmp::Reverse(summary.modified_ms));
-        list
-    };
+        let missing = !record.tree.exists();
+        let live_branch = if missing {
+            record.branch.clone()
+        } else {
+            crate::git::read_current_branch(&record.tree).unwrap_or_else(|| record.branch.clone())
+        };
+        let base = WorktreeBase {
+            reference: record.base_ref.clone(),
+            commit: record.base.clone(),
+        };
+        let meta = SessionWorktreeMeta {
+            id: record.id.clone(),
+            project: record.project.to_string_lossy().into_owned(),
+            cwd: record.cwd.to_string_lossy().into_owned(),
+            branch: live_branch,
+            base: record.base.clone(),
+            base_ref: record.base_ref.clone(),
+            missing,
+        };
+        let cwd_str = cwd.to_string_lossy();
+        let rec_cwd_str = record.cwd.to_string_lossy();
+        let rec_proj_str = record.project.to_string_lossy();
+        if crate::session_worktrees::same_worktree_path(&rec_cwd_str, &cwd_str) {
+            // The list can also be requested directly for this checkout.
+            for summary in &mut list {
+                summary.worktree_base = Some(base.clone());
+                summary.worktree = Some(meta.clone());
+            }
+        } else if crate::session_worktrees::same_worktree_path(&rec_proj_str, &cwd_str) {
+            let mut sessions = list_checkout_sessions(&record.cwd)?;
+            for summary in &mut sessions {
+                summary.worktree_base = Some(base.clone());
+                summary.worktree = Some(meta.clone());
+            }
+            list.extend(sessions);
+        }
+    }
+    list.sort_by_key(|summary| std::cmp::Reverse(summary.modified_ms));
     Ok(list)
 }
 
@@ -1865,5 +1880,68 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&cwd);
         let _ = fs::remove_dir_all(&other);
+    }
+
+    #[cfg(desktop)]
+    #[test]
+    fn list_project_sessions_excludes_attached_auxiliary_worktrees() {
+        let project = temp_dir("attached-filter-project");
+        let standalone_wt = temp_dir("attached-filter-standalone");
+        let attached_wt = temp_dir("attached-filter-attached");
+        let standalone_sessions = encoded_sessions_dir(&standalone_wt);
+        let attached_sessions = encoded_sessions_dir(&attached_wt);
+        fs::create_dir_all(&standalone_sessions).unwrap();
+        fs::create_dir_all(&attached_sessions).unwrap();
+        let standalone_file = standalone_sessions.join("orbit-standalone.jsonl");
+        let attached_file = attached_sessions.join("orbit-attached.jsonl");
+        write_session(
+            &standalone_file,
+            &[
+                header_json("wt-ok", standalone_wt.to_str().unwrap(), "2025-03-02T10:00:00.000Z"),
+                message_json("user", "正常独立会话", "2025-03-02T10:00:01.000Z", 1000),
+            ],
+        );
+        write_session(
+            &attached_file,
+            &[header_json("wt-ghost", attached_wt.to_str().unwrap(), "2025-03-02T10:01:00.000Z")],
+        );
+
+        let worktrees = vec![
+            crate::session_worktrees::SessionWorktree {
+                id: "11111111-1111-4111-8111-111111111111".into(),
+                project: project.clone(),
+                source: project.clone(),
+                tree: standalone_wt.clone(),
+                cwd: standalone_wt.clone(),
+                branch: "orbit/11111111-1111-4111-8111-111111111111".into(),
+                base: "deadbeef".into(),
+                base_ref: None,
+                session_path: standalone_file.clone(),
+                attached: false,
+            },
+            crate::session_worktrees::SessionWorktree {
+                id: "22222222-2222-4222-8222-222222222222".into(),
+                project: project.clone(),
+                source: project.clone(),
+                tree: attached_wt.clone(),
+                cwd: attached_wt.clone(),
+                branch: "orbit/22222222-2222-4222-8222-222222222222".into(),
+                base: "deadbeef".into(),
+                base_ref: None,
+                session_path: PathBuf::new(),
+                attached: true,
+            },
+        ];
+
+        let listed = list_project_sessions_with_worktrees(&project, &worktrees).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id.as_deref(), Some("wt-ok"));
+        assert!(listed.iter().all(|item| item.id.as_deref() != Some("wt-ghost")));
+
+        let _ = fs::remove_dir_all(&standalone_sessions);
+        let _ = fs::remove_dir_all(&attached_sessions);
+        let _ = fs::remove_dir_all(&project);
+        let _ = fs::remove_dir_all(&standalone_wt);
+        let _ = fs::remove_dir_all(&attached_wt);
     }
 }

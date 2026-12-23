@@ -676,12 +676,13 @@ test("develop forwards converged taskBrief and stops cleanly when host pauses fo
     ...patch,
     requestedBaseBranch: "dev",
   }));
-  assistant("stop", "CONFIDENCE: 0.9\nREPLY_ACTION: develop\nBASE_BRANCH: qa\n依据：MessageItem.vue:1094\n\n调大用户气泡与时间戳间距。");
+  assistant("stop", "CONFIDENCE: 0.9\nREPLY_ACTION: develop\nBASE_BRANCH: qa\nROOTS: hbuilderx-ai-chat\n依据：MessageItem.vue:1094\n\n调大用户气泡与时间戳间距。");
   emit({ type: "agent_settled" });
   await flush();
   expect(run.update).toHaveBeenCalledWith("record-1", expect.objectContaining({
     taskBrief: "调大用户气泡与时间戳间距。",
     requestedBaseBranch: "qa",
+    targetRoots: ["hbuilderx-ai-chat"],
   }));
   // Honors Rust's resolved fallback branch (`dev`) and passes `taskBrief` to adapter.develop.
   expect(run.develop).toHaveBeenCalledWith(

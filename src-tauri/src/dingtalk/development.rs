@@ -46,9 +46,13 @@ pub struct PublicationDraft {
     pub description: String,
 }
 
-/// 开发会话里每个项目 root 实际使用的目录。Git 仓库 root 有一份基于群绑定基线分支的
-/// 独立检出，各会话因此可以同时修改同一个相对路径；非 Git 目录原样交给会话。
-/// 第一项总是群绑定的项目目录，其余按附加 root 的顺序。
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// 开发会话里每个项目 root 实际使用的目录。需要修改的 Git 仓库 root 有一份基于群绑定基线分支的
+/// 独立检出，各会话因此可以同时修改同一个相对路径；未改动或非 Git 目录原样交给会话。
+/// 第一项总是主开发目录，其余按附加 root 的顺序。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskWorkspace {
@@ -59,9 +63,12 @@ pub struct TaskWorkspace {
     /// MR 合入的目标分支（当切出源分支与 MR 目标不同，如从他人特性分支切出、合回 dev，或 Stacked MR 时设置）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_branch: Option<String>,
-    /// 独立工作树；None 表示这个 root 不是 Git 仓库，会话直接在 root 里工作。
+    /// 独立工作树；None 表示未为该目录建工作树（非 Git 目录或按需懒检出后仅作只读参考的附加仓）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<crate::session_worktrees::SessionWorktree>,
+    /// True 表示该目录是按需懒检出后仅作读取参考的附加 Git 仓库（未建独立工作树，或收尾时因未改动已自动回收）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reference_only: bool,
 }
 
 /// 一次开发任务的落点：主 root 的会话文件，以及所有 root 的工作目录。

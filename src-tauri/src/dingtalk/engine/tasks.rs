@@ -215,6 +215,7 @@ impl Core {
         branch: Option<&str>,
         target_branch: Option<&str>,
         stacked_from: Option<&str>,
+        attached: bool,
         notes: &mut Vec<String>,
     ) -> Result<TaskWorkspace, String> {
         let path = crate::git::expand_home(root);
@@ -228,6 +229,7 @@ impl Core {
                 base_branch: branch.unwrap_or_default().into(),
                 target_branch: target_branch.map(str::to_owned),
                 worktree: None,
+                reference_only: false,
             });
         }
         let checkout_branch = crate::git::git_stdout(&path, &["symbolic-ref", "--quiet", "--short", "HEAD"]);
@@ -238,7 +240,7 @@ impl Core {
             &path,
             &path,
             revision,
-            crate::session_worktrees::SetupOptions { fetch_latest, ..Default::default() },
+            crate::session_worktrees::SetupOptions { fetch_latest, attached, ..Default::default() },
             crate::sessions::encoded_sessions_dir,
         );
         // 堆叠子任务（Stacked Worktree）：直接从上游子任务的本地任务分支切出。
@@ -263,6 +265,7 @@ impl Core {
                     base_branch: upstream.to_owned(),
                     target_branch: Some(effective_target),
                     worktree: Some(worktree),
+                    reference_only: false,
                 });
             }
         }
@@ -318,6 +321,7 @@ impl Core {
             base_branch: display_branch.into(),
             target_branch: target,
             worktree: Some(worktree),
+            reference_only: false,
         })
     }
 
@@ -363,22 +367,37 @@ impl Core {
         let requested_base = base_branch.or(claim.record.requested_base_branch.as_deref());
         let target_branch = claim.record.requested_target_branch.as_deref();
         let all_roots = Self::task_roots(&claim.record.cwd, extra_roots)?;
-        // 多仓库懒检出：若子任务显式指定了 `target_roots`，仅在指定且属于本项目允许集合的 root 上创建 Worktree。
-        let roots: Vec<String> = if claim.record.target_roots.is_empty() {
-            all_roots.clone()
+        // 多仓库懒检出：若任务显式指定了 `target_roots`，仅在指定仓库上创建 Worktree，
+        // 其余附加目录仍按参考目录挂载（`worktree: None, reference_only: true`），不白建工作树与空分支。
+        let (roots, checkout_flags): (Vec<String>, Vec<bool>) = if claim.record.target_roots.is_empty() {
+            let len = all_roots.len();
+            (all_roots.clone(), vec![true; len])
         } else {
             let norm = |p: &str| p.trim().trim_end_matches(['/', '\\']).to_owned();
             let wanted: Vec<String> = claim.record.target_roots.iter().map(|r| norm(r)).collect();
-            let filtered: Vec<String> = all_roots
-                .iter()
-                .filter(|root| {
-                    let nr = norm(root);
-                    let base_name = Path::new(&nr).file_name().and_then(|n| n.to_str()).unwrap_or("");
-                    wanted.iter().any(|w| w == &nr || (!base_name.is_empty() && w == base_name))
-                })
-                .cloned()
-                .collect();
-            if filtered.is_empty() { all_roots.clone() } else { filtered }
+            let is_wanted = |root: &str| {
+                let nr = norm(root);
+                let base_name = Path::new(&nr).file_name().and_then(|n| n.to_str()).unwrap_or("");
+                wanted.iter().any(|w| w == &nr || (!base_name.is_empty() && w == base_name))
+            };
+            let mut targeted = Vec::new();
+            let mut reference = Vec::new();
+            for root in &all_roots {
+                if is_wanted(root) {
+                    targeted.push(root.clone());
+                } else {
+                    reference.push(root.clone());
+                }
+            }
+            if targeted.is_empty() {
+                let len = all_roots.len();
+                (all_roots.clone(), vec![true; len])
+            } else {
+                let mut flags = vec![true; targeted.len()];
+                flags.extend(std::iter::repeat_n(false, reference.len()));
+                targeted.extend(reference);
+                (targeted, flags)
+            }
         };
         let now = now_ms();
         let (release_facts, awaiting_plans, recent_texts, configured_primary) = {
@@ -395,7 +414,9 @@ impl Core {
         };
         let discovered: Vec<draft_context::RepoBranches> = roots
             .iter()
-            .filter_map(|dir| draft_context::discover_repo_branches(dir, None))
+            .zip(&checkout_flags)
+            .filter(|(_, should_checkout)| **should_checkout)
+            .filter_map(|(dir, _)| draft_context::discover_repo_branches(dir, None))
             .collect();
         let primary_default = discovered.first().map(|info| info.default_branch.as_str()).filter(|s| !s.is_empty());
         let repo_branches: Vec<String> = discovered.iter().flat_map(|info| info.branches.iter().cloned()).collect();
@@ -499,6 +520,7 @@ impl Core {
                 base_branch: branch.clone().unwrap_or_default(),
                 target_branch: target_branch.map(str::to_owned),
                 worktree: None,
+                reference_only: false,
             }).collect()
         } else {
             match saved {
@@ -526,7 +548,17 @@ impl Core {
                 Some(_) => return Err("开发会话的项目目录已变更，请在原项目中检查独立会话".into()),
                 None => {
                     let mut workspaces = Vec::with_capacity(roots.len());
-                    for (root, branch) in roots.iter().zip(&branches) {
+                    for (index, ((root, branch), should_checkout)) in roots.iter().zip(&branches).zip(&checkout_flags).enumerate() {
+                        if !should_checkout {
+                            workspaces.push(TaskWorkspace {
+                                root: root.clone(),
+                                base_branch: String::new(),
+                                target_branch: None,
+                                worktree: None,
+                                reference_only: true,
+                            });
+                            continue;
+                        }
                         let upstream = stacked_branches.get(root).map(String::as_str);
                         match Self::open_task_workspace(
                             storage,
@@ -534,6 +566,7 @@ impl Core {
                             branch.as_deref(),
                             target_branch,
                             upstream,
+                            index > 0,
                             &mut notes,
                         ) {
                             Ok(ws) => {
@@ -815,14 +848,33 @@ impl Core {
             return Err("开发会话尚无完整的回复或有效的把握值".into());
         }
         let require_manual = needs_human || valid_confidence.is_none();
-        // 同步开发会话中可能按 `uniapp.md` 重命名的合规分支名回 Worktree 元数据与台账。
+        // 同步开发会话中可能按 `uniapp.md` 重命名的合规分支名回 Worktree 元数据与台账；
+        // 同时对附加仓库（`index > 0`）中零提交且零改动的冗余工作树自动回收，避免本机残留空工作树与空分支。
+        let mut pruned_notes: Vec<String> = Vec::new();
         let synced_workspaces = claim.record.task_workspaces.as_ref().map(|list| {
-            let _gate = crate::session_worktree_remove::checkout_lock(&crate::git::expand_home(&claim.record.cwd));
-            let _checkout = _gate.read().ok();
             list.iter()
-                .map(|ws| {
+                .enumerate()
+                .map(|(index, ws)| {
                     let mut next = ws.clone();
-                    if let Some(tree) = next.worktree.as_ref() {
+                    let Some(tree) = next.worktree.as_ref() else {
+                        return next;
+                    };
+                    let gate = crate::session_worktree_remove::checkout_lock(&crate::git::expand_home(&ws.root));
+                    if index > 0 {
+                        if let Ok(_guard) = gate.write() {
+                            if crate::session_worktrees::prune_if_untouched(tree) {
+                                next.worktree = None;
+                                next.reference_only = true;
+                                let label = Path::new(&ws.root)
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or(&ws.root);
+                                pruned_notes.push(format!("已自动回收未改动的附加工作树：{label}"));
+                                return next;
+                            }
+                        }
+                    }
+                    if let Ok(_guard) = gate.read() {
                         if let Some(updated) = crate::session_worktrees::sync_branch_from_checkout(tree) {
                             next.worktree = Some(updated);
                         }
@@ -859,7 +911,8 @@ impl Core {
             if let Some(basis) = basis.map(str::trim).filter(|text| !text.is_empty()) {
                 row.notes.push(format!("依据：{basis}"));
             }
-            // 网页端核对过的：开发会话到底读没读群勾选的技能。
+            // 网页端核对过的：开发会话到底读没读群勾选的技能，以及自动回收的空闲附加工作树记录。
+            row.notes.extend(pruned_notes);
             row.notes.extend(notes.into_iter().filter(|note| !note.trim().is_empty()));
         })?;
         // 若为「一拆多」子任务，把完成进度回写到父记录、唤醒下游堆叠子任务，并在全部完工时生成总汇报草稿。
