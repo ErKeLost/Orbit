@@ -434,7 +434,7 @@ export function buildDevelopmentSystemPrompt(skills: DevelopmentSkill[], workspa
           "",
           "## 独立工作树（宿主已经准备好）",
           "",
-          "用户消息的【独立工作树】列出了项目目录、当前工作分支、切出基线与 MR 目标。你已在专属隔离工作树中：严禁 `git switch` / `git checkout` 到共享基线分支（dev/main/master/release/*），也不要改动这些目录之外的仓库副本。如果仓库 `uniapp.md` 或技能规定了分支命名规范（如 `fix/xxx`、`feat/xxx` 或三词连字符），请直接原地 `git branch -m <合规分支名>` 重命名当前任务分支（不要切换基线，Orbit 会在结束时自动同步新分支名到台账与 MR 跟进）。已配置或明确要求的 MR 目标需核对远端。基线是本地独立 worktree 或游离 HEAD 时，不要把它推断为 MR 目标。个人经验只走 Orbit 的记忆与自进化功能。",
+          "用户消息的【独立工作树】列出了项目目录、当前工作分支、切出基线与 MR 目标。你已在专属隔离工作树中：严禁 `git switch` / `git checkout` 到共享基线分支（dev/main/master/release/*），也不要改动这些目录之外的仓库副本。如果仓库 `uniapp.md` 或技能规定了分支命名规范（如 `fix/xxx`、`feat/xxx` 或三词连字符），请直接原地 `git branch -m <合规分支名>` 重命名当前任务分支（不要切换基线，Orbit 会在结束时自动同步新分支名到台账与 MR 跟进）。已配置或明确要求的 MR 目标需核对远端。基线是本地独立 worktree 或游离 HEAD 时，不要把它推断为 MR 目标。个人经验只走 Orbit 的记忆与自进化功能。本工作树会话已开启全部 Orbit 工具（含原生子 agent `spawn_agent` / `wait_agent`、浏览器、MCP 等）；需要干净上下文独立 Code Review 或验证时，直接调用原生 `spawn_agent`（`context: \"isolated\"`）+ `wait_agent`，严禁通过 `bash` 调用 `opencode`、`codex`、`claude` 等外部 CLI。",
         ]
       : []),
     "",

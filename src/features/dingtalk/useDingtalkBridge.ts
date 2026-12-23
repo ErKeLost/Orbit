@@ -60,7 +60,7 @@ async function prepareStage(record: DingtalkRecord, binding: DingtalkBinding, co
     : "";
   return {
     // 每个阶段一个新会话：隔离上游上下文，资料、四层记忆和上游结果由提示显式带入。
-    target: { cwd: record.cwd, sessionPath: "", provider: config.sessionProvider, modelId: config.sessionModel, readonly, bindingId: binding.id },
+    target: { cwd: record.cwd, sessionPath: "", provider: config.sessionProvider, modelId: config.sessionModel, thinkingLevel: config.sessionThinkingLevel, readonly, bindingId: binding.id },
     systemPrompt: withEvolvedSkills(
       `${buildStageSystemPrompt(brief, record.title, { readonly, maxChars: config.maxReplyChars })}${personaHint}${skillSummary}`,
       memory?.evolvedSkills,
@@ -186,7 +186,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
     return {
       // 一个群一个长期会话：每条 @ 都接着它起草，所以数字员工记得之前群里让它做过什么。
       // 本群最近的工作（分支、状态、进度）由 Rust 按作用域选取，补上会话里没有的开发进度。
-      target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", provider: config.sessionProvider, modelId: config.sessionModel, readonly, singleTurnGuard: statusOnly && binding.permission === "full", ...(readRoots.length > 0 && { readRoots }), bindingId: binding.id },
+      target: { cwd: record.cwd, sessionPath: planning ? "" : binding.sessionPath ?? "", provider: config.sessionProvider, modelId: config.sessionModel, thinkingLevel: config.sessionThinkingLevel, readonly, singleTurnGuard: statusOnly && binding.permission === "full", ...(readRoots.length > 0 && { readRoots }), bindingId: binding.id },
       allowIgnore,
       allowGroupClarify: Boolean(binding.allowGroupClarify),
       // 普通起草会话只注入精简 routingHint（避免把最多 10,000 字的完整开发步骤塞进每轮只读起草系统提示）；完整步骤留给开发与岗位阶段会话。
@@ -232,7 +232,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   async afterSend(record, run) {
     const config = await loadConfig().catch(() => null);
     const binding = config && config.memory ? bindingOf(config, record) : undefined;
-    if (binding) await curateBindingMemory(binding, (turn) => run({ ...turn, provider: config?.sessionProvider, modelId: config?.sessionModel }), {});
+    if (binding) await curateBindingMemory(binding, (turn) => run({ ...turn, provider: config?.sessionProvider, modelId: config?.sessionModel, thinkingLevel: config?.sessionThinkingLevel }), {});
   },
   openPanel: () => useWorkspace.getState().set({ panel: "dingtalk" }),
   placeOf: (record) => record.title || "钉钉群",

@@ -279,7 +279,7 @@ impl Core {
             &prompt.to_string(),
             &session,
             Duration::from_secs(config.turn_timeout_secs),
-            (&config.session_provider, &config.session_model),
+            (&config.session_provider, &config.session_model, &config.session_thinking_level),
         )? else {
             return self.defer_host_draft(record, "后台起草无法加载所选模型，在桌面项目会话中继续");
         };

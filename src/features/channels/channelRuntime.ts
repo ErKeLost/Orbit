@@ -33,6 +33,7 @@ type DraftTarget = {
   sessionPath: string;
   provider?: string;
   modelId?: string;
+  thinkingLevel?: string;
   readonly: boolean;
   singleTurnGuard?: boolean;
   /** 仅允许只读访问的额外目录（例如本条来话下载到本机的钉钉附件目录）。 */
@@ -188,7 +189,7 @@ export class ChannelRuntime {
       }
     }
     const state = await waitIdle(connectionId);
-    const model = await applySessionProvider(connectionId, target.provider, state.model ?? connectionSnapshot(connectionId)?.state?.model, Boolean(images?.length), target.modelId);
+    const model = await applySessionProvider(connectionId, target.provider, state.model ?? connectionSnapshot(connectionId)?.state?.model, Boolean(images?.length), target.modelId, target.thinkingLevel);
     if (images?.length && model?.input && !model.input.includes("image")) {
       throw new Error("当前 Pi 模型不支持图片输入，请换成支持图片的模型后重新起草");
     }
@@ -584,7 +585,7 @@ export class ChannelRuntime {
 }
 
 /** 一次性只读会话的输入：规范进系统提示，用户消息只有数据。 */
-type IsolatedTurn = { cwd: string; readonly: boolean; systemPrompt: string; prompt: string; timeoutSecs?: number; provider?: string; modelId?: string };
+type IsolatedTurn = { cwd: string; readonly: boolean; systemPrompt: string; prompt: string; timeoutSecs?: number; provider?: string; modelId?: string; thinkingLevel?: string };
 export type IsolatedRunner = (turn: IsolatedTurn) => Promise<string>;
 
 /**
@@ -594,7 +595,7 @@ export type IsolatedRunner = (turn: IsolatedTurn) => Promise<string>;
 export async function isolatedTurn(turn: IsolatedTurn): Promise<string> {
   const connectionId = await workspaceTabs.openBackground(turn.cwd, { isolateModes: true });
   try {
-    if (turn.provider) await applySessionProvider(connectionId, turn.provider, connectionSnapshot(connectionId)?.state?.model, false, turn.modelId);
+    if (turn.provider || turn.thinkingLevel) await applySessionProvider(connectionId, turn.provider, connectionSnapshot(connectionId)?.state?.model, false, turn.modelId, turn.thinkingLevel);
     const roots = extraRootsOf(turn.cwd);
     if (roots.length) await setSessionRoots(roots, connectionId).catch((error) => console.warn("channel: extra roots not attached", error));
     if (turn.readonly && !(await armGuard(connectionId, turn.cwd, roots))) throw new Error("只读保护未就绪，已停止");

@@ -282,4 +282,57 @@ test("lazy multi-root checkout selecting only an extra root passes ownership che
   expect(f.finish).toHaveBeenCalledOnce();
 });
 
+test("waits for active review subagents before settling and applies configured sessionThinkingLevel", async () => {
+  let subagentRunning = true;
+  f.status.mockResolvedValue({
+    auth: { authenticated: true, ownerProfile: record.ownerProfile },
+    config: {
+      enabled: true,
+      sessionThinkingLevel: "high",
+      bindings: [{ id: record.bindingId, conversationId: record.conversationId, cwd: record.cwd, enabled: true, allowAutoDevelop: true }],
+    },
+  });
+  f.snapshot.mockImplementation(() => ({
+    connection: "online",
+    state,
+    transcript: { running: false },
+    statuses: {
+      "gui-workspace": JSON.stringify({ roots: [task.workspaces[1].worktree!.cwd, "/design"] }),
+      "gui-session-guard": JSON.stringify({ armed: true, level: "worktree" }),
+      "gui-channel-context": JSON.stringify({ armed: true }),
+      "gui-agents": JSON.stringify({ version: 1, active: subagentRunning ? [{ id: "a1", status: "running" }] : [], recent: [] }),
+    },
+  }));
+  f.request.mockImplementation(async (cmd: { type?: string }) => {
+    if (cmd.type === "get_state") return state;
+    if (cmd.type === "get_available_thinking_levels") return { levels: ["off", "low", "medium", "high"] };
+    return {};
+  });
+  f.prompt.mockImplementation(async () => {
+    // First settle happens while independent code-review subagent is still running: must NOT prematurely finish.
+    emit({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "已派出独立子 agent 做 code review，等待结果…" }] } });
+    emit({ type: "agent_settled", aborted: false });
+    await Promise.resolve();
+    expect(f.finish).not.toHaveBeenCalled();
+
+    // Once subagent completes and parent emits final answer, finish succeeds cleanly.
+    subagentRunning = false;
+    emit({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "CONFIDENCE: 0.95\nREPLY_ACTION: answer\n\n已完成修复并通过独立子 agent review。" }] } });
+    emit({ type: "agent_settled", aborted: false });
+    return { disposition: "started" };
+  });
+
+  await developRequest(record);
+  expect(f.request).toHaveBeenCalledWith({ type: "set_thinking_level", level: "high" }, expect.any(Number), "project-connection");
+  expect(f.finish).toHaveBeenCalledWith(
+    record.id,
+    record.draftRun,
+    task.sessionPath,
+    "已完成修复并通过独立子 agent review。",
+    0.95,
+    null,
+    [],
+  );
+});
+
 afterEach(() => { vi.useRealTimers(); useWorktreeProjects.setState(new Map(), true); });

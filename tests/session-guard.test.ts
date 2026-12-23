@@ -311,17 +311,55 @@ describe("registered guard", () => {
     expect(h.emit("tool_call", { toolName: "bash", input: {} }, root)).toBeUndefined()
   })
 
-  test("readRoots lets readonly and worktree sessions read inbound attachments without allowing writes there", async () => {
+  test("readRoots lets readonly sessions read inbound attachments while keeping readonly boundaries intact", async () => {
     const { root, outside } = project()
     const h = harness()
     await h.run({ level: "readonly", root, readRoots: [outside] }, root)
     expect(h.emit("tool_call", { toolName: "read", input: { path: join(outside, "passwd") } }, root)).toBeUndefined()
-    expect(h.emit("tool_call", { toolName: "git_archaeology", input: { op: "branches", fetch: true } }, root)).toMatchObject({ block: true })
-
-    await h.run({ level: "worktree", root, readRoots: [outside] }, root)
-    expect(h.emit("tool_call", { toolName: "read", input: { path: join(outside, "passwd") } }, root)).toBeUndefined()
     expect(h.emit("tool_call", { toolName: "write", input: { path: join(outside, "pwn.txt") } }, root)).toMatchObject({ block: true })
-    expect(h.emit("tool_call", { toolName: "gui_task", input: {} }, root)).toMatchObject({ block: true })
-    expect(h.emit("tool_call", { toolName: "bash", input: { command: "npm test" } }, root)).toBeUndefined()
+    expect(h.emit("tool_call", { toolName: "git_archaeology", input: { op: "branches", fetch: true } }, root)).toMatchObject({ block: true })
+  })
+
+  test("worktree mode activates all available tools with no restrictions while readonly still blocks non-readonly tools", async () => {
+    const { root, outside } = project()
+    const readonlyPolicy = { level: "readonly" as const, root, cwd: root }
+    const worktreePolicy = { level: "worktree" as const, root, cwd: root }
+
+    // Readonly draft sessions never allow subagents, write, browser, or computer-use tools.
+    expect(evaluateToolCall("spawn_agent", { task_name: "review", role: "verifier", context: "isolated", message: "review" }, readonlyPolicy).block).toBe(true)
+    expect(evaluateToolCall("wait_agent", {}, readonlyPolicy).block).toBe(true)
+    expect(evaluateToolCall("gui_task", {}, readonlyPolicy).block).toBe(true)
+
+    // Worktree dev sessions enable all registered tools and impose no restrictions.
+    const fullTools = ["read", "bash", "edit", "write", "grep", "find", "ls", "gui_task", "browser_open", "spawn_agent", "wait_agent", "web_search", "mcp__docs__search"]
+    const handlers = new Map<string, Handler>()
+    const commands = new Map<string, (args: string, ctx: any) => Promise<void>>()
+    let active = ["read", "edit", "write"]
+    const pi = {
+      registerCommand: (name: string, command: { handler: (args: string, ctx: any) => Promise<void> }) => commands.set(name, command.handler),
+      on: (name: string, handler: Handler) => handlers.set(name, handler),
+      getAllTools: () => fullTools.map((name) => ({ name })),
+      getActiveTools: () => [...active],
+      setActiveTools: (names: string[]) => { active = [...names] },
+    }
+    registerSessionGuard(pi as never)
+    const ctx = { cwd: root, waitForIdle: async () => {}, ui: { setStatus: () => {} } }
+    await commands.get(GUARD_COMMAND)!(JSON.stringify({ level: "worktree", root }), ctx)
+    expect(active).toEqual(fullTools)
+
+    for (const [toolName, input] of [
+      ["spawn_agent", { task_name: "code_review", role: "verifier", context: "isolated", message: "review diff" }],
+      ["spawn_agent", { task_name: "worker", role: "self", workspace: "branch", cwd: outside, tools: ["read", "edit", "gui_task"], message: "help" }],
+      ["wait_agent", { timeout_ms: 30_000 }],
+      ["gui_task", { goal: "open app" }],
+      ["browser_open", { url: "https://example.com" }],
+      ["web_search", { query: "chrome 69 mask-image" }],
+      ["mcp__docs__search", { q: "hbuilderx" }],
+      ["write", { path: join(outside, "notes.txt"), content: "ok" }],
+      ["bash", { command: "npm test" }],
+    ] as const) {
+      expect(evaluateToolCall(toolName, input, worktreePolicy)).toEqual({ block: false })
+      expect(handlers.get("tool_call")?.({ toolName, input }, ctx)).toBeUndefined()
+    }
   })
 })

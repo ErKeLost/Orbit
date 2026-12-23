@@ -37,6 +37,17 @@ async function withDevSlot<T>(task: () => Promise<T>): Promise<T> {
   }
 }
 
+function hasRunningSubagents(snapshot: ReturnType<typeof connectionSnapshot>): boolean {
+  const raw = snapshot?.statuses?.["gui-agents"];
+  if (!raw) return false;
+  try {
+    const parsed = JSON.parse(raw) as { active?: Array<{ status?: string }> };
+    return Array.isArray(parsed?.active) && parsed.active.some((node) => node.status === "running" || node.status === "queued");
+  } catch {
+    return false;
+  }
+}
+
 const developing = new Map<string, Promise<DingtalkRecord>>();
 
 export function developRequest(record: DingtalkRecord, publication?: DingtalkPublicationIntent, baseBranch?: string): Promise<DingtalkRecord> {
@@ -102,11 +113,11 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
     await attachTaskRoots(id, roots);
     ({ binding, config } = await liveBinding());
     ({ systemPrompt, message, images, skillPaths, readRoots } = await taskParts(record, binding, config, roots, context, task.workspaces));
-    const model = await applySessionProvider(id, config.sessionProvider, state.model, Boolean(images?.length), config.sessionModel);
+    const model = await applySessionProvider(id, config.sessionProvider, state.model, Boolean(images?.length), config.sessionModel, config.sessionThinkingLevel);
     if (images?.length && model?.input && !model.input.includes("image")) {
       throw new Error("当前开发模型不支持图片输入");
     }
-    // 给自动开发会话挂上 worktree 守卫：禁用 gui_task / browser_* / subagent / 写工作区共享经验，同时圈定任务工作树路径围栏。
+    // 给自动开发会话装上 worktree 模式：默认启用全部可用工具（无限制），并注入工作树任务上下文提示。
     await request({ type: "prompt", message: `/gui-session-guard ${JSON.stringify({ level: "worktree", root: cwd, roots, ...(readRoots?.length ? { readRoots } : {}) })}` }, 30_000, id);
     const guardRaw = connectionSnapshot(id)?.statuses?.["gui-session-guard"];
     const guardState = guardRaw ? (() => { try { return JSON.parse(guardRaw) as { armed?: boolean; level?: string }; } catch { return null; } })() : null;
@@ -141,7 +152,9 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
         if (event.type === "tool_execution_start" && event.toolName === "read" && typeof event.args?.path === "string") reads.add(event.args.path.replace(/^@/, "").replace(/\\/g, "/").replace(/^\.\//, ""));
         if (event.type === "message_end" && event.message?.role === "assistant") last = event.message;
         if (event.type === "agent_settled") {
-          if (event.aborted || last?.stopReason !== "stop") reject(new Error(last?.errorMessage || "本轮开发未完成，请查看开发会话"));
+          if (event.aborted) reject(new Error(last?.errorMessage || "本轮开发未完成，请查看开发会话"));
+          else if (last?.stopReason === "stop" && hasRunningSubagents(connectionSnapshot(id))) return;
+          else if (last?.stopReason !== "stop") reject(new Error(last?.errorMessage || "本轮开发未完成，请查看开发会话"));
           else resolve(messagePlainText(last));
         }
       });

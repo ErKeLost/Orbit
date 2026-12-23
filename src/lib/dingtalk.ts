@@ -93,6 +93,8 @@ export type DingtalkConfig = {
   /** Pi provider for DingTalk sessions. Empty uses the session's existing model selection. */
   sessionProvider?: string;
   sessionModel?: string;
+  /** Optional Effort / thinking level for DingTalk sessions (`off|minimal|low|medium|high|xhigh|max`). */
+  sessionThinkingLevel?: string;
   mode: DingtalkMode;
   replyStyle: "plain" | "quote";
   atSender: boolean;

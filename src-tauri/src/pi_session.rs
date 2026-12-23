@@ -373,7 +373,7 @@ pub(crate) fn channel_text_turn(app: &AppHandle, cwd: &str, system_prompt: &str,
     {
         let path = project(cwd)?;
         let runtime = RuntimePaths::resolve(app, &path)?;
-        run_channel_text(&runtime, &path, system_prompt, evidence, session, timeout, None)
+        run_channel_text(&runtime, &path, system_prompt, evidence, session, timeout, ChannelModelOptions::default())
     }
 }
 
@@ -386,7 +386,7 @@ pub(crate) fn host_draft_text_turn(
     evidence: &str,
     session: &Path,
     timeout: Duration,
-    selection: (&str, &str),
+    selection: (&str, &str, &str),
 ) -> Result<Option<String>, String> {
     #[cfg(mobile)]
     {
@@ -406,8 +406,9 @@ pub(crate) fn host_draft_text_turn(
         let (provider, model_id) = if selection.0.is_empty() {
             (defaults["defaultProvider"].as_str().unwrap_or_default(), defaults["defaultModel"].as_str().unwrap_or_default())
         } else {
-            selection
+            (selection.0, selection.1)
         };
+        let thinking_level = (!selection.2.trim().is_empty()).then_some(selection.2.trim());
         let catalog;
         let model = if provider.is_empty() {
             None
@@ -418,8 +419,15 @@ pub(crate) fn host_draft_text_turn(
                 .find(|id| model_id.is_empty() || *id == model_id)) else { return Ok(None) };
             Some((provider, id))
         };
-        run_channel_text(&runtime, &path, system_prompt, evidence, Some(session), timeout, model).map(Some)
+        run_channel_text(&runtime, &path, system_prompt, evidence, Some(session), timeout, ChannelModelOptions { model, thinking_level }).map(Some)
     }
+}
+
+#[cfg(desktop)]
+#[derive(Default)]
+struct ChannelModelOptions<'a> {
+    model: Option<(&'a str, &'a str)>,
+    thinking_level: Option<&'a str>,
 }
 
 #[cfg(desktop)]
@@ -430,15 +438,18 @@ fn run_channel_text(
     evidence: &str,
     session: Option<&Path>,
     timeout: Duration,
-    model: Option<(&str, &str)>,
+    options: ChannelModelOptions<'_>,
 ) -> Result<String, String> {
     let mut command = runtime.command();
     command.current_dir(path).args([
         "--print", "--no-extensions", "--no-skills", "--no-tools",
         "--no-context-files", "--system-prompt", system_prompt,
     ]);
-    if let Some((provider, model_id)) = model {
+    if let Some((provider, model_id)) = options.model {
         command.args(["--provider", provider, "--model", model_id]);
+    }
+    if let Some(level) = options.thinking_level.filter(|s| !s.is_empty()) {
+        command.args(["--thinking", level]);
     }
     if let Some(session) = session {
         command.arg("--session").arg(session);

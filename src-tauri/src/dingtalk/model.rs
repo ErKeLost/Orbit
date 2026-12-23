@@ -162,6 +162,9 @@ pub struct Config {
     /// Empty preserves provider-only selection from older configs.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub session_model: String,
+    /// Optional Effort / thinking level override for DingTalk sessions (`off|minimal|low|medium|high|xhigh|max`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub session_thinking_level: String,
     /// 默认直接发送；`draft` 让你确认草稿再发。
     pub mode: String,
     /// `plain` 普通消息；`quote` 引用原消息回复。
@@ -214,6 +217,7 @@ impl Default for Config {
             profile: String::new(),
             session_provider: String::new(),
             session_model: String::new(),
+            session_thinking_level: String::new(),
             mode: MODE_AUTO.into(),
             reply_style: "plain".into(),
             at_sender: true,
@@ -309,6 +313,15 @@ impl Config {
         } else {
             self.session_model.trim().to_owned()
         };
+        self.session_thinking_level = self.session_thinking_level.trim().to_ascii_lowercase();
+        if !self.session_thinking_level.is_empty()
+            && !matches!(
+                self.session_thinking_level.as_str(),
+                "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            )
+        {
+            return Err("思考强度只能是 off、minimal、low、medium、high、xhigh 或 max".into());
+        }
         self.context_messages = clamp(self.context_messages, 0, 30);
         self.context_before = clamp(self.context_before, 0, 20);
         self.context_after = clamp(self.context_after, 0, 10);
@@ -472,16 +485,18 @@ mod tests {
     }
     #[test]
     fn config_survives_a_json_round_trip_and_missing_fields() {
-        let config = Config { enabled: true, session_provider: "relay".into(), session_model: "model-a".into(), bindings: vec![binding("cidA")], ..Config::default() };
+        let config = Config { enabled: true, session_provider: "relay".into(), session_model: "model-a".into(), session_thinking_level: "high".into(), bindings: vec![binding("cidA")], ..Config::default() };
         let text = serde_json::to_string(&config).unwrap();
         assert!(text.contains(r#""sessionProvider":"relay""#));
         assert!(text.contains(r#""sessionModel":"model-a""#));
+        assert!(text.contains(r#""sessionThinkingLevel":"high""#));
         assert_eq!(serde_json::from_str::<Config>(&text).unwrap(), config);
         // 旧版本写下的文件缺字段：补默认，不是整份丢掉。
         let partial: Config = serde_json::from_str(r#"{"enabled":true,"bindings":[{"conversationId":"cidA","cwd":"/x"}]}"#).unwrap();
         assert!(partial.enabled);
         assert!(partial.session_provider.is_empty());
         assert!(partial.session_model.is_empty());
+        assert!(partial.session_thinking_level.is_empty());
         assert!(!partial.hindsight_personal);
         assert!(partial.junk_filter, "the draft agent may ignore abuse and spam unless the user turns the filter off");
         assert_eq!(partial.mode, MODE_AUTO);
