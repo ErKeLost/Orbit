@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.183
+
+- **钉钉群聊路由与基线分支决策彻底去硬编码词表、严格尊重「全部工具」配置（[`draft.ts`](src/features/dingtalk/model/draft.ts)、[`useDingtalkBridge.ts`](src/features/dingtalk/useDingtalkBridge.ts)、[`channelRuntime.ts`](src/features/channels/channelRuntime.ts)、[`channelTools.ts`](src/features/channels/channelTools.ts)、[`base_branch.rs`](src-tauri/src/dingtalk/engine/base_branch.rs)）**：
+  - **彻底删除硬编码复盘正则**：移除 `isRetrospectiveRequest` 与 `isChangeExplanationRequest` 写死正则及 `retrospective` 强截断路由，不再因消息出现「沉淀/复盘/总结」等词而擅自把已配置「全部工具」的群锁成只读。
+  - **全量工具恢复**：`widenConfiguredTools` 在快照未就绪时主动拉取 `/gui-tools`，并将全部可用工具（含 `bash`、`edit`、`write`、`git_archaeology`、`web_search`、`spawn_agent`、MCP 等）完整补回，不再仅恢复 8 个基础工具；同时更新全工具系统提示词，明确调研分析可自由使用工具、实际改代码提 MR 走 `develop` 独立工作树。
+  - **基线分支零中文词表化**：删除 `base_branch.rs` 中的 `has_default_cue`、`mentions_release_cue` 与 `text_cares_about_branch` 中文启发式词表，完全基于确定性 Git 真实分支、群显式配置与权威事实进行核验与回退，不再因口语提到「线上」「发版」误卡确认框。
+
 ## v1.0.182
 
 - **钉钉沉淀闭环升级：准入门禁 + 上线前 A/B 回归 Eval + 线上效用记分卡（[`eval.rs`](src-tauri/src/dingtalk/engine/eval.rs)、[`evolution.rs`](src-tauri/src/dingtalk/engine/evolution.rs)、[`memory.rs`](src-tauri/src/dingtalk/memory.rs)、[`engine.rs`](src-tauri/src/dingtalk/engine.rs)、[`curateMemory.ts`](src/features/dingtalk/model/curateMemory.ts)、[`DingtalkSkillEvolution.tsx`](src/features/settings/pages/DingtalkSkillEvolution.tsx)）**：
