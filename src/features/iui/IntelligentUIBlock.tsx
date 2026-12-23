@@ -42,7 +42,7 @@ function UiSegment({ code, streaming }: { code: string; streaming: boolean }) {
 function Diagnostics({ list }: { list: string[] }) {
   if (!list.length) return null;
   return (
-    <details className="text-2xs text-ink-3">
+    <details className="iui-diagnostics text-2xs text-ink-3">
       <summary className="cursor-pointer select-none">Intelligent UI 诊断（仅开发）· {list.length}</summary>
       <ul className="m-0 list-disc pl-5">
         {list.map((diagnostic, index) => (

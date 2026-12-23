@@ -29,8 +29,9 @@ describe("Intelligent UI 目录 ↔ 组件", () => {
       expect(() => {
         html = renderToStaticMarkup(createElement(UI_COMPONENTS[name], { key: name }));
       }, name).not.toThrow();
-      expect(html, name).not.toContain("undefined");
-      expect(html, name).not.toContain("NaN");
+      const visibleHtml = html.replace(/<script>[\s\S]*?<\/script>/g, "");
+      expect(visibleHtml, name).not.toContain("undefined");
+      expect(visibleHtml, name).not.toContain("NaN");
     }
   });
 
@@ -54,12 +55,27 @@ describe("Intelligent UI 目录 ↔ 组件", () => {
 });
 
 describe("接入聊天 Markdown", () => {
-  test("```ui 围栏不再走代码块外壳，而是 Intelligent UI 的块", () => {
+  test("```ui 围栏不再走代码块外壳，且拆到 .chat-markdown 之外避免样式穿透", () => {
     const html = renderToStaticMarkup(<Markdown content={"前文\n\n```ui\n<text>你好</text>\n```\n\n后文"} />);
     expect(html).not.toContain("markdown-code-shell");
     expect(html).toContain("iui-block");
     expect(html).toContain("前文");
     expect(html).toContain("后文");
+    // 顶层 ```ui 与前后 Markdown 段是兄弟节点，不嵌套在 .chat-markdown 里面。
+    expect(html).toContain('</div><div class="iui-block');
+    expect(html.match(/chat-markdown/g)).toHaveLength(2);
+  });
+
+  test("多系列 chart 自动渲染图例，单系列不冗余显示图例", () => {
+    const multi = renderToStaticMarkup(
+      <IntelligentUIFence code={'<chart type="line" data={[{ d: "5天", 穷游: 2, 舒适: 4 }]} x="d" y={["穷游", "舒适"]} />'} />,
+    );
+    expect(multi).toContain("穷游");
+    expect(multi).toContain("舒适");
+    const single = renderToStaticMarkup(
+      <IntelligentUIFence code={'<chart type="line" data={[{ d: "5天", v: 2 }]} x="d" y="v" />'} />,
+    );
+    expect(single).toMatch(/^<div[^>]*><svg/);
   });
 
   test("SVG 属性：模型写 strokeWidth，渲染出 stroke-width；事件 prop 保持 camelCase", () => {
@@ -95,6 +111,18 @@ describe("模型规范", () => {
     for (const name of catalogNames()) expect(spec, name).toContain(name);
     expect(spec).not.toContain("undefined");
     expect(spec).toContain("```ui");
+    // 枚举合法值与复合参数结构必须进规范，避免模型盲猜。
+    expect(spec).toContain("up|down|neutral");
+    expect(spec).toContain("primary|secondary|ghost|danger");
+    expect(spec).toContain("start|center|end|stretch");
+    expect(spec).toContain("[{ title, description }]");
+    expect(spec).toContain("[{ value, label, delta?, deltaTone? }]");
+    expect(spec).toContain("0-based index");
+    expect(spec).toContain("### Layout guidelines");
+    expect(spec).toContain("fmtCurrency");
+    expect(spec).toContain("<each ");
+    expect(spec).toContain("prompt:");
+    expect(spec).toContain("error:");
     // 刻意保持精简：语法模型本来就会，规范只教组件和默认值。
     expect(spec.length).toBeLessThan(16_000);
   });

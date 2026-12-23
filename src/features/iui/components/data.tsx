@@ -1,3 +1,4 @@
+import * as ShadcnProgress from "../../../components/ui/progress";
 import { entriesOf, num, text } from "./shared";
 
 /**
@@ -71,11 +72,11 @@ export function Chart({
   const showXLabels = rows.length <= 14;
   const barWidth = (plotW / rows.length) * (kind === "bar" ? 0.7 : 0.5);
 
-  return (
-    <svg viewBox={`0 0 ${W} ${H}`} width="100%" className={`block max-w-full ${className}`} role="img" aria-label="图表">
+  const svg = (
+    <svg viewBox={`0 0 ${W} ${H}`} width="100%" className={`block max-w-full ${series.length > 1 ? "" : className}`} role="img" aria-label="图表">
       {ticks.map((tick, index) => (
         <g key={index}>
-          <line x1={L} x2={W - R} y1={sy(tick)} y2={sy(tick)} stroke="var(--line)" stroke-width={1} />
+          <line x1={L} x2={W - R} y1={sy(tick)} y2={sy(tick)} stroke="var(--line)" strokeWidth={1} />
           <text x={L - 8} y={sy(tick) + 4} textAnchor="end" fontSize={11} fill="var(--ink-3)">
             {tickFormat(tick)}
           </text>
@@ -141,6 +142,20 @@ export function Chart({
         : null}
     </svg>
   );
+  if (series.length <= 1) return svg;
+  return (
+    <div className={`min-w-0 ${className}`}>
+      <div className="mb-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-2xs text-ink-2">
+        {series.map((entry) => (
+          <span key={entry.key} className="inline-flex items-center gap-1.5">
+            <span className="size-2 shrink-0 rounded-full" style={{ background: entry.color }} aria-hidden />
+            <span>{entry.key}</span>
+          </span>
+        ))}
+      </div>
+      {svg}
+    </div>
+  );
 }
 
 export function Metric({ value, label, delta, deltaTone, className = "" }: { value?: unknown; label?: unknown; delta?: unknown; deltaTone?: unknown; className?: string }) {
@@ -165,14 +180,13 @@ export function Metric({ value, label, delta, deltaTone, className = "" }: { val
   );
 }
 
-const PROGRESS_COLORS: Record<string, string> = { accent: "var(--accent)", positive: "var(--positive)", negative: "var(--negative)" };
+const PROGRESS_TONE: Record<string, string> = {
+  positive: "[&_[data-slot=progress-indicator]]:bg-positive",
+  negative: "[&_[data-slot=progress-indicator]]:bg-destructive",
+};
 
 export function Progress({ value, max = 100, tone = "accent", className = "" }: { value?: unknown; max?: unknown; tone?: unknown; className?: string }) {
   const full = num(max, 100) || 100;
   const percent = Math.max(0, Math.min(100, (num(value, 0) / full) * 100));
-  return (
-    <div className={`h-1.5 w-full overflow-hidden rounded-full bg-fill-strong ${className}`} role="progressbar" aria-valuenow={Math.round(percent)} aria-valuemin={0} aria-valuemax={100}>
-      <div className="h-full rounded-full transition-[width] duration-200" style={{ width: `${percent}%`, background: PROGRESS_COLORS[text(tone)] ?? PROGRESS_COLORS.accent }} />
-    </div>
-  );
+  return <ShadcnProgress.Progress value={Math.round(percent)} className={`${PROGRESS_TONE[text(tone)] ?? ""} ${className}`.trim() || undefined} />;
 }

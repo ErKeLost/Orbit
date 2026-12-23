@@ -217,4 +217,55 @@ const tips = [
 </figure>
 \`\`\``,
   },
+  {
+    id: "france-budget",
+    title: "法国旅游推演（卡片参数区、statgrid、each 动态明细、多系列图例、回发按钮）",
+    expect: ["参数设置", "¥41,062", "€5,727", "国际机票往返", "穷游", "舒适", "按此方案排行程"],
+    reject: ["Intelligent UI 诊断", "未知组件", "暂无数据"],
+    source: `按默认 **2 人 10 天** 估算，总计约 **¥4.1 万**。
+
+\`\`\`ui
+:::js
+const [days, setDays] = useState(10)
+const [people, setPeople] = useState(2)
+const [shop, setShop] = useState(2000)
+const [hotel, setHotel] = useState("mid")
+const hotelNight = hotel === "eco" ? 700 : hotel === "mid" ? 1290 : 2600
+const total = 11000 + 1900 + 200 + 359 + Math.round(hotelNight * (days - 1)) + 860 * days + 803 + 2581 + shop * people + 9
+const items = [
+  { name: "国际机票往返", cost: 11000 },
+  { name: "住宿", cost: Math.round(hotelNight * (days - 1)) },
+  { name: "购物", cost: shop * people },
+]
+const curve = [5, 7, 10, 14].map((d) => ({ 天数: d + "天", 穷游: +(d * 0.25).toFixed(1), 舒适: +(d * 0.42).toFixed(1) }))
+:::
+
+<card title="参数设置">
+  <grid cols={2}>
+    <stepper value={days} min={3} max={21} onChange={setDays} label="天数" />
+    <stepper value={people} min={1} max={8} onChange={setPeople} label="人数" />
+    <select value={hotel} options={[{ value: "eco", label: "经济" }, { value: "mid", label: "舒适 3★" }, { value: "lux", label: "豪华 5★" }]} onChange={setHotel} label="住宿档次" />
+    <input type="number" value={shop} onChange={setShop} label="人均购物（元）" error={shop < 0 ? "不能为负数" : ""} />
+  </grid>
+</card>
+
+<statgrid items={[{ value: fmtCurrency(total), label: "合计" }, { value: fmtCurrency(Math.round(total / people)), label: "人均" }, { value: fmtCurrency(Math.round(total / 7.17), "EUR"), label: "折合欧元" }]} />
+
+<card title="重点支出">
+  <grid cols={3}>
+    <each items={items} as="row">
+      <metric value={fmtCurrency(row.cost)} label={row.name} />
+    </each>
+  </grid>
+</card>
+
+<card title="不同天数趋势（万元）">
+  <chart type="line" data={curve} x="天数" y={["穷游", "舒适"]} height={180} />
+</card>
+
+<box row justify="end">
+  <button variant="primary" prompt={"按 " + days + " 天、" + people + " 人、总预算 " + fmtCurrency(total) + " 生成法国每日行程"}>按此方案排行程</button>
+</box>
+\`\`\``,
+  },
 ];

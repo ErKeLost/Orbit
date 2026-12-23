@@ -4,6 +4,12 @@
  * strengths). Nothing here introduces a color Orbit does not already use.
  */
 
+@layer base {
+  [data-slot] {
+    border-color: var(--border);
+  }
+}
+
 :root {
   /*
    * 文件 / 引用 chip 的强调色。设计上它一直是「主题的强调色」（`PathChip` 的

@@ -267,6 +267,7 @@ export const COMPONENT_EXAMPLES: Record<string, string> = {
   scroll: `<scroll><badge>一</badge><badge>二</badge><badge>三</badge><badge>四</badge><badge>五</badge><badge>六</badge><badge>七</badge><badge>八</badge></scroll>`,
   divider: `<text>上方</text>\n<divider />\n<text tone="muted">下方</text>`,
   spacer: `<box row><text>左</text><spacer /><text>右</text></box>`,
+  each: `<grid cols={3}><each items={["巴黎", "里昂", "尼斯"]} as="city" index="i"><card title={(i + 1) + ". " + city}><text tone="muted">动态列表项</text></card></each></grid>`,
   card: `<card title="标题">surface 底、边线、圆角；零属性就是这样。</card>`,
   tabs: `<tabs><tab label="概览"><text>第一个默认选中</text></tab><tab label="明细"><text>第二页</text></tab><tab label="设置"><text>第三页</text></tab></tabs>`,
   tab: `<tabs><tab label="一"><text>第一页</text></tab><tab label="二"><text>第二页</text></tab></tabs>`,

@@ -13,6 +13,40 @@ import type { UiNode } from "../parse";
  */
 
 const SVG_TAGS = new Set(["svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon", "svgtext"]);
+const MAX_EACH_ITEMS = 200;
+
+function renderEach(node: Extract<UiNode, { kind: "element" }>, key: number, env: Env, diagnostics: string[]): ReactNode {
+  const itemsAttr = node.attrs.items;
+  let list: unknown[] = [];
+  if (itemsAttr?.type === "expr") {
+    try {
+      const value = evaluateExpression(itemsAttr.source, env);
+      if (Array.isArray(value)) list = value;
+    } catch (error) {
+      diagnostics.push(`each.items={${itemsAttr.source}}：${(error as Error).message}`);
+      return null;
+    }
+  }
+  if (!list.length) return null;
+  if (list.length > MAX_EACH_ITEMS) {
+    diagnostics.push(`each 超过上限（${MAX_EACH_ITEMS} 项），已截断`);
+    list = list.slice(0, MAX_EACH_ITEMS);
+  }
+  const asAttr = node.attrs.as;
+  const indexAttr = node.attrs.index;
+  const asName = asAttr?.type === "string" && asAttr.value.trim() ? asAttr.value.trim() : "item";
+  const indexName = indexAttr?.type === "string" && indexAttr.value.trim() ? indexAttr.value.trim() : "index";
+  return (
+    <Fragment key={key}>
+      {list.map((entry, idx) => {
+        const itemEnv: Env = Object.create(env);
+        itemEnv[asName] = entry;
+        itemEnv[indexName] = idx;
+        return <Fragment key={idx}>{childNodes(node.children, itemEnv, diagnostics)}</Fragment>;
+      })}
+    </Fragment>
+  );
+}
 
 function collapse(value: string): string {
   return value.replace(/\s+/g, " ");
@@ -125,9 +159,10 @@ function childNodes(children: UiNode[], env: Env, diagnostics: string[]): ReactN
 }
 
 function renderElement(node: Extract<UiNode, { kind: "element" }>, key: number, env: Env, diagnostics: string[]): ReactNode {
+  if (node.name === "each") return renderEach(node, key, env, diagnostics);
   const spec = CATALOG[node.name];
   const Component = UI_COMPONENTS[node.name];
-  const props: Record<string, unknown> = { key };
+  const props: Record<string, unknown> = {};
   const svg = SVG_TAGS.has(node.name);
   for (const [rawName, attr] of Object.entries(node.attrs)) {
     // 组件 prop 保留模型写的 camelCase（`onChange`）；SVG 属性归一化成 kebab（`strokeWidth` → `stroke-width`）。
@@ -161,7 +196,7 @@ function renderElement(node: Extract<UiNode, { kind: "element" }>, key: number, 
     );
   }
   if (node.incomplete) props["data-streaming"] = "";
-  return kind === "none" ? <Component {...props} /> : <Component {...props}>{children}</Component>;
+  return kind === "none" ? <Component key={key} {...props} /> : <Component key={key} {...props}>{children}</Component>;
 }
 
 function renderNode(node: UiNode, key: number, env: Env, diagnostics: string[]): ReactNode {

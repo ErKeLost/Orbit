@@ -1,13 +1,16 @@
-import type { ReactNode } from "react";
-import { Markdown } from "../../../components/Markdown";
+import type { CSSProperties, ReactNode } from "react";
 import { CircleCheckIcon, InfoIcon, OctagonAlertIcon, TriangleAlertIcon } from "lucide-react";
-import { bool, num, px, softStyle, text, toneStyle, toneVar } from "./shared";
+import { Markdown } from "../../../components/Markdown";
+import * as ShadcnAlert from "../../../components/ui/alert";
+import * as ShadcnBadge from "../../../components/ui/badge";
+import * as ShadcnCard from "../../../components/ui/card";
+import * as ShadcnKbd from "../../../components/ui/kbd";
+import * as ShadcnSeparator from "../../../components/ui/separator";
+import { bool, num, px, text, toneStyle } from "./shared";
 
 /**
  * 布局 / 容器 / 文字三组原语（标签页与折叠面板见 panels.tsx）。
- *
- * 契约：一个属性都不传也要好看。所以每个组件的 class 都写全了默认外观，props 只
- * 覆盖它明确提到的部分；模型不写 `gap`，拿到的就是 12，不写 `tone`，拿到的就是正文色。
+ * 容器与语义块直接复用原生 shadcn `base-mira` 组件（Card / Separator / Alert / Badge / Kbd）。
  * --------------------------------------------------------------- layout */
 
 const ALIGN: Record<string, string> = { start: "items-start", center: "items-center", end: "items-end", stretch: "items-stretch" };
@@ -34,7 +37,7 @@ export function Box({
   wrap?: unknown;
   grow?: unknown;
   className?: string;
-  style?: React.CSSProperties;
+  style?: CSSProperties;
 }) {
   const direction = bool(row) ? "flex-row" : "flex-col";
   const alignItems = ALIGN[text(align)] ?? (bool(row) ? "items-center" : "items-stretch");
@@ -77,7 +80,7 @@ export function Scroll({ children, className = "" }: { children?: ReactNode; cla
 }
 
 export function Divider({ className = "" }: { className?: string }) {
-  return <hr className={`my-3 w-full border-0 border-t border-line ${className}`} />;
+  return <ShadcnSeparator.Separator className={className || undefined} />;
 }
 
 export function Spacer({ size }: { size?: unknown }) {
@@ -85,15 +88,28 @@ export function Spacer({ size }: { size?: unknown }) {
   return <div className={fixed ? "" : "flex-1"} style={fixed ? { height: fixed } : undefined} aria-hidden />;
 }
 
+/** 占位组件：真实循环在 `UiNodes.tsx` 按作用域展开，这里保证目录 1:1 映射与零属性渲染安全。 */
+export function Each({ children }: { children?: ReactNode }) {
+  return <>{children}</>;
+}
+
 /* ------------------------------------------------------------ container */
 
 export function Card({ children, title, pad = 16, className = "" }: { children?: ReactNode; title?: unknown; pad?: unknown; className?: string }) {
   const heading = text(title);
+  const spacing = px(pad);
   return (
-    <section className={`min-w-0 rounded-lg border border-line bg-surface-card ${className}`} style={{ padding: px(pad) ?? 16 }}>
-      {heading ? <h4 className="mb-2.5 text-sm font-semibold leading-5 text-ink-1">{heading}</h4> : null}
-      {children}
-    </section>
+    <ShadcnCard.Card
+      className={className || undefined}
+      style={spacing !== undefined && spacing !== 16 ? ({ "--card-spacing": `${spacing}px` } as CSSProperties) : undefined}
+    >
+      {heading ? (
+        <ShadcnCard.CardHeader>
+          <ShadcnCard.CardTitle>{heading}</ShadcnCard.CardTitle>
+        </ShadcnCard.CardHeader>
+      ) : null}
+      <ShadcnCard.CardContent>{children}</ShadcnCard.CardContent>
+    </ShadcnCard.Card>
   );
 }
 
@@ -140,57 +156,55 @@ export function Md({ children }: { children?: ReactNode }) {
 }
 
 const CALLOUT = {
-  info: { Icon: InfoIcon, color: "var(--accent)" },
-  success: { Icon: CircleCheckIcon, color: "var(--positive)" },
-  warning: { Icon: TriangleAlertIcon, color: "var(--warning)" },
-  danger: { Icon: OctagonAlertIcon, color: "var(--negative)" },
+  info: { Icon: InfoIcon, variant: "default" as const, iconClass: "text-accent-ink" },
+  success: { Icon: CircleCheckIcon, variant: "default" as const, iconClass: "text-positive" },
+  warning: { Icon: TriangleAlertIcon, variant: "default" as const, iconClass: "text-warning" },
+  danger: { Icon: OctagonAlertIcon, variant: "destructive" as const, iconClass: "" },
 };
 
 export function Callout({ children, tone = "info", title }: { children?: ReactNode; tone?: unknown; title?: unknown }) {
   const preset = CALLOUT[text(tone) as keyof typeof CALLOUT] ?? CALLOUT.info;
   const heading = text(title);
   return (
-    <div className="flex min-w-0 gap-2.5 rounded-lg border border-line bg-surface-card px-3.5 py-3 text-sm leading-5 text-ink-1" style={{ borderLeft: `3px solid ${preset.color}` }}>
-      <preset.Icon size={16} className="mt-0.5 shrink-0" style={{ color: preset.color }} aria-hidden />
-      <div className="min-w-0 flex-1 [&_p]:my-1 [&_ul]:my-1">
-        {heading ? <div className="font-semibold">{heading}</div> : null}
-        {children}
-      </div>
-    </div>
+    <ShadcnAlert.Alert variant={preset.variant}>
+      <preset.Icon className={preset.iconClass || undefined} aria-hidden />
+      {heading ? <ShadcnAlert.AlertTitle>{heading}</ShadcnAlert.AlertTitle> : null}
+      <ShadcnAlert.AlertDescription>{children}</ShadcnAlert.AlertDescription>
+    </ShadcnAlert.Alert>
   );
 }
 
+const BADGE_VARIANT: Record<string, "default" | "secondary" | "destructive" | "outline"> = {
+  default: "secondary",
+  accent: "default",
+  positive: "outline",
+  negative: "destructive",
+};
+
 export function Badge({ children, tone = "default", className = "" }: { children?: ReactNode; tone?: unknown; className?: string }) {
   const key = text(tone);
-  const colored = key !== "default";
   return (
-    <span
-      className={`inline-flex max-w-full items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 text-2xs leading-4 ${className}`}
-      style={{
-        ...(colored ? softStyle(tone) : { background: "var(--fill-weak)" }),
-        ...(colored ? toneStyle(tone) : { color: "var(--ink-2)" }),
-        borderColor: colored ? `color-mix(in srgb, ${toneVar(tone)} 35%, transparent)` : "var(--line)",
-      }}
+    <ShadcnBadge.Badge
+      variant={BADGE_VARIANT[key] ?? "secondary"}
+      className={`${key === "positive" ? "border-positive/35 text-positive" : ""} ${className}`.trim() || undefined}
     >
       {children}
-    </span>
+    </ShadcnBadge.Badge>
   );
 }
 
 export function Kbd({ children }: { children?: ReactNode }) {
-  return (
-    <kbd className="inline-flex min-w-5 items-center justify-center rounded-[5px] border border-line bg-surface-card px-1.5 font-mono text-2xs leading-5 text-ink-2" style={{ borderBottomWidth: 2 }}>
-      {children}
-    </kbd>
-  );
+  return <ShadcnKbd.Kbd>{children}</ShadcnKbd.Kbd>;
 }
 
 export function Figure({ children, caption }: { children?: ReactNode; caption?: unknown }) {
   const note = text(caption);
   return (
     <figure className="min-w-0">
-      <div className="rounded-lg border border-line bg-surface-card p-4">{children}</div>
-      {note ? <figcaption className="mt-1.5 text-center text-2xs text-ink-3">{note}</figcaption> : null}
+      <ShadcnCard.Card>
+        <ShadcnCard.CardContent>{children}</ShadcnCard.CardContent>
+      </ShadcnCard.Card>
+      {note ? <figcaption className="mt-1.5 text-center text-2xs text-muted-foreground">{note}</figcaption> : null}
     </figure>
   );
 }

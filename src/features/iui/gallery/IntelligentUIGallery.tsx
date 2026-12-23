@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { Button } from "../../../shared/ui/controls";
+import { toast } from "../../../shared/ui/toast";
 import { useWorkspace } from "../../../lib/store";
+import { IuiActionProvider } from "../action";
 import { CATALOG, COMPONENT_CATEGORIES, catalogNames, type ComponentCategory } from "../catalog";
 import { ANSWER_EXAMPLES, COMPONENT_EXAMPLES, type GalleryExample } from "./examples";
 import { IntelligentUIBlock, IntelligentUIFence } from "../IntelligentUIBlock";
@@ -16,6 +18,7 @@ export function IntelligentUIGallery() {
   const [showSpec, setShowSpec] = useState(false);
   const categories = Object.keys(COMPONENT_CATEGORIES) as ComponentCategory[];
   return (
+    <IuiActionProvider onPrompt={(prompt) => toast.info(`将发送给 Agent：${prompt}`)}>
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <header className="flex items-start gap-3 border-b border-line px-6 py-4">
         <div className="min-w-0 flex-1">
@@ -74,6 +77,7 @@ export function IntelligentUIGallery() {
         ))}
       </div>
     </div>
+    </IuiActionProvider>
   );
 }
 

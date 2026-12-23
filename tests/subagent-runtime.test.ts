@@ -717,4 +717,67 @@ describe("agent addressing and lifecycle", () => {
     expect(await until(() => snapshots.some((snapshot) => snapshot.active.some((agent) => agent.status === "running")))).toBe(true)
     expect(started.agent.sessionPath).toMatch(/[\\/]subagents[\\/]/)
   })
+
+  test("keeps thinking_delta isolated from streamingText and clears thinking on tool-only message_end", () => {
+    const streams: Array<{ streamingThinking: string | undefined; streamingText: string | undefined } | null> = []
+    const runtime = new SubagentRuntime("parent", () => {}, undefined, {
+      onStreamUpdate: (stream) => streams.push(stream ? { streamingThinking: stream.streamingThinking, streamingText: stream.streamingText } : null),
+    })
+    runtimes.push(runtime)
+
+    const node: AgentNode = {
+      id: "agent-stream-test",
+      path: "/root/code_review",
+      parentId: null,
+      name: "code_review",
+      task: "review",
+      status: "running",
+      summary: "",
+      startedAt: Date.now(),
+      turn: 1,
+      childrenIds: [],
+    }
+    const handle = {
+      output: "",
+      lastProgress: "",
+      streamingText: "",
+      streamingThinking: "",
+      liveEntries: [],
+    }
+    // 挂入内部表并设为当前观察目标，验证 handleEvent 实时流隔离与清理行为。
+    const internal = runtime as unknown as {
+      nodes: Map<string, AgentNode>
+      children: Map<string, typeof handle>
+      handleEvent: (n: AgentNode, h: typeof handle, e: Record<string, unknown>) => void
+    }
+    internal.nodes.set(node.id, node)
+    internal.children.set(node.id, handle)
+    runtime.watchStream(node.id)
+    streams.length = 0
+
+    internal.handleEvent(node, handle, {
+      type: "message_update",
+      assistantMessageEvent: { type: "thinking_delta", delta: "先检查 SVG 几何参数" },
+    })
+    expect(handle.streamingThinking).toBe("先检查 SVG 几何参数")
+    expect(handle.streamingText).toBe("")
+
+    internal.handleEvent(node, handle, {
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "审查完成，无阻塞问题。" },
+    })
+    expect(handle.streamingThinking).toBe("先检查 SVG 几何参数")
+    expect(handle.streamingText).toBe("审查完成，无阻塞问题。")
+
+    // 工具调用轮没有 text 内容时，message_end 必须清空 streamingThinking 并立即推送给侧栏。
+    handle.streamingText = ""
+    streams.length = 0
+    internal.handleEvent(node, handle, {
+      type: "message_end",
+      message: { role: "assistant", content: [{ type: "thinking", thinking: "先检查 SVG 几何参数" }, { type: "toolCall", id: "t1", name: "bash" }] },
+    })
+    expect(handle.streamingThinking).toBe("")
+    expect(handle.streamingText).toBe("")
+    expect(streams.at(-1)).toEqual({ streamingThinking: undefined, streamingText: undefined })
+  })
 })

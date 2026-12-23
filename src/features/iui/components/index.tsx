@@ -4,7 +4,7 @@ import { Button, ButtonGroup, Checkbox, Input, Radio, Select, Slider, Stepper, T
 import { Chart, Metric, Progress } from "./data";
 import { Brand, Circle, Ellipse, G, Icon, Image, Line, Path, Polygon, Polyline, Rect, Svg, SvgText } from "./media";
 import { Collapse, Pager, Tab, Tabs } from "./panels";
-import { Badge, Callout, Card, Columns, Divider, Grid, Box, Kbd, Md, Scroll, Spacer, Text, Figure } from "./primitives";
+import { Badge, Box, Callout, Card, Columns, Divider, Each, Figure, Grid, Kbd, Md, Scroll, Spacer, Text } from "./primitives";
 
 /**
  * 标签名 → React 组件。和 `catalog.ts` 的键一一对应；渲染器对目录里有、这里没有的
@@ -21,6 +21,7 @@ export const UI_COMPONENTS: Record<string, ComponentType<any>> = {
   scroll: Scroll,
   divider: Divider,
   spacer: Spacer,
+  each: Each,
   card: Card,
   tabs: Tabs,
   tab: Tab,

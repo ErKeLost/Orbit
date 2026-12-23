@@ -19,6 +19,7 @@ import { Popover } from "../../shared/ui/Popover";
 import { toast } from "../../shared/ui/toast";
 import { CursorMagicSelection, DashboardSquare, Globe, ImagePlus, Sparkles, Ungroup, Plus } from "../../shared/ui/icons";
 import { ADD_NOTE_TO_CHAT_EVENT, appendNoteReference, type NoteComposerCard } from "../notes/notes";
+import { IUI_PROMPT_EVENT, type IuiPromptDetail } from "../iui/action";
 import { ModelPicker } from "./ModelPicker";
 import { MessageQueueView } from "./MessageQueueView";
 import { ComposerTasks } from "./TaskList";
@@ -483,6 +484,35 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
     },
     [canStartConnection, mentionLabels, online, onSubmitted, owner, quote, running, scopeCwd, scopeMode, target, workspace],
   );
+
+  // Intelligent UI 的 `<button prompt={...}>`：把用户调好参数后的指令送回当前会话。
+  // 空闲且无未发草稿时直接发送；若用户正在输入或会话忙碌/离线，则安全填入草稿并聚焦。
+  useEffect(() => {
+    if (!visible) return;
+    const onPrompt = (event: Event) => {
+      const detail = (event as CustomEvent<IuiPromptDetail>).detail;
+      const text = detail?.prompt?.trim();
+      if (!text) return;
+      const myPane = boxRef.current?.closest("[data-chat-pane]");
+      const srcPane = detail.source?.closest("[data-chat-pane]");
+      if (srcPane) {
+        if (srcPane !== myPane) return;
+      } else if (paneId !== notePane) {
+        return;
+      }
+      const existing = readComposerDraft(owner.key);
+      if (detail.submit !== false && sendable && !running && !existing.text.trim() && existing.attachments.length === 0) {
+        updateComposerDraft(owner.key, (draft) => ({ ...draft, text }));
+        void submit(sendBehavior(false, steerMode));
+        return;
+      }
+      const next = existing.text.trim() ? `${existing.text.trimEnd()}\n${text}` : text;
+      draftRef.current?.setText(next, next.length);
+      draftRef.current?.element()?.focus();
+    };
+    window.addEventListener(IUI_PROMPT_EVENT, onPrompt);
+    return () => window.removeEventListener(IUI_PROMPT_EVENT, onPrompt);
+  }, [notePane, owner.key, paneId, running, sendable, steerMode, submit, visible]);
 
   /** 把草稿交给 Pi 的扩展命令续写；结果由 `gui-suggest` 的 status 回来。 */
   const requestSuggestion = useCallback(

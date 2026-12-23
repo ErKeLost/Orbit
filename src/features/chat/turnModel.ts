@@ -72,10 +72,12 @@ function contentParts(message: PiMessage): Part[] {
 }
 
 export function userText(message: PiMessage) {
-  return contentParts(message)
+  const joined = contentParts(message)
     .flatMap((part) => (part.type === "text" && part.text ? [withoutRuntimeImageNotes(part.text)] : []))
     .join("\n")
     .trim();
+  // 子 agent 初始任务自带 `Message Type: NEW_TASK ... Payload:` 协议头，在气泡里剥掉机器信封只留真实任务正文。
+  return /^Message Type:\s*/.test(joined) ? stripAgentEnvelope(joined) : joined;
 }
 
 /** 用户消息里的附件：保留 part 本身，由渲染层决定走 base64 还是落盘路径。 */
@@ -148,7 +150,7 @@ export function workCategory(name: string): WorkCategory {
  * machine framing, not prose. The fold shows the payload it wraps, because the
  * activity row directly above it already names the worker and its status.
  */
-const ENVELOPE_KEYS = /^(Message Type|Task name|Sender|Status|Payload|Error):/
+const ENVELOPE_KEYS = /^(Message Type|Task name|Sender|Role|Worktree|Status|Payload|Error):/
 
 function stripAgentEnvelope(text: string) {
   const lines = text.split("\n");

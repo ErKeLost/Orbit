@@ -53,6 +53,26 @@
   --elevation-menu: 0 12px 32px rgb(0 0 0 / 0.45), 0 1px 0
     color-mix(in srgb, var(--color-content) 7%, transparent) inset;
   --elevation-dialog: 0 24px 64px rgb(0 0 0 / 0.55);
+
+  /* shadcn/ui semantic variables, live-mapped to Orbit tokens so light/dark,
+     custom accent, and workspace themes propagate automatically. */
+  --background: var(--surface-canvas);
+  --foreground: var(--ink-1);
+  --card: var(--surface-card);
+  --card-foreground: var(--ink-1);
+  --popover: var(--surface-overlay);
+  --popover-foreground: var(--ink-1);
+  --primary: var(--ink-1);
+  --primary-foreground: var(--surface-canvas);
+  --secondary: var(--surface-raised);
+  --secondary-foreground: var(--ink-1);
+  --muted: var(--surface-raised);
+  --muted-foreground: var(--ink-3);
+  --destructive: var(--negative);
+  --destructive-foreground: #ffffff;
+  --border: var(--line);
+  --input: color-mix(in srgb, var(--ink-1) 16%, var(--surface-canvas));
+  --ring: var(--color-accent);
 }
 
 @theme static {
@@ -198,6 +218,25 @@
   --color-negative: var(--negative);
   --color-warning: var(--warning);
   --color-danger: var(--negative);
+
+  /* shadcn/ui Tailwind v4 color tokens */
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
 }
 
 html.theme-light {

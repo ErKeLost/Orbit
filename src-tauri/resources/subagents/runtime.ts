@@ -555,12 +555,15 @@ export class SubagentRuntime {
       const updateType = typeof update?.type === "string" ? update.type : ""
       const channel = updateType.split("_", 1)[0]
       if (channel !== "text" && channel !== "thinking") return
-      if (updateType.endsWith("_start")) handle.streamingText = ""
-      if (updateType.endsWith("_delta") && typeof update?.delta === "string") handle.streamingText += update.delta
-      if (updateType.endsWith("_end") && typeof update?.content === "string") handle.streamingText = update.content
-      if (update?.type === "thinking_start") handle.streamingThinking = ""
-      if (update?.type === "thinking_delta" && typeof update.delta === "string") handle.streamingThinking += update.delta
-      if (update?.type === "thinking_end" && typeof update.content === "string") handle.streamingThinking = update.content
+      if (channel === "text") {
+        if (updateType === "text_start") handle.streamingText = ""
+        if (updateType === "text_delta" && typeof update?.delta === "string") handle.streamingText += update.delta
+        if (updateType === "text_end" && typeof update?.content === "string") handle.streamingText = update.content
+      } else {
+        if (updateType === "thinking_start") handle.streamingThinking = ""
+        if (updateType === "thinking_delta" && typeof update?.delta === "string") handle.streamingThinking += update.delta
+        if (updateType === "thinking_end" && typeof update?.content === "string") handle.streamingThinking = update.content
+      }
       const text = handle.streamingText || handle.streamingThinking
       if (text.trim()) {
         handle.lastProgress = safeSummary(text)
@@ -602,19 +605,25 @@ export class SubagentRuntime {
       // useful as a live summary for the parent activity row.
       if (type === "message_end" && message?.role !== "assistant") return
       const text = textFromMessage(event.message)
+      const hadStreaming = Boolean(handle.streamingText || handle.streamingThinking)
+      if (type === "message_end") {
+        handle.streamingText = ""
+        handle.streamingThinking = ""
+      }
       if (text) {
         handle.output = text
         handle.lastProgress = safeSummary(text)
         this.update(node.id, { summary: handle.lastProgress })
         if (type === "message_end") {
-          handle.streamingText = ""
-          handle.streamingThinking = ""
           this.pushLiveEntry(node.id, handle, {
             kind: "text",
             timestamp: Date.now(),
             text: text.slice(0, 4000),
           }, true)
         }
+      } else if (type === "message_end" && hadStreaming) {
+        // 工具调用轮没有正文输出：立即把已清空的 streamingThinking 推送到侧栏，避免旧思考残留在工具执行期间。
+        this.emitStream(node.id, true)
       }
       if (event.message && typeof event.message === "object") {
         const usage = (event.message as { usage?: unknown }).usage

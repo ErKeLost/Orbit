@@ -495,6 +495,46 @@ const OBJECT_FN = Object.freeze({
 });
 /** 内置函数对象：成员读取时放行它们自己的属性。 */
 const BUILTIN_FNS = new Set<unknown>([NUMBER_FN, STRING_FN, BOOLEAN_FN, ARRAY_FN]);
+const CURRENCY_SYMBOLS: Record<string, string> = {
+  CNY: "¥",
+  RMB: "¥",
+  JPY: "¥",
+  USD: "$",
+  EUR: "€",
+  GBP: "£",
+  HKD: "HK$",
+  TWD: "NT$",
+  KRW: "₩",
+};
+
+function formatNumberValue(raw: Value, rawDigits?: Value): string {
+  const n = numeric(raw, "fmtNumber");
+  if (!Number.isFinite(n)) return "—";
+  const digits = rawDigits === undefined ? undefined : Math.max(0, Math.min(8, Math.round(numeric(rawDigits, "digits"))));
+  return new Intl.NumberFormat(
+    "en-US",
+    digits === undefined ? { maximumFractionDigits: 2 } : { minimumFractionDigits: digits, maximumFractionDigits: digits },
+  ).format(n);
+}
+
+const FMT_NUMBER: HostFn = (args) => formatNumberValue(args[0], args[1]);
+const FMT_CURRENCY: HostFn = (args) => {
+  const n = numeric(args[0], "fmtCurrency");
+  if (!Number.isFinite(n)) return "—";
+  const unit = args[1] === undefined ? "CNY" : toStringValue(args[1]).trim() || "CNY";
+  const digits = args[2] === undefined ? 0 : Math.max(0, Math.min(4, Math.round(numeric(args[2], "digits"))));
+  const symbol = CURRENCY_SYMBOLS[unit.toUpperCase()] ?? unit;
+  const sign = n < 0 ? "−" : "";
+  const formatted = formatNumberValue(Math.abs(n), digits);
+  return `${sign}${symbol}${formatted}`;
+};
+const FMT_PERCENT: HostFn = (args) => {
+  const n = numeric(args[0], "fmtPercent");
+  if (!Number.isFinite(n)) return "—";
+  const digits = args[1] === undefined ? 0 : Math.max(0, Math.min(4, Math.round(numeric(args[1], "digits"))));
+  return `${formatNumberValue(n * 100, digits)}%`;
+};
+
 const BUILTINS: Env = Object.freeze({
   Math: MATH,
   Infinity,
@@ -509,6 +549,9 @@ const BUILTINS: Env = Object.freeze({
   parseFloat: PARSE_FLOAT,
   isNaN: (args: Value[]) => Number.isNaN(Number(args[0])),
   isFinite: (args: Value[]) => Number.isFinite(Number(args[0])),
+  fmtNumber: FMT_NUMBER,
+  fmtCurrency: FMT_CURRENCY,
+  fmtPercent: FMT_PERCENT,
 });
 
 interface Budget {

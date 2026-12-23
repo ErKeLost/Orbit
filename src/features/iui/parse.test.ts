@@ -24,6 +24,11 @@ describe("splitUiSource", () => {
     expect(segments[0]).toMatchObject({ kind: "markdown", value: "```js\nconst a = 1\n```\n" });
     expect(segments[1]).toEqual({ kind: "ui", code: "<text>x</text>", closed: true });
   });
+
+  test("嵌在外层代码块里的 ```ui 不会被误切出来", () => {
+    const src = "````markdown\n```ui\n<text>demo</text>\n```\n````";
+    expect(splitUiSource(src)).toEqual([{ kind: "markdown", value: src }]);
+  });
 });
 
 describe("parseUiBlock", () => {

@@ -143,6 +143,18 @@ export const CATALOG: Record<string, ComponentSpec> = {
   },
   divider: { name: "divider", category: "layout", description: "一条细分割线。", summary: "Hairline divider.", children: "none", props: {} },
   spacer: { name: "spacer", category: "layout", description: "弹性空隙。", summary: "Flexible empty space.", children: "none", props: { size: p("number", "fixed height in px") } },
+  each: {
+    name: "each",
+    category: "layout",
+    description: "按数组循环渲染子组件，替代手写重复 JSX。",
+    summary: "Repeats children for each item in an array; binds item to `as` and 0-based index to `index`.",
+    children: "nodes",
+    props: {
+      items: p("array", "array to iterate (max 200)"),
+      as: p("string", "loop item variable name", { default: "item" }),
+      index: p("string", "0-based index variable name", { default: "index" }),
+    },
+  },
 
   /* -------------------------------------------------------- container */
   card: {
@@ -316,9 +328,9 @@ export const CATALOG: Record<string, ComponentSpec> = {
       type: p("enum", "chart kind", { values: ["line", "bar", "area"], default: "line" }),
       data: p("array", "rows: `[{ x: 1, y: 2 }, …]`"),
       x: p("string", "key for the horizontal axis"),
-      y: p("any", "key (or array of keys) for the vertical axis"),
+      y: p("any", "key or array of keys for y-axis (multiple keys show legend)"),
       height: p("number", "height in px", { default: 200 }),
-      selected: p("number", "index of the highlighted point"),
+      selected: p("number", "0-based index of the highlighted point"),
       format: p("fn", "formats an axis value: `{(v) => v + \"g\"}`"),
     },
   },
@@ -354,7 +366,8 @@ export const CATALOG: Record<string, ComponentSpec> = {
     props: {
       variant: p("enum", "visual weight", { values: ["primary", "secondary", "ghost", "danger"], default: "secondary" }),
       icon: p("string", "icon name shown before the label", { values: ICON_NAMES }),
-      onClick: p("fn", "click handler"),
+      onClick: p("fn", "click handler for local state"),
+      prompt: p("string", "follow-up message sent back to the agent when clicked (bind `{expr}` to current state)"),
       disabled: p("boolean", "disabled", { default: false }),
       size: p("enum", "size", { values: ["sm", "md"], default: "md" }),
     },
@@ -400,7 +413,7 @@ export const CATALOG: Record<string, ComponentSpec> = {
       min: p("number", "minimum"),
       max: p("number", "maximum"),
       step: p("number", "step", { default: 1 }),
-      label: p("string", "accessible label"),
+      label: p("string", "visible label to the left"),
       onChange: p("fn", "called with the new number"),
       disabled: p("boolean", "disabled", { default: false }),
     },
@@ -408,8 +421,8 @@ export const CATALOG: Record<string, ComponentSpec> = {
   toggle: { name: "toggle", category: "control", description: "开关。", summary: "Switch.", children: "none", props: { value: p("boolean", "on"), label: p("string", "label and accessible name"), onChange: p("fn", "called with the new boolean"), disabled: p("boolean", "disabled", { default: false }) } },
   checkbox: { name: "checkbox", category: "control", description: "复选框。", summary: "Checkbox.", children: "none", props: { value: p("boolean", "checked"), label: p("string", "label"), onChange: p("fn", "called with the new boolean"), disabled: p("boolean", "disabled", { default: false }) } },
   radio: { name: "radio", category: "control", description: "单选组。", summary: "Radio group.", children: "none", props: { value: p("any", "selected option"), options: p("array", "strings or `{ value, label }`"), label: p("string", "group label"), onChange: p("fn", "called with the chosen option"), disabled: p("boolean", "disabled", { default: false }) } },
-  select: { name: "select", category: "control", description: "下拉选择。", summary: "Dropdown select.", children: "none", props: { value: p("any", "selected option"), options: p("array", "strings or `{ value, label }`"), label: p("string", "label"), onChange: p("fn", "called with the chosen option"), disabled: p("boolean", "disabled", { default: false }) } },
-  input: { name: "input", category: "control", description: "单行输入框。", summary: "Text or number input.", children: "none", props: { value: p("string", "current text"), placeholder: p("string", "placeholder"), label: p("string", "label"), type: p("enum", "input type", { values: ["text", "number"], default: "text" }), onChange: p("fn", "called with the text"), disabled: p("boolean", "disabled", { default: false }) } },
+  select: { name: "select", category: "control", description: "下拉选择。", summary: "Dropdown select.", children: "none", props: { value: p("any", "selected option"), options: p("array", "strings, numbers or `{ value, label }`"), label: p("string", "visible label to the left"), onChange: p("fn", "called with the chosen option"), disabled: p("boolean", "disabled", { default: false }) } },
+  input: { name: "input", category: "control", description: "单行输入框。", summary: "Text or number input.", children: "none", props: { value: p("string", "current text"), placeholder: p("string", "placeholder"), label: p("string", "visible label to the left"), type: p("enum", "input type", { values: ["text", "number"], default: "text" }), error: p("string", "validation error text; non-empty marks input invalid"), onChange: p("fn", "called with the text"), disabled: p("boolean", "disabled", { default: false }) } },
 
   /* ------------------------------------------------------- composite */
   comparison: {
@@ -449,7 +462,7 @@ export const CATALOG: Record<string, ComponentSpec> = {
     props: {
       question: p("string", "the question"),
       options: p("array", "answer choices"),
-      answer: p("number", "index of the right answer"),
+      answer: p("number", "0-based index of the right answer"),
       explain: p("string", "shown after answering"),
     },
   },
@@ -467,7 +480,7 @@ export const CATALOG: Record<string, ComponentSpec> = {
     description: "指标网格：`items=[{ value, label, delta }]`。",
     summary: "Grid of metrics.",
     children: "none",
-    props: { items: p("array", "`[{ value, label, delta }]`") },
+    props: { items: p("array", "`[{ value, label, delta?, deltaTone? }]`") },
   },
 };
 

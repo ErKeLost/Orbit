@@ -25,7 +25,7 @@ import type { RenderOptions } from "beautiful-mermaid";
  * ```ui 围栏：模型写的 Intelligent UI（Markdown + 组件 + 状态）。整条渲染链连
  * lucide 图标一起只在真的出现 ui 围栏时才加载，普通回答不为它付一个字节。
  */
-const IntelligentUIFence = lazy(() =>
+export const LazyIntelligentUIFence = lazy(() =>
   import("../features/iui/IntelligentUIBlock").then((module) => ({ default: module.IntelligentUIFence })),
 );
 
@@ -538,7 +538,7 @@ export function Pre({
   if (language === "ui") {
     return (
       <Suspense fallback={<div className="iui-block my-3 h-12 rounded-lg border border-dashed border-line" aria-hidden />}>
-        <IntelligentUIFence code={code} streaming={settleDelay > 0} />
+        <LazyIntelligentUIFence code={code} streaming={settleDelay > 0} />
       </Suspense>
     );
   }

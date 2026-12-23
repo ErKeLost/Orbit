@@ -105,6 +105,16 @@ describe("interp · 模型会写的 JS", () => {
     expect(run('isFinite("3")')).toBe(true);
   });
 
+  test("内置格式化函数：fmtNumber / fmtCurrency / fmtPercent", () => {
+    expect(run("fmtNumber(41062)")).toBe("41,062");
+    expect(run("fmtNumber(3.14159, 2)")).toBe("3.14");
+    expect(run("fmtCurrency(41062)")).toBe("¥41,062");
+    expect(run('fmtCurrency(5727, "EUR")')).toBe("€5,727");
+    expect(run('fmtCurrency(-120.5, "USD", 2)')).toBe("−$120.50");
+    expect(run("fmtPercent(0.274)")).toBe("27%");
+    expect(run("fmtPercent(0.274, 1)")).toBe("27.4%");
+  });
+
   test("forEach 返回 undefined；原生异常包成 InterpError", () => {
     expect(run("[1, 2].forEach((x) => x)")).toBeUndefined();
     expect(() => run('"ab".replaceAll(/a/, "b")')).toThrow(InterpError);

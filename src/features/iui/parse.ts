@@ -1,4 +1,5 @@
 import { CATALOG } from "./catalog";
+export { splitUiSource } from "./split";
 
 /**
  * 容错的 ```ui 解析器。
@@ -33,8 +34,6 @@ export type UiNode =
   /** 只出现在顶层：两个 JSX 区域之间的 Markdown。 */
   | { kind: "markdown"; value: string };
 
-type Segment = { kind: "markdown"; value: string } | { kind: "ui"; code: string; closed: boolean };
-
 interface Diagnostic {
   message: string;
 }
@@ -45,38 +44,6 @@ interface ParsedBlock {
   diagnostics: Diagnostic[];
   /** `false` = 流还没结束（围栏、标签或表达式被截断）。 */
   complete: boolean;
-}
-
-const FENCE_OPEN = /^ {0,3}(`{3,}|~{3,})[ \t]*ui[ \t]*$/;
-
-/** 把整段回答切成 Markdown 段和 UI 段。没闭合的 ```ui 围栏算一段（流式中）。 */
-export function splitUiSource(source: string): Segment[] {
-  const lines = source.split("\n");
-  const out: Segment[] = [];
-  let markdown: string[] = [];
-  const flush = () => {
-    if (markdown.length) out.push({ kind: "markdown", value: markdown.join("\n") });
-    markdown = [];
-  };
-  let index = 0;
-  while (index < lines.length) {
-    const open = FENCE_OPEN.exec(lines[index]);
-    if (!open) {
-      markdown.push(lines[index]);
-      index += 1;
-      continue;
-    }
-    flush();
-    const fence = open[1];
-    const close = new RegExp(`^ {0,3}\\${fence[0]}{${fence.length},}[ \\t]*$`);
-    let end = index + 1;
-    while (end < lines.length && !close.test(lines[end])) end += 1;
-    const closed = end < lines.length;
-    out.push({ kind: "ui", code: lines.slice(index + 1, end).join("\n"), closed });
-    index = closed ? end + 1 : lines.length;
-  }
-  flush();
-  return out;
 }
 
 /* ------------------------------------------------------------- scanner */

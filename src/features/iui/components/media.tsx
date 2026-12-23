@@ -97,28 +97,39 @@ const SVG_ATTRS = new Set([
   "font-weight",
 ]);
 
+const SVG_ATTR_TO_REACT: Record<string, string> = {
+  "stroke-width": "strokeWidth",
+  "stroke-dasharray": "strokeDasharray",
+  "stroke-linecap": "strokeLinecap",
+  "stroke-linejoin": "strokeLinejoin",
+  "font-size": "fontSize",
+  "text-anchor": "textAnchor",
+  "font-weight": "fontWeight",
+};
+
 function svgAttrs(props: Record<string, unknown>): Record<string, string | number> {
   const out: Record<string, string | number> = {};
   for (const [key, value] of Object.entries(props)) {
     if (!SVG_ATTRS.has(key) || value === undefined || value === null || typeof value === "object" || typeof value === "function") continue;
-    if (typeof value === "number") out[key] = value;
+    const reactKey = SVG_ATTR_TO_REACT[key] ?? key;
+    if (typeof value === "number") out[reactKey] = value;
     else {
       const n = Number(value);
-      out[key] = value !== "" && Number.isFinite(n) ? n : String(value);
+      out[reactKey] = value !== "" && Number.isFinite(n) ? n : String(value);
     }
   }
   return out;
 }
 
 const SHAPE_DEFAULTS: Record<string, Record<string, string | number>> = {
-  path: { fill: "none", stroke: "currentColor", "stroke-width": 1.5, "stroke-linecap": "round" },
-  line: { stroke: "currentColor", "stroke-width": 1.5, "stroke-linecap": "round" },
-  polyline: { fill: "none", stroke: "currentColor", "stroke-width": 1.5, "stroke-linejoin": "round" },
-  polygon: { fill: "none", stroke: "currentColor", "stroke-width": 1.5, "stroke-linejoin": "round" },
-  circle: { fill: "none", stroke: "currentColor", "stroke-width": 1.5 },
-  ellipse: { fill: "none", stroke: "currentColor", "stroke-width": 1.5 },
-  rect: { fill: "none", stroke: "currentColor", "stroke-width": 1.5 },
-  text: { fill: "currentColor", "font-size": 11 },
+  path: { fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round" },
+  line: { stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round" },
+  polyline: { fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinejoin: "round" },
+  polygon: { fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinejoin: "round" },
+  circle: { fill: "none", stroke: "currentColor", strokeWidth: 1.5 },
+  ellipse: { fill: "none", stroke: "currentColor", strokeWidth: 1.5 },
+  rect: { fill: "none", stroke: "currentColor", strokeWidth: 1.5 },
+  text: { fill: "currentColor", fontSize: 11 },
 };
 
 function shape(tag: string) {

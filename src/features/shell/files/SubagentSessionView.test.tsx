@@ -33,7 +33,7 @@ afterEach(async () => {
 });
 
 describe("SubagentSessionView right-side panel tab", () => {
-  test("subscribes to live stream when running, renders thinking/tools/text, and supports steer & interrupt", async () => {
+  test("subscribes to live stream when running, renders thinking/tools/text via native TranscriptGroupView & ComposerBox, and supports steer & interrupt", async () => {
     const inspectSpy = vi.spyOn(rpc, "inspectSubagent").mockResolvedValue(undefined as never);
     const messageSpy = vi.spyOn(rpc, "messageSubagent").mockResolvedValue(undefined as never);
     const interruptSpy = vi.spyOn(rpc, "interruptSubagent").mockResolvedValue(undefined as never);
@@ -48,6 +48,7 @@ describe("SubagentSessionView right-side panel tab", () => {
           path: "/root/architect",
           name: "architect",
           role: "research",
+          model: "zai-coding-cn/glm-5.4",
           status: "running",
           entries: [
             { kind: "tool_start", timestamp: 1000, toolName: "read", text: "read(src/App.tsx)" },
@@ -66,6 +67,7 @@ describe("SubagentSessionView right-side panel tab", () => {
             agentId: "agent-1",
             name: "architect",
             role: "research",
+            model: "zai-coding-cn/glm-5.4",
             status: "running",
             startedAt: Date.now() - 4000,
             connectionId: "conn-main",
@@ -77,9 +79,17 @@ describe("SubagentSessionView right-side panel tab", () => {
     expect(inspectSpy).toHaveBeenCalledWith("agent-1", "conn-main");
     expect(host.textContent).toContain("architect");
     expect(host.textContent).toContain("运行中");
-    expect(host.textContent).toContain("read(src/App.tsx)");
-    expect(host.textContent).toContain("先分析整体架构依赖");
+    expect(host.textContent).toContain("读取了 1 个文件");
     expect(host.textContent).toContain("已完成核心模块扫描。");
+    expect(host.querySelector("[data-composer-box]")).not.toBeNull();
+    expect(host.textContent).toContain("glm-5.4");
+
+    // 展开工作阶段后，应按主 Agent 原生 StepRow / ThinkingRow 展示工具与思考内容。
+    const phaseBtn = [...host.querySelectorAll("button")].find((btn) => btn.textContent?.includes("读取了 1 个文件"))!;
+    expect(phaseBtn).toBeTruthy();
+    await act(async () => phaseBtn.click());
+    expect(host.textContent).toContain("src/App.tsx");
+    expect(host.textContent).toContain("先分析整体架构依赖");
 
     const input = host.querySelector<HTMLInputElement>("input[type='text']")!;
     expect(input).not.toBeNull();
@@ -97,14 +107,61 @@ describe("SubagentSessionView right-side panel tab", () => {
     expect(interruptSpy).toHaveBeenCalledWith("agent-1", "conn-main");
   });
 
-  test("hydrates real Pi JSONL transcript via sessionProject for settled subagents", async () => {
+  test("deduplicates identical streamingThinking and streamingText so thinking is never rendered twice", async () => {
+    vi.spyOn(rpc, "inspectSubagent").mockResolvedValue(undefined as never);
+    vi.spyOn(rpc, "sessionStamp").mockResolvedValue(undefined);
+    vi.spyOn(rpc, "sessionProject").mockResolvedValue(undefined);
+
+    const thought = "ImageMagick magick is available — let me check geometry first.";
+    workspaceStore.setState({
+      ...workspaceStore.getState(),
+      statuses: {
+        "gui-agent-stream": JSON.stringify({
+          agentId: "agent-dedupe",
+          path: "/root/code_review",
+          name: "code_review",
+          role: "verifier",
+          status: "running",
+          entries: [],
+          streamingThinking: thought,
+          streamingText: thought,
+          updatedAt: Date.now(),
+        }),
+      },
+    } as never);
+
+    await act(async () => {
+      root.render(
+        <SubagentSessionView
+          info={{
+            agentId: "agent-dedupe",
+            name: "code_review",
+            role: "verifier",
+            status: "running",
+            startedAt: Date.now() - 2000,
+            connectionId: "conn-main",
+          }}
+        />,
+      );
+    });
+
+    // 思考折叠在主会话同款「正在思考」阶段里，不作为重复正文出现在回答区。
+    expect(host.textContent).toContain("正在思考");
+    expect(host.querySelectorAll('[data-chat-message-role="assistant"]')).toHaveLength(0);
+  });
+
+  test("hydrates real Pi JSONL transcript via sessionProject and strips inter-agent task envelope from user bubble", async () => {
     vi.spyOn(rpc, "sessionStamp").mockResolvedValue({ size: 512, mtimeMs: 12345 });
     vi.spyOn(rpc, "sessionProject").mockResolvedValue({
       count: 2,
       exact: true,
       leaf: "a1",
       messages: [
-        { role: "user", content: "请评审短链服务架构", timestamp: 1000 },
+        {
+          role: "user",
+          content: "Message Type: NEW_TASK\nTask name: /root/architect\nSender: /root\nRole: verifier\nPayload:\n请评审短链服务架构",
+          timestamp: 1000,
+        },
         { role: "assistant", content: [{ type: "text", text: "推荐号段发号器 + Base62 编码方案。" }], timestamp: 2000 },
       ],
     });
@@ -115,6 +172,7 @@ describe("SubagentSessionView right-side panel tab", () => {
           info={{
             name: "architect",
             role: "research",
+            model: "zai-coding-cn/glm-5.4",
             status: "completed",
             sessionPath: "/sessions/subagents/a1/session.jsonl",
             cwd: "/repo",
@@ -124,8 +182,12 @@ describe("SubagentSessionView right-side panel tab", () => {
     });
 
     expect(host.textContent).toContain("请评审短链服务架构");
+    expect(host.textContent).not.toContain("Message Type:");
+    expect(host.textContent).not.toContain("Task name:");
+    expect(host.textContent).not.toContain("Payload:");
     expect(host.textContent).toContain("推荐号段发号器 + Base62 编码方案。");
     expect(host.textContent).toContain("独立会话");
+    expect(host.textContent).toContain("glm-5.4");
   });
 
   test("openFile commits once, focusFile skips no-op clicks, and workspaceStore.set skips identical values", () => {

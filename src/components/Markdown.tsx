@@ -1,10 +1,12 @@
-import { memo, useMemo, useSyncExternalStore } from "react";
+import { memo, Suspense, useMemo, useSyncExternalStore } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import type { PluggableList } from "unified";
 import { remarkMentions } from "../lib/remark-mentions";
+import { LazyIntelligentUIFence } from "./CodeBlock";
 import { MARKDOWN_COMPONENTS, MarkdownSettleDelayContext } from "./markdown/renderers";
 import { handleMarkdownContextMenu } from "./markdown/markdownContextMenu";
 import { rehypeHeadingIds } from "./markdown/markdownFragments";
+import { hasUiFence, splitUiSource } from "../features/iui/split";
 import type { ContextMenuEntry } from "../shared/ui/contextMenu";
 import {
   MARKDOWN_REHYPE_PLUGINS,
@@ -66,13 +68,14 @@ function urlTransform(url: string) {
   return /^file:/i.test(url) ? url : defaultUrlTransform(url);
 }
 
-export const Markdown = memo(function Markdown({
+const MarkdownBody = memo(function MarkdownBody({
   content,
   animated = false,
   className = "",
   links = "external",
   lineBreaks = false,
   contextMenuItems,
+  withContextMenu = true,
 }: {
   content: string;
   animated?: boolean;
@@ -80,6 +83,7 @@ export const Markdown = memo(function Markdown({
   links?: "external" | "panel";
   lineBreaks?: boolean;
   contextMenuItems?: () => ContextMenuEntry[];
+  withContextMenu?: boolean;
 }) {
   const settleDelay = animated ? 180 : 0;
   const hasMath = MATH_PATTERN.test(content);
@@ -115,13 +119,17 @@ export const Markdown = memo(function Markdown({
         // 链接该开在哪个表面：data 属性而不是 prop，`a` 组件才能保持稳定身份。
         data-link-surface={links}
         data-streaming={animated ? "" : undefined}
-        onContextMenu={(event) => {
-          handleMarkdownContextMenu(event, {
-            content,
-            links,
-            extraItems: contextMenuItems?.(),
-          });
-        }}
+        onContextMenu={
+          withContextMenu
+            ? (event) => {
+                handleMarkdownContextMenu(event, {
+                  content,
+                  links,
+                  extraItems: contextMenuItems?.(),
+                });
+              }
+            : undefined
+        }
         className={`agent-markdown chat-markdown min-w-0 font-sans text-sm leading-6 ${className} ${animated ? "is-streaming" : "markdown-static"}`.trim()}
       >
         <ReactMarkdown
@@ -134,5 +142,79 @@ export const Markdown = memo(function Markdown({
         </ReactMarkdown>
       </div>
     </MarkdownSettleDelayContext.Provider>
+  );
+});
+
+export const Markdown = memo(function Markdown({
+  content,
+  animated = false,
+  className = "",
+  links = "external",
+  lineBreaks = false,
+  contextMenuItems,
+}: {
+  content: string;
+  animated?: boolean;
+  className?: string;
+  links?: "external" | "panel";
+  lineBreaks?: boolean;
+  contextMenuItems?: () => ContextMenuEntry[];
+}) {
+  // 顶层 ```ui 围栏在容器外按兄弟节点渲染，避免外层 `.chat-markdown` 的排版规则
+  // 穿透覆盖 Intelligent UI 组件样式（和画廊里的 `IntelligentUIBlock` 保持一致）。
+  const segments = useMemo(() => (hasUiFence(content) ? splitUiSource(content) : null), [content]);
+  const hasUiSegment = segments !== null && segments.some((segment) => segment.kind === "ui");
+
+  if (!hasUiSegment) {
+    return (
+      <MarkdownBody
+        content={content}
+        animated={animated}
+        className={className}
+        links={links}
+        lineBreaks={lineBreaks}
+        contextMenuItems={contextMenuItems}
+      />
+    );
+  }
+
+  return (
+    <div
+      data-link-surface={links}
+      onContextMenu={(event) => {
+        handleMarkdownContextMenu(event, {
+          content,
+          links,
+          extraItems: contextMenuItems?.(),
+        });
+      }}
+      className="min-w-0"
+    >
+      {segments.map((segment, index) => {
+        const isLast = index === segments.length - 1;
+        if (segment.kind === "ui") {
+          return (
+            <Suspense
+              key={`ui-${index}`}
+              fallback={<div className="iui-block my-3 h-12 rounded-lg border border-dashed border-line" aria-hidden />}
+            >
+              <LazyIntelligentUIFence code={segment.code} streaming={animated && !segment.closed} />
+            </Suspense>
+          );
+        }
+        if (!segment.value.trim()) return null;
+        return (
+          <MarkdownBody
+            key={`md-${index}`}
+            content={segment.value}
+            animated={animated && isLast}
+            className={className}
+            links={links}
+            lineBreaks={lineBreaks}
+            withContextMenu={false}
+          />
+        );
+      })}
+    </div>
   );
 });

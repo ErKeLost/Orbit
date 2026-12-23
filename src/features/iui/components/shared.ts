@@ -27,15 +27,6 @@ export function toneStyle(tone: unknown): CSSProperties {
   return { color: TONE_VAR[isTone(tone) ? tone : "default"] };
 }
 
-/** 同色调的浅底：`color-mix` 12%，暗亮主题都成立。 */
-export function softStyle(tone: unknown): CSSProperties {
-  return { background: `color-mix(in srgb, ${TONE_VAR[isTone(tone) ? tone : "default"]} 12%, transparent)` };
-}
-
-export function toneVar(tone: unknown): string {
-  return TONE_VAR[isTone(tone) ? tone : "default"];
-}
-
 /** 模型给的数可能是字符串；拿不到就用默认值，绝不抛错。 */
 export function num(value: unknown, fallback: number): number {
   if (typeof value === "number") return Number.isFinite(value) ? value : fallback;

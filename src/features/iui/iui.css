@@ -31,3 +31,24 @@
 .iui-block .agent-markdown > :last-child {
   margin-bottom: 0;
 }
+
+/* 兜底隔离：如果 ```ui 嵌在引用块 / 列表等外层 .chat-markdown 中，不让外层 Markdown
+   排版规则击穿组件自身样式；遇到内部 <md>/<card> 开启的子 .chat-markdown 或诊断区时停止。 */
+@scope (.chat-markdown .iui-block) to (.chat-markdown, .iui-diagnostics) {
+  h4 {
+    margin-top: 0;
+  }
+  ol {
+    margin: 0;
+    padding-inline-start: 0;
+    list-style: none;
+  }
+  p {
+    margin: 0;
+  }
+  img {
+    display: block;
+    max-width: 100%;
+    max-height: none;
+  }
+}
