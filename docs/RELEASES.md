@@ -6,6 +6,18 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.186
+
+- **钉钉全链路即时反馈闭环、跨轮路由隔离与 MR 跟进去重（[`engine.rs`](src-tauri/src/dingtalk/engine.rs)、[`mr_follow_up.rs`](src-tauri/src/dingtalk/engine/mr_follow_up.rs)、[`session_router.rs`](src-tauri/src/dingtalk/engine/session_router.rs)、[`dingtalk-reply.ts`](src-tauri/resources/dingtalk-reply.ts)、[`activeSessions.ts`](src/features/dingtalk/model/activeSessions.ts)、[`draft.ts`](src/features/dingtalk/model/draft.ts)、[`channelRuntime.ts`](src/features/channels/channelRuntime.ts)、[`useDingtalkBridge.ts`](src/features/dingtalk/useDingtalkBridge.ts)）**：
+  - **绝不让群友干等——非终态即时受理回执（`dingtalk_send_ack`）**：
+    - `develop`、`continue_task`、`retry_mr` 起草阶段新增 `ACK:` 表头（缺省自动补自然回执），通过基线核验进入工作树瞬间 **0 延迟**同步发一句自然受理回执给群友，不改变记录的 `RUNNING` 状态且独立幂等键 `orbit-dingtalk-ack-{id}`，每条记录至多发出一次，且严格遵守群自动模式、自动开发开关、脱敏与限流闸门。
+    - 实时 `steer` 与并行/慢速 `new_session` 新增自适应即时回执（路由模型在同一轮 JSON 中直接产出 `ack`，零额外延迟）：目标会话 6 秒内快速调用 `dingtalk_reply` 或 `handoff` 时自动取消定时器零重复零误报；目标正忙于长耗时工具调用（单测/编译/录屏）时在 6 秒自动发出自然回执稳住用户，稍后仍可正常通过 `dingtalk_reply` 补充具体进展。
+  - **根治长期复用起草会话跨轮串读与空头承诺**：
+    - 起草/开发 `sendPrompt` 前记录 `turnBaseMessageCount`，`extractLiveProgress` 严格只提取当前轮次输出与工具调用，彻底杜绝把上一轮已结束话题的旧结论串进路由器引发错配 `steer`。
+    - `dingtalk_reply` 新增原生 `action: "handoff"` 主动退回机制：运行中会话发现插话是另一件独立事项或需另开开发单时，不再空口承诺「查完就开单」，而是立即退回队列、排除当前会话防路由回环并秒开独立会话真实受理。
+  - **彻底消除 GitLab MR 跟进重复推送**：
+    - 按 `(conversation_id, mr_url, fingerprint)` 跨记录去重（兼容旧格式事件键），同 MR 续做记录（`task_origin_id`）自动由原主任务统一轮询并同步状态（续做新开不同 MR 仍独立跟进），同时加固无工具总结提示词防止输出工具调用标记。
+
 ## v1.0.185
 
 - **多目录项目 Worktree 根治幽灵会话、单任务懒检出与自动回收（[`session_worktrees.rs`](src-tauri/src/session_worktrees.rs)、[`sessions.rs`](src-tauri/src/sessions.rs)、[`tasks.rs`](src-tauri/src/dingtalk/engine/tasks.rs)、[`development.rs`](src-tauri/src/dingtalk/development.rs)、[`draft.ts`](src/features/dingtalk/model/draft.ts)、[`channelRuntime.ts`](src/features/channels/channelRuntime.ts)）**：

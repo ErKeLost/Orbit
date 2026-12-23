@@ -1,7 +1,7 @@
 {
   "name": "orbit",
   "private": true,
-  "version": "1.0.185",
+  "version": "1.0.186",
   "type": "module",
   "scripts": {
     "dev": "vite",
