@@ -6,6 +6,15 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.181
+
+- **钉钉自动开发工作树默认放开全部工具并支持原生子 Agent 等待（[`session-guard.ts`](src-tauri/resources/session-guard.ts)、[`autoDevelopment.ts`](src/features/dingtalk/model/autoDevelopment.ts)、[`draft.ts`](src/features/dingtalk/model/draft.ts)）**：
+  - `worktree` 模式默认启用 Pi 注册的全部可用工具（含原生子 agent `spawn_agent` / `wait_agent`、浏览器、桌面操控、MCP、联网搜索等）且不做工具或路径拦截；只读群聊起草仍保持严格只读围栏。
+  - 自动开发会话等待结算时监听 `gui-agents` 状态，避免子 Agent 仍在执行独立 Code Review 时主任务提前结束，并在提示词中引导使用原生 `spawn_agent`（禁止通过 `bash` 调外部 CLI）。
+- **钉钉会话模型选择器升级为对话栏原生样式并支持 Effort 思考强度（[`DingtalkModelPicker.tsx`](src/features/settings/pages/DingtalkModelPicker.tsx)、[`DingtalkSettingsPage.tsx`](src/features/settings/pages/DingtalkSettingsPage.tsx)、[`sessionProvider.ts`](src/features/channels/sessionProvider.ts)、[`model.rs`](src-tauri/src/dingtalk/model.rs)、[`pi_session.rs`](src-tauri/src/pi_session.rs)）**：
+  - 全链路新增 `sessionThinkingLevel` 持久化、RPC 会话切换 `set_thinking_level`（按模型支持档位自动 clamp）与后台纯文本起草 `--thinking` 透传。
+  - 钉钉设置页合并原两行下拉为统一「会话模型与思考强度」选择器，直接复用对话栏 `ModelPicker` 的 `.composer-model-menu` 搜索分组弹层、`ModelLogo`、`context window` 副标题和底部像素星云大脑 `<EffortSlider />`。
+
 ## v1.0.180
 
 - **本轮改动胶囊与文件列表浮层样式重构（[`TurnChanges.tsx`](src/features/chat/TurnChanges.tsx)）**：恢复居中紧凑单行胶囊（`w-fit`、`h-7`、`rounded-control`），去掉嵌套双边框并用 1px 细竖线分隔「文件改动统计」与「查看改动」；展开箭头与向上弹出方向对齐；文件列表浮层改为按内容自适应宽度（320–460px 并钳在容器宽内）与同心圆角（外 `rounded-lg` 12px / 内 `rounded-sm` 8px），单文件不再拉成大药丸；每行补齐原生 `FileTypeIcon` 文件图标、目录/文件名双层视觉区分，并支持点击外部或按 `Esc` 自动收起。
