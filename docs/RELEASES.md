@@ -6,6 +6,13 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.187
+
+- **钉钉双向全媒体收发闭环：图片原生内联预览、视频录屏、音频与普通文件（[`dws.rs`](src-tauri/src/dingtalk/dws.rs)、[`engine.rs`](src-tauri/src/dingtalk/engine.rs)、[`event.rs`](src-tauri/src/dingtalk/event.rs)、[`files.rs`](src-tauri/src/dingtalk/engine/files.rs)、[`session_router.rs`](src-tauri/src/dingtalk/engine/session_router.rs)、[`dingtalk-reply.ts`](src-tauri/resources/dingtalk-reply.ts)、[`draft.ts`](src/features/dingtalk/model/draft.ts)、[`channelRuntime.ts`](src/features/channels/channelRuntime.ts)、[`ChannelInbox.tsx`](src/features/channels/ChannelInbox.tsx)）**：
+  - **入站补齐视频与语音自动下载**：`event.rs` 识别 `[视频消息]`、`[小视频]`、`[视频]`、`[语音消息]`、`[音频]` 及引用视频/语音消息并归一为 `[附件]` 触发自动下载，单文件上限放宽至 **50MB**（总预算 80MB）以便直接接收实机录屏。
+  - **出站按类型原生发送**：图片（`.png`/`.jpg`/`.webp`/`.gif`）自动走 `--markdown=![alt](<文件名>)` 渲染原生内联大图预览（兼容中文/空格/括号文件名）；视频（`.mp4`/`.mov`/`.webm` 等）走 `--msg-type video --file=`（单文件上限 **50MB**，上传超时 180s）；音频走 `--msg-type audio`；其余文档走 `--msg-type file`。
+  - **起草/开发自动交付与 `dingtalk_reply` 中途回复全打通**：支持 `ATTACH:` 表头与 `dingtalk_reply({ files })` 随回复自动发图/发录屏；新增 Rust `validate_agent_uploads` 路径白名单（仅限绑定项目、任务 Worktree、Orbit 数据目录与 `/tmp`）并硬拦截 `.env`/`.pem`/`.key`/`.git/` 等敏感文件；手动确认模式与 `needs_you` 自动把待发附件回显到收件箱卡片供增删确认。
+
 ## v1.0.186
 
 - **钉钉全链路即时反馈闭环、跨轮路由隔离与 MR 跟进去重（[`engine.rs`](src-tauri/src/dingtalk/engine.rs)、[`mr_follow_up.rs`](src-tauri/src/dingtalk/engine/mr_follow_up.rs)、[`session_router.rs`](src-tauri/src/dingtalk/engine/session_router.rs)、[`dingtalk-reply.ts`](src-tauri/resources/dingtalk-reply.ts)、[`activeSessions.ts`](src/features/dingtalk/model/activeSessions.ts)、[`draft.ts`](src/features/dingtalk/model/draft.ts)、[`channelRuntime.ts`](src/features/channels/channelRuntime.ts)、[`useDingtalkBridge.ts`](src/features/dingtalk/useDingtalkBridge.ts)）**：
