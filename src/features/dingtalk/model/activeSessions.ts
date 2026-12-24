@@ -50,7 +50,7 @@ const activeSessions = new Map<string, ActiveDingtalkSession>();
 /** 记录曾被某目标会话主动 `handoff` 退回的入站消息，避免重新入队后又被路由回同一个会话死循环。 */
 const rejectedSteerTargets = new Map<string, Set<string>>();
 
-export function rejectSteerTarget(incomingRecordId: string, targetRecordId: string): void {
+function rejectSteerTarget(incomingRecordId: string, targetRecordId: string): void {
   if (!incomingRecordId || !targetRecordId) return;
   let set = rejectedSteerTargets.get(incomingRecordId);
   if (!set) {
@@ -64,7 +64,7 @@ export function rejectSteerTarget(incomingRecordId: string, targetRecordId: stri
   set.add(targetRecordId);
 }
 
-export function isSteerTargetRejected(incomingRecordId: string, targetRecordId: string): boolean {
+function isSteerTargetRejected(incomingRecordId: string, targetRecordId: string): boolean {
   return Boolean(incomingRecordId && targetRecordId && rejectedSteerTargets.get(incomingRecordId)?.has(targetRecordId));
 }
 
