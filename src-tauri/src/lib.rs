@@ -926,6 +926,8 @@ pub fn run() {
             #[cfg(desktop)]
             dingtalk::dingtalk_send_ack,
             #[cfg(desktop)]
+            dingtalk::dingtalk_send_agent_files,
+            #[cfg(desktop)]
             dingtalk::dingtalk_task_route,
             #[cfg(desktop)]
             dingtalk::dingtalk_task_continue,

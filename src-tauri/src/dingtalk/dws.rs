@@ -217,38 +217,94 @@ pub(crate) fn send_args(request: &SendRequest) -> Vec<String> {
     with_profile(request.profile, args)
 }
 
-/// 发一份附件（`--msg-type file`）。
+/// 出站媒体类型：按扩展名区分图片（走 `--markdown` 原生内联图文）、视频、音频与普通文件。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MediaKind {
+    Image,
+    Video,
+    Audio,
+    File,
+}
+
+pub(crate) fn media_kind_for_name(name: &str) -> MediaKind {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" => MediaKind::Image,
+        "mp4" | "mov" | "webm" | "m4v" | "mkv" | "avi" => MediaKind::Video,
+        "mp3" | "m4a" | "wav" | "ogg" | "aac" | "flac" | "amr" | "opus" => MediaKind::Audio,
+        _ => MediaKind::File,
+    }
+}
+
+/// 发一份附件（图片走 `--markdown` 原生内联图片预览；视频/音频/普通文件走 `--msg-type video|audio|file --file=`）。
 ///
 /// dws 只收**工作目录内的相对路径**，所以调用方把 dws 的 cwd 设成文件所在目录，这里
-/// 只传文件名。文件消息与正文互斥（一份附件一条消息），@ 也挂不上去：要说话就先发
-/// 正文，再发附件。
+/// 只传文件名。附件与正文互斥（一份附件一条消息），@ 也挂不上去：要说话就先发正文，再发附件。
 pub(crate) struct SendFileRequest<'a> {
     pub conversation_id: &'a str,
     /// 工作目录内的文件名。
     pub name: &'a str,
+    pub kind: MediaKind,
     pub ai_tag: bool,
     pub idempotency_key: &'a str,
     pub profile: &'a str,
 }
 
 pub(crate) fn send_file_args(request: &SendFileRequest) -> Vec<String> {
-    let mut args: Vec<String> = vec![
-        "chat".into(),
-        "+messages-send".into(),
-        "--as".into(),
-        "user".into(),
-        "--group".into(),
-        request.conversation_id.into(),
-        "--msg-type".into(),
-        "file".into(),
-        format!("--file={}", request.name),
-        "--idempotency-key".into(),
-        request.idempotency_key.into(),
-        "-f".into(),
-        "json".into(),
-        // dws 只对文本与引用回复给投递回执，文件消息用返回的 messageId 作依据。
-        "--yes".into(),
-    ];
+    let mut args: Vec<String> = match request.kind {
+        MediaKind::Image => {
+            // dws `--file` 仅支持 file/audio/video；个人身份原生图片需通过 `--markdown=![alt](<name>)` 自动上传内联渲染。
+            let stem = request.name.rsplit_once('.').map_or(request.name, |(s, _)| s);
+            let alt: String = stem
+                .chars()
+                .filter(|c| !matches!(c, '[' | ']' | '\r' | '\n'))
+                .take(40)
+                .collect();
+            let alt = if alt.trim().is_empty() { "图片".to_string() } else { alt };
+            vec![
+                "chat".into(),
+                "+messages-send".into(),
+                "--as".into(),
+                "user".into(),
+                "--group".into(),
+                request.conversation_id.into(),
+                format!("--markdown=![{alt}](<{}>)", request.name),
+                "--idempotency-key".into(),
+                request.idempotency_key.into(),
+                "--wait-delivery".into(),
+                "-f".into(),
+                "json".into(),
+                "--yes".into(),
+            ]
+        }
+        MediaKind::Video | MediaKind::Audio | MediaKind::File => {
+            let msg_type = match request.kind {
+                MediaKind::Video => "video",
+                MediaKind::Audio => "audio",
+                MediaKind::File | MediaKind::Image => "file",
+            };
+            vec![
+                "chat".into(),
+                "+messages-send".into(),
+                "--as".into(),
+                "user".into(),
+                "--group".into(),
+                request.conversation_id.into(),
+                "--msg-type".into(),
+                msg_type.into(),
+                format!("--file={}", request.name),
+                "--idempotency-key".into(),
+                request.idempotency_key.into(),
+                "-f".into(),
+                "json".into(),
+                // dws 只对文本与引用回复给投递回执，文件/视频/音频消息用返回的 messageId 作依据。
+                "--yes".into(),
+            ]
+        }
+    };
     if !request.ai_tag {
         args.push("--ai-tag=false".into());
     }
@@ -524,6 +580,49 @@ mod tests {
         let args = send_args(&SendRequest { profile: "corp:me", ..request() });
         assert_eq!(args[..2], ["--profile", "corp:me"]);
         assert_eq!(context_args("cid", 5, "corp:me")[..2], ["--profile", "corp:me"]);
+    }
+
+    #[test]
+    fn media_kind_and_send_file_args_route_images_videos_audio_and_files_correctly() {
+        assert_eq!(media_kind_for_name("对比截图 (1).PNG"), MediaKind::Image);
+        assert_eq!(media_kind_for_name("recording.mp4"), MediaKind::Video);
+        assert_eq!(media_kind_for_name("demo.mov"), MediaKind::Video);
+        assert_eq!(media_kind_for_name("voice.m4a"), MediaKind::Audio);
+        assert_eq!(media_kind_for_name("report.pdf"), MediaKind::File);
+
+        let img = send_file_args(&SendFileRequest {
+            conversation_id: "cid1",
+            name: "对比截图 (1).png",
+            kind: MediaKind::Image,
+            ai_tag: true,
+            idempotency_key: "k-img",
+            profile: "corp:me",
+        });
+        assert!(img.contains(&"--markdown=![对比截图 (1)](<对比截图 (1).png>)".to_string()), "{img:?}");
+        assert!(img.contains(&"--wait-delivery".to_string()));
+        assert!(!img.contains(&"--msg-type".to_string()));
+
+        let vid = send_file_args(&SendFileRequest {
+            conversation_id: "cid1",
+            name: "demo.mp4",
+            kind: MediaKind::Video,
+            ai_tag: true,
+            idempotency_key: "k-vid",
+            profile: "corp:me",
+        });
+        assert!(vid.windows(2).any(|w| w == ["--msg-type", "video"]), "{vid:?}");
+        assert!(vid.contains(&"--file=demo.mp4".to_string()));
+
+        let aud = send_file_args(&SendFileRequest {
+            conversation_id: "cid1",
+            name: "note.mp3",
+            kind: MediaKind::Audio,
+            ai_tag: false,
+            idempotency_key: "k-aud",
+            profile: "",
+        });
+        assert!(aud.windows(2).any(|w| w == ["--msg-type", "audio"]), "{aud:?}");
+        assert!(aud.contains(&"--ai-tag=false".to_string()));
     }
     #[test]
     fn history_is_read_from_the_group_as_json() {

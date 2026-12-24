@@ -313,6 +313,8 @@ export type DingtalkRecord = {
   deliveryUncertain?: boolean;
   /** 正文之外单独发出的附件文件名（一份附件一条消息）。 */
   attachments?: string[];
+  /** Agent 声明随正文附带的待发本机媒体/文件路径（待确认草稿可在界面增删，自动发送经安全校验发出）。 */
+  pendingAttachments?: string[];
   notes: string[];
   error: string;
 };
@@ -333,6 +335,7 @@ export type DingtalkRecordPatch = {
   sessionPath?: string;
   error?: string;
   notes?: string[];
+  pendingAttachments?: string[];
   /** agent 对「值不值得记」的判断，随草稿一起写回。 */
   memoryWorth?: boolean;
 };
@@ -663,6 +666,7 @@ export type DingtalkIncomingRouteDecision =
 export type DingtalkMidTurnReplyOutcome = {
   delivered: "sent" | "drafted";
   reason: string;
+  sentFiles?: number;
   record: DingtalkRecord;
 };
 
@@ -684,7 +688,16 @@ export const dingtalkMidTurnReply = (
   targetRecordId: string,
   text: string,
   confidence?: number,
-) => invoke<DingtalkMidTurnReplyOutcome>("dingtalk_mid_turn_reply", { id, targetRecordId, text, ...(confidence != null && { confidence }) });
+  files?: string[],
+  roots?: string[],
+) => invoke<DingtalkMidTurnReplyOutcome>("dingtalk_mid_turn_reply", {
+  id,
+  targetRecordId,
+  text,
+  ...(confidence != null && { confidence }),
+  ...(files?.length && { files }),
+  ...(roots?.length && { roots }),
+});
 
 export const dingtalkReleaseSteered = (
   id: string,
@@ -696,6 +709,12 @@ export const dingtalkSendAck = (
   id: string,
   text: string,
 ) => invoke<boolean>("dingtalk_send_ack", { id, text });
+
+export const dingtalkSendAgentFiles = (
+  id: string,
+  paths: string[],
+  roots?: string[],
+) => invoke<DingtalkRecord>("dingtalk_send_agent_files", { id, paths, ...(roots?.length && { roots }) });
 
 export const dingtalkTaskRoute = (id: string, expectedDraftRun: string) =>
   invoke<DingtalkTaskRoute>("dingtalk_task_route", { id, expectedDraftRun });
@@ -728,7 +747,7 @@ export const dingtalkTaskFinish = (
   notes: string[] = [],
   candidate?: DingtalkLessonCandidate | null,
   roots?: string[],
-  options?: { needsHuman?: boolean; warning?: string },
+  options?: { needsHuman?: boolean; warning?: string; attachments?: string[] },
 ) =>
   invoke<DingtalkRecord>("dingtalk_task_finish", {
     id,
@@ -738,6 +757,7 @@ export const dingtalkTaskFinish = (
     confidence,
     ...(options?.needsHuman && { needsHuman: true }),
     ...(options?.warning && { warning: options.warning }),
+    ...(options?.attachments?.length && { attachments: options.attachments }),
     basis,
     notes,
     ...(candidate && { candidate, roots: roots ?? [] }),

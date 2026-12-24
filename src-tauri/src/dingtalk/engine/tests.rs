@@ -1727,3 +1727,96 @@ fn progress_ack_sends_once_preserves_running_status_respects_mode_and_allows_fin
     }
     assert!(!f.core.send_progress_ack(&child.id, "子任务不该重复发回执").unwrap());
 }
+
+#[cfg(unix)]
+#[test]
+fn media_attachments_route_images_inline_videos_and_audio_natively_and_block_sensitive_agent_paths() {
+    let f = Fixture::new("media-pipeline");
+    let mut cfg = f.config();
+    cfg.enabled = true;
+    cfg.mode = MODE_AUTO.into();
+    f.core.save_config(cfg).unwrap();
+    f.core.intake(incoming("media-1", "cidBound"));
+    let id = f.core.inbox()[0].id.clone();
+    f.core.send(&id, "请看截图和录屏", false).unwrap();
+
+    let shot = f.project.join("after.png");
+    let video = f.project.join("demo.mp4");
+    let audio = f.project.join("voice.mp3");
+    let doc = f.project.join("report.pdf");
+    std::fs::write(&shot, b"\x89PNG\r\n\x1a\npng").unwrap();
+    std::fs::write(&video, b"\x00\x00\x00\x18ftypmp42").unwrap();
+    std::fs::write(&audio, b"ID3audio").unwrap();
+    std::fs::write(&doc, b"%PDF-1.7").unwrap();
+
+    let sent = f
+        .core
+        .send_files(
+            &id,
+            &[
+                shot.to_string_lossy().into_owned(),
+                video.to_string_lossy().into_owned(),
+                audio.to_string_lossy().into_owned(),
+                doc.to_string_lossy().into_owned(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(sent.attachments, vec!["after.png", "demo.mp4", "voice.mp3", "report.pdf"]);
+
+    let calls = f.calls();
+    assert!(calls.contains("--markdown=![after](<after.png>)"), "images send as inline markdown previews: {calls}");
+    assert!(calls.contains("--msg-type video --file=demo.mp4"), "videos send with --msg-type video: {calls}");
+    assert!(calls.contains("--msg-type audio --file=voice.mp3"), "audio sends with --msg-type audio: {calls}");
+    assert!(calls.contains("--msg-type file --file=report.pdf"), "documents send with --msg-type file: {calls}");
+    assert!(calls.contains(&format!("--idempotency-key orbit-dingtalk-{id}-file4")));
+
+    // Agent automated upload: relative path inside project succeeds and increments idempotency offset cleanly!
+    let rel_dir = f.project.join("shots");
+    std::fs::create_dir_all(&rel_dir).unwrap();
+    std::fs::write(rel_dir.join("switch.mp4"), b"\x00\x00\x00\x18ftypmp42").unwrap();
+    let after_agent = f
+        .core
+        .send_agent_files(&id, &["shots/switch.mp4".into()], &[])
+        .unwrap();
+    assert_eq!(after_agent.attachments.last().map(String::as_str), Some("switch.mp4"));
+    assert!(f.calls().contains(&format!("--idempotency-key orbit-dingtalk-{id}-file5")));
+
+    // Agent automated upload MUST hard-block sensitive files (.env, .pem, .git/config) and out-of-workspace files.
+    let env_file = f.project.join(".env");
+    std::fs::write(&env_file, b"SECRET=1").unwrap();
+    let err_env = f
+        .core
+        .send_agent_files(&id, &[env_file.to_string_lossy().into_owned()], &[])
+        .unwrap_err();
+    assert!(err_env.contains("安全策略禁止"), "{err_env}");
+
+    let key_file = f.project.join("prod.pem");
+    std::fs::write(&key_file, b"-----BEGIN PRIVATE KEY-----").unwrap();
+    let err_key = f
+        .core
+        .send_agent_files(&id, &[key_file.to_string_lossy().into_owned()], &[])
+        .unwrap_err();
+    assert!(err_key.contains("安全策略禁止"), "{err_key}");
+
+    // Mid-turn reply with media files in auto mode delivers text + video cleanly!
+    f.core.intake(incoming("media-target", "cidBound"));
+    let target = f.core.claim_frontend(&[], &[]).unwrap().unwrap();
+    f.core.intake(incoming("media-steer", "cidBound"));
+    let steered = f.core.claim_frontend(&[], &[]).unwrap().unwrap();
+    f.core.mark_steered(&steered.id, &steered.draft_run, &target.id, "追要录屏").unwrap();
+    let mid = f
+        .core
+        .deliver_mid_turn_reply_with_files(
+            &steered.id,
+            &target.id,
+            "刚录完视频，先发你看下：",
+            Some(0.95),
+            &["shots/switch.mp4".into()],
+            &[],
+        )
+        .unwrap();
+    assert_eq!(mid.delivered, "sent");
+    assert_eq!(mid.sent_files, 1);
+    assert_eq!(mid.record.attachments, vec!["switch.mp4"]);
+    assert!(mid.record.pending_attachments.is_empty());
+}

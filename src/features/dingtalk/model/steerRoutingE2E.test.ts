@@ -52,6 +52,7 @@ const rpcState = vi.hoisted(() => ({
     taskContinue: vi.fn(),
     send: vi.fn(),
     sendAck: vi.fn(),
+    sendAgentFiles: vi.fn(),
     markSteered: vi.fn(),
     midTurnReply: vi.fn(),
     releaseSteered: vi.fn(),
@@ -76,6 +77,7 @@ vi.mock("../../../lib/dingtalk", async (original) => ({
   dingtalkTaskContinue: rpcState.api.taskContinue,
   dingtalkSend: rpcState.api.send,
   dingtalkSendAck: rpcState.api.sendAck,
+  dingtalkSendAgentFiles: rpcState.api.sendAgentFiles,
   dingtalkMarkSteered: rpcState.api.markSteered,
   dingtalkMidTurnReply: rpcState.api.midTurnReply,
   dingtalkReleaseSteered: rpcState.api.releaseSteered,
@@ -652,6 +654,37 @@ test("real Pi extension harness: dingtalk_reply is hidden in normal chats, activ
   expect(handoffResult.content[0].text).toContain("移交 Orbit 立即新开独立会话受理");
   expect(handoffResult.content[0].text).toContain("请勿在当前回复里承诺替它开单");
   expect(handoffResult.details).toMatchObject({ handedOff: true, group: "测试2027", reason: "另一件独立开单需求" });
+
+  // Execute real `dingtalk_reply` tool with `files` (video + screenshot)!
+  const mediaCtx = {
+    ...fakeCtx,
+    ui: {
+      setStatus: () => undefined,
+      input: async (title: string, placeholder: string) => {
+        uiInputs.push({ title, placeholder });
+        return JSON.stringify({ ok: true, delivered: "sent", sentFiles: 2, group: "测试2027" });
+      },
+    },
+  };
+  const mediaResult = await tool.execute(
+    "call-3",
+    { recordId: "rec-11", action: "reply", text: "实机录屏和截图发你了", files: ["/tmp/demo.mp4", "/tmp/after.png"], confidence: 0.92 },
+    undefined,
+    undefined,
+    mediaCtx,
+  ) as {
+    content: Array<{ text: string }>;
+    details: { delivered: string; sentFiles: number };
+  };
+  expect(JSON.parse(uiInputs[2].placeholder)).toEqual({
+    recordId: "rec-11",
+    action: "reply",
+    text: "实机录屏和截图发你了",
+    confidence: 0.92,
+    files: ["/tmp/demo.mp4", "/tmp/after.png"],
+  });
+  expect(mediaResult.content[0].text).toContain("附带发出 2 份媒体/文件");
+  expect(mediaResult.details).toMatchObject({ delivered: "sent", sentFiles: 2 });
 });
 
 test("instant feedback E2E: immediate ack on develop & continue_task, adaptive ack on busy steer & slow new_session, zero spam on fast reply or handoff", async () => {
@@ -777,9 +810,17 @@ test("instant feedback E2E: immediate ack on develop & continue_task, adaptive a
     inbox.set(id, updated);
     return { cwd: worktreeCwd, sessionPath, workspaces: updated.taskWorkspaces };
   });
-  rpcState.api.taskFinish.mockImplementation(async (id: string, _run: string, _session: string, reply: string, confidence: number) => {
+  rpcState.api.taskFinish.mockImplementation(async (id: string, _run: string, _session: string, reply: string, confidence: number, _basis?: string | null, _notes?: string[], _cand?: unknown, _roots?: string[], opts?: { attachments?: string[] }) => {
     const cur = inbox.get(id)!;
-    const next: DingtalkRecord = { ...cur, status: "drafted", orbitOnly: false, needsHuman: false, draft: reply, confidence, draftRun: "" };
+    const next: DingtalkRecord = { ...cur, status: "drafted", orbitOnly: false, needsHuman: false, draft: reply, confidence, draftRun: "", ...(opts?.attachments?.length && { pendingAttachments: opts.attachments }) };
+    inbox.set(id, next);
+    return next;
+  });
+  const sentAgentFilesLog: Array<{ id: string; paths: string[] }> = [];
+  rpcState.api.sendAgentFiles.mockImplementation(async (id: string, paths: string[]) => {
+    const cur = inbox.get(id)!;
+    sentAgentFilesLog.push({ id, paths });
+    const next: DingtalkRecord = { ...cur, attachments: [...(cur.attachments ?? []), ...paths.map((p) => p.split("/").pop() ?? p)], pendingAttachments: [] };
     inbox.set(id, next);
     return next;
   });
@@ -921,15 +962,16 @@ test("instant feedback E2E: immediate ack on develop & continue_task, adaptive a
     await vi.waitFor(() => expect(ackLog.some((a) => a.id === "rec-parallel-slow")).toBe(true));
     expect(ackLog.find((a) => a.id === "rec-parallel-slow")?.text).toContain("另开一个会话马上帮你查");
 
-    // 5. Complete rec-cont-1 dev session → final delivery STILL sends cleanly even though ack was already sent!
+    // 5. Complete rec-cont-1 dev session WITH ATTACH video + screenshot → final delivery sends BOTH text AND agent media!
     rpcState.streaming.set(devConn1, false);
     emitTo(devConn1, {
       type: "message_end",
-      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "CONFIDENCE: 0.95\nREPLY_ACTION: answer\n\n切换前后录屏已补齐并更新到 MR !750。" }] },
+      message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "CONFIDENCE: 0.95\nREPLY_ACTION: answer\nATTACH: /tmp/todo-switch.mp4, /tmp/after.png\n\n切换前后录屏已补齐并更新到 MR !750。" }] },
     });
     emitTo(devConn1, { type: "agent_settled", aborted: false });
-    await vi.waitFor(() => expect(sentLog.some((s) => s.id === "rec-cont-1")).toBe(true));
+    await vi.waitFor(() => expect(sentAgentFilesLog.some((f) => f.id === "rec-cont-1")).toBe(true));
     expect(sentLog.find((s) => s.id === "rec-cont-1")?.text).toContain("MR !750");
+    expect(sentAgentFilesLog.find((f) => f.id === "rec-cont-1")?.paths).toEqual(["/tmp/todo-switch.mp4", "/tmp/after.png"]);
     expect(rpcState.errors).toEqual([]);
   } finally {
     uninstallBridge();

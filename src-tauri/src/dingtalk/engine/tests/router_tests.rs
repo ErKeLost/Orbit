@@ -176,12 +176,14 @@ fn manual_send_works_on_orbit_only_needs_you_and_partial_dev_finish_preserves_ed
             vec![],
             None,
             &[],
+            vec!["/tmp/demo.mp4".into()],
         )
         .unwrap();
     assert_eq!(needs_manual.status, status::NEEDS_YOU);
     assert!(!needs_manual.orbit_only);
     assert!(needs_manual.needs_human);
     assert_eq!(needs_manual.draft, "MR: !744 已完成并全部通过单测");
+    assert_eq!(needs_manual.pending_attachments, vec!["/tmp/demo.mp4"]);
     assert!(needs_manual.error.contains("把握值"));
     assert!(f.core.send(&dev.id, &needs_manual.draft, true).is_err());
     let manual_sent = f.core.send(&dev.id, &needs_manual.draft, false).unwrap();

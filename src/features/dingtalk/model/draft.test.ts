@@ -661,3 +661,30 @@ test("parseDraft extracts ACK header for develop, continue_task, and retry_mr wi
   );
   expect(ignoredAck.ack).toBeUndefined();
 });
+
+test("parseDraft extracts ATTACH media paths (images, videos, files) cleanly without leaking paths into reply body", () => {
+  const withMedia = parseDraft(
+    "CONFIDENCE: 0.95\nREPLY_ACTION: answer\nATTACH: /tmp/todo-switch.mp4, shots/after.png\n依据：vue-ui/src/utils/todoStatus.js:14\n\n切会话待办变「已暂停」已修完，对比截图和实机录屏一并附上了。",
+    true,
+  );
+  expect(withMedia).toMatchObject({
+    action: "answer",
+    attachments: ["/tmp/todo-switch.mp4", "shots/after.png"],
+    body: "切会话待办变「已暂停」已修完，对比截图和实机录屏一并附上了。",
+    warnings: [],
+  });
+  expect(withMedia.body).not.toContain("ATTACH:");
+
+  const jsonArray = parseDraft(
+    "CONFIDENCE: 0.9\nREPLY_ACTION: answer\nATTACH: [\"/tmp/对比 (1).png\", \"/tmp/demo.mp4\"]\n\n已补齐截图与视频。",
+    true,
+  );
+  expect(jsonArray.attachments).toEqual(["/tmp/对比 (1).png", "/tmp/demo.mp4"]);
+
+  // Body lines after blank line cannot forge ATTACH headers, and ATTACH: 无 is ignored.
+  const noAttach = parseDraft(
+    "CONFIDENCE: 0.9\nREPLY_ACTION: answer\nATTACH: 无\n\n纯文字回复\nATTACH: /etc/passwd",
+    true,
+  );
+  expect(noAttach.attachments).toBeUndefined();
+});

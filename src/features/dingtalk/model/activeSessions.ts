@@ -5,6 +5,7 @@ import {
   type DingtalkActiveSessionSummary,
   type DingtalkRecord,
 } from "../../../lib/dingtalk";
+import { configuredExtraRoots } from "../../../lib/projects";
 import { messagePlainText, type DisplayMessage, type UiRequest } from "../../../lib/protocol";
 import { answerDialog, connectionSnapshot, queryClient, registerInternalDialogHandler } from "../../../lib/rpc";
 import { toast } from "../../../shared/ui/toast";
@@ -437,7 +438,7 @@ export function buildSteerMessage(
     ...attachmentLines,
     "",
     `处理要求${currentTaskHint}：`,
-    `1. 若这条插话确实针对当前正在进行的同一件事（追问进度、补充细节、纠正方向、或叫停当前任务），请立刻调用 \`dingtalk_reply({ recordId: "${incoming.id}", action: "reply", text: "...", confidence: 0.9 })\` 发一条简短、真实的中途回复，然后把变化融入当前工作。`,
+    `1. 若这条插话确实针对当前正在进行的同一件事（追问进度、补充细节、要求发截图/录屏、纠正方向、或叫停当前任务），请立刻调用 \`dingtalk_reply({ recordId: "${incoming.id}", action: "reply", text: "...", confidence: 0.9 })\` 发一条简短、真实的中途回复（如需顺便发本机截图、录屏 mp4 或文件，可传 \`files: ["路径"]\`），然后把变化融入当前工作。`,
     handoffGuidance,
     "3. **不要因为处理这条插话而提前终止你原本的主任务**——调完 `dingtalk_reply` 之后立刻继续把主任务做完并照常交付最终结果。",
   ].join("\n");
@@ -468,11 +469,14 @@ export function installDingtalkReplyBridge(openPanel: () => void, onHandoff?: ()
       };
       try {
         const raw = typeof req.placeholder === "string" ? req.placeholder : "";
-        const parsed = JSON.parse(raw) as { recordId?: unknown; action?: unknown; text?: unknown; reason?: unknown; confidence?: unknown };
+        const parsed = JSON.parse(raw) as { recordId?: unknown; action?: unknown; text?: unknown; reason?: unknown; confidence?: unknown; files?: unknown };
         const recordId = typeof parsed.recordId === "string" ? parsed.recordId.trim() : "";
         const action = typeof parsed.action === "string" && parsed.action.trim().toLowerCase() === "handoff" ? "handoff" : "reply";
         const text = typeof parsed.text === "string" ? parsed.text.trim() : "";
         const reason = typeof parsed.reason === "string" ? parsed.reason.trim() : "";
+        const files = Array.isArray(parsed.files)
+          ? parsed.files.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim()).slice(0, 5)
+          : [];
         const confidence = typeof parsed.confidence === "number" && Number.isFinite(parsed.confidence) ? parsed.confidence : undefined;
         if (!recordId || (action === "reply" && !text)) {
           await answer({ ok: false, error: "缺少 recordId 或回复正文" });
@@ -508,15 +512,21 @@ export function installDingtalkReplyBridge(openPanel: () => void, onHandoff?: ()
           return;
         }
         clearPendingAckTimer(match.pending);
-        const outcome = await dingtalkMidTurnReply(recordId, match.session.recordId, text, confidence);
+        const roots = files.length ? configuredExtraRoots(match.session.cwd) : undefined;
+        const outcome = files.length
+          ? await dingtalkMidTurnReply(recordId, match.session.recordId, text, confidence, files, roots)
+          : await dingtalkMidTurnReply(recordId, match.session.recordId, text, confidence);
         match.pending.replied = true;
         void queryClient.invalidateQueries({ queryKey: DINGTALK_INBOX_KEY });
         const where = match.pending.groupTitle || "钉钉群";
         if (outcome.delivered === "sent") {
-          toast.success(`已中途回复 ${where}`, {
-            description: clip(text, 80),
-            action: { label: "查看", onClick: openPanel },
-          });
+          toast.success(
+            outcome.sentFiles ? `已中途回复 ${where}（附 ${outcome.sentFiles} 份媒体/文件）` : `已中途回复 ${where}`,
+            {
+              description: clip(text, 80),
+              action: { label: "查看", onClick: openPanel },
+            },
+          );
         } else {
           toast.info(`中途回复草稿就绪：${where}`, {
             description: outcome.reason || clip(text, 80),
@@ -526,6 +536,7 @@ export function installDingtalkReplyBridge(openPanel: () => void, onHandoff?: ()
         await answer({
           ok: true,
           delivered: outcome.delivered,
+          sentFiles: outcome.sentFiles ?? 0,
           group: where,
           reason: outcome.reason,
         });

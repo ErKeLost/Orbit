@@ -90,6 +90,8 @@ pub struct MidTurnReplyOutcome {
     /// `"sent"` 或 `"drafted"`
     pub delivered: String,
     pub reason: String,
+    #[serde(default)]
+    pub sent_files: usize,
     pub record: Record,
 }
 
@@ -396,14 +398,27 @@ impl Core {
         Ok(updated)
     }
 
-    /// 正在运行的会话通过原生 `dingtalk_reply` 工具中途回复一条被 `steer` 进来的消息。
-    /// 按被回复消息自己的群绑定、出站过滤、模式与把握阈值执行发送或落草稿。
+    /// 正在运行的会话通过原生 `dingtalk_reply` 工具中途回复一条被 `steer` 进来的消息（可附带本机截图/视频/文件）。
+    /// 按被回复消息自己的群绑定、出站过滤、模式、安全路径白名单与把握阈值执行发送或落草稿。
+    #[cfg(test)]
     pub(crate) fn deliver_mid_turn_reply(
         self: &Arc<Self>,
         id: &str,
         target_record_id: &str,
         text: &str,
         confidence: Option<f64>,
+    ) -> Result<MidTurnReplyOutcome, String> {
+        self.deliver_mid_turn_reply_with_files(id, target_record_id, text, confidence, &[], &[])
+    }
+
+    pub(crate) fn deliver_mid_turn_reply_with_files(
+        self: &Arc<Self>,
+        id: &str,
+        target_record_id: &str,
+        text: &str,
+        confidence: Option<f64>,
+        files: &[String],
+        extra_roots: &[String],
     ) -> Result<MidTurnReplyOutcome, String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {
@@ -412,7 +427,7 @@ impl Core {
         let conf = confidence
             .and_then(normalize_confidence)
             .unwrap_or(0.85);
-        let (drafted, auto_eligible, blocker) = {
+        let (drafted, auto_eligible, blocker, validated_files) = {
             let (mut inner, owner) = self.verified_owner()?;
             let index = inner
                 .inbox
@@ -439,6 +454,35 @@ impl Core {
                 })
                 .ok_or("该消息对应的群或项目绑定已变更")?
                 .clone();
+            // 若目标会话正运行在独立 Worktree 里，允许附带目标会话工作树或本消息工作区内的截图/录屏/文件。
+            let target_record = inner
+                .inbox
+                .iter()
+                .find(|r| r.id == target_record_id && r.owner_profile == owner)
+                .cloned();
+            let mut merged_roots: Vec<String> = extra_roots.to_vec();
+            if let Some(target) = &target_record {
+                if !target.cwd.is_empty() {
+                    merged_roots.push(target.cwd.clone());
+                }
+                if let Some(ts) = &target.task_session {
+                    if !ts.cwd.is_empty() {
+                        merged_roots.push(ts.cwd.clone());
+                    }
+                }
+                if let Some(wss) = &target.task_workspaces {
+                    for ws in wss {
+                        if let Some(wt) = &ws.worktree {
+                            merged_roots.push(wt.cwd.to_string_lossy().into_owned());
+                        }
+                    }
+                }
+            }
+            let validated_files = if files.is_empty() {
+                Vec::new()
+            } else {
+                super::validate_agent_uploads(files, existing, &self.dir, &merged_roots)?
+            };
             let config = inner.config.clone();
             let sanitized = guard::sanitize(
                 trimmed,
@@ -460,6 +504,7 @@ impl Core {
             row.needs_human = false;
             row.orbit_only = false;
             row.mid_turn_reply = true;
+            row.pending_attachments = validated_files.iter().map(|u| u.canonical.clone()).collect();
             row.draft_run.clear();
             row.claimed_at = None;
             row.error.clear();
@@ -485,16 +530,35 @@ impl Core {
             } else {
                 None
             };
-            (drafted, blocker.is_none(), blocker.unwrap_or_default())
+            (drafted, blocker.is_none(), blocker.unwrap_or_default(), validated_files)
         };
         self.sink.changed();
 
         if auto_eligible {
             match self.send(id, &drafted.draft, true) {
-                Ok(sent) => {
+                Ok(mut sent) => {
+                    let mut sent_files = 0;
+                    let mut media_note = String::new();
+                    if !validated_files.is_empty() {
+                        let paths: Vec<String> = validated_files.iter().map(|u| u.canonical.clone()).collect();
+                        let roots: Vec<String> = validated_files
+                            .iter()
+                            .map(|u| u.directory.to_string_lossy().into_owned())
+                            .collect();
+                        match self.send_agent_files(id, &paths, &roots) {
+                            Ok(with_files) => {
+                                sent_files = validated_files.len();
+                                sent = with_files;
+                            }
+                            Err(file_err) => {
+                                media_note = format!("正文已发出，但部分附件发送失败：{file_err}");
+                            }
+                        }
+                    }
                     return Ok(MidTurnReplyOutcome {
                         delivered: "sent".into(),
-                        reason: String::new(),
+                        reason: media_note,
+                        sent_files,
                         record: sent,
                     });
                 }
@@ -511,6 +575,7 @@ impl Core {
                     return Ok(MidTurnReplyOutcome {
                         delivered: "drafted".into(),
                         reason: format!("自动发送未完成（{send_error}），已保留草稿等你确认"),
+                        sent_files: 0,
                         record: latest,
                     });
                 }
@@ -520,6 +585,7 @@ impl Core {
         Ok(MidTurnReplyOutcome {
             delivered: "drafted".into(),
             reason: blocker,
+            sent_files: 0,
             record: drafted,
         })
     }

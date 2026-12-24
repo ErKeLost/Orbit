@@ -7,10 +7,10 @@
 use super::tasks::scoped_record;
 use super::*;
 
-/// 一条 @ 最多带几份附件。再多也没有人真的会一条消息全带上。
-const MAX_FILES: usize = 4;
-const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;
-const MAX_TOTAL_BYTES: u64 = 40 * 1024 * 1024;
+/// 一条 @ 最多带几份附件（含视频录屏、音频、文档）。单文件放宽至 50MB 以便接收实机录屏。
+const MAX_FILES: usize = 5;
+const MAX_FILE_BYTES: u64 = 50 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 80 * 1024 * 1024;
 /// 本地文件名上限：够长到认得出来，又不会撞到文件系统上限。
 const MAX_NAME_CHARS: usize = 80;
 /// 消息正文里表示「这是一份文件」的占位（`event::clean_text` 把文件标记换成它）。
@@ -154,7 +154,12 @@ fn extension_for(mime_type: &str) -> &'static str {
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => "docx",
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" => "xlsx",
         "application/vnd.openxmlformats-officedocument.presentationml.presentation" => "pptx",
+        "video/quicktime" => "mov",
+        "video/webm" => "webm",
         mime if mime.starts_with("video/") => "mp4",
+        "audio/mpeg" => "mp3",
+        "audio/wav" | "audio/x-wav" => "wav",
+        "audio/ogg" => "ogg",
         mime if mime.starts_with("audio/") => "m4a",
         _ => "bin",
     }

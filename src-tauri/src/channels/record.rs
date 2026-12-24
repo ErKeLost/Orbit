@@ -168,6 +168,9 @@ pub struct Record {
     /// 正文之外单独发出的附件（文件名，按发送顺序）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<String>,
+    /// Agent 起草/开发或中途回复声明随正文一起发出的本机媒体/文件路径（待发草稿可在界面展示编辑，自动发送经安全路径闸校验发出后清空）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_attachments: Vec<String>,
     /// 发送尝试次数：钉钉的幂等键不能重复用，重发要换新键。
     pub attempts: u32,
     /// A timeout, duplicate key or incomplete delivery receipt requires a human check before retry.
@@ -272,6 +275,7 @@ impl Default for Record {
             sent_at: None,
             auto: false,
             attachments: Vec::new(),
+            pending_attachments: Vec::new(),
             attempts: 0,
             delivery_uncertain: false,
             notes: Vec::new(),
@@ -307,6 +311,8 @@ pub struct RecordPatch {
     pub session_path: Option<String>,
     pub error: Option<String>,
     pub notes: Option<Vec<String>>,
+    /// 起草/开发阶段由 Agent 声明随正文附带的本机图片/视频/文件路径（发前由 Rust 做安全根目录白名单校验）。
+    pub pending_attachments: Option<Vec<String>>,
     /// 起草会话的 agent 对「值不值得记」的判断，随草稿一起写回。
     pub memory_worth: Option<bool>,
 }
@@ -357,6 +363,14 @@ impl Record {
         }
         if let Some(notes) = patch.notes {
             self.notes = notes;
+        }
+        if let Some(pending) = patch.pending_attachments {
+            self.pending_attachments = pending
+                .into_iter()
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .take(5)
+                .collect();
         }
         if let Some(worth) = patch.memory_worth {
             self.memory_worth = Some(worth);

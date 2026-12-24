@@ -259,6 +259,7 @@ const EXCLUDED: Record<string, string> = {
   dingtalk_mid_turn_reply: "delivers a mid-turn reply from a running desktop Pi session through the bound desktop account's safety gates",
   dingtalk_release_steered: "returns an unreplied steered message to the desktop queue if its target session settled early",
   dingtalk_send_ack: "sends a one-time non-terminal progress ack through the bound desktop account's safety gates while a task runs",
+  dingtalk_send_agent_files: "sends validated workspace/temp images, videos, audio, or files attached by an automated desktop agent reply",
   dingtalk_task_route: "classifies a claimed desktop message and links it to its verified original task",
   dingtalk_task_continue: "links an unquoted follow-up drafted on the desktop to its verified local task worktree",
   dingtalk_task_relabel_branch: "renames a desktop task worktree branch to match local repository conventions",

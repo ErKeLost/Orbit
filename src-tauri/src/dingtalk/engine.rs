@@ -186,15 +186,17 @@ impl Inner {
     }
 }
 
-/// 一份要发出去的附件：dws 只认工作目录里的相对路径，所以拆成目录 + 文件名。
-struct Upload {
-    name: String,
-    directory: PathBuf,
+/// 一份要发出去的附件：dws 只认工作目录里的相对路径，所以拆成目录 + 文件名 + 媒体类型。
+pub(super) struct Upload {
+    pub(super) name: String,
+    pub(super) directory: PathBuf,
+    pub(super) kind: dws::MediaKind,
+    pub(super) canonical: String,
 }
 
-/// 一条消息最多补几份附件、每份多大：钉钉那边也有上限，别把一个几百兆的包塞进群里。
+/// 一条消息最多补几份附件、每份多大：支持高清实机录屏（放宽至 50MB）。
 const MAX_UPLOADS: usize = 5;
-const MAX_UPLOAD_BYTES: u64 = 30 * 1024 * 1024;
+const MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 
 /// 校验界面选的文件：真实存在、是普通文件、不超过大小上限、文件名能拿去给 dws。
 fn validate_uploads(paths: &[String]) -> Result<Vec<Upload>, String> {
@@ -217,11 +219,136 @@ fn validate_uploads(paths: &[String]) -> Result<Vec<Upload>, String> {
         let name = canonical
             .file_name()
             .and_then(|name| name.to_str())
-            .filter(|name| !name.is_empty() && !name.contains(['/', '\\']))
+            .filter(|name| !name.is_empty() && !name.contains(['/', '\\', '<', '>', '\r', '\n']))
             .ok_or_else(|| format!("文件名不可用：{path}"))?
             .to_string();
         let directory = canonical.parent().ok_or_else(|| format!("找不到附件所在目录：{path}"))?.to_path_buf();
-        uploads.push(Upload { name, directory });
+        let kind = dws::media_kind_for_name(&name);
+        uploads.push(Upload {
+            name,
+            directory,
+            kind,
+            canonical: canonical.to_string_lossy().into_owned(),
+        });
+    }
+    Ok(uploads)
+}
+
+fn is_sensitive_upload(path: &Path) -> bool {
+    let lower_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        lower_name.as_str(),
+        ".env"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | ".npmrc"
+            | ".netrc"
+            | ".pypirc"
+            | "auth.json"
+            | "credentials.json"
+            | "secrets.json"
+            | "service-account.json"
+    ) || lower_name.starts_with(".env.")
+    {
+        return true;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx") {
+        return true;
+    }
+    path.components().any(|comp| {
+        comp.as_os_str()
+            .to_str()
+            .is_some_and(|s| matches!(s, ".ssh" | ".gnupg" | ".aws" | ".kube" | ".git"))
+    })
+}
+
+/// 校验 Agent 声明自动附带的本机媒体/文件：必须位于当前绑定项目、任务独立工作树、
+/// Orbit 数据目录或系统临时目录内，且严禁外发私钥/环境变量等敏感文件，防止提示词注入渗漏。
+pub(super) fn validate_agent_uploads(
+    paths: &[String],
+    record: &Record,
+    data_dir: &Path,
+    extra_roots: &[String],
+) -> Result<Vec<Upload>, String> {
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    let mut push_root = |p: &Path| {
+        if let Ok(canon) = dunce::canonicalize(p) {
+            if !allowed_roots.contains(&canon) {
+                allowed_roots.push(canon);
+            }
+        }
+    };
+    let primary_cwd = record
+        .task_session
+        .as_ref()
+        .map(|s| s.cwd.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| record.dev_task.as_ref().map(|t| t.worktree.as_str()).filter(|s| !s.is_empty()))
+        .unwrap_or(record.cwd.as_str());
+    if !record.cwd.is_empty() {
+        push_root(Path::new(&record.cwd));
+    }
+    if !primary_cwd.is_empty() {
+        push_root(Path::new(primary_cwd));
+    }
+    if let Some(workspaces) = &record.task_workspaces {
+        for ws in workspaces {
+            if !ws.root.is_empty() {
+                push_root(Path::new(&ws.root));
+            }
+            if let Some(wt) = &ws.worktree {
+                push_root(&wt.cwd);
+                push_root(&wt.tree);
+            }
+        }
+    }
+    if let Some(dev) = &record.dev_task {
+        if !dev.worktree.is_empty() {
+            push_root(Path::new(&dev.worktree));
+        }
+    }
+    for root in extra_roots {
+        if !root.trim().is_empty() {
+            push_root(Path::new(root.trim()));
+        }
+    }
+    push_root(data_dir);
+    push_root(&std::env::temp_dir());
+    #[cfg(unix)]
+    push_root(Path::new("/tmp"));
+
+    let resolved_paths: Vec<String> = paths
+        .iter()
+        .map(|raw| {
+            let trimmed = raw.trim().trim_matches('`').trim_matches('"').trim_matches('\'');
+            let candidate = Path::new(trimmed);
+            if candidate.is_absolute() || primary_cwd.is_empty() {
+                trimmed.to_owned()
+            } else {
+                Path::new(primary_cwd).join(candidate).to_string_lossy().into_owned()
+            }
+        })
+        .collect();
+    let uploads = validate_uploads(&resolved_paths)?;
+    for upload in &uploads {
+        let canon = Path::new(&upload.canonical);
+        if is_sensitive_upload(canon) {
+            return Err(format!("安全策略禁止自动发送敏感文件：{}", upload.name));
+        }
+        if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+            return Err(format!("安全策略禁止自动发送工作区与临时目录之外的文件：{}", upload.name));
+        }
     }
     Ok(uploads)
 }
@@ -2309,48 +2436,124 @@ impl Core {
             inner.sending.insert(id.to_string(), None);
             (record, config, resolved)
         };
-        let result = self.send_files_now(&record, &config, &resolved.path, &files);
+        let result = self.send_files_now(&record, &config, &resolved.path, &files, false);
         self.lock().sending.remove(id);
         self.sink.changed();
         result
     }
 
-    fn send_files_now(&self, record: &Record, config: &Config, dws_path: &Path, files: &[Upload]) -> Result<Record, String> {
+    /// Agent 自动交付 / 自动回复后附带发出媒体（截图内联图、录屏视频、音频或文件）：
+    /// 强制校验自动回复模式、账号与群绑定，并经 `validate_agent_uploads` 限制路径在安全工作区/临时目录内。
+    pub(crate) fn send_agent_files(
+        self: &Arc<Self>,
+        id: &str,
+        paths: &[String],
+        extra_roots: &[String],
+    ) -> Result<Record, String> {
+        let (record, config, resolved, uploads) = {
+            let (mut inner, owner) = self.verified_owner()?;
+            let record = inner.inbox.iter().find(|record| record.id == id).cloned().ok_or("找不到这条消息")?;
+            if owner != record.owner_profile {
+                return Err("这条消息不属于当前钉钉账号，不能发送附件".into());
+            }
+            if record.owner_command || record.source != crate::channels::record::SOURCE_DINGTALK {
+                return Err("只有钉钉群消息可以带附件".into());
+            }
+            if !matches!(record.status.as_str(), status::SENT | status::DRAFTED) {
+                return Err("当前消息状态不允许自动发送附件".into());
+            }
+            if inner.sending.contains_key(id) {
+                return Err("正在发送，请稍候".into());
+            }
+            let config = inner.config.clone();
+            let binding = config
+                .binding(&record.binding_id)
+                .filter(|b| b.enabled && b.cwd == record.cwd && b.conversation_id == record.conversation_id)
+                .ok_or("群或项目绑定已变更，不能自动发送附件")?;
+            if config.effective_mode(binding) != MODE_AUTO {
+                return Err("该群未开启自动回复，附件已保留在草稿中等待手动确认".into());
+            }
+            let uploads = validate_agent_uploads(paths, &record, &self.dir, extra_roots)?;
+            let resolved = dws::resolve(&config.dws_path, &self.dir)?;
+            inner.sending.insert(id.to_string(), Some(binding.id.clone()));
+            (record, config, resolved, uploads)
+        };
+        let result = self.send_files_now(&record, &config, &resolved.path, &uploads, true);
+        self.lock().sending.remove(id);
+        self.sink.changed();
+        result
+    }
+
+    pub(super) fn send_files_now(
+        &self,
+        record: &Record,
+        config: &Config,
+        dws_path: &Path,
+        files: &[Upload],
+        auto: bool,
+    ) -> Result<Record, String> {
         let ai_tag = match config.ai_tag.as_str() {
             "always" => true,
             "never" => false,
-            _ => false,
+            _ => auto,
         };
+        let base_offset = record.attachments.len();
         let mut sent: Vec<String> = Vec::new();
+        let mut sent_ids: Vec<String> = Vec::new();
         let mut failures: Vec<String> = Vec::new();
         for (index, file) in files.iter().enumerate() {
-            let key = format!("orbit-dingtalk-{}-file{}", record.id, index + 1);
+            let key = format!("orbit-dingtalk-{}-file{}", record.id, base_offset + index + 1);
             let args = dws::send_file_args(&dws::SendFileRequest {
                 conversation_id: &record.conversation_id,
                 name: &file.name,
+                kind: file.kind,
                 ai_tag,
                 idempotency_key: &key,
                 profile: &record.owner_profile,
             });
+            let timeout = if file.kind == dws::MediaKind::Video {
+                Duration::from_secs(180)
+            } else {
+                Duration::from_secs(120)
+            };
             // dws 只收工作目录内的相对路径：cd 到文件所在目录，只传文件名。
-            let outcome = run(dws_path, &args, Some(&file.directory), Duration::from_secs(120)).and_then(|output| {
+            let outcome = run(dws_path, &args, Some(&file.directory), timeout).and_then(|output| {
                 if output.success() && !stdout_reports_failure(&output.stdout) {
-                    return Ok(dws::sent_file_id(&output.stdout, &record.conversation_id));
+                    let msg_id = if file.kind == dws::MediaKind::Image {
+                        dws::delivery_id(&output.stdout, &record.conversation_id, &key)
+                            .or_else(|| dws::sent_file_id(&output.stdout, &record.conversation_id))
+                    } else {
+                        dws::sent_file_id(&output.stdout, &record.conversation_id)
+                    };
+                    return Ok(msg_id);
                 }
                 Err(describe_failure(&output))
             });
             match outcome {
-                Ok(_) => sent.push(file.name.clone()),
+                Ok(msg_id) => {
+                    sent.push(file.name.clone());
+                    if let Some(id) = msg_id {
+                        sent_ids.push(id);
+                    }
+                }
                 Err(error) => failures.push(format!("{}：{error}", file.name)),
             }
         }
         let mut inner = self.lock();
+        for msg_id in sent_ids {
+            inner.self_sent.insert(
+                format!("{}\0{}\0{msg_id}", record.owner_profile, record.conversation_id),
+                Instant::now(),
+            );
+        }
         let stored = inner.inbox.iter_mut().find(|row| row.id == record.id).ok_or("发送记录已变更，请到原群核对投递结果")?;
         if !sent.is_empty() {
             stored.attachments.extend(sent.iter().cloned());
             stored.notes.push(format!("已发送附件：{}", sent.join("、")));
         }
-        if !failures.is_empty() {
+        if failures.is_empty() {
+            stored.pending_attachments.clear();
+        } else {
             stored.error = format!("附件发送失败：{}", failures.join("；"));
         }
         let result = stored.clone();

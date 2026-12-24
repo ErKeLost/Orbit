@@ -92,14 +92,14 @@ pub(super) fn image_media_ids(raw: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// 消息里的文件标记：`[文件消息](mediaId=@x)`、`[文件]报告.pdf(mediaId=@x)`，以及钉钉
-/// 把附件渲染成的 `[报价单.pdf](mediaid:@x)` 链接。图片已经先一步换掉了，碰不到这些。
-/// 三种写法都认，但只认带 mediaId / fileId 的那些——正文里普通的 markdown 链接不是附件。
+/// 消息里的文件/视频/音频标记：`[文件消息](mediaId=@x)`、`[视频消息](mediaId=@x)`、`[语音消息](mediaId=@x)`、
+/// `[文件]报告.pdf(mediaId=@x)`，以及钉钉把附件渲染成的 `[报价单.pdf](mediaid:@x)` / `[录屏.mp4](fileid:$x)` 链接。
+/// 图片已经先一步换掉了，碰不到这些。统一归一为 `[附件]` 触发 `files.rs` 自动下载落盘。
 fn file_references() -> &'static Regex {
     static FILE: OnceLock<Regex> = OnceLock::new();
     regex(
         &FILE,
-        r"\[(?:文件消息|文件|附件)\][^()\r\n]{0,120}\([^)]*\b(?:mediaId|fileId)\s*=\s*[^)]*\)|\[[^\]\r\n]{1,120}\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|tar|gz|txt|md|csv|json|mp4|mov|mp3|m4a|wav)\]\((?:mediaid|fileid):[@$][^\s)]+\)|\[(?:文件消息|文件|附件)\]",
+        r"\[(?:文件消息|文件|附件|视频消息|小视频|视频|语音消息|音频消息|语音|音频)\][^()\r\n]{0,120}\([^)]*\b(?:mediaId|fileId)\s*=\s*[^)]*\)|\[[^\]\r\n]{1,120}\.(?:pdf|docx?|xlsx?|pptx?|zip|rar|7z|tar|gz|txt|md|csv|json|log|ya?ml|xml|html|svg|mp4|mov|webm|m4v|mkv|avi|mp3|m4a|wav|ogg|flac|aac|amr|opus)\]\((?:mediaid|fileid):[@$][^\s)]+\)|\[(?:文件消息|文件|附件|视频消息|小视频|视频|语音消息|音频消息|语音|音频)\]",
     )
 }
 
@@ -351,7 +351,15 @@ pub(crate) fn parse_line(line: &str, now_ms: i64) -> Line {
         string_at(object, &["message_id", "messageId", "openMessageId", "open_message_id", "openMsgId"])
     });
     let quoted = quoted_message.map(|object| {
-        let body = object.get("content").map(extract_text).unwrap_or_default();
+        let mut body = object.get("content").map(extract_text).unwrap_or_default();
+        if body.is_empty() {
+            let msg_type = string_at(object, &["msg_type", "msgType", "content_type", "contentType"]).to_ascii_lowercase();
+            body = match msg_type.as_str() {
+                "image" | "picture" => "[图片]".to_string(),
+                "file" | "video" | "audio" | "voice" => "[附件]".to_string(),
+                _ => String::new(),
+            };
+        }
         let who = string_at(object, &["sender", "sender_nick", "sender_open_dingtalk_id"]);
         if body.is_empty() { String::new() } else if who.is_empty() { body } else { format!("{who}：{body}") }
     }).unwrap_or_default();
@@ -571,5 +579,29 @@ mod tests {
         assert!(message(explicit).at_all);
         let list = r#"{"type":"user_im_message_receive_at","event_id":"e4","conversation_id":"c","content":"发版","atUsers":[{"dingtalkId":"u1"}]}"#;
         assert!(!message(list).at_all);
+    }
+
+    #[test]
+    fn incoming_video_and_audio_markers_normalize_to_attachments_for_download() {
+        assert_eq!(clean_text("看这个 [视频消息](mediaId=@vid123) 怎么卡住了"), "看这个 [附件] 怎么卡住了");
+        assert_eq!(clean_text("听下 [语音消息](mediaId=@aud456)"), "听下 [附件]");
+        assert_eq!(clean_text("附带 [录屏.webm](fileid:$file789)"), "附带 [附件]");
+        assert_eq!(clean_text("[小视频] 帮忙复现一下"), "[附件] 帮忙复现一下");
+
+        let quoted_video = serde_json::json!({
+            "type": "user_im_message_receive_at",
+            "message_id": "m-quote-vid",
+            "conversation_id": "cid1",
+            "content": "@我 看下我引用的这段录屏",
+            "quoted_message": {
+                "message_id": "m-vid-0",
+                "sender": "王五",
+                "msg_type": "video",
+                "content": ""
+            }
+        }).to_string();
+        let parsed = message(&quoted_video);
+        assert_eq!(parsed.quoted, "王五：[附件]");
+        assert_eq!(parsed.quoted_message_id, "m-vid-0");
     }
 }

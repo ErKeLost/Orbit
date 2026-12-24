@@ -60,6 +60,8 @@ export type ChannelAdapter = {
   ackDelays?: { steerMs?: number; parallelDraftMs?: number; slowDraftMs?: number };
   /** 正文之外补发附件（一份附件一条文件消息）；频道不支持就不给。 */
   sendFiles?: (id: string, paths: string[]) => Promise<DingtalkRecord>;
+  /** Agent 自动交付随正文发出的媒体/文件（经 Rust 路径安全白名单与自动模式校验）。 */
+  sendAgentFiles?: (id: string, paths: string[], roots?: string[]) => Promise<DingtalkRecord>;
   /** 记下某个绑定的专属会话文件。 */
   bindingSession: (bindingId: string, sessionPath: string) => Promise<unknown>;
   /** 允许同一群绑定并发认领消息，由独立路由模型决定 steer 插入进行中会话还是开新会话起草，不再因同群串行锁卡在排队中。 */
@@ -669,6 +671,7 @@ export class ChannelRuntime {
       }),
       sessionPath: record.sessionPath,
       error: "",
+      ...(parsed.attachments?.length && { pendingAttachments: parsed.attachments }),
       notes: [...record.notes, ...(parsed.basis ? [`依据：${parsed.basis}`] : []), ...(parsed.action === "propose_plan" ? ["已输出排查方案并等待群内确认"] : []), ...parsed.notes, ...guardNote, ...parsed.warnings],
     };
     const updated = entry.capture && assistant?.stopReason === "stop" && status === "drafted" && !parsed.warnings.length
@@ -748,7 +751,19 @@ export class ChannelRuntime {
     }
     try {
       await adapter.send(updated.id, updated.draft, true);
-      toast.success(`已替你回复 ${adapter.placeOf(updated)}`, { description: draftSummary(updated), action: { label: "查看", onClick: adapter.openPanel } });
+      let mediaCount = 0;
+      if (updated.pendingAttachments?.length && adapter.sendAgentFiles) {
+        try {
+          await adapter.sendAgentFiles(updated.id, updated.pendingAttachments, extraRootsOf(updated.cwd));
+          mediaCount = updated.pendingAttachments.length;
+        } catch (mediaError) {
+          toast.warning(`${adapter.placeOf(updated)} 正文已发，部分附件未发出`, { description: describe(mediaError), action: { label: "查看", onClick: adapter.openPanel } });
+        }
+      }
+      toast.success(
+        mediaCount ? `已替你回复 ${adapter.placeOf(updated)}（附 ${mediaCount} 份媒体/文件）` : `已替你回复 ${adapter.placeOf(updated)}`,
+        { description: draftSummary(updated), action: { label: "查看", onClick: adapter.openPanel } },
+      );
     } catch (error) {
       toast.warning("自动回复没发出去，等你确认", { description: describe(error), action: { label: "去确认", onClick: adapter.openPanel } });
       return;

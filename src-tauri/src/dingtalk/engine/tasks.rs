@@ -818,10 +818,10 @@ impl Core {
         basis: Option<&str>,
         notes: Vec<String>,
     ) -> Result<Record, String> {
-        self.finish_automatic_task_with_lesson(id, run, session, reply, Some(confidence), false, None, basis, notes, None, &[])
+        self.finish_automatic_task_with_lesson(id, run, session, reply, Some(confidence), false, None, basis, notes, None, &[], Vec::new())
     }
 
-    #[allow(clippy::too_many_arguments, reason = "extends finish_automatic_task with optional verified dev lesson capture and manual-review handoff")]
+    #[allow(clippy::too_many_arguments, reason = "extends finish_automatic_task with optional verified dev lesson capture, pending media attachments, and manual-review handoff")]
     pub(crate) fn finish_automatic_task_with_lesson(
         &self,
         id: &str,
@@ -835,6 +835,7 @@ impl Core {
         notes: Vec<String>,
         candidate: Option<learning::Candidate>,
         roots: &[String],
+        pending_attachments: Vec<String>,
     ) -> Result<Record, String> {
         let claim = self.claim_task(id, Some(run))?;
         if claim.record.task_session.as_ref().map(|s| s.session_path.as_str()) != Some(session) {
@@ -908,6 +909,12 @@ impl Core {
             row.last_error.clear();
             row.error = warning.map(str::trim).unwrap_or_default().to_owned();
             row.draft = reply.trim().to_owned();
+            row.pending_attachments = pending_attachments
+                .into_iter()
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
+                .take(5)
+                .collect();
             if let Some(basis) = basis.map(str::trim).filter(|text| !text.is_empty()) {
                 row.notes.push(format!("依据：{basis}"));
             }

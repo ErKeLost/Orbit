@@ -216,6 +216,7 @@ export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSys
     "选择 develop、continue_task 或 retry_mr 时，请在空行前另写一行 ACK: <一句 15~100 字给群友的自然口语即时回执>（会在开工瞬间同步发到群里避免对方干等，例如「收到，切会话待办变「已暂停」那条我这就拉 dev 建工作树修，改完提 MR 同步你」或「你说得对，!750 漏了录屏确实不算交付，我这就回到原分支补录前后对比视频并更新 MR」；不要写本机路径、内部指令或「转开发：」字样）。正文仍然写给 Orbit 开发会话的完整需求与验收要点。",
     "选择 multi_dispatch 时，在空行前写一行 TASKS: <JSON 数组>，每项含 title（必填）、prompt、sourceBranch、targetBranch、roots（可选目标仓库名/路径数组）、dependsOn（可选前序任务 0-based 下标）。",
     "选择 retry_mr 时，在空行前另写一行 TASK_ID: <候选任务 ID>，并在需要补充目标时另写 TARGET_BRANCH: <目标分支>。正文简短说明将续接哪项发布。",
+    "如需随回复直接发给群友本机截图（png/jpg/webp/gif）、录屏视频（mp4/mov/webm）、音频或文件（最多 5 份，单文件 ≤ 50MB，须位于项目工作区或临时目录内），可在空行前另写一行 ATTACH: <文件路径，多份用逗号或 JSON 数组分隔>（不会发成文字路径，图片自动内联预览，视频/音频/文件自动上传到钉钉群）。",
     ...(workflow ? [workflowFormat] : []),
     "空一行。然后是回复正文。",
   ].join("\n");
@@ -432,7 +433,7 @@ export function buildDevelopmentSystemPrompt(skills: DevelopmentSkill[], workspa
     ...(skills.length ? ["## 本群启用的技能", "", ...listed, ""] : []),
     "## 结束时的输出格式（严格）",
     "",
-    "第一行写 CONFIDENCE: 0 到 1 的把握值。第二行写 REPLY_ACTION: answer 或 owner_review。空一行后，answer 写给群友的实际结果——按技能的回复格式，通常是第一行 MR 链接加最多三行摘要，改动明细写进 MR 描述，不往群里贴；owner_review 写给我的受阻原因。只报告你实际核实的范围：没跑的验证不写「已验证」。",
+    "第一行写 CONFIDENCE: 0 到 1 的把握值。第二行写 REPLY_ACTION: answer 或 owner_review。如果本次交付产出了需要直接发给群友的对比截图（png/jpg/webp/gif）、实机录屏视频（mp4/mov/webm）或附件文件（最多 5 份，单文件 ≤ 50MB，位于工作树或临时目录内），可在空行前加一行 ATTACH: <路径，多份用逗号或 JSON 数组分隔>，Orbit 会把图片按原生内联图发出、把视频/文件直接上传到群里（正文里绝不要贴本机绝对路径）。空一行后，answer 写给群友的实际结果——按技能的回复格式，通常是第一行 MR 链接加最多三行摘要，改动明细写进 MR 描述，不往群里贴；owner_review 写给我的受阻原因。只报告你实际核实的范围：没跑的验证不写「已验证」。",
   ].join("\n");
 }
 
@@ -474,6 +475,8 @@ export type ParsedDraft = {
   action?: "answer" | "develop" | "continue_task" | "multi_dispatch" | "propose_plan" | "retry_mr" | "owner_review" | "ignore" | "workflow";
   /** 转入 develop / continue_task / retry_mr 时同步发给群友的一句自然受理回执（非终态，不阻塞开发）。 */
   ack?: string;
+  /** 随正文附带发往钉钉群的本机媒体/文件路径（图片原生内联预览，视频/音频/文件自动上传）。 */
+  attachments?: string[];
   publication?: DingtalkPublicationIntent;
   continueTaskId?: string;
   baseBranch?: string;
@@ -501,8 +504,8 @@ const NEEDS_ME_LINE = /^[ \t>]*\*{0,2}NEEDS_ME\*{0,2}[ \t]*[:：]\*{0,2}[ \t]*(t
 const MEMORY_LINE = /^[ \t>]*\*{0,2}(?:记忆|MEMORY)\*{0,2}[ \t]*[:：]\*{0,2}[ \t]*(keep|skip|记|不记|yes|no|true|false)/im;
 /** 「依据：…」/「BASIS: …」：可有可无，正文里不要。 */
 const BASIS_LINE = /^[ \t>]*\*{0,2}(?:依据|BASIS)\*{0,2}[ \t]*[:：]\*{0,2}[ \t]*(.*)$/im;
-/** 单行的表头（`CONFIDENCE: …` / `NEEDS_ME: …` / `ACK: …` / `依据：…` / `记忆：…` / `ROOTS:` / `TASKS:` / `FACT_LEARN:`），用来从正文里把这些行摘掉。 */
-const HEADER_LINE = /^[ \t>]*\*{0,2}(CONFIDENCE|NEEDS_ME|REPLY_ACTION|ACK|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN|依据|BASIS|记忆|MEMORY)\*{0,2}[ \t]*[:：]/i;
+/** 单行的表头（`CONFIDENCE: …` / `NEEDS_ME: …` / `ACK: …` / `ATTACH: …` / `依据：…` / `记忆：…` / `ROOTS:` / `TASKS:` / `FACT_LEARN:`），用来从正文里把这些行摘掉。 */
+const HEADER_LINE = /^[ \t>]*\*{0,2}(CONFIDENCE|NEEDS_ME|REPLY_ACTION|ACK|ATTACH|ATTACHMENTS|FILES|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN|依据|BASIS|记忆|MEMORY)\*{0,2}[ \t]*[:：]/i;
 /** 「无」「没有」「none」：等于没写。 */
 const NO_BASIS = /^(?:无|没有|没了|暂无|none|n\/a|-)$/i;
 
@@ -517,7 +520,34 @@ function normalizeConfidence(raw: number): number {
 const LEGACY_ACTION = new Map(["true", "yes", "false", "no"].map(value => [value, "owner_review"]));
 
 function sendHeader(line: string) {
-  return /^[ \t>]*(CONFIDENCE|REPLY_ACTION|NEEDS_ME|ACK|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN)\s*[:：]\s*(.*?)\s*$/i.exec(line.replaceAll("**", ""));
+  return /^[ \t>]*(CONFIDENCE|REPLY_ACTION|NEEDS_ME|ACK|ATTACH|ATTACHMENTS|FILES|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN)\s*[:：]\s*(.*?)\s*$/i.exec(line.replaceAll("**", ""));
+}
+
+function readAttachments(values: string[]): string[] {
+  const result: string[] = [];
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    if (!trimmed || NO_BASIS.test(trimmed)) continue;
+    let items: string[];
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed) as unknown;
+        items = Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+      } catch {
+        items = [];
+      }
+    } else {
+      items = trimmed.split(/[,，;；]+/);
+    }
+    for (const item of items) {
+      const clean = item.trim().replace(/^[`"']+|[`"']+$/g, "").trim();
+      if (clean && !NO_BASIS.test(clean) && clean.length <= 512 && !result.includes(clean)) {
+        result.push(clean);
+        if (result.length >= 5) return result;
+      }
+    }
+  }
+  return result;
 }
 
 /** 当起草模型省略 `ACK:` 表头，或走快捷续做绕过起草时，补一句简短自然的受理回执。 */
@@ -594,10 +624,11 @@ function readWorkflow(source: string): DingtalkWorkflowPlan | undefined {
 }
 
 /** A DingTalk auto-send needs one score and one unambiguous decision about the reply. */
-function sendHeaders(source: string): Pick<ParsedDraft, "action" | "ack" | "publication" | "continueTaskId" | "baseBranch" | "targetBranch" | "targetRoots" | "subTasks" | "learnedFacts" | "workflow" | "confidence" | "needsMe" | "warnings"> {
+function sendHeaders(source: string): Pick<ParsedDraft, "action" | "ack" | "attachments" | "publication" | "continueTaskId" | "baseBranch" | "targetBranch" | "targetRoots" | "subTasks" | "learnedFacts" | "workflow" | "confidence" | "needsMe" | "warnings"> {
   const scores: string[] = [];
   const actions: (string | undefined)[] = [];
   const acks: string[] = [];
+  const rawAttachments: string[] = [];
   const taskIds: string[] = [];
   const baseBranches: string[] = [];
   const targetBranches: string[] = [];
@@ -630,6 +661,7 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "ack" | "publ
       const clean = match[2].trim();
       if (clean && !NO_BASIS.test(clean)) acks.push(clean.slice(0, 140));
     }
+    else if (key === "ATTACH" || key === "ATTACHMENTS" || key === "FILES") rawAttachments.push(match[2]);
     else if (key === "TASK_ID") taskIds.push(match[2]);
     else if (key === "BASE_BRANCH") baseBranches.push(match[2]);
     else if (key === "TARGET_BRANCH") targetBranches.push(match[2]);
@@ -643,6 +675,8 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "ack" | "publ
   }
   const factsField = learnedFacts.length ? { learnedFacts } : {};
   const ackField = acks[0] ? { ack: acks[0] } : {};
+  const attachments = readAttachments(rawAttachments);
+  const attachmentsField = attachments.length ? { attachments } : {};
   const targetRoots = readTargetRoots(rawRoots);
   const rootsField = targetRoots.length ? { targetRoots } : {};
   const score = scores[0] ?? "";
@@ -735,6 +769,7 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "ack" | "publ
     action,
     ...(action === "develop" || action === "propose_plan" ? rootsField : {}),
     ...(action === "develop" ? ackField : {}),
+    ...(action === "answer" || action === "propose_plan" ? attachmentsField : {}),
     needsMe: action === "owner_review",
     warnings,
     ...factsField,
@@ -770,6 +805,7 @@ export function parseDraft(text: string, requireSendHeaders = false): ParsedDraf
   return { confidence, needsMe, body, basis, memoryWorth, notes: [], warnings,
     ...(strict?.action && { action: strict.action }),
     ...(strict?.ack && { ack: strict.ack }),
+    ...(strict?.attachments?.length && { attachments: strict.attachments }),
     ...(strict?.publication && { publication: strict.publication }),
     ...(strict?.continueTaskId && { continueTaskId: strict.continueTaskId }),
     ...(strict?.baseBranch && { baseBranch: strict.baseBranch }),

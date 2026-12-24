@@ -23,12 +23,14 @@ type ReplyInput = {
   text?: unknown
   reason?: unknown
   confidence?: unknown
+  files?: unknown
 }
 
 type HostReceipt = {
   ok?: boolean
   delivered?: "sent" | "drafted"
   handedOff?: boolean
+  sentFiles?: number
   group?: string
   reason?: string
   error?: string
@@ -39,12 +41,12 @@ export function registerDingtalkReply(pi: ExtensionAPI): void {
     name: DINGTALK_REPLY_TOOL,
     label: "钉钉中途回复",
     description:
-      "在钉钉任务执行中途，处理被实时插话（steer）进来的钉钉消息：若确实属于当前正在做的同一件事，可立即向对方原群发中途回复（action=\"reply\"）；若插话其实是另一件独立事项或需要另开开发单/分支，可立即交回 Orbit 新开独立会话受理（action=\"handoff\"），不中止当前主任务。仅在收到带 replyRecordId 的钉钉插话消息时调用。",
+      "在钉钉任务执行中途，处理被实时插话（steer）进来的钉钉消息：若确实属于当前正在做的同一件事，可立即向对方原群发中途回复（action=\"reply\"，支持通过 files 附带发截图、视频录屏、音频或文件）；若插话其实是另一件独立事项或需要另开开发单/分支，可立即交回 Orbit 新开独立会话受理（action=\"handoff\"），不中止当前主任务。仅在收到带 replyRecordId 的钉钉插话消息时调用。",
     promptGuidelines: [
       "只有当对话中出现带有 replyRecordId 的【钉钉实时插话】时，才调用 dingtalk_reply。",
-      "若插话确实针对当前正在进行的同一件事（追问本任务进度、补充本任务细节、修改当前方向），调用 dingtalk_reply({ recordId, action: \"reply\", text, confidence }) 中途回复并把变化融入当前工作。",
+      "若插话确实针对当前正在进行的同一件事（追问本任务进度、补充本任务细节、要求先发截图/录屏、修改当前方向），调用 dingtalk_reply({ recordId, action: \"reply\", text, files?, confidence }) 中途回复并把变化融入当前工作；如需附带发截图（png/jpg/webp/gif）、录屏视频（mp4/mov/webm）、音频或文件，传入 files 路径数组（最多 5 份，单文件 ≤ 50MB，须在工作区或临时目录内）。",
       "若插话其实是另一件独立话题（例如引用更早的历史回复要求开单修改、或需要另开独立分支/开发单），绝不要在回复里空口承诺「我接了/查完再开单」，必须立刻调用 dingtalk_reply({ recordId, action: \"handoff\", reason }) 退回 Orbit 新开独立会话真实受理。",
-      "调用成功后请立即继续完成原本的主任务，不要因为处理插话而提前结束主任务，也不要泄露本机绝对路径、密钥或未经核实的结果。",
+      "调用成功后请立即继续完成原本的主任务，不要因为处理插话而提前结束主任务，也不要在正文里泄露本机绝对路径、密钥或未经核实的结果。",
     ],
     defaultActive: false,
     parameters: {
@@ -63,6 +65,11 @@ export function registerDingtalkReply(pi: ExtensionAPI): void {
           type: "string",
           description: "action=\"reply\" 时必填：发给对方的简短、直接、真实的回复正文（按需用 Markdown，不含密钥或本机绝对路径）。",
         },
+        files: {
+          type: "array",
+          items: { type: "string" },
+          description: "可选（仅 action=\"reply\"）：随正文一并发到钉钉群的本机图片（原生内联预览）、视频（mp4/mov/webm）、音频或文件路径，最多 5 份，单文件 ≤ 50MB。",
+        },
         reason: {
           type: "string",
           description: "action=\"handoff\" 时填写：简短说明为何应交由独立新会话处理。",
@@ -80,6 +87,9 @@ export function registerDingtalkReply(pi: ExtensionAPI): void {
       const action = typeof input.action === "string" && input.action.trim().toLowerCase() === "handoff" ? "handoff" : "reply"
       const text = typeof input.text === "string" ? input.text.trim() : ""
       const reason = typeof input.reason === "string" ? input.reason.trim() : ""
+      const files = Array.isArray(input.files)
+        ? input.files.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim()).slice(0, 5)
+        : []
       const confidence =
         typeof input.confidence === "number" && Number.isFinite(input.confidence)
           ? Math.min(1, Math.max(0, input.confidence > 1 && input.confidence <= 100 ? input.confidence / 100 : input.confidence))
@@ -90,7 +100,7 @@ export function registerDingtalkReply(pi: ExtensionAPI): void {
       const payload =
         action === "handoff"
           ? { recordId, action: "handoff", reason: reason || text || "与当前会话主任务不同，需独立会话受理" }
-          : { recordId, action: "reply", text, confidence }
+          : { recordId, action: "reply", text, confidence, ...(files.length > 0 && { files }) }
 
       const raw = await ctx.ui.input(
         DINGTALK_REPLY_DIALOG_TITLE,
@@ -123,15 +133,17 @@ export function registerDingtalkReply(pi: ExtensionAPI): void {
         }
       }
       const where = receipt.group ? `钉钉群「${receipt.group}」` : "对应钉钉群"
+      const mediaNote = receipt.sentFiles ? `（并附带发出 ${receipt.sentFiles} 份媒体/文件）` : ""
       const summary =
         receipt.delivered === "sent"
-          ? `已中途直接回复到${where}。请继续完成你原本的主任务，不要提前结束。`
-          : `已为${where}生成中途回复草稿${receipt.reason ? `（${receipt.reason}）` : ""}。请继续完成你原本的主任务，不要提前结束。`
+          ? `已中途直接回复到${where}${mediaNote}${receipt.reason ? `（${receipt.reason}）` : ""}。请继续完成你原本的主任务，不要提前结束。`
+          : `已为${where}生成中途回复草稿${files.length ? `（含 ${files.length} 份待发附件）` : ""}${receipt.reason ? `（${receipt.reason}）` : ""}。请继续完成你原本的主任务，不要提前结束。`
       return {
         content: [{ type: "text", text: summary }],
         details: {
           recordId,
           delivered: receipt.delivered ?? "drafted",
+          sentFiles: receipt.sentFiles ?? 0,
           group: receipt.group ?? "",
           reason: receipt.reason ?? "",
         },

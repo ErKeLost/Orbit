@@ -313,10 +313,17 @@ pub(crate) fn dingtalk_mid_turn_reply(
     target_record_id: String,
     text: String,
     confidence: Option<f64>,
+    files: Option<Vec<String>>,
+    roots: Option<Vec<String>>,
 ) -> Result<engine::session_router::MidTurnReplyOutcome, String> {
-    let mut outcome = host
-        .core()?
-        .deliver_mid_turn_reply(&id, &target_record_id, &text, confidence)?;
+    let mut outcome = host.core()?.deliver_mid_turn_reply_with_files(
+        &id,
+        &target_record_id,
+        &text,
+        confidence,
+        files.as_deref().unwrap_or(&[]),
+        roots.as_deref().unwrap_or(&[]),
+    )?;
     outcome.record = reply_record(outcome.record);
     Ok(outcome)
 }
@@ -340,6 +347,18 @@ pub(crate) fn dingtalk_send_ack(
     text: String,
 ) -> Result<bool, String> {
     host.core()?.send_progress_ack(&id, &text)
+}
+
+#[tauri::command(async)]
+pub(crate) fn dingtalk_send_agent_files(
+    host: State<'_, DingtalkHost>,
+    id: String,
+    paths: Vec<String>,
+    roots: Option<Vec<String>>,
+) -> Result<Record, String> {
+    host.core()?
+        .send_agent_files(&id, &paths, roots.as_deref().unwrap_or(&[]))
+        .map(reply_record)
 }
 
 #[tauri::command]
@@ -426,7 +445,7 @@ pub fn dingtalk_task_retry_mr(app: AppHandle, host: State<'_, DingtalkHost>, id:
 }
 
 #[tauri::command(async)]
-#[allow(clippy::too_many_arguments, reason = "the Tauri command mirrors the finish_draft arguments plus optional dev lesson and manual-review handoff")]
+#[allow(clippy::too_many_arguments, reason = "the Tauri command mirrors the finish_draft arguments plus optional dev lesson, pending media attachments, and manual-review handoff")]
 pub fn dingtalk_task_finish(
     host: State<'_, DingtalkHost>,
     id: String,
@@ -440,6 +459,7 @@ pub fn dingtalk_task_finish(
     notes: Option<Vec<String>>,
     candidate: Option<learning::Candidate>,
     roots: Option<Vec<String>>,
+    attachments: Option<Vec<String>>,
 ) -> Result<Record, String> {
     host.core()?
         .finish_automatic_task_with_lesson(
@@ -454,6 +474,7 @@ pub fn dingtalk_task_finish(
             notes.unwrap_or_default(),
             candidate,
             roots.as_deref().unwrap_or(&[]),
+            attachments.unwrap_or_default(),
         )
         .map(reply_record)
 }

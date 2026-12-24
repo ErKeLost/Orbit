@@ -464,3 +464,71 @@ test("scheduleSteerAck fires when target session is busy, and cancels cleanly on
     uninstall();
   }
 });
+
+test("internal orbit:dingtalk-reply bridge forwards optional files (images/videos) and reports sentFiles", async () => {
+  connections.set("conn-media", { cwd: "/repo/app", token: Symbol() });
+  snapshots.set("conn-media", { ...fresh(), connection: "online" });
+  registerActiveDingtalkSession({
+    recordId: "dev-media",
+    kind: "develop",
+    ownerProfile: "org:me",
+    bindingId: "bind-1",
+    conversationId: "cid-1",
+    groupTitle: "测试2027",
+    cwd: "/repo/app",
+    connectionId: "conn-media",
+    sessionPath: "/sessions/dev-media.jsonl",
+    sender: "俞波",
+    ask: "补录切换会话视频",
+    startedAt: Date.now(),
+  });
+  registerPendingSteerReply("dev-media", {
+    recordId: "steer-want-video",
+    bindingId: "bind-1",
+    conversationId: "cid-1",
+    groupTitle: "测试2027",
+    sender: "俞波",
+    text: "先把刚录好的视频和截图发我看看",
+  });
+
+  const answerSpy = vi.spyOn(rpcSession, "answerDialog").mockResolvedValue(undefined);
+  const midTurnSpy = vi.spyOn(dingtalk, "dingtalkMidTurnReply").mockResolvedValue({
+    delivered: "sent",
+    reason: "",
+    sentFiles: 2,
+    record: { id: "steer-want-video", status: "sent", attachments: ["demo.mp4", "after.png"] } as dingtalk.DingtalkRecord,
+  });
+  const uninstall = installDingtalkReplyBridge(() => undefined);
+  try {
+    dispatchRemoteEvent("conn-media", {
+      type: "extension_ui_request",
+      id: "req-media-reply",
+      method: "input",
+      title: "orbit:dingtalk-reply",
+      placeholder: JSON.stringify({
+        recordId: "steer-want-video",
+        action: "reply",
+        text: "刚录完，视频和截图发群里了：",
+        files: ["/tmp/demo.mp4", "/tmp/after.png"],
+        confidence: 0.94,
+      }),
+    });
+    await vi.waitFor(() => expect(answerSpy).toHaveBeenCalledTimes(1));
+    expect(midTurnSpy).toHaveBeenCalledWith(
+      "steer-want-video",
+      "dev-media",
+      "刚录完，视频和截图发群里了：",
+      0.94,
+      ["/tmp/demo.mp4", "/tmp/after.png"],
+      [],
+    );
+    expect(JSON.parse(answerSpy.mock.calls[0][1].value!)).toMatchObject({
+      ok: true,
+      delivered: "sent",
+      sentFiles: 2,
+      group: "测试2027",
+    });
+  } finally {
+    uninstall();
+  }
+});

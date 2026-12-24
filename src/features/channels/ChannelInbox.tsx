@@ -186,11 +186,18 @@ function Detail({ record, records, onSelect, adapter, channel }: { record: Dingt
     useWorkspace.getState().set({ panel: "chat" });
     void tabs.openSession({ path: record.sessionPath, cwd: record.cwd }).catch(report);
   };
-  // 这次要随回复一起发出去的附件（本机路径）。正文发出后逐个补发文件消息。
-  const [files, setFiles] = useState<string[]>([]);
+  // 这次要随回复一起发出去的附件（本机路径）：默认带入 Agent 声明的待发截图/视频/文件，用户可自由增删。
+  const [editedFiles, setEditedFiles] = useState<string[] | null>(null);
+  const files = editedFiles ?? (record.pendingAttachments ?? []);
+  const setFiles = (updater: string[] | ((current: string[]) => string[])) => {
+    setEditedFiles((prev) => {
+      const base = prev ?? (record.pendingAttachments ?? []);
+      return typeof updater === "function" ? updater(base) : updater;
+    });
+  };
   const pickFiles = async () => {
     try {
-      const selected = await open({ multiple: true, title: "选择要发到群里的附件", directory: false });
+      const selected = await open({ multiple: true, title: "选择要发到群里的图片、视频或文件", directory: false });
       if (!selected) return;
       const paths = (Array.isArray(selected) ? selected : [selected]).filter(Boolean);
       setFiles((current) => [...current, ...paths.filter((path) => !current.includes(path))]);
@@ -202,7 +209,7 @@ function Detail({ record, records, onSelect, adapter, channel }: { record: Dingt
   const attach = desktopRuntime() ? adapter.sendFiles : undefined;
   const send = () => void run("发送", async () => {
     const sent = await deliverReply(adapter, record.id, draft, attach ? files : []);
-    setFiles([]);
+    setEditedFiles([]);
     toast.success(sent.sentFiles ? `回复已发送，附带 ${sent.sentFiles} 个附件` : "已发送");
   });
   const localOnly = adapter.source === "dingtalk" && record.orbitOnly;
@@ -461,7 +468,7 @@ function Detail({ record, records, onSelect, adapter, channel }: { record: Dingt
                 <button
                   type="button"
                   disabled={busy}
-                  title="附件会作为单独的文件消息发到这个群"
+                  title="支持图片（原生内联预览）、视频、音频及普通文件，单文件 ≤ 50MB"
                   onClick={() => void pickFiles()}
                   className={`${OUTLINE} text-ink-2 hover:bg-fill hover:text-ink-1 disabled:opacity-40`}
                 >

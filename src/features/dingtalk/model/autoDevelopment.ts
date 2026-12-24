@@ -204,8 +204,12 @@ async function runDevelopment(record: DingtalkRecord, publication?: DingtalkPubl
       ? [unread.length ? `开发会话没有读取技能：${unread.map((path) => path.split("/").at(-2) ?? path).join("、")}` : `开发会话读取了全部 ${skillPaths.length} 个技能`]
       : [];
     const candidate = devReads?.candidate(result.basis) ?? null;
+    const attachments = result.attachments;
     if (needsManual) {
-      return await dingtalkTaskFinish(record.id, run, file, result.body, result.confidence, result.basis, skillNotes, candidate, roots, { needsHuman: true, warning });
+      return await dingtalkTaskFinish(record.id, run, file, result.body, result.confidence, result.basis, skillNotes, candidate, roots, { needsHuman: true, warning, ...(attachments?.length && { attachments }) });
+    }
+    if (attachments?.length) {
+      return await dingtalkTaskFinish(record.id, run, file, result.body, result.confidence, result.basis, skillNotes, candidate, roots, { attachments });
     }
     return candidate
       ? await dingtalkTaskFinish(record.id, run, file, result.body, result.confidence, result.basis, skillNotes, candidate, roots)
