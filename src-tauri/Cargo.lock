@@ -3873,6 +3873,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
 dependencies = [
  "bitflags 2.13.2",
+ "block2",
  "objc2",
  "objc2-foundation",
 ]
@@ -3900,6 +3901,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation",
+ "objc2-metal",
 ]
 
 [[package]]
@@ -4135,6 +4137,8 @@ dependencies = [
  "serde_json",
  "sha2",
  "shell-words",
+ "snow-scene-core",
+ "snow-scene-macos",
  "tar",
  "tauri",
  "tauri-build",
@@ -5748,6 +5752,25 @@ checksum = "eeb7109d23f319619d4cc0de5464613c8b7b1a09db2774a58101459cf6be2f10"
 dependencies = [
  "borsh",
  "serde_core",
+]
+
+[[package]]
+name = "snow-scene-core"
+version = "0.1.0"
+
+[[package]]
+name = "snow-scene-macos"
+version = "0.1.0"
+dependencies = [
+ "block2",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation",
+ "objc2-metal",
+ "objc2-quartz-core",
+ "snow-scene-core",
 ]
 
 [[package]]

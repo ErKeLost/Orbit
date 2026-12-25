@@ -118,6 +118,13 @@ const EXCLUDED: Record<string, string> = {
   desktop_mcp_start: "starts the loopback-only desktop control MCP HTTP server on this machine",
   desktop_mcp_stop: "stops the loopback-only desktop control MCP HTTP server on this machine",
   desktop_mcp_status: "reads status and client config snippet of the local desktop control MCP server",
+  // 冬日雪景是这台 Mac 桌面上的原生动效：面板、Metal 图层和窗口跟踪都只存在于桌面进程。
+  snow_scene_status: "reads the local macOS snow-scene host on this desktop",
+  snow_scene_set_enabled: "starts or stops the local macOS snow-scene panels on this desktop",
+  snow_scene_set_intensity: "changes this desktop's snow-scene density",
+  snow_scene_set_capture_visible: "toggles whether this desktop's snow panels show up in screen capture",
+  snow_scene_summon_plow: "summons the snow plow on this desktop's screens",
+  snow_scene_summon_santa: "summons Santa on this desktop's windows",
   logout_provider: "local Provider settings and account management; remote setup is not exposed",
   start_provider_login: "local Provider settings and account management; remote setup is not exposed",
   provider_login_status: "local Provider settings and account management; remote setup is not exposed",

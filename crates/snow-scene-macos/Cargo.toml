@@ -1,0 +1,73 @@
+[package]
+name = "snow-scene-macos"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "macOS host for the Orbit winter snow scene: transparent click-through panels, a Metal renderer, window tracking and power policy"
+
+[dependencies]
+snow-scene-core = { path = "../snow-scene-core" }
+objc2 = "=0.6.4"
+block2 = "=0.6.2"
+objc2-foundation = { version = "=0.3.2", features = [
+    "NSArray",
+    "NSDictionary",
+    "NSString",
+    "NSEnumerator",
+    "NSGeometry",
+    "NSNotification",
+    "NSDistributedNotificationCenter",
+    "NSOperation",
+    "NSProcessInfo",
+    "NSObjCRuntime",
+    "NSObject",
+    "NSThread",
+] }
+objc2-app-kit = { version = "=0.3.2", features = [
+    "NSApplication",
+    "NSColor",
+    "NSEvent",
+    "NSGraphics",
+    "NSPanel",
+    "NSResponder",
+    "NSScreen",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "objc2-quartz-core",
+] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
+    "CALayer",
+    "CAMetalLayer",
+    "CATransaction",
+    "objc2-metal",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+] }
+objc2-core-foundation = { version = "=0.3.2", features = ["CFArray", "CFBase", "CFDictionary", "CFNumber", "CFString", "CFCGTypes"] }
+objc2-core-graphics = { version = "=0.3.2", features = ["CGColorSpace", "CGDirectDisplay", "CGEvent", "CGEventTypes", "CGGeometry", "CGWindow"] }
+# 只打开用得到的绑定：默认特性会拉进整套 MTL4 绑定，白白拖慢编译。
+objc2-metal = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "MTLAllocation",
+    "MTLArgument",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
+
+[dev-dependencies]
+snow-scene-core = { path = "../snow-scene-core", features = ["png", "scenarios"] }
+dispatch2 = "=0.3.1"
