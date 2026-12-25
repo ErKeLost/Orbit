@@ -6,6 +6,15 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.189
+
+- **冬日雪景：桌面级飘雪、窗沿积雪、铲雪车与圣诞老人（macOS，默认关闭）（[`crates/snow-scene-core`](crates/snow-scene-core)、[`crates/snow-scene-macos`](crates/snow-scene-macos)、[`snow_scene.rs`](src-tauri/src/snow_scene.rs)、[`gui_settings.rs`](src-tauri/src/gui_settings.rs)、[`SnowSceneSection.tsx`](src/features/settings/SnowSceneSection.tsx)、[`SNOW_SCENE.md`](docs/SNOW_SCENE.md)）**：
+  - **纯 Rust 确定性模拟核心 + 统一三角形列表**：列高场积雪（面积守恒）、六瓣冰晶雪花、雪块与雪雾、窗沿运动分析（慢拖带着走、快拖滑落、关窗雪崩）、鼠标推雪、焦点窗口变暗；模拟路径只用自实现的确定性 `sin/cos/exp`，同种子同输入逐位可复现。
+  - **macOS 宿主**：每块显示器一个透明点击穿透面板（层级 Dock − 1），Metal 单管线单 draw call 渲染；只读窗口几何的 CoreGraphics 跟踪（免权限）；省电策略——锁屏 / 休眠 / 被全屏窗口盖住自动暂停，低电量 24 fps、电池 30 fps，「减弱动态效果」减半摆幅；面板默认对截屏隐身，不进桌面操控的截图。
+  - **角色**：雪够了铲雪车自动出车清地面与屋顶（开到屋檐会栽下去），圣诞老人在窗口屋顶散步、铲车一到就逃窜跳下、扎进雪堆只剩靴子；设置页可随时召唤。
+  - **接入**：设置落在 Pi `settings.json` 的 `snowScene`，开机按设置自启；外观设置新增「冬日雪景」卡片（开关、雪量四档、录屏可见、召唤、实时状态）；非 macOS 平台自动隐藏。
+  - **测试**：核心 50 项单元 + 27 项行为测试，16 张脚本化场景快照金图，Metal 与软件参考光栅器逐像素一致性测试，宿主策略 / 分辨率 / 覆盖判定测试，接入层设置校验测试，前端 4 项组件测试；双显示器真机实跑取证。
+
 ## v1.0.188
 
 - **钉钉人性化同事沟通、群内反思直通自进化、大体积会话无损轮转与二八定律（80/20）引擎重构（[`record.rs`](src-tauri/src/channels/record.rs)、[`engine.rs`](src-tauri/src/dingtalk/engine.rs)、[`policy.rs`](src-tauri/src/dingtalk/engine/policy.rs)、[`outbound.rs`](src-tauri/src/dingtalk/engine/outbound.rs)、[`mr_follow_up.rs`](src-tauri/src/dingtalk/engine/mr_follow_up.rs)、[`evolution.rs`](src-tauri/src/dingtalk/engine/evolution.rs)、[`session_router.rs`](src-tauri/src/dingtalk/engine/session_router.rs)、[`draft_context.rs`](src-tauri/src/dingtalk/draft_context.rs)、[`channel-context.ts`](src-tauri/resources/channel-context.ts)、[`session-guard.ts`](src-tauri/resources/session-guard.ts)、[`dingtalk-reply.ts`](src-tauri/resources/dingtalk-reply.ts)、[`activeSessions.ts`](src/features/dingtalk/model/activeSessions.ts)、[`draft.ts`](src/features/dingtalk/model/draft.ts)、[`channelRuntime.ts`](src/features/channels/channelRuntime.ts)、[`useDingtalkBridge.ts`](src/features/dingtalk/useDingtalkBridge.ts)）**：
