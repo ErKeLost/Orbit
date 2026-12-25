@@ -49,8 +49,12 @@ export function registerChannelContext(pi: ExtensionAPI): ChannelContextHandle {
     if (dingtalkReply) {
       const available = pi.getAllTools().some((tool) => tool.name === "dingtalk_reply")
       const active = pi.getActiveTools()
-      if (available && !active.includes("dingtalk_reply")) {
-        pi.setActiveTools([...active, "dingtalk_reply"])
+      const withoutLocalModal = active.filter((tool) => tool !== "question")
+      const next = available && !withoutLocalModal.includes("dingtalk_reply")
+        ? [...withoutLocalModal, "dingtalk_reply"]
+        : withoutLocalModal
+      if (next.length !== active.length || next.some((tool, idx) => tool !== active[idx])) {
+        pi.setActiveTools(next)
       }
     }
     publish(ctx)

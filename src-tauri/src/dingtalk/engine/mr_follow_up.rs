@@ -16,6 +16,8 @@ pub(crate) struct MrFollowUp {
     pub checked_at: i64,
     pub summary: String,
     fingerprint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    notes_fingerprint: String,
 }
 
 struct Target {
@@ -100,7 +102,7 @@ fn target(record: &Record, config: &GitlabConfig) -> Option<(Target, Repository)
     None
 }
 
-fn extract_mr_urls(text: &str) -> Vec<String> {
+pub(in crate::dingtalk) fn extract_mr_urls(text: &str) -> Vec<String> {
     let pattern = regex::Regex::new(r"https?://[^\s<>\x60()，。]+").expect("valid URL scanner");
     let mut urls: Vec<_> = pattern
         .find_iter(text)
@@ -158,6 +160,44 @@ fn record_tracks_mr(row: &Record, mr_url: &str) -> bool {
             .as_ref()
             .is_some_and(|follow| follow.url == mr_url)
     }
+}
+
+fn notes_fingerprint(snapshot: &FollowSnapshot) -> String {
+    if snapshot.notes.is_empty() {
+        return String::new();
+    }
+    let mut notes: Vec<_> = snapshot
+        .notes
+        .iter()
+        .map(|note| (note.id, &note.updated_at))
+        .collect();
+    notes.sort_unstable();
+    learning::hash(&json!(notes).to_string())
+}
+
+/// 决定某次 MR 快照变更是否值得在钉钉群主动发消息打扰同事（本地 `mr_follow_up` 状态始终实时落盘）：
+/// - 状态流转（`opened -> merged` / `closed` / 重新打开）必通知；
+/// - CI 红灯（`failed`）或从红灯恢复绿灯（`failed -> success`）必通知；
+/// - 出现新的或更新的评审评论（`notes_fingerprint` 变化）必通知；
+/// - 仅在 `opened` 状态下补推了新 commit 引发的 `CI created / pending / running / 未知 / 常规 success` 静默更新台账，不刷群、不消耗每小时自动回复配额。
+fn should_notify_group(
+    previous: Option<&MrFollowUp>,
+    snapshot: &FollowSnapshot,
+    notes_fp: &str,
+) -> bool {
+    let Some(prev) = previous else {
+        return false;
+    };
+    let state_changed = prev.state != snapshot.state;
+    let ci_failed = snapshot.pipeline_status == "failed"
+        && (prev.pipeline != "failed" || prev.head != snapshot.head);
+    let ci_recovered = snapshot.pipeline_status == "success" && prev.pipeline == "failed";
+    let has_new_notes = if prev.notes_fingerprint.is_empty() {
+        !snapshot.notes.is_empty()
+    } else {
+        prev.notes_fingerprint != notes_fp
+    };
+    state_changed || ci_failed || ci_recovered || has_new_notes
 }
 
 fn fingerprint(snapshot: &FollowSnapshot) -> String {
@@ -221,6 +261,7 @@ fn already_notified(
         checked_at: now_ms(),
         summary: String::new(),
         fingerprint: fingerprint.to_owned(),
+        notes_fingerprint: String::new(),
     })
 }
 
@@ -313,6 +354,7 @@ impl Core {
         let snapshot =
             repo.follow_snapshot(config, &target.mr, &target.source, target.base.as_deref())?;
         let version = fingerprint(&snapshot);
+        let notes_fp = notes_fingerprint(&snapshot);
         let previous = record
             .mr_follow_up
             .as_ref()
@@ -321,6 +363,7 @@ impl Core {
             return Ok(());
         }
         let baseline = previous.is_none();
+        let notify_group = should_notify_group(previous, &snapshot, &notes_fp);
         let headline = format!(
             "MR !{} · {} · CI {}",
             target.mr.number,
@@ -346,7 +389,7 @@ impl Core {
             } else {
                 existing.summary.clone()
             }
-        } else if baseline {
+        } else if baseline || !notify_group {
             headline.clone()
         } else {
             let (inner, owner) = self.verified_owner()?;
@@ -383,6 +426,7 @@ impl Core {
             checked_at: now_ms(),
             summary,
             fingerprint: version,
+            notes_fingerprint: notes_fp,
         };
         let (mut inner, owner) = self.verified_owner()?;
         if !original_current(&inner, &owner, record) {
@@ -397,7 +441,7 @@ impl Core {
                 &update.fingerprint,
             )
             .is_some();
-        let outbound = (!baseline && !duplicate).then(|| {
+        let outbound = (notify_group && !duplicate).then(|| {
             let review_status = if snapshot.notes.is_empty() {
                 ""
             } else {
@@ -473,16 +517,7 @@ impl Core {
 }
 
 fn active_binding(inner: &Inner, row: &Record) -> bool {
-    inner
-        .config
-        .binding(&row.binding_id)
-        .is_some_and(|binding| {
-            binding.enabled
-                && binding.conversation_id == row.conversation_id
-                && binding.cwd == row.cwd
-                && (binding.allowed_senders.is_empty()
-                    || binding.allowed_senders.contains(&row.sender_id))
-        })
+    inner.active_authorized_binding_for(row).is_some()
 }
 
 fn original_current(inner: &Inner, owner: &str, original: &Record) -> bool {
@@ -597,5 +632,59 @@ mod tests {
 
         assert!(shadowed_by_origin(&inner, "p1", &same_mr_cont));
         assert!(!shadowed_by_origin(&inner, "p1", &new_mr_cont));
+    }
+
+    #[test]
+    fn group_notifications_suppress_noisy_intermediate_push_ci_states() {
+        let prev = MrFollowUp {
+            url: "https://git.example/team/project/-/merge_requests/750".into(),
+            head: "sha-1".into(),
+            state: "opened".into(),
+            pipeline: "success".into(),
+            checked_at: 100,
+            summary: "MR !750 · opened · CI success".into(),
+            fingerprint: "fp-1".into(),
+            notes_fingerprint: String::new(),
+        };
+        let snap = |state: &str, pipeline_status: &str, notes: Vec<FollowNote>| FollowSnapshot {
+            state: state.into(),
+            head: "sha-2".into(),
+            pipeline_id: Some(10),
+            pipeline_status: pipeline_status.into(),
+            notes,
+        };
+        let push_created = snap("opened", "created", vec![]);
+        assert!(
+            !should_notify_group(Some(&prev), &push_created, &notes_fingerprint(&push_created)),
+            "a routine commit push entering CI created/running must not spam the DingTalk group"
+        );
+        let push_green = snap("opened", "success", vec![]);
+        assert!(
+            !should_notify_group(Some(&prev), &push_green, &notes_fingerprint(&push_green)),
+            "routine green CI on an already-green opened MR with no new comments stays silent"
+        );
+        let push_failed = snap("opened", "failed", vec![]);
+        assert!(
+            should_notify_group(Some(&prev), &push_failed, &notes_fingerprint(&push_failed)),
+            "broken CI must notify the group"
+        );
+        let with_review = snap(
+            "opened",
+            "success",
+            vec![FollowNote {
+                id: 42,
+                updated_at: "2026-12-25T10:00:00Z".into(),
+                body: "请补录屏".into(),
+            }],
+        );
+        assert!(
+            should_notify_group(Some(&prev), &with_review, &notes_fingerprint(&with_review)),
+            "new review comments must notify the group"
+        );
+        let merged = snap("merged", "success", vec![]);
+        assert!(
+            should_notify_group(Some(&prev), &merged, &notes_fingerprint(&merged)),
+            "MR state transition to merged/closed must notify the group"
+        );
     }
 }

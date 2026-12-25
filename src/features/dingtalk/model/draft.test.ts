@@ -8,6 +8,7 @@ import {
   buildDraftMessage,
   buildDraftSystemPrompt,
   confidencePercent,
+  defaultDevAck,
   describeWorkspaces,
   draftSummary,
   effectiveMode,
@@ -687,4 +688,62 @@ test("parseDraft extracts ATTACH media paths (images, videos, files) cleanly wit
     true,
   );
   expect(noAttach.attachments).toBeUndefined();
+});
+
+test("humanized colleague prompts, zero-jargon defaultDevAck, and MR/cross-group open work rendering", () => {
+  const sys = buildDraftSystemPrompt({ group: "测试2027", readonly: false, maxChars: 1200, learn: true });
+  expect(sys).toContain("像真同事一样说大白话");
+  expect(sys).toContain("绝不暴露内部机制");
+  expect(sys).toContain("【其他群未完结的任务】");
+
+  for (const kind of ["develop", "continue", "retry_mr"] as const) {
+    const ack = defaultDevAck(kind, "dev");
+    expect(ack).not.toMatch(/工作树|worktree|会话|steer/i);
+  }
+
+  const now = Date.UTC(2026, 11, 25, 4, 10);
+  const msg = buildDraftMessage({
+    sender: "俞波",
+    text: "现在还有你没做完的任务么？",
+    quoted: "",
+    context: [],
+    work: [
+      {
+        id: "w-744",
+        ask: "分支图标都变成实心的圆",
+        sender: "俞波",
+        state: "已收口",
+        branch: "fix/unify-branch-icon",
+        mrStatus: "MR已合并",
+        reply: "MR !744（Draft）",
+        receivedAt: now - 3600_000,
+      },
+    ],
+    openWork: [
+      {
+        id: "o-1",
+        group: "产品反馈群",
+        ask: "导出 PDF 空白页",
+        sender: "李四",
+        state: "开发中",
+        branch: "orbit/pdf-fix",
+        progress: "已经定位到分页高度计算，正在跑测试",
+        receivedAt: now - 600_000,
+        startedAt: now - 540_000,
+      },
+    ],
+  });
+  expect(msg).toContain("MR已合并 · 回复：MR !744（Draft）");
+  expect(msg).toContain("【其他群未完结的任务】");
+  expect(msg).toContain("[O1] 群「产品反馈群」 · 开发中「导出 PDF 空白页」");
+
+  // EVOLVE_LESSON header triggers future-session Skill Evolution without leaking into the outgoing reply body.
+  const evolvedDraft = parseDraft(
+    "CONFIDENCE: 0.92\nREPLY_ACTION: answer\nFACT_LEARN: convention | 症状复现门禁 => 未复现用户真实主症状前严禁盲改代码凑 MR\nEVOLVE_LESSON: 排查 UI/交互 Bug 时必须先复现用户截图中的核心主症状，只看到局部小偏差时绝不当成根因盲改；遇到无关单测阻塞及时汇报止损。\n记忆：keep\n\n你说得对，这次没对准主症状就盲改了一晚上，我已经把「先对齐真症状再动手、阻塞立刻汇报」沉淀进长期规范，后续新任务都会按这条走。",
+    true,
+  );
+  expect(evolvedDraft.evolveLesson).toContain("必须先复现用户截图中的核心主症状");
+  expect(evolvedDraft.learnedFacts).toEqual(["convention | 症状复现门禁 => 未复现用户真实主症状前严禁盲改代码凑 MR"]);
+  expect(evolvedDraft.body).not.toContain("EVOLVE_LESSON");
+  expect(evolvedDraft.body).not.toContain("FACT_LEARN");
 });

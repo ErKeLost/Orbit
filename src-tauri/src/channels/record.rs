@@ -59,6 +59,9 @@ pub struct Record {
     pub quoted_message_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub reply_message_id: String,
+    /// 非终态受理回执在钉钉侧生成的消息 ID，用于回声过滤与群聊上下文归属标注。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ack_message_id: String,
     /// 根消息的收件箱记录 ID。空表示这条消息发起独立的需求。
     #[serde(skip_serializing_if = "String::is_empty")]
     pub thread_id: String,
@@ -231,6 +234,7 @@ impl Default for Record {
             quoted: String::new(),
             quoted_message_id: String::new(),
             reply_message_id: String::new(),
+            ack_message_id: String::new(),
             thread_id: String::new(),
             owner_profile: String::new(),
             created_at: 0,
@@ -322,12 +326,81 @@ impl Record {
         if self.task_origin_id.is_empty() { &self.id } else { &self.task_origin_id }
     }
 
+    /// 沿 `task_origin_id` 向上回溯最多 8 跳（带环保护），解析多轮续做链路的根任务 ID。
+    pub(crate) fn root_task_id<'a>(&'a self, inbox: &'a [Record]) -> &'a str {
+        let mut cur = self;
+        for _ in 0..8 {
+            if cur.task_origin_id.is_empty() {
+                return &cur.id;
+            }
+            let Some(parent) = inbox.iter().find(|r| r.id == cur.task_origin_id) else {
+                return &cur.task_origin_id;
+            };
+            if parent.id == cur.id {
+                return &cur.id;
+            }
+            cur = parent;
+        }
+        cur.development_id()
+    }
+
     pub(crate) fn has_development(&self) -> bool {
         self.task_session.is_some()
             || self.task_workspaces.is_some()
             || self.dev_task.is_some()
             || !self.sub_task_ids.is_empty()
             || !self.parent_id.is_empty()
+    }
+
+    /// 统一新旧两代开发任务（`task_session` / `dev_task`）与群绑定目录的主工作目录读取。
+    pub(crate) fn primary_task_cwd(&self) -> &str {
+        self.task_session
+            .as_ref()
+            .map(|s| s.cwd.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.dev_task.as_ref().map(|t| t.worktree.as_str()).filter(|s| !s.is_empty()))
+            .unwrap_or(self.cwd.as_str())
+    }
+
+    /// 统一新旧开发工作树（`task_workspaces` / `dev_task` / `task_branch`）的主工作分支读取。
+    pub(crate) fn primary_task_branch(&self) -> Option<&str> {
+        self.task_workspaces
+            .as_ref()
+            .and_then(|roots| {
+                roots.iter().find_map(|root| {
+                    root.worktree
+                        .as_ref()
+                        .map(|tree| tree.branch.as_str())
+                        .filter(|b| !b.is_empty())
+                })
+            })
+            .or_else(|| self.dev_task.as_ref().map(|task| task.branch.as_str()).filter(|b| !b.is_empty()))
+            .or_else(|| (!self.task_branch.is_empty()).then_some(self.task_branch.as_str()))
+    }
+
+    /// 统一读取开发会话 JSONL 路径（不含群共享起草会话）。
+    pub(crate) fn task_session_path(&self) -> &str {
+        self.task_session
+            .as_ref()
+            .map(|s| s.session_path.as_str())
+            .filter(|p| !p.is_empty())
+            .or_else(|| self.dev_task.as_ref().map(|t| t.session_path.as_str()).filter(|p| !p.is_empty()))
+            .unwrap_or("")
+    }
+
+    /// 优先返回开发会话 JSONL 路径，若非开发任务则回退至起草会话路径。
+    pub(crate) fn active_session_path(&self) -> &str {
+        let task_path = self.task_session_path();
+        if !task_path.is_empty() {
+            task_path
+        } else {
+            self.session_path.as_str()
+        }
+    }
+
+    /// 是否已完成经过验证的开发交付（新架构 `development_completed` 或旧架构已绑定 MR）。
+    pub(crate) fn has_verified_delivery(&self) -> bool {
+        self.development_completed || self.dev_task.as_ref().is_some_and(|t| t.mr.is_some())
     }
 
     /// 仍有未结束开发流转的记录（待运行/运行中/等确认），裁剪收件箱时才需要永久钉住；已发/已忽略的历史开发记录遵循上限裁剪。
@@ -499,5 +572,38 @@ mod tests {
         assert_eq!(records.len(), MAX_INBOX);
         assert!(records.iter().any(|r| r.status == status::DRAFTED), "an unanswered draft is never trimmed away");
         assert!(records.windows(2).all(|w| w[0].received_at >= w[1].received_at), "newest first");
+    }
+
+    #[test]
+    fn canonical_task_helpers_unify_modern_and_legacy_records() {
+        let root = Record {
+            id: "root-1".into(),
+            cwd: "/project".into(),
+            session_path: "/sessions/draft.jsonl".into(),
+            task_branch: "legacy/branch".into(),
+            ..Record::default()
+        };
+        let hop1 = Record {
+            id: "hop-1".into(),
+            task_origin_id: "root-1".into(),
+            cwd: "/project".into(),
+            task_session: Some(crate::dingtalk::development::ProjectSession {
+                cwd: "/worktrees/hop-1".into(),
+                session_path: "/worktrees/hop-1/task.jsonl".into(),
+            }),
+            ..Record::default()
+        };
+        let hop2 = Record {
+            id: "hop-2".into(),
+            task_origin_id: "hop-1".into(),
+            ..Record::default()
+        };
+        let inbox = vec![root.clone(), hop1.clone(), hop2.clone()];
+        assert_eq!(hop2.root_task_id(&inbox), "root-1");
+        assert_eq!(root.primary_task_cwd(), "/project");
+        assert_eq!(hop1.primary_task_cwd(), "/worktrees/hop-1");
+        assert_eq!(root.primary_task_branch(), Some("legacy/branch"));
+        assert_eq!(root.active_session_path(), "/sessions/draft.jsonl");
+        assert_eq!(hop1.active_session_path(), "/worktrees/hop-1/task.jsonl");
     }
 }

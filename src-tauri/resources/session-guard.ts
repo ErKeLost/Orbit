@@ -167,8 +167,13 @@ function deny(reason: string): GuardVerdict {
 }
 
 export function evaluateToolCall(toolName: string, input: unknown, policy: GuardPolicy): GuardVerdict {
-  // 工作树开发会话默认启用全部工具、不做工具或路径拦截；只读守卫用于外部群消息起草。
-  if (policy.level === "worktree") return { block: false }
+  // 工作树开发会话在后台无人值守运行：拦截本地桌面 question 弹窗工具，杜绝后台隐藏标签页静默死等十几个小时。
+  if (policy.level === "worktree") {
+    if (toolName === "question") {
+      return deny("钉钉后台开发会话没有桌面弹窗观众，严禁调用本地 question 弹窗死等；若复现现象与描述不符或遇到无关单测/阻塞需拍板，请直接在回复里用大白话向钉钉群说明并给出选项。")
+    }
+    return { block: false }
+  }
   // 钉钉中途回复工具由 Orbit 宿主与 Rust 安全闸门严格校权，不访问本机文件。
   if (toolName === "dingtalk_reply") return { block: false }
   if (!(ALL_READONLY_TOOLS as readonly string[]).includes(toolName)) {

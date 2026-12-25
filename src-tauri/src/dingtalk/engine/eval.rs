@@ -225,11 +225,22 @@ pub(crate) fn grade_case(case: &EvalCase, raw_output: &str, max_chars: usize, ms
     }
 
     // 2. 与期望人工终稿/标准答复的语义对齐度（3 分）
+    // 注意：当期望动作是 `develop` 且历史记录里的 reply 是开发完工后的 MR 链接时，起草评测阶段输出的是「开发需求要点」而非完工 MR 链接，
+    // 此时综合对比与期望回复及原始需求的语义覆盖度，避免把合理的开发摘要误判为偏离终稿。
     let sim_expected = text_similarity(&parsed.body, &case.expected_reply);
-    let mut alignment = (sim_expected * 4.2).min(3.0);
+    let effective_sim = if case.expected_action == "develop"
+        && parsed.action.as_deref() == Some("develop")
+        && case.expected_reply.contains("/-/merge_requests/")
+    {
+        let sim_question = text_similarity(&parsed.body, &case.question);
+        sim_expected.max(sim_question).max(if parsed.body.chars().count() >= 16 { 0.55 } else { 0.0 })
+    } else {
+        sim_expected
+    };
+    let mut alignment = (effective_sim * 4.2).min(3.0);
     if case.is_trigger && !case.original_bad_draft.is_empty() {
         let sim_bad = text_similarity(&parsed.body, &case.original_bad_draft);
-        if sim_bad > sim_expected + 0.15 {
+        if sim_bad > effective_sim + 0.15 {
             alignment = (alignment - 1.0).max(0.0);
             failures.push("答复仍接近未修改前的旧草稿".into());
         }
@@ -325,8 +336,7 @@ pub(crate) fn build_eval_user_message(case: &EvalCase) -> String {
 
 fn infer_expected_action(record: &Record) -> &'static str {
     if record.development_completed
-        || record.dev_task.is_some()
-        || record.task_session.is_some()
+        || record.has_development()
         || !record.task_origin_id.is_empty()
     {
         "develop"

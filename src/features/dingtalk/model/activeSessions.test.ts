@@ -5,6 +5,7 @@ import * as rpcSession from "../../../lib/rpc-session";
 import {
   buildSteerMessage,
   extractLiveProgress,
+  findCoalescedDuplicateTarget,
   formatLiveActiveSessionsForPrompt,
   installDingtalkReplyBridge,
   listActiveDingtalkSessions,
@@ -527,6 +528,180 @@ test("internal orbit:dingtalk-reply bridge forwards optional files (images/video
       delivered: "sent",
       sentFiles: 2,
       group: "测试2027",
+    });
+  } finally {
+    uninstall();
+  }
+});
+
+test("findCoalescedDuplicateTarget merges identical same-sender in-flight and just-settled questions without touching media or other senders", () => {
+  const unregister = registerActiveDingtalkSession({
+    recordId: "rec-1",
+    kind: "draft",
+    ownerProfile: "org:me",
+    bindingId: "bind-1",
+    conversationId: "cid-1",
+    groupTitle: "测试2027",
+    cwd: "/repo/app",
+    connectionId: "conn-1",
+    sessionPath: "/sessions/1.jsonl",
+    sender: "俞波",
+    senderId: "u-yubo",
+    quotedMessageId: "",
+    ask: "@俞波(俞波)  现在有一个问题啊 现在还有你没做完的任务么？",
+    startedAt: 10_000,
+  });
+
+  expect(
+    findCoalescedDuplicateTarget(
+      {
+        id: "rec-2",
+        ownerProfile: "org:me",
+        conversationId: "cid-1",
+        sender: "俞波",
+        senderId: "u-yubo",
+        quotedMessageId: "",
+        text: "@俞波(俞波) 现在有一个问题啊   现在还有你没做完的任务么？",
+      },
+      11_000,
+    ),
+  ).toEqual({ targetRecordId: "rec-1", alreadySettled: false });
+
+  expect(
+    findCoalescedDuplicateTarget(
+      {
+        id: "rec-other-user",
+        ownerProfile: "org:me",
+        conversationId: "cid-1",
+        sender: "李四",
+        senderId: "u-lisi",
+        quotedMessageId: "",
+        text: "@俞波(俞波) 现在有一个问题啊 现在还有你没做完的任务么？",
+      },
+      11_000,
+    ),
+  ).toBeNull();
+
+  const settleTime = Date.now();
+  unregister();
+  expect(
+    findCoalescedDuplicateTarget(
+      {
+        id: "rec-delayed",
+        ownerProfile: "org:me",
+        conversationId: "cid-1",
+        sender: "俞波",
+        senderId: "u-yubo",
+        quotedMessageId: "",
+        text: "@俞波(俞波) 现在有一个问题啊 现在还有你没做完的任务么？",
+      },
+      settleTime + 5_000,
+    ),
+  ).toEqual({ targetRecordId: "rec-1", alreadySettled: true });
+  expect(
+    findCoalescedDuplicateTarget(
+      {
+        id: "rec-later",
+        ownerProfile: "org:me",
+        conversationId: "cid-1",
+        sender: "俞波",
+        senderId: "u-yubo",
+        quotedMessageId: "",
+        text: "@俞波(俞波) 现在有一个问题啊 现在还有你没做完的任务么？",
+      },
+      settleTime + 25_000,
+    ),
+  ).toBeNull();
+
+  registerActiveDingtalkSession({
+    recordId: "rec-img-1",
+    kind: "draft",
+    ownerProfile: "org:me",
+    bindingId: "bind-1",
+    conversationId: "cid-1",
+    groupTitle: "测试2027",
+    cwd: "/repo/app",
+    connectionId: "conn-2",
+    sessionPath: "/sessions/2.jsonl",
+    sender: "俞波",
+    senderId: "u-yubo",
+    ask: "@俞波(俞波) [图片] 帮我看下",
+    startedAt: 20_000,
+  });
+  expect(
+    findCoalescedDuplicateTarget(
+      {
+        id: "rec-img-2",
+        ownerProfile: "org:me",
+        conversationId: "cid-1",
+        sender: "俞波",
+        senderId: "u-yubo",
+        text: "@俞波(俞波) [图片] 帮我看下",
+      },
+      20_500,
+    ),
+  ).toBeNull();
+});
+
+test("mid-turn dingtalk_reply with evolveLesson triggers background Skill Evolution for future sessions", async () => {
+  connections.set("conn-reflect", { cwd: "/repo/app", token: Symbol() });
+  snapshots.set("conn-reflect", { ...fresh(), connection: "online" });
+  registerActiveDingtalkSession({
+    recordId: "dev-scroll",
+    kind: "develop",
+    ownerProfile: "org:me",
+    bindingId: "bind-1",
+    conversationId: "cid-1",
+    groupTitle: "测试2027",
+    cwd: "/repo/app",
+    connectionId: "conn-reflect",
+    sessionPath: "/sessions/dev-scroll.jsonl",
+    sender: "俞波",
+    ask: "那个问题呢？",
+    startedAt: Date.now(),
+  });
+  registerPendingSteerReply("dev-scroll", {
+    recordId: "steer-reflect-1",
+    bindingId: "bind-1",
+    conversationId: "cid-1",
+    groupTitle: "测试2027",
+    sender: "俞波",
+    text: "你跑了一整天连问题都没找到，你需要反思自己吸取这次的教训和汲取经验",
+  });
+
+  const answerSpy = vi.spyOn(rpcSession, "answerDialog").mockResolvedValue(undefined);
+  vi.spyOn(dingtalk, "dingtalkMidTurnReply").mockResolvedValue({
+    delivered: "sent",
+    reason: "",
+    sentFiles: 0,
+    record: { id: "steer-reflect-1", status: "sent" } as dingtalk.DingtalkRecord,
+  });
+  const evolveSpy = vi.spyOn(dingtalk, "dingtalkSkillReview").mockResolvedValue(true);
+  const uninstall = installDingtalkReplyBridge(() => undefined);
+  try {
+    dispatchRemoteEvent("conn-reflect", {
+      type: "extension_ui_request",
+      id: "req-reflect",
+      method: "input",
+      title: "orbit:dingtalk-reply",
+      placeholder: JSON.stringify({
+        recordId: "steer-reflect-1",
+        action: "reply",
+        text: "你说得对，我没先复现出大片空白和滚不动就急着改代码了。我现在重新对准虚拟列表长会话复现，并把这条教训沉淀进长期规范。",
+        evolveLesson: "UI/交互 Bug 必须先复现用户描述的主症状再改代码，只看到局部偏差或遇到无关单测阻塞时立刻汇报止损。",
+        confidence: 0.92,
+      }),
+    });
+    await vi.waitFor(() => expect(evolveSpy).toHaveBeenCalledTimes(1));
+    expect(evolveSpy).toHaveBeenCalledWith(
+      "steer-reflect-1",
+      "org:me",
+      "UI/交互 Bug 必须先复现用户描述的主症状再改代码，只看到局部偏差或遇到无关单测阻塞时立刻汇报止损。",
+    );
+    expect(JSON.parse(answerSpy.mock.calls[0]![1].value!)).toMatchObject({
+      ok: true,
+      delivered: "sent",
+      evolved: true,
     });
   } finally {
     uninstall();

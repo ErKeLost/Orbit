@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from "react";
 import { useWorkspace } from "../../lib/store";
 import {
+  DINGTALK_EVOLUTION_KEY,
   DINGTALK_INBOX_KEY,
   DINGTALK_STATUS_KEY,
   dingtalkBindingSession,
@@ -19,6 +20,7 @@ import {
   dingtalkSendAck,
   dingtalkSendAgentFiles,
   dingtalkSendFiles,
+  dingtalkSkillReview,
   dingtalkSkills,
   dingtalkStatus,
   dingtalkTaskContinue,
@@ -30,12 +32,14 @@ import {
   type DingtalkStageBrief,
   dingtalkTaskRoute,
 } from "../../lib/dingtalk";
-import { connectionSnapshot, request } from "../../lib/rpc";
+import { connectionSnapshot, queryClient, request } from "../../lib/rpc";
+import { toast } from "../../shared/ui/toast";
 import { ChannelRuntime, extraRootsOf, useChannelBridge, type ChannelAdapter, type DraftCapture } from "../channels/channelRuntime";
 import { messagePlainText, type PiMessage, type RpcSessionState } from "../../lib/protocol";
 import { employeeScope } from "./employeeScope";
 import {
   buildSteerMessage,
+  findCoalescedDuplicateTarget,
   formatLiveActiveSessionsForPrompt,
   getActiveDingtalkSession,
   installDingtalkReplyBridge,
@@ -129,6 +133,18 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   continueTask: (record, taskId) => dingtalkTaskContinue(record.id, record.draftRun ?? "", taskId),
   dispatchMulti: (record, tasks, summary, confidence) => dingtalkDispatchTasks(record.id, record.draftRun ?? "", tasks, summary, confidence),
   learnFacts: (record, lines) => dingtalkLearnTeamFacts(record.id, lines),
+  evolveLesson: async (record, lesson) => {
+    const evolved = await dingtalkSkillReview(record.id, record.ownerProfile, lesson);
+    if (evolved) {
+      void queryClient.invalidateQueries({ queryKey: DINGTALK_EVOLUTION_KEY });
+      void queryClient.invalidateQueries({ queryKey: DINGTALK_INBOX_KEY });
+      toast.success(`已吸取教训升级长期 Skill · ${record.title || "钉钉群"}`, {
+        description: lesson.slice(0, 80),
+        action: { label: "查看", onClick: () => useWorkspace.getState().set({ panel: "dingtalk" }) },
+      });
+    }
+    return evolved;
+  },
   onDraftPreparing: (record) => markActiveSessionPreparing(record, "draft"),
   onDraftStarted: ({ record, connectionId, sessionPath, turnBaseMessageCount }) =>
     registerActiveDingtalkSession({
@@ -143,6 +159,8 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       connectionId,
       sessionPath,
       sender: record.sender,
+      senderId: record.senderId,
+      quotedMessageId: record.quotedMessageId,
       ask: record.text,
       taskBrief: record.taskBrief,
       startedAt: Date.now(),
@@ -161,6 +179,24 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
   },
   async routeIncoming(record) {
     if (!record.draftRun || !record.ownerProfile) return { action: "new_session" };
+    // 同群同一发送人连续发送完全相同的纯文本消息（或因事件流重连延迟紧接着到达）时，直接合并到前一条正在处理/刚回复完的记录，
+    // 不调路由器、不插 steer、不发第二条回执或重复答复。
+    const duplicate = findCoalescedDuplicateTarget(record);
+    if (duplicate) {
+      const note = duplicate.alreadySettled
+        ? "与你刚发出的上一条消息内容完全相同且前一条已回复，跳过重复答复"
+        : "与你上一条正在处理的消息内容完全相同，已合并由前一条统一回复";
+      await (dingtalkDraftAdapter.update ?? dingtalkInboxUpdate)(record.id, {
+        expectedDraftRun: record.draftRun,
+        status: "ignored",
+        draft: "",
+        needsHuman: false,
+        memoryWorth: false,
+        error: "",
+        notes: [...record.notes, note],
+      });
+      return { action: "steered", targetRecordId: duplicate.targetRecordId, reason: note };
+    }
     const active = listActiveDingtalkSessions(record.ownerProfile, record.id);
     if (!active.length) return { action: "new_session" };
     const decision = await dingtalkRouteIncoming(record.id, record.draftRun, active);
@@ -214,7 +250,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
     if (!getActiveDingtalkSession(target.recordId)) {
       await dingtalkReleaseSteered(record.id, target.recordId, "目标会话在引导送达时已结束，自动转独立会话处理").catch(() => undefined);
     } else {
-      const steerAck = decision.ack?.trim() || "收到，这条补充已经实时同步进正在处理的任务里了，当前步骤跑完马上接着处理并回复你。";
+      const steerAck = decision.ack?.trim() || "收到，你刚说的这点我记下了，手头这步跑完马上接着处理。";
       const steerAckDelayMs = dingtalkDraftAdapter.ackDelays?.steerMs ?? 6_000;
       const sendAck = dingtalkDraftAdapter.sendAck ?? dingtalkSendAck;
       scheduleSteerAck(target.recordId, record.id, steerAck, steerAckDelayMs, sendAck);
@@ -290,6 +326,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
       memories: memory?.replies,
       facts: memory?.facts,
       work,
+      openWork: memory?.openWork,
       publications: progressOnly ? undefined : memory?.publications,
       workflows: statusOnly ? undefined : memory?.workflows,
     });
@@ -317,6 +354,7 @@ export const dingtalkDraftAdapter: ChannelAdapter = {
         ...(memory?.repoBranches?.length ? [`带入 ${memory.repoBranches.length} 个仓库的真实分支清单`] : []),
         ...(memory?.awaitingPlans?.length ? [`关联 ${memory.awaitingPlans.length} 项待确认排查方案`] : []),
         ...(work.length ? [`带入本群最近 ${work.length} 项工作（分支、状态、进度）`] : []),
+        ...(memory?.openWork?.length ? [`带入其他群 ${memory.openWork.length} 项未完结任务`] : []),
         ...(memory?.notes ?? []),
         ...(attachments?.notes ?? []),
         ...(memory?.lessons?.length ? [`参考了 ${memory.lessons.length} 条当前项目文件支持的排查线索`] : []),

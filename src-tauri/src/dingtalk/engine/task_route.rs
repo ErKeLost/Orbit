@@ -44,37 +44,31 @@ pub(super) fn mentions_branch(text: &str, branch: &str) -> bool {
     })
 }
 
-fn referenced_development<'a>(current: &Record, inbox: &'a [Record], binding: Option<&super::model::Binding>) -> Option<&'a Record> {
+fn referenced_development<'a>(inner: &'a Inner, current: &Record) -> Option<&'a Record> {
     if !current.quoted_message_id.is_empty() {
-        return quoted_development(current, inbox);
+        return quoted_development(current, &inner.inbox);
     }
-    let mut matches = inbox.iter().filter(|other| {
+    let mut matches = inner.inbox.iter().filter(|other| {
         in_scope(current, other) && other.task_origin_id.is_empty()
             && other.task_workspaces.iter().flatten().any(|workspace| {
                 workspace.worktree.as_ref().is_some_and(|tree| mentions_branch(&current.text, &tree.branch))
             })
-            && continuation_origin(current, inbox, &other.id, binding).is_ok()
+            && continuation_origin(inner, current, &other.id).is_ok()
     });
     let first = matches.next()?;
     matches.next().is_none().then_some(first)
 }
 
 pub(super) fn continuation_origin<'a>(
+    inner: &'a Inner,
     current: &Record,
-    inbox: &'a [Record],
     id: &str,
-    binding: Option<&super::model::Binding>,
 ) -> Result<&'a Record, String> {
-    let origin = inbox.iter().find(|other| {
+    let origin = inner.inbox.iter().find(|other| {
         other.id == id && in_scope(current, other) && other.assignment.is_none() && !other.owner_command
             && !matches!(other.status.as_str(), status::UNBOUND | status::IGNORED)
     }).ok_or("原开发任务已不存在或群绑定已变更")?;
-    let same_sender = !current.sender_id.is_empty() && current.sender_id == origin.sender_id;
-    let authorized_collaborator = binding.is_some_and(|b| {
-        b.allow_collaborator_continue
-            || (!current.sender_id.is_empty() && b.lead_senders.contains(&current.sender_id))
-    });
-    if !same_sender && !authorized_collaborator {
+    if !inner.can_continue_task(current, origin) {
         return Err("请由原需求发起人或本群授权负责人在原群引用任务继续开发".into());
     }
     if origin.task_session.is_none() || origin.task_workspaces.is_none() {
@@ -176,8 +170,7 @@ impl Core {
         let (inner, owner) = self.verified_owner()?;
         let record = route_record(&inner, &owner, id, run)?;
         let cwd = crate::git::expand_home(&record.cwd);
-        let binding = inner.config.binding(&record.binding_id);
-        let original = referenced_development(record, &inner.inbox, binding);
+        let original = referenced_development(&inner, record);
         let workspaces = original.and_then(|task| task.task_workspaces.clone());
         let referenced = original.is_some() || !record.quoted_message_id.is_empty();
         drop(inner);
@@ -215,8 +208,7 @@ impl Core {
             return Ok(Some(RouteInput { task_id: record.task_origin_id.clone(), body: None }));
         }
         if record.has_development() { return Ok(None); }
-        let binding = inner.config.binding(&record.binding_id);
-        let Some(referenced) = referenced_development(record, &inner.inbox, binding) else { return Ok(None); };
+        let Some(referenced) = referenced_development(&inner, record) else { return Ok(None); };
         let task_id = referenced.development_id();
         let subject = inner.inbox.iter().find(|other| other.id == task_id && in_scope(record, other)).unwrap_or(referenced);
         Ok(Some(RouteInput { task_id: task_id.to_owned(), body: Some(classification_body(record, subject)) }))
@@ -230,11 +222,10 @@ impl Core {
         if record.assignment.is_some() || record.owner_command || (!previously_linked && record.has_development()) {
             return Err("这条消息的任务类型已变更".into());
         }
-        let binding = inner.config.binding(&record.binding_id);
-        if !previously_linked && !referenced_development(record, &inner.inbox, binding).is_some_and(|other| other.development_id() == task_id) {
+        if !previously_linked && !referenced_development(&inner, record).is_some_and(|other| other.development_id() == task_id) {
             return review("找不到这条消息对应的原开发任务".into());
         }
-        if let Err(reason) = continuation_origin(record, &inner.inbox, task_id, binding) { return review(reason); }
+        if let Err(reason) = continuation_origin(&inner, record, task_id) { return review(reason); }
         if !previously_linked {
             let mut inbox = inner.inbox.clone();
             let row = inbox.iter_mut().find(|row| row.id == id).ok_or("消息已删除")?;
@@ -254,8 +245,7 @@ impl Core {
         if record.assignment.is_some() || record.owner_command || record.has_development() {
             return Err("这条消息的任务类型已变更".into());
         }
-        let binding = inner.config.binding(&record.binding_id);
-        if let Err(reason) = continuation_origin(record, &inner.inbox, task_id, binding) {
+        if let Err(reason) = continuation_origin(&inner, record, task_id) {
             return Ok(TaskRoute::Review { reason });
         }
         let mut inbox = inner.inbox.clone();

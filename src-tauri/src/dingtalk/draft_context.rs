@@ -237,7 +237,8 @@ pub(crate) fn chat_window(messages: Vec<ContextMessage>, anchor_at: Option<i64>,
 
 /* ------------------------------------------------------------ 本群的工作 */
 
-const MAX_WORK_ITEMS: usize = 5;
+const MAX_WORK_ITEMS: usize = 8;
+const MAX_CROSS_GROUP_OPEN_ITEMS: usize = 6;
 
 /// 同一群、同一项目里最近做过或正在做的需求。起草会话是新的，得知道「上一条在干什么」，
 /// 别人问「做完了吗、在哪个分支」时答案就在这里，而不是转给本人。
@@ -247,6 +248,9 @@ pub(crate) struct WorkItem {
     pub id: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub quoted: bool,
+    /// 跨群未完结任务展示来源群名。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub group: String,
     /// 对方当时 @ 过来的原话。
     pub ask: String,
     pub sender: String,
@@ -254,6 +258,9 @@ pub(crate) struct WorkItem {
     pub state: String,
     /// 开发会话开工、收工时项目的分支；正在开发时由调用方换成当前分支。
     pub branch: String,
+    /// GitLab MR 最新跟进状态（如 `MR已合并` / `MR已关闭` / `MR待合并`），避免把已合入的旧草稿误报为待 review。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mr_status: String,
     /// 开发会话的文件名，给界面定位用。
     pub session: String,
     /// 开发会话文件的全路径，只在 Rust 里读进度用，不出到界面。
@@ -376,6 +383,84 @@ pub(crate) fn awaiting_plans(record: &Record, inbox: &[Record], now_ms: i64) -> 
     plans
 }
 
+fn format_mr_follow_state(state: &str, pipeline: &str) -> String {
+    match state {
+        "merged" => "MR已合并".into(),
+        "closed" => "MR已关闭".into(),
+        "opened" if !pipeline.is_empty() => format!("MR待合并（CI {pipeline}）"),
+        "opened" => "MR待合并".into(),
+        _ => String::new(),
+    }
+}
+
+fn resolve_mr_status(other: &Record, root_id: &str, branch: Option<&str>, inbox: &[Record]) -> String {
+    let mut urls = Vec::new();
+    if let Some(url) = other
+        .dev_task
+        .as_ref()
+        .and_then(|t| t.mr.as_ref())
+        .map(|m| m.url.clone())
+    {
+        urls.push(url);
+    }
+    for url in super::engine::mr_follow_up::extract_mr_urls(&other.reply)
+        .into_iter()
+        .chain(super::engine::mr_follow_up::extract_mr_urls(&other.draft))
+    {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    if let Some(follow) = &other.mr_follow_up {
+        if !follow.url.is_empty() && !urls.contains(&follow.url) {
+            urls.push(follow.url.clone());
+        }
+    }
+
+    let best_follow = inbox
+        .iter()
+        .filter(|sib| sib.owner_profile == other.owner_profile)
+        .filter_map(|sib| {
+            let follow = sib.mr_follow_up.as_ref()?;
+            let same_root = sib.root_task_id(inbox) == root_id;
+            let same_branch = branch.is_some_and(|b| !b.is_empty() && sib.primary_task_branch() == Some(b));
+            let same_url = !follow.url.is_empty() && urls.contains(&follow.url);
+            (same_root || same_branch || same_url).then_some(follow)
+        })
+        .max_by_key(|f| f.checked_at);
+
+    if let Some(follow) = best_follow {
+        let formatted = format_mr_follow_state(&follow.state, &follow.pipeline);
+        if !formatted.is_empty() {
+            return formatted;
+        }
+    }
+
+    if !urls.is_empty() {
+        if let Some(notif) = inbox
+            .iter()
+            .filter(|row| {
+                row.owner_profile == other.owner_profile
+                    && row.event_key.starts_with("mr-follow:")
+                    && urls.iter().any(|u| row.reply.contains(u) || row.draft.contains(u))
+            })
+            .max_by_key(|row| row.received_at)
+        {
+            let body = if !notif.reply.is_empty() { &notif.reply } else { &notif.draft };
+            if body.contains("· merged") {
+                return "MR已合并".into();
+            }
+            if body.contains("· closed") {
+                return "MR已关闭".into();
+            }
+            if body.contains("· opened") {
+                return "MR待合并".into();
+            }
+        }
+    }
+    String::new()
+}
+
 pub(crate) fn work(record: &Record, inbox: &[Record], quoted_task: Option<&str>) -> Vec<WorkItem> {
     const FAILED_DISPATCH_WINDOW_MS: i64 = 6 * 60 * 60 * 1000;
     let scope = Scope::from(record);
@@ -395,6 +480,13 @@ pub(crate) fn work(record: &Record, inbox: &[Record], quoted_task: Option<&str>)
             && scope.matches(&other.owner_profile, &other.cwd, &other.conversation_id))
         .filter_map(|other| {
             let failed_dispatch = is_recent_failed_dispatch(other);
+            let task_id = other.root_task_id(inbox);
+            let branch = other.primary_task_branch();
+            let mr_status = if failed_dispatch {
+                String::new()
+            } else {
+                resolve_mr_status(other, task_id, branch, inbox)
+            };
             let state = if failed_dispatch {
                 "开单失败（未执行）"
             } else if let Some(assignment) = &other.assignment {
@@ -412,18 +504,14 @@ pub(crate) fn work(record: &Record, inbox: &[Record], quoted_task: Option<&str>)
             } else {
                 match other.status.as_str() {
                     status::RUNNING => "开发中",
-                    status::DRAFTED => "等确认",
-                    status::NEEDS_YOU => "需要本人",
+                    status::DRAFTED => if mr_status == "MR已合并" || mr_status == "MR已关闭" { "已收口" } else { "等确认" },
+                    status::NEEDS_YOU => if mr_status == "MR已合并" || mr_status == "MR已关闭" { "已收口" } else { "需要本人" },
                     status::SENT => "已回复",
                     _ => return None,
                 }
             };
-            let session_path = other.task_session.as_ref().map(|s| s.session_path.clone()).unwrap_or_default();
+            let session_path = other.task_session_path().to_owned();
             let session = session_path.rsplit(['/', '\\']).next().unwrap_or("").to_string();
-            let task_id = other.development_id();
-            let branch = other.task_workspaces.as_ref()
-                .and_then(|roots| roots.iter().find_map(|root| root.worktree.as_ref().map(|tree| &tree.branch)))
-                .or_else(|| other.dev_task.as_ref().map(|task| &task.branch));
             let workflow_summary = other.assignment.as_ref().and_then(|work| {
                 work.history.last().map(|last| format!("流程「{}」阶段「{}」：{}", work.flow, last.stage, chars(last.text.trim(), 140)))
             });
@@ -436,13 +524,16 @@ pub(crate) fn work(record: &Record, inbox: &[Record], quoted_task: Option<&str>)
             } else {
                 workflow_summary.unwrap_or_default()
             };
+            let is_quoted = quoted_task.is_some_and(|q| q == task_id || q == other.development_id());
             Some((task_id, WorkItem {
                 id: other.id.clone(),
-                quoted: quoted_task == Some(task_id),
+                quoted: is_quoted,
+                group: String::new(),
                 ask: chars(other.text.trim(), 160),
                 sender: chars(&other.sender, 80),
                 state: state.into(),
-                branch: branch.cloned().unwrap_or_default(),
+                branch: branch.unwrap_or_default().to_owned(),
+                mr_status,
                 session,
                 session_path,
                 progress: String::new(),
@@ -452,9 +543,130 @@ pub(crate) fn work(record: &Record, inbox: &[Record], quoted_task: Option<&str>)
             }))
         })
         .collect();
-    items.sort_by_key(|(_, item)| (std::cmp::Reverse(item.quoted), std::cmp::Reverse(item.received_at)));
-    let mut seen = HashSet::new();
-    items.into_iter().filter_map(|(id, item)| seen.insert(id).then_some(item)).take(MAX_WORK_ITEMS).collect()
+    // 同一条链路/同一开发分支可能有多条续做记录：若其中某条仍在「开发中」，优先保留运行中条目，否则取最新一条。
+    let active_roots: HashSet<&str> = items
+        .iter()
+        .filter(|(_, item)| item.state == "开发中" || item.state == "流程执行中")
+        .map(|(id, _)| *id)
+        .collect();
+    let active_branches: HashSet<String> = items
+        .iter()
+        .filter(|(_, item)| (item.state == "开发中" || item.state == "流程执行中") && !item.branch.is_empty())
+        .map(|(_, item)| item.branch.clone())
+        .collect();
+    items.sort_by_key(|(id, item)| {
+        let running_on_same_unit = (active_roots.contains(id) || (!item.branch.is_empty() && active_branches.contains(&item.branch)))
+            && (item.state == "开发中" || item.state == "流程执行中");
+        (
+            std::cmp::Reverse(item.quoted),
+            std::cmp::Reverse(running_on_same_unit),
+            std::cmp::Reverse(item.received_at),
+        )
+    });
+    let mut seen_ids = HashSet::new();
+    let mut seen_branches = HashSet::new();
+    let mut deduped: Vec<WorkItem> = items
+        .into_iter()
+        .filter_map(|(id, item)| {
+            let new_id = seen_ids.insert(id);
+            let new_branch = item.branch.is_empty() || seen_branches.insert(item.branch.clone());
+            (new_id && new_branch).then_some(item)
+        })
+        .collect();
+    deduped.sort_by_key(|item| (std::cmp::Reverse(item.quoted), std::cmp::Reverse(item.received_at)));
+    deduped.truncate(MAX_WORK_ITEMS);
+    deduped
+}
+
+/// 跨群未完结任务台账：汇总同一钉钉账号在**其他群/其他绑定项目**下尚未收口的任务（开发中、排队中、待确认、需要本人），
+/// 过滤掉 MR 已经合并/关闭的历史卡片，让任何群问「还有没做完的任务吗」都能直接拿到全局真实状态。
+pub(crate) fn cross_group_open_work(record: &Record, inbox: &[Record]) -> Vec<WorkItem> {
+    if record.owner_profile.is_empty() {
+        return Vec::new();
+    }
+    let same_local_scope = Scope::from(record);
+    let mut items: Vec<_> = inbox
+        .iter()
+        .filter(|other| {
+            other.id != record.id
+                && other.owner_profile == record.owner_profile
+                && !other.owner_command
+                && !other.event_key.starts_with("mr-follow:")
+                && !same_local_scope.matches(&other.owner_profile, &other.cwd, &other.conversation_id)
+                && matches!(
+                    other.status.as_str(),
+                    status::RUNNING | status::QUEUED | status::DRAFTED | status::NEEDS_YOU
+                )
+        })
+        .filter_map(|other| {
+            let task_id = other.root_task_id(inbox);
+            let branch = other.primary_task_branch();
+            let mr_status = resolve_mr_status(other, task_id, branch, inbox);
+            if mr_status == "MR已合并" || mr_status == "MR已关闭" {
+                return None;
+            }
+            let state = match other.status.as_str() {
+                status::RUNNING if other.has_development() => "开发中",
+                status::RUNNING => "处理中",
+                status::QUEUED => "排队中",
+                status::DRAFTED => "等确认",
+                status::NEEDS_YOU => "需要本人",
+                _ => return None,
+            };
+            let session_path = other.task_session_path().to_owned();
+            let session = session_path.rsplit(['/', '\\']).next().unwrap_or("").to_string();
+            let reply_text = if !other.draft.trim().is_empty() {
+                chars(other.draft.trim(), 160)
+            } else if !other.task_brief.trim().is_empty() {
+                chars(other.task_brief.trim(), 160)
+            } else if !other.error.trim().is_empty() {
+                chars(other.error.trim(), 160)
+            } else {
+                String::new()
+            };
+            let group = if !other.title.trim().is_empty() {
+                chars(other.title.trim(), 60)
+            } else {
+                chars(other.conversation_id.trim(), 40)
+            };
+            Some((
+                task_id,
+                WorkItem {
+                    id: other.id.clone(),
+                    quoted: false,
+                    group,
+                    ask: chars(other.text.trim(), 140),
+                    sender: chars(&other.sender, 60),
+                    state: state.into(),
+                    branch: branch.unwrap_or_default().to_owned(),
+                    mr_status,
+                    session,
+                    session_path,
+                    progress: String::new(),
+                    reply: reply_text,
+                    received_at: other.received_at,
+                    started_at: other.task_started_at,
+                },
+            ))
+        })
+        .collect();
+    items.sort_by_key(|(_, item)| {
+        (
+            std::cmp::Reverse(item.state == "开发中" || item.state == "处理中"),
+            std::cmp::Reverse(item.received_at),
+        )
+    });
+    let mut seen_ids = HashSet::new();
+    let mut seen_branches = HashSet::new();
+    items
+        .into_iter()
+        .filter_map(|(id, item)| {
+            let new_id = seen_ids.insert(id);
+            let new_branch = item.branch.is_empty() || seen_branches.insert(item.branch.clone());
+            (new_id && new_branch).then_some(item)
+        })
+        .take(MAX_CROSS_GROUP_OPEN_ITEMS)
+        .collect()
 }
 
 #[cfg(test)]
@@ -527,5 +739,103 @@ mod tests {
         assert_eq!(win_items[0].session, "orbit-win.jsonl");
         let plain = Record::default();
         assert!(work(&plain, &inbox, None).is_empty(), "a message without an account, project or group has no scope");
+    }
+
+    #[test]
+    fn work_deduplicates_continuation_chains_surfaces_mr_merge_state_and_collects_cross_group_open_work() {
+        let mut current = dev_record("ask-status", status::RUNNING, 500);
+        current.binding_id = "b1".into();
+
+        // 1. Multi-hop continuation chain on the same branch (!750): A -> B -> C should collapse to 1 item with MR已合并.
+        let mut r_a = dev_record("750-a", status::SENT, 100);
+        r_a.binding_id = "b1".into();
+        r_a.dev_task = serde_json::from_value(serde_json::json!({
+            "baseBranch": "dev",
+            "baseSha": "111",
+            "branch": "fix/todo-active-on-session-switch",
+            "remote": "origin",
+            "remoteFingerprint": "",
+            "publishProject": "",
+            "worktree": "/wt/750",
+            "sessionPath": "/sessions/750.jsonl",
+            "mr": null
+        }))
+        .unwrap();
+        r_a.reply = "http://git.example.com/team/app/-/merge_requests/750 (Draft)".into();
+        r_a.mr_follow_up = serde_json::from_value(serde_json::json!({
+            "url": "http://git.example.com/team/app/-/merge_requests/750",
+            "head": "abc",
+            "state": "merged",
+            "pipeline": "success",
+            "checkedAt": 400,
+            "summary": "",
+            "fingerprint": "fp-750"
+        }))
+        .unwrap();
+
+        let mut r_b = r_a.clone();
+        r_b.id = "750-b".into();
+        r_b.task_origin_id = "750-a".into();
+        r_b.status = status::DRAFTED.into();
+        r_b.received_at = 200;
+        r_b.mr_follow_up = None;
+
+        let mut r_c = r_b.clone();
+        r_c.id = "750-c".into();
+        r_c.task_origin_id = "750-b".into();
+        r_c.status = status::SENT.into();
+        r_c.received_at = 300;
+
+        // 2. Stuck needs_you card (!744) whose MR was already merged (via mr-follow notification): marked 已收口 + MR已合并, never falsely open!
+        let mut r_744 = dev_record("744", status::NEEDS_YOU, 150);
+        r_744.binding_id = "b1".into();
+        r_744.draft = "MR: http://git.example.com/team/app/-/merge_requests/744 (Draft)".into();
+        let notif_744 = Record {
+            id: "notif-744".into(),
+            owner_profile: "org:me".into(),
+            conversation_id: "cid".into(),
+            event_key: "mr-follow:744:fp".into(),
+            status: status::SENT.into(),
+            reply: "MR !744 · merged · CI success\nhttp://git.example.com/team/app/-/merge_requests/744".into(),
+            received_at: 350,
+            ..Record::default()
+        };
+
+        // 3. Cross-group unfinished tasks: one active running task in another group, plus one already-merged card in another group.
+        let mut other_open = dev_record("other-running", status::RUNNING, 450);
+        other_open.binding_id = "b2".into();
+        other_open.conversation_id = "cid-other".into();
+        other_open.title = "产品反馈群".into();
+        other_open.text = "修复导出 PDF 空白".into();
+
+        let mut other_merged = dev_record("other-merged", status::NEEDS_YOU, 420);
+        other_merged.binding_id = "b2".into();
+        other_merged.conversation_id = "cid-other".into();
+        other_merged.title = "产品反馈群".into();
+        other_merged.mr_follow_up = serde_json::from_value(serde_json::json!({
+            "url": "http://git.example.com/team/app/-/merge_requests/700",
+            "head": "def",
+            "state": "merged",
+            "pipeline": "success",
+            "checkedAt": 430,
+            "summary": "",
+            "fingerprint": "fp-700"
+        }))
+        .unwrap();
+
+        let inbox = vec![r_a, r_b, r_c, r_744, notif_744, other_open, other_merged, current.clone()];
+        let local = work(&current, &inbox, None);
+        assert_eq!(local.len(), 2, "3 continuations of !750 collapse into 1 entry alongside !744");
+        assert_eq!(local[0].id, "750-c");
+        assert_eq!(local[0].mr_status, "MR已合并");
+        assert_eq!(local[1].id, "744");
+        assert_eq!(local[1].state, "已收口");
+        assert_eq!(local[1].mr_status, "MR已合并");
+
+        let cross = cross_group_open_work(&current, &inbox);
+        assert_eq!(cross.len(), 1, "only genuinely unfinished cross-group work is surfaced");
+        assert_eq!(cross[0].id, "other-running");
+        assert_eq!(cross[0].group, "产品反馈群");
+        assert_eq!(cross[0].state, "开发中");
     }
 }

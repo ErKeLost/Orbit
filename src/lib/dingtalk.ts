@@ -66,13 +66,17 @@ export type DingtalkSkill = {
 export type DingtalkWorkItem = {
   id: string;
   quoted?: boolean;
+  /** 跨群未完结任务所属群名称。 */
+  group?: string;
   /** 对方当时 @ 过来的原话。 */
   ask: string;
   sender: string;
-  /** 开发中 / 等确认 / 需要本人 / 已回复。 */
+  /** 开发中 / 等确认 / 需要本人 / 已收口 / 已回复。 */
   state: string;
   /** 开发会话所在的项目分支；正在开发时是项目当前的分支。 */
   branch?: string;
+  /** GitLab MR 最新跟进状态（如 `MR已合并` / `MR已关闭` / `MR待合并`）。 */
+  mrStatus?: string;
   /** 开发会话的文件名。 */
   session?: string;
   /** 开发中时开发会话最后一条回复。 */
@@ -278,6 +282,8 @@ export type DingtalkRecord = {
   midTurnReply?: boolean;
   /** 是否已发出过一次非终态的「受理/进度」即时回执。 */
   ackSent?: boolean;
+  /** 受理回执对应的钉钉消息 ID。 */
+  ackMessageId?: string;
   targetRoots?: string[];
   requestedBaseBranch?: string;
   requestedTargetBranch?: string;
@@ -505,8 +511,8 @@ export type DingtalkEvolutionAction =
 export const DINGTALK_EVOLUTION_KEY = ["dingtalk", "skill-evolution"] as const;
 export const dingtalkSkillEvolution = <T = DingtalkEvolutionView>(action: DingtalkEvolutionAction, owner?: string) =>
   invoke<T>("dingtalk_skill_evolution", { owner, action });
-export const dingtalkSkillReview = (taskId?: string, owner?: string) =>
-  invoke<boolean>("dingtalk_skill_review", { owner, taskId });
+export const dingtalkSkillReview = (taskId?: string, owner?: string, reflectionLesson?: string) =>
+  invoke<boolean>("dingtalk_skill_review", { owner, taskId, ...(reflectionLesson ? { reflectionLesson } : {}) });
 export const dingtalkSkillEval = (taskId: string, owner?: string) =>
   invoke<DingtalkEvalReport>("dingtalk_skill_eval", { owner, taskId });
 
@@ -579,6 +585,8 @@ export type DingtalkMemoryRecall = {
   context: DingtalkContextMessage[];
   personal: string[];
   work?: DingtalkWorkItem[];
+  /** 同一钉钉账号在其他群/其他项目下尚未完结的任务。 */
+  openWork?: DingtalkWorkItem[];
   /** 取上下文时出的状况（比如群聊记录没拉到），写进收件箱 notes。 */
   notes?: string[];
 };

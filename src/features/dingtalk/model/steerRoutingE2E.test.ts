@@ -57,6 +57,8 @@ const rpcState = vi.hoisted(() => ({
     midTurnReply: vi.fn(),
     releaseSteered: vi.fn(),
     routeIncoming: vi.fn(),
+    learnFacts: vi.fn().mockResolvedValue(1),
+    skillReview: vi.fn().mockResolvedValue(true),
   },
 }));
 
@@ -82,6 +84,8 @@ vi.mock("../../../lib/dingtalk", async (original) => ({
   dingtalkMidTurnReply: rpcState.api.midTurnReply,
   dingtalkReleaseSteered: rpcState.api.releaseSteered,
   dingtalkRouteIncoming: rpcState.api.routeIncoming,
+  dingtalkLearnTeamFacts: rpcState.api.learnFacts,
+  dingtalkSkillReview: rpcState.api.skillReview,
 }));
 
 vi.mock("../../../lib/rpc", async () => {
@@ -559,11 +563,12 @@ test("multi-session cross-group E2E: steers into BOTH developing and drafting se
   }
 });
 
-test("real Pi extension harness: dingtalk_reply is hidden in normal chats, active & allowed in readonly DingTalk sessions, and returns formatted receipt", async () => {
+test("real Pi extension harness: dingtalk_reply is hidden in normal chats, active & allowed in readonly DingTalk sessions, blocks headless question popups, and returns formatted receipt", async () => {
   const registeredTools = new Map<string, { defaultActive?: boolean; execute: (...args: unknown[]) => Promise<unknown> }>();
   const commands = new Map<string, (args: string, ctx: unknown) => Promise<void>>();
   const listeners = new Map<string, Array<(...args: unknown[]) => unknown>>();
-  let activeTools = ["read", "grep", "find", "ls", "bash", "edit", "write"];
+  const allBuiltinTools = ["read", "grep", "find", "ls", "bash", "edit", "write", "question"];
+  let activeTools = [...allBuiltinTools];
 
   const fakePi = {
     registerTool: (tool: { name: string; defaultActive?: boolean; execute: (...args: unknown[]) => Promise<unknown> }) => {
@@ -578,7 +583,7 @@ test("real Pi extension harness: dingtalk_reply is hidden in normal chats, activ
       list.push(fn);
       listeners.set(event, list);
     },
-    getAllTools: () => [...new Set([...activeTools, ...registeredTools.keys()])].map((name) => ({ name })),
+    getAllTools: () => [...new Set([...allBuiltinTools, ...registeredTools.keys()])].map((name) => ({ name })),
     getActiveTools: () => [...activeTools],
     setActiveTools: (next: string[]) => { activeTools = [...next]; },
   };
@@ -609,11 +614,13 @@ test("real Pi extension harness: dingtalk_reply is hidden in normal chats, activ
 
   expect(activeTools).toContain(DINGTALK_REPLY_TOOL);
   expect(activeTools).not.toContain("bash");
+  expect(activeTools).not.toContain("question");
 
-  // Guard allows `dingtalk_reply`, still blocks `bash`.
+  // Guard allows `dingtalk_reply`, still blocks `bash` AND hard-blocks headless desktop `question` modal!
   const toolCallHooks = listeners.get("tool_call") ?? [];
   expect(toolCallHooks.map((fn) => fn({ toolName: DINGTALK_REPLY_TOOL, input: { recordId: "r1", text: "hi" } }, fakeCtx)).filter(Boolean)).toEqual([]);
   expect(toolCallHooks.map((fn) => fn({ toolName: "bash", input: { command: "ls" } }, fakeCtx)).filter(Boolean)[0]).toMatchObject({ block: true });
+  expect(toolCallHooks.map((fn) => fn({ toolName: "question", input: { questions: [] } }, fakeCtx)).filter(Boolean)[0]).toMatchObject({ block: true });
 
   // Execute the real `dingtalk_reply` tool!
   const tool = registeredTools.get(DINGTALK_REPLY_TOOL)!;
@@ -685,6 +692,41 @@ test("real Pi extension harness: dingtalk_reply is hidden in normal chats, activ
   });
   expect(mediaResult.content[0].text).toContain("附带发出 2 份媒体/文件");
   expect(mediaResult.details).toMatchObject({ delivered: "sent", sentFiles: 2 });
+
+  // Also arm a `"worktree"` background dev session and verify `question` popup is STILL hard-blocked while `evolveLesson` flows through!
+  await commands.get("gui-session-guard")!(JSON.stringify({ level: "worktree", root: process.cwd(), roots: [], allowDingtalkReply: true }), fakeCtx);
+  expect(toolCallHooks.map((fn) => fn({ toolName: "question", input: { questions: [] } }, fakeCtx)).filter(Boolean)[0]).toMatchObject({
+    block: true,
+    reason: expect.stringContaining("question"),
+  });
+  const evolveCtx = {
+    ...fakeCtx,
+    ui: {
+      setStatus: () => undefined,
+      input: async (title: string, placeholder: string) => {
+        uiInputs.push({ title, placeholder });
+        return JSON.stringify({ ok: true, delivered: "sent", evolved: true, group: "测试2027" });
+      },
+    },
+  };
+  const evolveResult = await tool.execute(
+    "call-4",
+    {
+      recordId: "rec-12",
+      action: "reply",
+      text: "这次没先复现出主症状就改代码，我已经吸取教训并沉淀进长期规范。",
+      evolveLesson: "UI/滚动问题开工前必须先复现用户核心症状并分段打点，未复现主症状前严禁盲目改代码",
+      confidence: 0.94,
+    },
+    undefined,
+    undefined,
+    evolveCtx,
+  ) as { content: Array<{ text: string }> };
+  expect(JSON.parse(uiInputs[3].placeholder)).toMatchObject({
+    recordId: "rec-12",
+    evolveLesson: "UI/滚动问题开工前必须先复现用户核心症状并分段打点，未复现主症状前严禁盲目改代码",
+  });
+  expect(evolveResult.content[0].text).toContain("已触发 Orbit 自进化引擎把本次教训沉淀进长期 Skill");
 });
 
 test("instant feedback E2E: immediate ack on develop & continue_task, adaptive ack on busy steer & slow new_session, zero spam on fast reply or handoff", async () => {
@@ -863,13 +905,22 @@ test("instant feedback E2E: immediate ack on develop & continue_task, adaptive a
 
   rpcState.api.routeIncoming.mockImplementation(async (id: string, _run: string, active: Array<{ recordId: string }>) => {
     const rec = inbox.get(id)!;
+    if (rec.text.includes("反思自己") && active.some((a) => a.recordId === "rec-cont-1")) {
+      return {
+        action: "steer",
+        targetRecordId: "rec-cont-1",
+        confidence: 0.96,
+        reason: "针对正在运行任务的复盘反思要求",
+        ack: "收到，你说的这个问题我记下了，马上复盘改进。",
+      };
+    }
     if (rec.text.includes("录屏进度") && active.some((a) => a.recordId === "rec-cont-1")) {
       return {
         action: "steer",
         targetRecordId: "rec-cont-1",
         confidence: 0.94,
         reason: "追问正在补录视频的任务进度",
-        ack: "收到，已经把你这条追问同步进正在补录视频的开发会话里了，跑完当前步骤马上回复进度。",
+        ack: "收到，你问的录屏进度我看到了，手头这步跑完马上跟你说。",
       };
     }
     if (rec.text.includes("误判的新问题") && active.some((a) => a.recordId === "rec-cont-1")) {
@@ -885,7 +936,7 @@ test("instant feedback E2E: immediate ack on develop & continue_task, adaptive a
       action: "new_session",
       confidence: 0.91,
       reason: "独立新排查问题",
-      ack: "收到，这个和手上在补录屏的不是同一件事，我另开一个会话马上帮你查。",
+      ack: "好嘞，Markdown 这块我先帮你看一眼，马上回你。",
     };
   });
 
@@ -923,7 +974,7 @@ test("instant feedback E2E: immediate ack on develop & continue_task, adaptive a
     }));
     await runtime.pump();
     await vi.waitFor(() => expect(ackLog.some((a) => a.id === "rec-steer-busy")).toBe(true));
-    expect(ackLog.find((a) => a.id === "rec-steer-busy")?.text).toContain("同步进正在补录视频的开发会话");
+    expect(ackLog.find((a) => a.id === "rec-steer-busy")?.text).toContain("你问的录屏进度我看到了");
     // Later devConn1 finishes its tool call and calls dingtalk_reply with concrete progress.
     dispatchRemoteEvent(devConn1, {
       type: "extension_ui_request",
@@ -954,15 +1005,61 @@ test("instant feedback E2E: immediate ack on develop & continue_task, adaptive a
     expect(ackLog.some((a) => a.id === "rec-handoff-fast")).toBe(false);
 
     // 4. Independent parallel new_session takes > 50ms → fires router's contextual new_session ACK!
+    // AND if the same sender sends the EXACT same question a second time right away (like the 12:07 double-send),
+    // the duplicate is coalesced cleanly as `ignored` with ZERO extra router call, ZERO second ack, and ZERO duplicate reply!
     inbox.set("rec-parallel-slow", makeRecord({
       id: "rec-parallel-slow", conversationId: "cid-dev", bindingId: "bind-dev", title: "测试2027",
-      cwd: "/repo/hbuilderx-ai-chat", sender: "俞波", text: "分析一下 chat 区域 markdown 是怎么渲染的", receivedAt: 400,
+      cwd: "/repo/hbuilderx-ai-chat", sender: "俞波", senderId: "u-yubo", text: "分析一下 chat 区域 markdown 是怎么渲染的", receivedAt: 400,
     }));
     await runtime.pump();
-    await vi.waitFor(() => expect(ackLog.some((a) => a.id === "rec-parallel-slow")).toBe(true));
-    expect(ackLog.find((a) => a.id === "rec-parallel-slow")?.text).toContain("另开一个会话马上帮你查");
+    const routerCallsBeforeDup = rpcState.api.routeIncoming.mock.calls.length;
+    inbox.set("rec-parallel-dup", makeRecord({
+      id: "rec-parallel-dup", conversationId: "cid-dev", bindingId: "bind-dev", title: "测试2027",
+      cwd: "/repo/hbuilderx-ai-chat", sender: "俞波", senderId: "u-yubo", text: "分析一下   chat 区域 markdown 是怎么渲染的", receivedAt: 401,
+    }));
+    await runtime.pump();
+    expect(rpcState.api.routeIncoming.mock.calls.length).toBe(routerCallsBeforeDup);
+    expect(inbox.get("rec-parallel-dup")?.status).toBe("ignored");
+    expect(inbox.get("rec-parallel-dup")?.notes.some((n) => n.includes("已合并由前一条统一回复"))).toBe(true);
+    expect(ackLog.some((a) => a.id === "rec-parallel-dup")).toBe(false);
 
-    // 5. Complete rec-cont-1 dev session WITH ATTACH video + screenshot → final delivery sends BOTH text AND agent media!
+    await vi.waitFor(() => expect(ackLog.some((a) => a.id === "rec-parallel-slow")).toBe(true));
+    expect(ackLog.find((a) => a.id === "rec-parallel-slow")?.text).toContain("Markdown 这块我先帮你看一眼");
+
+    // 5. While devConn1 is STILL running, user sends a live reflection critique ("反思自己 吸取这次的教训") →
+    //    steers into devConn1, devConn1 calls `dingtalk_reply` with `evolveLesson`, delivering mid-turn reply AND triggering closed-loop Skill Evolution!
+    rpcState.api.learnFacts.mockResolvedValue(1);
+    rpcState.api.skillReview.mockResolvedValue(true);
+    inbox.set("rec-steer-reflect", makeRecord({
+      id: "rec-steer-reflect", conversationId: "cid-dev", bindingId: "bind-dev", title: "测试2027",
+      cwd: "/repo/hbuilderx-ai-chat", sender: "俞波", senderId: "u-yubo",
+      text: "你跑了一整天连问题都没找到 你需要反思自己 吸取这次的教训和汲取经验", receivedAt: 450,
+    }));
+    await runtime.pump();
+    await vi.waitFor(() => expect(rpcState.steers.some((s) => s.message.includes("吸取这次的教训"))).toBe(true));
+    dispatchRemoteEvent(devConn1, {
+      type: "extension_ui_request",
+      id: "req-reflect-midturn",
+      method: "input",
+      title: "orbit:dingtalk-reply",
+      placeholder: JSON.stringify({
+        recordId: "rec-steer-reflect",
+        action: "reply",
+        text: "你说得对，这次没先把长列表空白+滚不动的主症状复现出来就急着改代码，我已经把这个教训记成长期规则，现在先按截图把主症状复现准再动手。",
+        confidence: 0.95,
+        evolveLesson: "UI/滚动异常开工前必须先在虚拟列表长会话复现用户截图的主症状并分段打点，未复现核心症状前严禁拿局部偏差盲改代码",
+      }),
+    });
+    await vi.waitFor(() => expect(sentLog.some((s) => s.id === "rec-steer-reflect" && s.midTurn)).toBe(true));
+    await vi.waitFor(() =>
+      expect(rpcState.api.skillReview).toHaveBeenCalledWith(
+        "rec-steer-reflect",
+        "org:me",
+        "UI/滚动异常开工前必须先在虚拟列表长会话复现用户截图的主症状并分段打点，未复现核心症状前严禁拿局部偏差盲改代码",
+      ),
+    );
+
+    // 6. Complete rec-cont-1 dev session WITH ATTACH video + screenshot → final delivery sends BOTH text AND agent media!
     rpcState.streaming.set(devConn1, false);
     emitTo(devConn1, {
       type: "message_end",
@@ -972,6 +1069,49 @@ test("instant feedback E2E: immediate ack on develop & continue_task, adaptive a
     await vi.waitFor(() => expect(sentAgentFilesLog.some((f) => f.id === "rec-cont-1")).toBe(true));
     expect(sentLog.find((s) => s.id === "rec-cont-1")?.text).toContain("MR !750");
     expect(sentAgentFilesLog.find((f) => f.id === "rec-cont-1")?.paths).toEqual(["/tmp/todo-switch.mp4", "/tmp/after.png"]);
+
+    // 7. Standalone draft reflection rule ("以后改界面没录屏不准提 MR") → outputs FACT_LEARN + EVOLVE_LESSON →
+    //    auto-sends plain-Chinese reply AND persists BOTH L2 team fact and Evolved Skill!
+    inbox.set("rec-draft-evolve", makeRecord({
+      id: "rec-draft-evolve", conversationId: "cid-dev", bindingId: "bind-dev", title: "测试2027",
+      cwd: "/repo/hbuilderx-ai-chat", sender: "俞波", senderId: "u-yubo",
+      text: "记住这条死规矩：以后所有界面和交互修复，没附实机录屏或对比图一律不准提 MR，吸取这次教训", receivedAt: 600,
+    }));
+    await runtime.pump();
+    const evolveDraftPrompt = await vi.waitFor(() => {
+      const found = rpcState.prompts.find((p) => p.message.includes("记住这条死规矩"));
+      expect(found).toBeDefined();
+      return found!;
+    });
+    rpcState.streaming.set(evolveDraftPrompt.connectionId, false);
+    emitTo(evolveDraftPrompt.connectionId, {
+      type: "message_end",
+      message: {
+        role: "assistant",
+        stopReason: "stop",
+        content: [{
+          type: "text",
+          text: [
+            "CONFIDENCE: 0.96",
+            "REPLY_ACTION: answer",
+            "FACT_LEARN: convention | 界面修复交付红线 | 凡涉及界面与交互改动，提 MR 前必须附实机录屏或前后对比图",
+            "EVOLVE_LESSON: 凡涉及 UI 样式或交互修复，交付提 MR 前必须完成实机录屏或前后对比截图；未完成实机视觉取证前严禁声称交付完成",
+            "",
+            "记下了，这条我已经沉淀成长期规矩了，以后凡是改界面或交互，一定先把实机录屏或对比图准备好再提 MR。",
+          ].join("\n"),
+        }],
+      },
+    });
+    emitTo(evolveDraftPrompt.connectionId, { type: "agent_settled", aborted: false });
+    await vi.waitFor(() => expect(sentLog.some((s) => s.id === "rec-draft-evolve")).toBe(true));
+    expect(rpcState.api.learnFacts).toHaveBeenCalledWith("rec-draft-evolve", [
+      "convention | 界面修复交付红线 | 凡涉及界面与交互改动，提 MR 前必须附实机录屏或前后对比图",
+    ]);
+    expect(rpcState.api.skillReview).toHaveBeenCalledWith(
+      "rec-draft-evolve",
+      "org:me",
+      "凡涉及 UI 样式或交互修复，交付提 MR 前必须完成实机录屏或前后对比截图；未完成实机视觉取证前严禁声称交付完成",
+    );
     expect(rpcState.errors).toEqual([]);
   } finally {
     uninstallBridge();

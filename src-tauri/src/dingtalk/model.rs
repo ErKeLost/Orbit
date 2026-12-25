@@ -240,7 +240,7 @@ impl Default for Config {
             context_window: 80,
             max_message_age_secs: 600,
             max_runs_per_hour: 20,
-            max_replies_per_hour: 12,
+            max_replies_per_hour: 30,
             min_confidence: DEFAULT_MIN_CONFIDENCE,
             max_reply_chars: 1200,
             turn_timeout_secs: 600,

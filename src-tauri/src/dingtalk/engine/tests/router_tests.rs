@@ -332,3 +332,244 @@ fn concurrent_multi_group_stress_routes_multiple_steers_into_draft_and_dev_sessi
     assert!(r3.record.mid_turn_reply);
     assert_eq!(r3.record.conversation_id, "cidDraftGroup");
 }
+
+#[test]
+fn ack_message_id_blocks_echo_and_recall_includes_cross_group_open_work() {
+    let f = Fixture::new("ack-echo-and-cross-group-recall");
+    let project_b = f.dir.join("project-b");
+    std::fs::create_dir_all(&project_b).unwrap();
+    let mut cfg = f.config();
+    cfg.mode = MODE_AUTO.into();
+    cfg.context_messages = 0;
+    cfg.context_before = 0;
+    cfg.context_after = 0;
+    cfg.context_recall = 0;
+    cfg.bindings[0].title = "测试2027".into();
+    cfg.bindings.push(model::Binding {
+        conversation_id: "cidOther".into(),
+        title: "产品反馈群".into(),
+        cwd: project_b.to_string_lossy().into(),
+        enabled: true,
+        mode: MODE_AUTO.into(),
+        ..Default::default()
+    });
+    f.core.save_config(cfg).unwrap();
+
+    // 1. Open running task in another group (`cidOther`).
+    let mut other_task = incoming("msg-other-dev", "cidOther");
+    other_task.text = "修复导出 PDF 空白页".into();
+    let other_claimed = claim(&f.core, other_task);
+    {
+        let mut inner = f.core.lock();
+        let row = inner.inbox.iter_mut().find(|r| r.id == other_claimed.id).unwrap();
+        row.orbit_only = true;
+        row.task_session = Some(crate::dingtalk::development::ProjectSession {
+            cwd: row.cwd.clone(),
+            session_path: "/sessions/orbit-pdf.jsonl".into(),
+        });
+        f.core.persist_inbox(&mut inner);
+    }
+
+    // 2. Ask unfinished task status in `cidBound`: recall_for_draft surfaces `open_work` from `cidOther`!
+    let mut status_ask = incoming("msg-status-ask", "cidBound");
+    status_ask.text = "现在还有你没做完的任务么？".into();
+    let claimed = claim(&f.core, status_ask);
+    let recalled = f.core.recall_for_draft(&claimed.id);
+    assert_eq!(recalled.open_work.len(), 1);
+    assert_eq!(recalled.open_work[0].id, other_claimed.id);
+    assert_eq!(recalled.open_work[0].group, "产品反馈群");
+    assert_eq!(recalled.open_work[0].state, "开发中");
+
+    // 3. send_progress_ack stores ack_message_id and blocks platform echo even if self_sent cache expires.
+    let sent_ack = f
+        .core
+        .send_progress_ack(&claimed.id, "好嘞，我帮你看一眼还有哪些事没收尾，稍等一下。")
+        .unwrap();
+    assert!(sent_ack);
+    let updated = f.core.inbox().into_iter().find(|r| r.id == claimed.id).unwrap();
+    assert!(updated.ack_sent);
+    assert_eq!(updated.ack_message_id, "sent-1");
+
+    f.core.lock().self_sent.clear();
+    let mut echo = incoming("sent-1", "cidBound");
+    echo.text = "好嘞，我帮你看一眼还有哪些事没收尾，稍等一下。".into();
+    f.core.intake(echo);
+    assert_eq!(f.core.inbox().len(), 2, "ack echo must be skipped via ack_message_id");
+}
+
+#[test]
+fn production_simulation_rotates_bloated_session_sanitizes_jargon_ack_and_exempts_trusted_lead_quota() {
+    let f = Fixture::new("prod-sim-rotation-jargon-quota");
+    let bloated_session = f.dir.join("bloated-7mb-group-draft.jsonl");
+    std::fs::write(
+        &bloated_session,
+        vec![b'a'; (super::super::policy::MAX_GROUP_DRAFT_SESSION_BYTES + 8192) as usize],
+    )
+    .unwrap();
+
+    let mut cfg = f.config();
+    cfg.mode = MODE_AUTO.into();
+    cfg.max_replies_per_hour = 1;
+    cfg.max_runs_per_hour = 20;
+    cfg.bindings[0].lead_senders = vec!["u-lead".into()];
+    f.core.save_config(cfg).unwrap();
+    f.core
+        .set_binding_session(&f.core.config().bindings[0].id, &bloated_session.to_string_lossy())
+        .unwrap();
+    assert!(!f.core.config().bindings[0].session_path.is_empty());
+
+    // 1. External guest message arrives: `claim_frontend` automatically rotates the >1.5MB group session!
+    let mut guest1_in = incoming("msg-guest-1", "cidBound");
+    guest1_in.sender = "外部同事甲".into();
+    guest1_in.sender_id = "u-guest".into();
+    guest1_in.text = "帮我看下登录按钮为什么灰了".into();
+    f.core.intake(guest1_in);
+    let guest1 = f.core.claim_frontend(&[], &[]).unwrap().expect("queued guest1 should be claimed");
+    assert_eq!(
+        f.core.config().bindings[0].session_path,
+        "",
+        "claim_frontend must automatically rotate an idle >1.5MB group draft session"
+    );
+    assert!(
+        guest1.notes.iter().any(|n| n.contains("已自动轮转新会话")),
+        "claimed record must carry an auditable rotation note: {:?}",
+        guest1.notes
+    );
+
+    // 2. Router leaks internal jargon ("另开了一个新会话", "独立工作树", "steer") -> deterministic sanitizer rewrites to plain colleague Chinese!
+    let mut running_dev_in = incoming("msg-running-dev", "cidBound");
+    running_dev_in.text = "修滚动问题".into();
+    let running_dev = claim(&f.core, running_dev_in);
+    let active_dummy = vec![ActiveSessionSummary {
+        record_id: running_dev.id.clone(),
+        kind: "develop".into(),
+        group_title: "测试2027".into(),
+        conversation_id: "cidBound".into(),
+        binding_id: guest1.binding_id.clone(),
+        cwd: guest1.cwd.clone(),
+        sender: "俞波".into(),
+        ask: "修滚动问题".into(),
+        task_brief: String::new(),
+        branch: "fix/scroll".into(),
+        live_progress: "正在跑单测".into(),
+        elapsed_secs: 40,
+    }];
+    let decision_jargon = f
+        .core
+        .route_incoming_session_with(&guest1.id, &guest1.draft_run, &active_dummy, |_, _, _, _| {
+            Ok(json!({
+                "action": "new_session",
+                "confidence": 0.91,
+                "reason": "独立问题",
+                "ack": "收到，这个问题我另开了一个新会话在独立工作树里帮你排查，不 steer 进正在跑的任务。"
+            })
+            .to_string())
+        })
+        .unwrap();
+    assert_eq!(
+        decision_jargon,
+        IncomingRouteDecision::NewSession {
+            confidence: 0.91,
+            reason: "独立问题".into(),
+            ack: None,
+        },
+        "leaked internal jargon in router ack must be stripped so runtime falls back to plain colleague Chinese"
+    );
+
+    let decision_clean = f
+        .core
+        .route_incoming_session_with(&guest1.id, &guest1.draft_run, &active_dummy, |_, _, _, _| {
+            Ok(json!({
+                "action": "new_session",
+                "confidence": 0.91,
+                "reason": "独立问题",
+                "ack": "好嘞，登录按钮灰掉这块我马上帮你看一眼。"
+            })
+            .to_string())
+        })
+        .unwrap();
+    assert_eq!(
+        decision_clean,
+        IncomingRouteDecision::NewSession {
+            confidence: 0.91,
+            reason: "独立问题".into(),
+            ack: Some("好嘞，登录按钮灰掉这块我马上帮你看一眼。".into()),
+        }
+    );
+
+    // External guest #1 auto-send succeeds (uses 1/1 of guest hourly quota).
+    f.core
+        .update_record(
+            &guest1.id,
+            RecordPatch {
+                expected_draft_run: Some(guest1.draft_run.clone()),
+                status: Some(status::DRAFTED.into()),
+                draft: Some("登录按钮灰掉是因为未勾选协议。".into()),
+                confidence: Some(0.91),
+                needs_human: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sent_guest1 = f
+        .core
+        .send(&guest1.id, "登录按钮灰掉是因为未勾选协议。", true)
+        .unwrap();
+    assert_eq!(sent_guest1.status, status::SENT);
+
+    // 3. External guest #2 hits `max_replies_per_hour = 1` and is held back!
+    let mut guest2_in = incoming("msg-guest-2", "cidBound");
+    guest2_in.sender = "外部同事甲".into();
+    guest2_in.sender_id = "u-guest".into();
+    guest2_in.text = "那注册按钮呢？".into();
+    let guest2 = claim(&f.core, guest2_in);
+    f.core
+        .update_record(
+            &guest2.id,
+            RecordPatch {
+                expected_draft_run: Some(guest2.draft_run.clone()),
+                status: Some(status::DRAFTED.into()),
+                draft: Some("注册按钮同样需要勾选协议。".into()),
+                confidence: Some(0.92),
+                needs_human: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let guest2_err = f
+        .core
+        .send(&guest2.id, "注册按钮同样需要勾选协议。", true)
+        .unwrap_err();
+    assert!(guest2_err.contains("一小时内已自动回复 1 条"));
+
+    // 4. Trusted lead (`u-lead`) continues chatting in the exact same group -> NOT blocked by the 1/hr external cap!
+    let mut lead_in = incoming("msg-lead-1", "cidBound");
+    lead_in.sender = "项目负责人".into();
+    lead_in.sender_id = "u-lead".into();
+    lead_in.text = "现在还有没收尾的任务吗？".into();
+    let lead_claimed = claim(&f.core, lead_in);
+    assert!(
+        f.core
+            .send_progress_ack(&lead_claimed.id, "好嘞，我马上帮你核对一下。")
+            .unwrap(),
+        "trusted lead progress ack must pass even when external 1/hr quota is exhausted"
+    );
+    f.core
+        .update_record(
+            &lead_claimed.id,
+            RecordPatch {
+                expected_draft_run: Some(lead_claimed.draft_run.clone()),
+                status: Some(status::DRAFTED.into()),
+                draft: Some("目前只剩滚动问题在收尾，其余 MR 均已合并。".into()),
+                confidence: Some(0.95),
+                needs_human: Some(false),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let sent_lead = f
+        .core
+        .send(&lead_claimed.id, "目前只剩滚动问题在收尾，其余 MR 均已合并。", true)
+        .unwrap();
+    assert_eq!(sent_lead.status, status::SENT);
+}

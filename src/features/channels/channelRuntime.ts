@@ -56,7 +56,7 @@ export type ChannelAdapter = {
   send: (id: string, text: string, auto: boolean) => Promise<DingtalkRecord>;
   /** 发送一条非终态的即时受理/进度回执（不改 status，每条记录至多发一次；不满足自动发送条件时 Rust 静默跳过）。 */
   sendAck?: (id: string, text: string) => Promise<boolean>;
-  /** 自适应回执等待窗口覆盖（仅单测/调优用；默认 steer 6s、并行新起草 8s、长耗时起草 25s）。 */
+  /** 自适应回执等待窗口覆盖（仅单测/调优用；默认 steer 6s、并行起草 18s、长耗时起草 25s）。 */
   ackDelays?: { steerMs?: number; parallelDraftMs?: number; slowDraftMs?: number };
   /** 正文之外补发附件（一份附件一条文件消息）；频道不支持就不给。 */
   sendFiles?: (id: string, paths: string[]) => Promise<DingtalkRecord>;
@@ -95,6 +95,8 @@ export type ChannelAdapter = {
   dispatchMulti?: (record: DingtalkRecord, tasks: DingtalkSubTaskSpec[], summary: string, confidence: number) => Promise<DingtalkRecord[]>;
   /** 将起草会话提取的 `FACT_LEARN:` 动态事实写入 L2 账本。 */
   learnFacts?: (record: DingtalkRecord, lines: string[]) => Promise<unknown>;
+  /** 将复盘反思回合提炼的 `EVOLVE_LESSON:` 交给自进化引擎融合升级长期 Skill，让未来所有新会话规避同类问题。 */
+  evolveLesson?: (record: DingtalkRecord, lesson: string) => Promise<unknown>;
   dispatch?: (record: DingtalkRecord, plan: DingtalkWorkflowPlan) => Promise<DingtalkRecord>;
   /** 流程任务：岗位这一轮结束后把结果交回 Rust 推进阶段（不走起草的输出契约）。 */
   settle?: (record: DingtalkRecord, assistant: PiMessage | undefined) => Promise<DingtalkRecord>;
@@ -341,12 +343,12 @@ export class ChannelRuntime {
       // 确认 Pi 真正开始流式执行后再对外广播 streaming，避免等待 steer 的入站消息提前唤醒看到 isStreaming=false。
       const nextUnregister = adapter.onDraftStarted?.({ record: constructed.record, connectionId, sessionPath: constructed.record.sessionPath, turnBaseMessageCount });
       if (nextUnregister) constructed.unregisterActive = nextUnregister;
-      // 自适应慢起草回执：快速问答（<8s / <25s）直接回最终结果不发多余回执；
-      // 深度排查或并行新会话耗时较长时自动发一句自然受理回执，避免群友干等。
+      // 自适应慢起草回执：普通问答（10~18s 内答完）直接回最终结论，不先刷一条多余的「收到」；
+      // 真正遇到深度排查耗时较长时才发一句自然同事口吻的受理回执，避免群友干等。
       if (adapter.sendAck && !claimed.assignment && !claimed.ownerCommand && !claimed.parentId) {
-        const ackText = routeAck?.trim() || "收到，正在结合代码库排查核实，查完第一时间回复你。";
+        const ackText = routeAck?.trim() || "收到，我先帮你查一下，稍等马上回你。";
         const ackDelay = routeAck?.trim()
-          ? (adapter.ackDelays?.parallelDraftMs ?? 8_000)
+          ? (adapter.ackDelays?.parallelDraftMs ?? 18_000)
           : (adapter.ackDelays?.slowDraftMs ?? 25_000);
         const sendAck = adapter.sendAck;
         const triggerAck = () => {
@@ -578,6 +580,11 @@ export class ChannelRuntime {
       await update(failedTurn(adapter.source, error));
       return;
     }
+    const triggerEvolutionIfAny = () => {
+      if (dingtalk && parsed.evolveLesson && adapter.evolveLesson && !parsed.warnings.length && parsed.action !== "ignore" && parsed.action !== "owner_review") {
+        void adapter.evolveLesson(record, parsed.evolveLesson).catch((error) => console.warn("dingtalk: evolve lesson skipped", error));
+      }
+    };
     if (dingtalk && parsed.learnedFacts?.length && adapter.learnFacts
       && !parsed.warnings.length && parsed.action !== "ignore" && parsed.action !== "owner_review") {
       void adapter.learnFacts(record, parsed.learnedFacts).catch((error) => console.warn("dingtalk: learn facts skipped", error));
@@ -625,6 +632,7 @@ export class ChannelRuntime {
           undefined,
           parsed.ack || defaultDevAck("continue"),
         );
+        triggerEvolutionIfAny();
         return;
       }
       await update({ status: "needs_you", orbitOnly: true, draft: "", needsHuman: true, error: linked.action === "review" ? linked.reason : "无法续做目标任务，请在 Orbit 中确认", notes: [...record.notes, ...parsed.notes, ...guardNote] });
@@ -654,6 +662,7 @@ export class ChannelRuntime {
       adapter.onDraftHandingOffToDev?.({ ...record, ...(brief && { taskBrief: brief }) });
       const devAck = parsed.ack || defaultDevAck(parsed.action === "retry_mr" ? "retry_mr" : "develop", parsed.baseBranch);
       this.launchDevelopment(record, { ...local, confidence: parsed.confidence, ...(brief && { taskBrief: brief }) }, parsed.publication, parsed.baseBranch, parsed.targetBranch, parsed.targetRoots, devAck);
+      triggerEvolutionIfAny();
       return;
     }
     const status = needsHuman || parsed.confidence == null ? "needs_you" : "drafted";
@@ -684,6 +693,7 @@ export class ChannelRuntime {
     void request({ type: "set_session_name", name: sessionName }, 30_000, connectionId).catch(() => undefined);
 
     await this.deliver(updated);
+    triggerEvolutionIfAny();
   }
 
   private async runDevelopment(record: DingtalkRecord, patch: DingtalkRecordPatch, publication?: DingtalkPublicationIntent, baseBranch?: string, targetBranch?: string, targetRoots?: string[], ack?: string) {

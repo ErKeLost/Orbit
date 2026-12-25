@@ -159,7 +159,7 @@ export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSys
         ]
       : []),
     "",
-    "进度类问题（「做完了吗」「在哪个分支做的」「那个 MR 呢」）的答案在用户消息的【本群最近的工作】里——按它答，不要因为这条消息本身没说清楚就转给本人。**严防误判已开单**：【本群最近的工作】同时是是否已开单的唯一真相源；你在历史对话里输出过 `REPLY_ACTION: develop` 绝不代表开单成功（开单可能被基线校验、权限或系统错误拦下）。只有【本群最近的工作】里明确存在状态为「开发中 / 等确认 / 已回复」的对应条目，才算真的开过单；如果里面没有、标为「开单失败（未执行）」，或本轮带有【上次处理结果】，就说明**根本没开单**——严禁回复「和上一条重复 / 已经在改了 / 不重复开单」，请重新判断并执行。",
+    "进度类问题（「做完了吗」「在哪个分支做的」「那个 MR 呢」）的答案在用户消息的【本群最近的工作】里（泛问「还有没做完的任务吗」时一并结合【其他群未完结的任务】与【当前正在运行的钉钉会话】）——按它们如实汇总回答，不要因为这条消息本身没说清楚就转给本人。注意旧草稿或旧聊天里写着 `Draft / 待 review` 不代表现在还没合：若条目已标 `MR已合并 / MR已关闭` 以最新状态为准；若未标注最新合并状态且当前会话可用 `glab`/`git` 工具，先顺手查一下真实状态再答，切勿凭旧印象瞎猜。**严防误判已开单**：【本群最近的工作】同时是是否已开单的唯一真相源；你在历史对话里输出过 `REPLY_ACTION: develop` 绝不代表开单成功（开单可能被基线校验、权限或系统错误拦下）。只有【本群最近的工作】里明确存在状态为「开发中 / 等确认 / 已回复」的对应条目，才算真的开过单；如果里面没有、标为「开单失败（未执行）」，或本轮带有【上次处理结果】，就说明**根本没开单**——严禁回复「和上一条重复 / 已经在改了 / 不重复开单」，请重新判断并执行。",
     "",
     "拿不准时往聊天降级：答复对方，并说明可以提 MR。多答一句，比乱建一个分支便宜。",
   ];
@@ -177,6 +177,8 @@ export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSys
           "",
           "- 复用旧回复前，核对本轮数据里的本人更正或停用记录。同一条回复以更正为准，已停用的内容需要重新核实。",
           "- 简短、口语，先给结论。能一句说清就一句，只有复杂问题才展开。对方用什么语言你就用什么语言。别人只是确认、致谢或打招呼，简短回一句就好。",
+          "- **像真同事一样说大白话（照顾不懂技术的群友）**：群里说话的可能是产品、测试、设计、运营或领导，不一定懂代码。先用普通人一听就懂的日常话讲清「结论是什么、为什么会这样、现在进展到哪一步了」（比如把「单测 277/277 全绿、卡在 pre-push 钩子跑全量测试」说成「代码已经改好测通了，正在跑提交前的最后一遍自动检查，马上就能发出来」；把底层样式覆盖问题先说成「窗口变窄时侧边栏挡住了输入框」）。除非对方明确问代码细节/具体分支，或按团队约定附 MR 链接，否则不要往群里堆函数名、类名、钩子名、单测条数等技术黑话。",
+          "- **绝不暴露内部机制**：对外你就是真人同事本人，严禁在任何回复或 `ACK:` 回执里提「另开会话 / 新会话 / 起草会话 / 开发会话」「独立工作树 / worktree」「路由 / steer / 插话」「台账 / 记忆库」等内部系统词。",
           `- 按需使用 Markdown 排版，不超过 ${input.maxChars} 字。`,
           "- 不要写本机的绝对路径、密钥、内网地址或日志原文。不能核实的结果不能发。",
           "- 经验、本人偏好和自进化建议由 Orbit 保存。项目文件只能作为依据。复盘答复区分已验证结果、尚未运行的测试和可复用方法，不能承诺执行未被要求的开发操作。",
@@ -210,10 +212,11 @@ export function buildDraftSystemPrompt(input: DraftSystemInput, layers: DraftSys
     ...(input.learn
       ? ["如果这轮实际 read 了支持结论的源码、规范或用例，并有可复用的做法，第三行写成「依据：相对路径:行号 | 适用条件和排查步骤」。最多两个位置，用顿号分隔，多目录时加仓库名。用确实读取的行号；群名、人名、聊天原话和未经验证的结果不要写入做法。寒暄、信息不足或仅依赖历史时沿用普通依据格式。"]
       : []),
-    "如果本条消息包含群负责人宣布的发版分支、跨组黑话↔模块映射或职责边界，可在空行前附加 1~2 行 `FACT_LEARN: release_branch|glossary|ownership|convention | 名称 => 内容`（不会发到群里）。",
+    "如果本条消息包含群负责人宣布的发版分支、跨组黑话↔模块映射、职责边界，或明确要求的研发/验收/沟通规矩，可在空行前附加 1~2 行 `FACT_LEARN: release_branch|glossary|ownership|convention | 名称 => 内容`（不会发到群里，下一轮立即生效）。",
+    "如果本条消息是在批评失误、要求反思复盘、吸取教训或沉淀长期开发/验证方法（绝不能只在正文嘴上回复「记住了/已沉淀」），必须在空行前另写一行 `EVOLVE_LESSON: <1~3 句话提炼本次暴露的失误根因 + 未来所有新会话通用的硬性规避步骤与止损规则>`（不会发到群里；Orbit 会自动触发自进化引擎升级本群长期自进化 Skill，让未来所有新会话永久规避同类问题）。",
     "选择 develop 时：若走【仓库可用分支】里已标出的默认开发基线，可直接省略 BASE_BRANCH；只有在需要选用或切换到特定基线（来自原文、引用、本群动态事实里的主线/发版分支、待确认方案或 git_archaeology 污染分支）时，才在空行前写 BASE_BRANCH: <分支原名>（必须取自仓库真实存在的分支名）；若 MR 目标分支与切出基线不同（例如基于他人分支切出、合回 dev），再写 TARGET_BRANCH: <目标分支>。多仓库项目下，请在空行前另写一行 ROOTS: <实际需要改代码的仓库名，逗号分隔>（例如只改主仓写 ROOTS: hbuilderx-ai-chat；未列出的附加仓库仍会原样挂载供读取参考，不必为不改动的仓库开工作树）。",
     "选择 continue_task 时，在空行前写 TASK_ID: <W1..W5 或原任务 ID>。",
-    "选择 develop、continue_task 或 retry_mr 时，请在空行前另写一行 ACK: <一句 15~100 字给群友的自然口语即时回执>（会在开工瞬间同步发到群里避免对方干等，例如「收到，切会话待办变「已暂停」那条我这就拉 dev 建工作树修，改完提 MR 同步你」或「你说得对，!750 漏了录屏确实不算交付，我这就回到原分支补录前后对比视频并更新 MR」；不要写本机路径、内部指令或「转开发：」字样）。正文仍然写给 Orbit 开发会话的完整需求与验收要点。",
+    "选择 develop、continue_task 或 retry_mr 时，请在空行前另写一行 ACK: <一句 12~45 字像真同事聊天的自然口语回执>（会在开工瞬间同步发到群里避免对方干等，例如「好嘞，切会话状态不对这个问题我这就去改，弄好在群里跟你说」或「你说得对，漏了录屏确实不妥，我这就补录一段对比视频发上来」；考虑到群友可能不懂技术，严禁出现「工作树 / worktree」「会话」「拉分支」「代码库」「转开发：」或本机路径等内部黑话）。正文仍然写给 Orbit 开发会话的完整需求与验收要点。",
     "选择 multi_dispatch 时，在空行前写一行 TASKS: <JSON 数组>，每项含 title（必填）、prompt、sourceBranch、targetBranch、roots（可选目标仓库名/路径数组）、dependsOn（可选前序任务 0-based 下标）。",
     "选择 retry_mr 时，在空行前另写一行 TASK_ID: <候选任务 ID>，并在需要补充目标时另写 TARGET_BRANCH: <目标分支>。正文简短说明将续接哪项发布。",
     "如需随回复直接发给群友本机截图（png/jpg/webp/gif）、录屏视频（mp4/mov/webm）、音频或文件（最多 5 份，单文件 ≤ 50MB，须位于项目工作区或临时目录内），可在空行前另写一行 ATTACH: <文件路径，多份用逗号或 JSON 数组分隔>（不会发成文字路径，图片自动内联预览，视频/音频/文件自动上传到钉钉群）。",
@@ -238,6 +241,8 @@ export type DraftMessageInput = {
   facts?: DingtalkMemoryFact[];
   /** 本群、本项目里最近做过或正在做的需求。 */
   work?: DingtalkWorkItem[];
+  /** 同一账号在其他群/其他绑定项目下尚未完结的任务。 */
+  openWork?: DingtalkWorkItem[];
   changeReview?: string;
   publications?: DingtalkPublicationCandidate[];
   workflows?: DingtalkWorkflowChoices;
@@ -254,7 +259,7 @@ export type DraftMessageInput = {
 /** 最多带几条过去的问答。 */
 const MEMORY_ITEMS = 5;
 /** 最多带几条最近的工作。 */
-const WORK_ITEMS = 5;
+const WORK_ITEMS = 8;
 
 /** 压成一行、限长：过去的问答只是提示，不是要让 agent 复述。 */
 function clip(text: string, max: number): string {
@@ -309,18 +314,23 @@ function clock(at: number | null): string {
 }
 
 /** 本群最近的工作，一行一条，编号 `[W1]`：起草会话是新的，靠它知道上一条做到哪了。 */
-export function workLines(work: DingtalkWorkItem[], now = Date.now()): string {
+export function workLines(work: DingtalkWorkItem[], now = Date.now(), prefix = "W"): string {
   return work
     .slice(0, WORK_ITEMS)
     .map((item, index) => {
       const when = item.state === "开发中" ? `${ago(item.startedAt ?? item.receivedAt, now)}开始` : ago(item.receivedAt, now);
+      const groupTag = item.group ? `群「${clip(item.group, 36)}」 · ` : "";
       const details =
         item.state === "开发中"
-          ? [item.branch ? `分支 ${item.branch}` : "", item.progress ? `进度：${clip(item.progress, 160)}` : ""]
+          ? [item.branch ? `分支 ${item.branch}` : "", item.mrStatus ?? "", item.progress ? `进度：${clip(item.progress, 160)}` : ""]
           : item.state === "开单失败（未执行）"
             ? [item.reply ? clip(item.reply, 180) : "未成功开单"]
-            : [item.branch ? `分支 ${item.branch}` : "", item.reply ? `${item.state === "已回复" ? "回复" : "草稿"}：${clip(item.reply, 160)}` : ""];
-      return `[W${index + 1}] ${item.quoted ? "被引用任务 · " : ""}${item.state}「${clip(item.ask, 120)}」${clip(item.sender, 40)} · ${when}${details.filter(Boolean).map((part) => ` · ${part}`).join("")}`;
+            : [
+                item.branch ? `分支 ${item.branch}` : "",
+                item.mrStatus ?? "",
+                item.reply ? `${item.state === "已回复" || item.state === "已收口" ? "回复" : "草稿"}：${clip(item.reply, 160)}` : "",
+              ];
+      return `[${prefix}${index + 1}] ${item.quoted ? "被引用任务 · " : ""}${groupTag}${item.state}「${clip(item.ask, 120)}」${clip(item.sender, 40)} · ${when}${details.filter(Boolean).map((part) => ` · ${part}`).join("")}`;
     })
     .join("\n");
 }
@@ -353,6 +363,7 @@ export function buildDraftMessage(input: DraftMessageInput): string {
   }).join("\n\n");
   const memories = facts || memoryLines(input.memories ?? []);
   const work = input.work ?? [];
+  const openWork = input.openWork ?? [];
   const teamFacts = (input.teamFacts ?? []).map((fact) => {
     const tag = fact.category === "release_branch" ? "发版分支" : fact.category === "glossary" ? "术语映射" : fact.category === "ownership" ? "职责边界" : "团队约定";
     return `- [${tag}] ${fact.key}：${clip(fact.value, 220)}${fact.branch ? `（分支：${fact.branch}）` : ""}`;
@@ -377,7 +388,8 @@ export function buildDraftMessage(input: DraftMessageInput): string {
     ...(repoBranches ? [`【仓库可用分支】（用于把口语简称映射到真实分支，切勿编造不存在的分支）\n${repoBranches}`] : []),
     ...(awaitingPlans ? [`【等待确认的排查方案】（若本条消息是在拍板同意某方案，可直接转 develop / multi_dispatch 开工）\n${awaitingPlans}`] : []),
     ...(input.historyReviews?.length ? [`【本人核实过的历史回复】（会话里同一问题的旧结论以这里的更正或停用记录为准）\n${input.historyReviews.join("\n")}`] : []),
-    ...(work.length ? [`【本群最近的工作】（同一群、同一项目，新的在前）\n${workLines(work)}`] : []),
+    ...(work.length ? [`【本群最近的工作】（同一群、同一项目，新的在前；标有 MR已合并/MR已关闭 的已收口）\n${workLines(work)}`] : []),
+    ...(openWork.length ? [`【其他群未完结的任务】（同一账号下其他群正在进行或待处理的事项）\n${workLines(openWork, Date.now(), "O")}`] : []),
     ...(input.changeReview ? [`【本轮核对的 Git 改动】\n${input.changeReview}`] : []),
     ...(input.publications?.length ? ["【可续接的 MR 发布】（候选记录，需结合这次消息确认目标）\n" + JSON.stringify(input.publications)] : []),
     ...(input.workflows ? ["【群流程候选】\n" + JSON.stringify(input.workflows)] : []),
@@ -392,7 +404,7 @@ export function buildDraftMessage(input: DraftMessageInput): string {
   return blocks.join("\n\n");
 }
 
-export type DevelopmentSkill = Pick<DingtalkSkill, "name" | "description" | "path">;
+export type DevelopmentSkill = Pick<DingtalkSkill, "name" | "description" | "path"> & { triage?: string };
 
 /**
  * 开发会话的系统提示：开工前读技能、技能冲突怎么办、不是需求时怎么办、结束时的输出格式。
@@ -401,7 +413,12 @@ export type DevelopmentSkill = Pick<DingtalkSkill, "name" | "description" | "pat
  * 宿主已经为每个 root 准备了独立工作树时，分支和 MR 目标已定，技能里「从 base 切分支」那一步跳过。
  */
 export function buildDevelopmentSystemPrompt(skills: DevelopmentSkill[], workspaces?: readonly DingtalkTaskWorkspace[], continuation = false): string {
-  const listed = skills.map((skill, index) => `${index + 1}. ${skill.name} — ${skill.description}\n   ${skill.path}`);
+  const listed = skills.map((skill, index) => {
+    const digest = skill.triage?.trim()
+      ? `\n   核心摘要（仍须先 read 全文）：${clip(skill.triage.trim().replace(/\s+/g, " "), 220)}`
+      : "";
+    return `${index + 1}. ${skill.name} — ${skill.description}\n   ${skill.path}${digest}`;
+  });
   const isolated = workspaces?.some((workspace) => workspace.worktree);
   return [
     "# 钉钉数字员工 · 开发规范",
@@ -414,10 +431,10 @@ export function buildDevelopmentSystemPrompt(skills: DevelopmentSkill[], workspa
     "",
     ...(skills.length
       ? [
-          "1. 先读本群勾选的技能（下面按绝对路径列出）：用 read 读完每一份 SKILL.md，然后按其中的角色、流程、边界和交付格式执行；它们引用的 references/、assets/ 按需再读，相对路径以各自技能目录为基准。",
+          "1. 先读本群勾选的技能（硬性首步门禁：在调用任何 bash / grep / edit / write 工具之前，必须先用 read 读完下面列出的每一份 SKILL.md 全文，未读完前严禁直接搜代码或改文件）：然后严格按其中的角色、调查阶段、验证流程、止损边界和交付格式执行；它们引用的 references/、assets/ 按需再读，相对路径以各自技能目录为基准。",
         ]
       : ["1. 这个群没有勾选技能：按仓库自己的 AGENTS.md 和项目规范文件（如有）工作。"]),
-    "2. 读完技能后判断这条是不是真的需求（要一个改动落地）。不是（只是在问问题）→ 不建分支，按 answer 给群友一个答复。",
+    "2. 读完技能后判断这条是不是真的需求（要一个改动落地）。不是（只是在问问题）→ 不建分支，按 answer 给群友一个答复。动手改代码前必须先对齐真实主症状：若涉及 UI/交互异常而本机只复现出次要局部偏差、未复现出用户截图/描述的核心症状，或验证途中遇到与本改动无关的历史红单测/实机录制死锁，严禁盲目硬改代码凑 MR 或在后台无限重试死磕，直接如实汇报差异与阻塞。",
     ...(skills.length
       ? ["3. 技能之间冲突时，更具体的团队技能优先于通用流程技能；分支、命令这类事实以技能指向的项目规范文件（如仓库根的 uniapp.md）为准；代码风格以仓库自己的 AGENTS.md 为准，它已经在系统提示里，不用再读。"]
       : []),
@@ -433,7 +450,7 @@ export function buildDevelopmentSystemPrompt(skills: DevelopmentSkill[], workspa
     ...(skills.length ? ["## 本群启用的技能", "", ...listed, ""] : []),
     "## 结束时的输出格式（严格）",
     "",
-    "第一行写 CONFIDENCE: 0 到 1 的把握值。第二行写 REPLY_ACTION: answer 或 owner_review。如果本次交付产出了需要直接发给群友的对比截图（png/jpg/webp/gif）、实机录屏视频（mp4/mov/webm）或附件文件（最多 5 份，单文件 ≤ 50MB，位于工作树或临时目录内），可在空行前加一行 ATTACH: <路径，多份用逗号或 JSON 数组分隔>，Orbit 会把图片按原生内联图发出、把视频/文件直接上传到群里（正文里绝不要贴本机绝对路径）。空一行后，answer 写给群友的实际结果——按技能的回复格式，通常是第一行 MR 链接加最多三行摘要，改动明细写进 MR 描述，不往群里贴；owner_review 写给我的受阻原因。只报告你实际核实的范围：没跑的验证不写「已验证」。",
+    "第一行写 CONFIDENCE: 0 到 1 的把握值。第二行写 REPLY_ACTION: answer 或 owner_review。如果本次交付产出了需要直接发给群友的对比截图（png/jpg/webp/gif）、实机录屏视频（mp4/mov/webm）或附件文件（最多 5 份，单文件 ≤ 50MB，位于工作树或临时目录内），可在空行前加一行 ATTACH: <路径，多份用逗号或 JSON 数组分隔>，Orbit 会把图片按原生内联图发出、把视频/文件直接上传到群里（正文里绝不要贴本机绝对路径）。空一行后，answer 写给群友的实际结果——用真人同事日常沟通的大白话说明解决了什么问题、现在效果怎样（群友可能不懂代码，不要提「工作树」「子 agent」「会话」等内部词，把复杂技术改动详情留进 MR 描述，按团队技能约定附上 MR 链接加简短结论即可）；owner_review 写给我的受阻原因。只报告你实际核实的范围：没跑的验证不写「已验证」。",
   ].join("\n");
 }
 
@@ -484,6 +501,8 @@ export type ParsedDraft = {
   targetRoots?: string[];
   subTasks?: DingtalkSubTaskSpec[];
   learnedFacts?: string[];
+  /** 群友/负责人要求反思、吸取教训或沉淀规矩时，触发 Orbit 自进化引擎升级长期 Skill 的教训提炼。 */
+  evolveLesson?: string;
   workflow?: DingtalkWorkflowPlan;
   needsMe: boolean;
   body: string;
@@ -505,7 +524,7 @@ const MEMORY_LINE = /^[ \t>]*\*{0,2}(?:记忆|MEMORY)\*{0,2}[ \t]*[:：]\*{0,2}[
 /** 「依据：…」/「BASIS: …」：可有可无，正文里不要。 */
 const BASIS_LINE = /^[ \t>]*\*{0,2}(?:依据|BASIS)\*{0,2}[ \t]*[:：]\*{0,2}[ \t]*(.*)$/im;
 /** 单行的表头（`CONFIDENCE: …` / `NEEDS_ME: …` / `ACK: …` / `ATTACH: …` / `依据：…` / `记忆：…` / `ROOTS:` / `TASKS:` / `FACT_LEARN:`），用来从正文里把这些行摘掉。 */
-const HEADER_LINE = /^[ \t>]*\*{0,2}(CONFIDENCE|NEEDS_ME|REPLY_ACTION|ACK|ATTACH|ATTACHMENTS|FILES|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN|依据|BASIS|记忆|MEMORY)\*{0,2}[ \t]*[:：]/i;
+const HEADER_LINE = /^[ \t>]*\*{0,2}(CONFIDENCE|NEEDS_ME|REPLY_ACTION|ACK|ATTACH|ATTACHMENTS|FILES|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN|EVOLVE_LESSON|依据|BASIS|记忆|MEMORY)\*{0,2}[ \t]*[:：]/i;
 /** 「无」「没有」「none」：等于没写。 */
 const NO_BASIS = /^(?:无|没有|没了|暂无|none|n\/a|-)$/i;
 
@@ -520,7 +539,7 @@ function normalizeConfidence(raw: number): number {
 const LEGACY_ACTION = new Map(["true", "yes", "false", "no"].map(value => [value, "owner_review"]));
 
 function sendHeader(line: string) {
-  return /^[ \t>]*(CONFIDENCE|REPLY_ACTION|NEEDS_ME|ACK|ATTACH|ATTACHMENTS|FILES|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN)\s*[:：]\s*(.*?)\s*$/i.exec(line.replaceAll("**", ""));
+  return /^[ \t>]*(CONFIDENCE|REPLY_ACTION|NEEDS_ME|ACK|ATTACH|ATTACHMENTS|FILES|TASK_ID|BASE_BRANCH|TARGET_BRANCH|ROOTS|TARGET_ROOTS|WORKFLOW|TASKS|FACT_LEARN|EVOLVE_LESSON)\s*[:：]\s*(.*?)\s*$/i.exec(line.replaceAll("**", ""));
 }
 
 function readAttachments(values: string[]): string[] {
@@ -550,13 +569,11 @@ function readAttachments(values: string[]): string[] {
   return result;
 }
 
-/** 当起草模型省略 `ACK:` 表头，或走快捷续做绕过起草时，补一句简短自然的受理回执。 */
-export function defaultDevAck(kind: "develop" | "continue" | "retry_mr", branch?: string): string {
-  if (kind === "continue") return "收到，已经切回原开发分支和工作树继续补齐，完成后第一时间在群里同步你。";
-  if (kind === "retry_mr") return "收到，正在续接之前的 MR 发布，完成后马上发你链接。";
-  return branch
-    ? `收到，已基于 ${branch} 新开独立工作树开始处理，改完提 MR 后在群里同步你。`
-    : "收到，已新开独立工作树开始处理，改完提 MR 后在群里同步你。";
+/** 当起草模型省略 `ACK:` 表头，或走快捷续做绕过起草时，补一句像真人同事聊天的自然受理回执（不含工作树/会话等技术黑话）。 */
+export function defaultDevAck(kind: "develop" | "continue" | "retry_mr", _branch?: string): string {
+  if (kind === "continue") return "收到，我接着刚才那版把这块补上，弄好在群里跟你说。";
+  if (kind === "retry_mr") return "收到，我把改动重新提交一下，弄好发你链接。";
+  return "收到，这个我这就去改，改好测通了在群里同步你。";
 }
 
 function readTargetRoots(values: string[]): string[] {
@@ -624,7 +641,7 @@ function readWorkflow(source: string): DingtalkWorkflowPlan | undefined {
 }
 
 /** A DingTalk auto-send needs one score and one unambiguous decision about the reply. */
-function sendHeaders(source: string): Pick<ParsedDraft, "action" | "ack" | "attachments" | "publication" | "continueTaskId" | "baseBranch" | "targetBranch" | "targetRoots" | "subTasks" | "learnedFacts" | "workflow" | "confidence" | "needsMe" | "warnings"> {
+function sendHeaders(source: string): Pick<ParsedDraft, "action" | "ack" | "attachments" | "publication" | "continueTaskId" | "baseBranch" | "targetBranch" | "targetRoots" | "subTasks" | "learnedFacts" | "evolveLesson" | "workflow" | "confidence" | "needsMe" | "warnings"> {
   const scores: string[] = [];
   const actions: (string | undefined)[] = [];
   const acks: string[] = [];
@@ -636,6 +653,7 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "ack" | "atta
   const workflows: string[] = [];
   const taskSpecs: string[] = [];
   const learnedFacts: string[] = [];
+  const evolveLessons: string[] = [];
   // 只扫描正文之前的表头区：遇到表头之后的空行（或非表头正文行）立即停止，防止正文引用/示例里的 `FACT_LEARN:` 或 `REPLY_ACTION:` 伪造指令头。
   let sawHeader = false;
   for (const line of source.split("\n")) {
@@ -671,9 +689,16 @@ function sendHeaders(source: string): Pick<ParsedDraft, "action" | "ack" | "atta
     else if (key === "FACT_LEARN") {
       if (match[2].trim()) learnedFacts.push(match[2].trim());
     }
+    else if (key === "EVOLVE_LESSON") {
+      const clean = match[2].trim();
+      if (clean && !NO_BASIS.test(clean)) evolveLessons.push(clean.slice(0, 1200));
+    }
     else actions.push(key === "NEEDS_ME" ? LEGACY_ACTION.get(value) : value);
   }
-  const factsField = learnedFacts.length ? { learnedFacts } : {};
+  const factsField = {
+    ...(learnedFacts.length ? { learnedFacts } : {}),
+    ...(evolveLessons[0] ? { evolveLesson: evolveLessons[0] } : {}),
+  };
   const ackField = acks[0] ? { ack: acks[0] } : {};
   const attachments = readAttachments(rawAttachments);
   const attachmentsField = attachments.length ? { attachments } : {};
@@ -813,6 +838,7 @@ export function parseDraft(text: string, requireSendHeaders = false): ParsedDraf
     ...(strict?.targetRoots?.length && { targetRoots: strict.targetRoots }),
     ...(strict?.subTasks && { subTasks: strict.subTasks }),
     ...(strict?.learnedFacts && { learnedFacts: strict.learnedFacts }),
+    ...(strict?.evolveLesson && { evolveLesson: strict.evolveLesson }),
     ...(strict?.workflow && { workflow: strict.workflow }) };
 }
 

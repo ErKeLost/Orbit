@@ -119,7 +119,22 @@ pub fn dingtalk_skill_evolution(host: State<'_, DingtalkHost>, owner: Option<Str
 }
 
 #[tauri::command(async)]
-pub fn dingtalk_skill_review(app: AppHandle, host: State<'_, DingtalkHost>, owner: Option<String>, task_id: Option<String>) -> Result<bool, String> {
+pub fn dingtalk_skill_review(
+    app: AppHandle,
+    host: State<'_, DingtalkHost>,
+    owner: Option<String>,
+    task_id: Option<String>,
+    reflection_lesson: Option<String>,
+) -> Result<bool, String> {
+    if let (Some(id), Some(lesson)) = (
+        task_id.as_deref().filter(|s| !s.trim().is_empty()),
+        reflection_lesson.as_deref().filter(|s| !s.trim().is_empty()),
+    ) {
+        let outcome = host.core()?.evolve_from_reflection(owner.as_deref(), id, lesson, |cwd, system_prompt, evidence| {
+            crate::pi_session::review_from_evidence(&app, cwd, system_prompt, evidence)
+        })?;
+        return Ok(outcome["evolved"].as_bool() == Some(true));
+    }
     host.core()?.review_skill(owner.as_deref(), task_id, |cwd, system_prompt, evidence| {
         crate::pi_session::review_from_evidence(&app, cwd, system_prompt, evidence)
     })

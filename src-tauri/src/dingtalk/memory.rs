@@ -121,7 +121,7 @@ impl Entry {
             owner_profile: r.owner_profile.clone(), sender_id: r.sender_id.clone(), message_id: r.message_id.clone(),
             reply_message_id: r.reply_message_id.clone(), thread_id: r.thread_id.clone(), thread_subject,
             received_at: r.received_at, lesson: r.pending_lesson.clone(),
-            verified_delivery: r.development_completed || r.dev_task.as_ref().is_some_and(|t| t.mr.is_some()),
+            verified_delivery: r.has_verified_delivery(),
             ..Self::default()
         }
     }
@@ -261,6 +261,9 @@ pub struct Recall {
     pub facts: Vec<Fact>,
     /// 本群、本项目里最近做过或正在做的需求（分支、状态、进度）。
     pub work: Vec<super::draft_context::WorkItem>,
+    /// 同一账号在其他群/其他绑定项目下尚未完结的任务（开发中、排队中、待确认、需要本人）。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub open_work: Vec<super::draft_context::WorkItem>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) change_review: Option<String>,
     /// 取上下文时出的状况（比如群聊记录没拉到），写进收件箱 notes，不静默。

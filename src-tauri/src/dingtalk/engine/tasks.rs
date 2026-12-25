@@ -482,7 +482,7 @@ impl Core {
             let continuation = if claim.record.task_origin_id.is_empty() {
                 None
             } else {
-                let origin = continuation_origin(&claim.record, &inner.inbox, &claim.record.task_origin_id, Some(binding))?;
+                let origin = continuation_origin(&inner, &claim.record, &claim.record.task_origin_id)?;
                 Some(PreparedTask {
                     session: origin.task_session.clone().ok_or("找不到原开发会话")?,
                     workspaces: origin.task_workspaces.clone().ok_or("找不到原开发工作目录")?,
@@ -606,8 +606,7 @@ impl Core {
         };
         let check_session = |inner: &Inner| {
             if continuation.is_some() {
-                let binding = inner.config.binding(&claim.record.binding_id);
-                continuation_origin(&claim.record, &inner.inbox, &claim.record.task_origin_id, binding)?;
+                continuation_origin(inner, &claim.record, &claim.record.task_origin_id)?;
             }
             // A running inbox row holds the write slot for the shared Pi session.
             if run.is_some() && inner.inbox.iter().any(|row| {
