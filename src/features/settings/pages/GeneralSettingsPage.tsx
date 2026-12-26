@@ -31,7 +31,8 @@ import {
 } from "../../../lib/notification-mute";
 import { checkMobileUpdate, mobileUpdateErrorMessage } from "../../../lib/mobile-update";
 import { backgroundConnectionStatus, restoreBackgroundConnection, setBackgroundConnection, type BackgroundConnectionStatus } from "../../../lib/background-connection";
-import { checkForDesktopUpdate, offerMobileUpdate } from "../../../components/UpdateChecker";
+import { checkForDesktopUpdate, offerMobileUpdate, presentDesktopUpdate } from "../../../components/UpdateChecker";
+import { autoDownloadEnabled, setAutoDownloadEnabled, useDesktopUpdate } from "../../../lib/desktop-update";
 import { Button, Card, Input, Select, Toggle } from "../../../shared/ui/controls";
 import { ImageEndpointDialog } from "../../../components/ImageEndpointDialog";
 import { usePrompt } from "../../../lib/prompt";
@@ -431,13 +432,26 @@ function TerminalSettings({ cwd, desktop }: { cwd: string; desktop: boolean }) {
 
 function DesktopUpdateSettings({ desktop }: { desktop: boolean }) {
   const [busy, setBusy] = useState(false);
+  const [autoDownload, setAutoDownload] = useState(() => autoDownloadEnabled());
   async function checkNow() {
     setBusy(true);
-    try { await checkForDesktopUpdate({ notifyNoUpdate: true }); }
+    try { await checkForDesktopUpdate({ notifyNoUpdate: true, announce: true }); }
     catch (error) { report(error); }
     finally { setBusy(false); }
   }
-  return <SettingRow title="软件更新" description={desktop ? "启动时会自动检查；也可以手动检查当前 Apple Silicon 安装包是否有新版本。" : "软件更新请在电脑端检查。"}><Button variant="outline" disabled={!desktop || busy} onClick={() => void checkNow()}>{busy ? "检查中…" : "检查更新"}</Button></SettingRow>;
+  function changeAutoDownload(checked: boolean) {
+    setAutoDownload(checked);
+    setAutoDownloadEnabled(checked);
+    // 打开开关时，如果已经有一个只提醒过的新版本，别等下次聚焦窗口，现在就开始下。
+    const offered = useDesktopUpdate.getState();
+    if (checked && offered.update && (offered.phase === "offered" || offered.phase === "failed")) presentDesktopUpdate(offered.version, false, { announce: true });
+  }
+  return <>
+    <SettingRow title="软件更新" description={desktop ? "启动、联网或回到窗口时自动检查新版本；也可以在这里手动检查。" : "软件更新请在电脑端检查。"}><Button variant="outline" disabled={!desktop || busy} onClick={() => void checkNow()}>{busy ? "检查中…" : "检查更新"}</Button></SettingRow>
+    <SettingRow title="后台下载更新" description={desktop ? "发现新版本后静默下载，准备好后在顶部提示「重启打开」，不会打断正在运行的任务。关闭后只提醒，由你手动下载安装。" : "后台下载更新请在电脑端设置。"}>
+      {desktop ? <Toggle label="后台下载更新" on={autoDownload} onChange={changeAutoDownload} /> : <span className="remote-settings-note">电脑端设置</span>}
+    </SettingRow>
+  </>;
 }
 
 function ArchivedChatSettings({ cwd }: { cwd: string }) {

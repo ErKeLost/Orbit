@@ -5,6 +5,11 @@
  * one place instead of by whichever stray `z-50` was written last.
  */
 export const LAYER = {
+  /**
+   * Status pills docked over the work area (the「新版本就绪」update banner).
+   * Above panes and their chrome, below menus and dialogs so it never covers one.
+   */
+  floating: 70,
   /** Anchored menus, dropdowns, and pickers. */
   popover: 80,
   /** A flyout hung off an open popover. */

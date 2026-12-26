@@ -24,7 +24,7 @@ vi.mock("./ProjectEditorDialog", () => ({ ProjectEditorDialog: () => null }));
 vi.mock("./ProjectDirectoryPicker", () => ({ ProjectDirectoryPicker: () => null }));
 vi.mock("../../settings/SettingsNav", () => ({ SettingsNav: () => null }));
 vi.mock("../tabs/useWorkspaceDiff", () => ({ useWorkspaceDiff: () => undefined }));
-vi.mock("../../../lib/desktop-update", () => ({ installDesktopUpdate: vi.fn(), useDesktopUpdate: () => null }));
+vi.mock("../../../lib/desktop-update", () => ({ installDesktopUpdate: vi.fn(), requestUpdateRestart: vi.fn(), useDesktopUpdate: () => null }));
 
 import { SessionSidebar } from "../sessions/SessionSidebar";
 import { ProjectRail } from "./ProjectRail";

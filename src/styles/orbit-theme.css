@@ -1337,8 +1337,25 @@ header[data-tauri-drag-region] button {
   animation: linked-activity-notice-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+/* 「新版本就绪，重启打开」浮条：只动内容，旁边的玻璃层不动（同 linked-activity-notice）。 */
+@keyframes update-ready-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.update-ready-banner-content {
+  animation: update-ready-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .linked-activity-notice {
+  .linked-activity-notice,
+  .update-ready-banner-content {
     animation: none;
   }
 }

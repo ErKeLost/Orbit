@@ -28,7 +28,7 @@ import { sessionGlyph, sessionRelativeTime, sessionTitle, sessionWorktreeBase } 
 import { pathFolderName } from "../../../lib/projects";
 import { Icon } from "../../../components/Icon";
 import { ProjectDirectoryPicker } from "./ProjectDirectoryPicker";
-import { installDesktopUpdate, useDesktopUpdate } from "../../../lib/desktop-update";
+import { installDesktopUpdate, requestUpdateRestart, useDesktopUpdate } from "../../../lib/desktop-update";
 import { useDragResize } from "../../../shared/hooks/useDragResize";
 import { useLockOverscroll } from "../../../shared/hooks/useLockOverscroll";
 import { toast } from "../../../shared/ui/toast";
@@ -44,6 +44,7 @@ import {
   ArrowDownCircle,
   Loader,
   Plus,
+  RefreshCw,
   Search,
   Settings,
   SmartPhone,
@@ -137,27 +138,41 @@ function RailNewSession({
   );
 }
 
+/**
+ * 侧栏底部的更新入口，跟着更新阶段换文案：后台下载中显示进度，下载好变成
+ * 「点击重启以更新」（重启请求交给 `UpdateReadyBanner`，有任务在跑会先确认），
+ * 后台下载失败则退回一次性下载安装。
+ */
 function UpdateFooter() {
   const update = useDesktopUpdate((state) => state.update);
+  const phase = useDesktopUpdate((state) => state.phase);
   const version = useDesktopUpdate((state) => state.version);
-  const installing = useDesktopUpdate((state) => state.installing);
+  const progress = useDesktopUpdate((state) => state.progress);
   if (!update) return null;
+  const busy = phase === "downloading" || phase === "installing";
+  const percent = progress === null ? null : Math.round(progress * 100);
+  const label =
+    phase === "ready" ? "点击重启以更新"
+    : phase === "installing" ? "正在安装更新…"
+    : phase === "downloading" ? (percent === null ? "正在下载更新…" : `正在下载更新 ${percent}%`)
+    : phase === "failed" ? `重新下载 ${version}`
+    : `更新到 ${version}`;
+  const Icon = phase === "ready" ? RefreshCw : busy ? Loader : ArrowDownCircle;
   return (
     <div className="flex flex-col gap-1.5 p-2 pb-0">
       <button
         type="button"
-        onClick={() => void installDesktopUpdate()}
-        disabled={installing}
+        onClick={() => (phase === "ready" ? requestUpdateRestart() : void installDesktopUpdate())}
+        disabled={busy}
+        title={phase === "ready" ? `${version} 已下载好` : label}
         className={`flex w-full items-center gap-2 rounded-control px-2 py-2 text-left transition-colors duration-150 ${
-          installing ? "bg-fill text-ink-2" : "bg-accent/15 text-ink-1 hover:bg-accent/22"
+          busy ? "bg-fill text-ink-2" : "bg-accent/15 text-ink-1 hover:bg-accent/22"
         } disabled:cursor-default disabled:opacity-70`}
       >
         <span className="grid size-[18px] shrink-0 place-items-center">
-          {installing ? <Loader className="size-4 animate-spin opacity-70" /> : <ArrowDownCircle className="size-4 text-accent" />}
+          <Icon className={`size-4 text-accent ${busy ? "animate-spin opacity-70" : ""}`} />
         </span>
-        <span className="block min-w-0 flex-1 truncate text-xs font-medium leading-tight">
-          {installing ? "正在下载…" : `更新到 ${version}`}
-        </span>
+        <span className="block min-w-0 flex-1 truncate text-xs font-medium leading-tight">{label}</span>
       </button>
     </div>
   );

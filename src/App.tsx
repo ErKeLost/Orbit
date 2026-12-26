@@ -19,6 +19,7 @@ import { installQuickComposerShortcut } from "./lib/desktop-integration";
 import { installDesktopCompanion } from "./features/desktop-companion/controller";
 import { ArtifactPanel, InspectorPanel } from "./features/shell/inspector/InspectorPanel";
 import { ProjectRail } from "./features/shell/project/ProjectRail";
+import { UpdateReadyBanner } from "./components/UpdateReadyBanner";
 import { CompactRail } from "./features/shell/rail/CompactRail";
 import { QuickOpen } from "./features/search/QuickOpen";
 import { TitleBar } from "./features/shell/tabs/TitleBar";
@@ -235,12 +236,17 @@ function WorkArea() {
   const fullPage = fullPagePanels[panel];
   return (
     <>
-      <section className={fullPage ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col bg-surface-sunken"}>
+        {/* `relative` 是更新就绪浮条（`UpdateReadyBanner`）的定位参照：它悬在工作区顶部居中。
+            class 只能追加（tests/regression-guards.test.ts 守着开头）。 */}
+      <section className={fullPage ? "hidden" : "flex min-h-0 min-w-0 flex-1 flex-col bg-surface-sunken relative"}>
         {/* 红绿灯归属：展开栏开着→展开栏头部让位；侧栏真的画出来→侧栏头部让位；
             侧栏没画（关掉了、或首页/没有项目）→ 标题栏自己让位，不能被 tab 盖住。 */}
         <TitleBar
           railsHidden={!projectRailOpen}
         />
+        {/* 后台下载好的更新只等一次重启：浮条常驻在这里（有更新就绪才显示），
+            同时接管侧栏和通知发来的重启请求。 */}
+        <UpdateReadyBanner />
         <MetricsSync />
         {/* 外框浅灰 + 内嵌圆角纸面画布：主舞台从 chrome 中安静托起，焦点自然落到对话与代码。 */}
         <div
