@@ -6,6 +6,16 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.190
+
+- **桌面更新改为后台静默下载，「新版本就绪，重启打开」（[`desktop-update.ts`](src/lib/desktop-update.ts)、[`UpdateChecker.tsx`](src/components/UpdateChecker.tsx)、[`UpdateReadyBanner.tsx`](src/components/UpdateReadyBanner.tsx)、[`ProjectRail.tsx`](src/features/shell/project/ProjectRail.tsx)、[`GeneralSettingsPage.tsx`](src/features/settings/pages/GeneralSettingsPage.tsx)）**：
+  - **发现即下载，不再等人点**：启动 / 聚焦窗口 / 联网 / 页面可见时检查到新版本，立刻在后台下载安装包，不弹通知、不打断任务；侧栏底部入口实时显示「正在下载更新 37%」，下载完成后变成「点击重启以更新」。
+  - **顶部就绪浮条**：下载完成后工作区顶部居中浮出胶囊提示「新版本 x.y.z 已就绪，重启打开」，带「重启」和关闭；关闭只是收起浮条，侧栏入口仍可随时重启。点「重启」才真正安装并重启——有 agent 任务正在运行时先弹确认，避免误杀；安装失败时安装包仍保留，再点一次即可。
+  - **失败回退与重试**：后台下载失败自动回退为原来的「发现 Orbit x」通知（带「更新并重启」手动更新），之后每 30 分钟静默重试一次，不再每次聚焦窗口都重试；同一版本重复检查时复用已下载的包，出现更新版本则释放旧包。
+  - **设置 → 更新**：新增「后台下载更新」开关（默认开启，关闭即回到「只提醒、手动更新」）；「检查更新」现在会播报下载进度，就绪后提供「重启」。
+  - **测试**：状态机 13 项（同版本复用已下载的包、新版本接管并释放旧包、整百分比进度、失败回退与重试、安装失败保留安装包等）+ 浮条 4 项组件测试。
+  - **版本号跳过 v1.0.189**：该版本（冬日雪景）曾于 12-25 短暂对外发布后撤回；已升到 1.0.189 的用户需要更高的版本号才能收到本次更新。
+
 ## v1.0.188
 
 - **钉钉人性化同事沟通、群内反思直通自进化、大体积会话无损轮转与二八定律（80/20）引擎重构（[`record.rs`](src-tauri/src/channels/record.rs)、[`engine.rs`](src-tauri/src/dingtalk/engine.rs)、[`policy.rs`](src-tauri/src/dingtalk/engine/policy.rs)、[`outbound.rs`](src-tauri/src/dingtalk/engine/outbound.rs)、[`mr_follow_up.rs`](src-tauri/src/dingtalk/engine/mr_follow_up.rs)、[`evolution.rs`](src-tauri/src/dingtalk/engine/evolution.rs)、[`session_router.rs`](src-tauri/src/dingtalk/engine/session_router.rs)、[`draft_context.rs`](src-tauri/src/dingtalk/draft_context.rs)、[`channel-context.ts`](src-tauri/resources/channel-context.ts)、[`session-guard.ts`](src-tauri/resources/session-guard.ts)、[`dingtalk-reply.ts`](src-tauri/resources/dingtalk-reply.ts)、[`activeSessions.ts`](src/features/dingtalk/model/activeSessions.ts)、[`draft.ts`](src/features/dingtalk/model/draft.ts)、[`channelRuntime.ts`](src/features/channels/channelRuntime.ts)、[`useDingtalkBridge.ts`](src/features/dingtalk/useDingtalkBridge.ts)）**：
