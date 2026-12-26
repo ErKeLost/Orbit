@@ -82,8 +82,6 @@ mod desktop_agent;
 mod desktop_live;
 #[cfg(desktop)]
 mod desktop_mcp;
-// 不按 desktop 门控：gui_settings 在移动端也引用它的设置类型；平台差异在模块内部处理。
-mod snow_scene;
 // 语音 Agent 的 STT/TTS 都建立在 tungstenite + openssl 上，那两个 crate 是桌面专属依赖
 // （见 Cargo.toml 的 `cfg(not(any(android, ios)))` 段）。这里跟着一起门控，否则 Android
 // 目标会在 `cargo check --target aarch64-linux-android` 上找不到 crate。
@@ -473,10 +471,6 @@ pub fn run() {
             #[cfg(desktop)]
             douyin::attach(app.handle());
             lap!("douyin");
-            // 设置里开着雪景就把它跑起来；关着什么都不做。必须在主线程上挂观察者。
-            #[cfg(desktop)]
-            snow_scene::attach(app.handle());
-            lap!("snow-scene");
             #[cfg(desktop)]
             {
                 app.handle().plugin(tauri_plugin_process::init())?;
@@ -795,18 +789,6 @@ pub fn run() {
             desktop_live::desktop_live_start,
             #[cfg(desktop)]
             desktop_live::desktop_live_stop,
-            #[cfg(desktop)]
-            snow_scene::snow_scene_status,
-            #[cfg(desktop)]
-            snow_scene::snow_scene_set_enabled,
-            #[cfg(desktop)]
-            snow_scene::snow_scene_set_intensity,
-            #[cfg(desktop)]
-            snow_scene::snow_scene_set_capture_visible,
-            #[cfg(desktop)]
-            snow_scene::snow_scene_summon_plow,
-            #[cfg(desktop)]
-            snow_scene::snow_scene_summon_santa,
             #[cfg(desktop)]
             desktop_live::desktop_native_voice_start,
             #[cfg(desktop)]

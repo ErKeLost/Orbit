@@ -5,7 +5,6 @@ import { ImagePlus } from "../../shared/ui/icons";
 import { ParallaxImage } from "../../shared/ui/ParallaxImage";
 import { SecondaryButton, Segmented, Select, Slider, Toggle } from "../../shared/ui/controls";
 import { UI_SCALE_PERCENTS, WALLPAPER_PARALLAX_RANGE, useAppearance, type DiffPalette, type ThemePreference } from "../../lib/appearance";
-import { SnowSceneSection } from "./SnowSceneSection";
 import { WorkspaceThemePicker } from "./ui/WorkspaceThemePicker";
 import { useShell } from "../shell/shellStore";
 
@@ -344,8 +343,6 @@ export function AppearancePage() {
           </div>
         </Surface>
       </Section>
-
-      <SnowSceneSection />
 
       <Section title="布局">
         <Surface className="divide-y divide-line px-4">

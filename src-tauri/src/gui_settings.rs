@@ -52,9 +52,7 @@ pub fn set_project_trust_mode(mode: String) -> Result<String, String> {
 }
 
 /// Pi settings Orbit can edit in the global settings file.
-///
-/// `snowScene` 不是 Pi 的设置，只是借这里落盘：Rust 侧启动时就要读到它（见 `snow_scene.rs`）。
-const GUI_SETTING_KEYS: [&str; 5] = ["cacheWarming", "codemode", "compaction", "notices", "snowScene"];
+const GUI_SETTING_KEYS: [&str; 4] = ["cacheWarming", "codemode", "compaction", "notices"];
 const NOTICE_KEYS: [&str; 4] = ["cacheMisses", "cacheWarming", "compactionCosts", "reasoningDrops"];
 
 fn notice_settings(settings: &Value) -> serde_json::Map<String, Value> {
@@ -146,51 +144,8 @@ fn validate_gui_setting(key: &str, value: &Value) -> Result<(), String> {
             }
             Ok(())
         }
-        "snowScene" => {
-            if value.is_null() {
-                return Ok(());
-            }
-            crate::snow_scene::validate_prefs(value)
-        }
         other => Err(format!("Orbit 不能修改 Pi 设置 {other}")),
     }
-}
-
-/// 读出雪景设置；文件缺失或损坏都退回默认值（关闭），不让它挡住启动。
-pub fn snow_scene_prefs() -> Result<crate::snow_scene::Prefs, String> {
-    let dir = agent_dir()?;
-    let path = settings_path(&dir);
-    if !path.exists() {
-        return Ok(crate::snow_scene::Prefs::default());
-    }
-    let settings = read_json_file(path, "Pi settings.json")?;
-    Ok(crate::snow_scene::Prefs::from_settings(settings.get("snowScene")))
-}
-
-/// 读—改—写雪景设置，返回落盘后的值。
-pub fn update_snow_scene_prefs(update: impl FnOnce(&mut crate::snow_scene::Prefs)) -> Result<crate::snow_scene::Prefs, String> {
-    let mut prefs = snow_scene_prefs()?;
-    update(&mut prefs);
-    let value = prefs.to_json();
-    validate_gui_setting("snowScene", &value)?;
-    let dir = agent_dir()?;
-    fs::create_dir_all(&dir).map_err(|e| format!("创建 Pi 配置目录失败：{e}"))?;
-    let path = settings_path(&dir);
-    let mut settings = if path.exists() {
-        read_json_file(path.clone(), "Pi settings.json")?
-    } else {
-        json!({})
-    };
-    if !settings.is_object() {
-        settings = json!({});
-    }
-    settings["snowScene"] = value;
-    fs::write(
-        &path,
-        serde_json::to_string_pretty(&settings).map_err(|e| e.to_string())? + "\n",
-    )
-    .map_err(|e| format!("写入 Pi settings.json 失败：{e}"))?;
-    Ok(prefs)
 }
 
 #[tauri::command]

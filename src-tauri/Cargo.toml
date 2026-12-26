@@ -1,6 +1,6 @@
 [package]
 name = "orbit"
-version = "1.0.189"
+version = "1.0.188"
 default-run = "orbit"
 description = "A local desktop workspace for Orbit"
 authors = ["you"]
@@ -29,9 +29,6 @@ required-features = ["ax-control"]
 tauri-build = { version = "=2.6.3", features = [] }
 
 [dependencies]
-# 冬日雪景的模拟核心：纯 Rust、零依赖，所有桌面平台都编（接入层在非 macOS 上也要用它的类型）。
-snow-scene-core = { path = "../crates/snow-scene-core" }
-
 tempfile = "3"
 portable-pty = { version = "0.9", path = "../vendor/portable-pty" }
 computer-use-core = { path = "../crates/computer-use-core" }
@@ -130,9 +127,6 @@ tokio-openssl = "=0.6.5"
 # the engine in this release.
 [target.'cfg(target_os = "macos")'.dependencies]
 xa11y = "=0.15.0"
-# 冬日雪景的 macOS 宿主（透明面板、Metal 渲染、窗口跟踪）。模拟核心对所有平台都是依赖，
-# 见上方 [dependencies]：非 macOS 平台的状态机 / 设置校验也要用它。
-snow-scene-macos = { path = "../crates/snow-scene-macos" }
 objc2-app-kit = { version = "=0.3.2", features = ["NSApplication", "NSAttributedString", "NSBezierPath", "NSColor", "NSEvent", "NSFont", "NSGraphics", "NSGraphicsContext", "NSImage", "NSPanel", "NSParagraphStyle", "NSResponder", "NSRunningApplication", "NSScreen", "NSStringDrawing", "NSUserInterfaceItemIdentification", "NSView", "NSWindow", "NSWorkspace"] }
 objc2-foundation = { version = "=0.3.2", features = ["NSArray", "NSAttributedString", "NSBundle", "NSData", "NSDictionary", "NSGeometry", "NSRunLoop", "NSString", "NSTimer", "NSURL", "NSValue"] }
 objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["CALayer", "CAShapeLayer", "CATransaction"] }
