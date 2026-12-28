@@ -309,14 +309,26 @@ describe('steering 的提示词', () => {
     expect(STEERING_GUIDELINE).toContain('不要等这一轮全部做完')
   })
 
-  test('完整执行过程都有清晰的用户沟通规则', () => {
-    for (const phrase of ['开始任务', '执行过程中', '阶段完成', '长时间操作', '方案变化', '任务结束', '继续当前 Agent Loop', '不要逐个播报 Tool Call', '简单问题']) {
-      expect(USER_COMMUNICATION_GUIDELINE).toContain(phrase)
-    }
-    expect(USER_COMMUNICATION_GUIDELINE).toContain('主动、简洁地与用户交流')
-    expect(USER_COMMUNICATION_GUIDELINE).toContain('用一到两句话自然说明准备做什么')
-    expect(USER_COMMUNICATION_GUIDELINE).toContain('先说明原因，再给出新的方向')
-    expect(USER_COMMUNICATION_GUIDELINE).toContain('实际验证情况')
+  test('用户沟通规范逐条对齐 Codex 的 preamble / progress updates', () => {
+    // 性格与语气（Codex base_instructions/default.md:15）
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('简洁、直接、友好')
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('始终让用户清楚知道你正在进行的动作')
+    // Preamble messages（default.md:31-48）：调工具前先说，相关动作合并，琐碎读取例外
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('### 开场白（Preamble）')
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('调用工具之前，先给用户发一段简短的开场白')
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('把相关动作归为一组')
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('不要为每一次琐碎的读取')
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('示例：')
+    // Sharing progress updates（default.md:173-179）：长任务按间隔汇报，写大文件前先说
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('### 进度更新')
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('按合理的间隔向用户反馈进度')
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('不要在还没告诉用户你在做什么、为什么之前，就开始编辑或写入大文件')
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('把用户带上')
+    // 简单动作可跳过格式（最终消息段）
+    expect(USER_COMMUNICATION_GUIDELINE).toContain('单个简单动作或确认可以跳过这些格式')
+    // 旧版 Orbit 自己的措辞已被 Codex 原文替换
+    expect(USER_COMMUNICATION_GUIDELINE).not.toContain('不要逐个播报 Tool Call')
+    expect(USER_COMMUNICATION_GUIDELINE).not.toContain('继续当前 Agent Loop')
     expect(USER_COMMUNICATION_GUIDELINE).not.toContain('每一轮开始动手前，先用一句话说明')
   })
 })
