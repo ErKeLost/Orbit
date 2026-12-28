@@ -6,6 +6,14 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.191
+
+- **用户沟通规范逐条对齐 Codex 的 system prompt（[`steering.ts`](src-tauri/resources/steering.ts)）**：
+  - **开场白（Preamble）**：调用工具前先发 1–2 句简短开场白说明接下来要做什么；相关动作合并成一个开场白而不是每条单独说，用开场白承接前文串起已做的事；琐碎读取（如 `cat` 单个文件）不加；附 8 条示例。
+  - **进度更新**：多工具调用 / 多步骤的长任务按合理间隔用一两句话回顾做到哪了、接下来去哪；写大文件等可能让用户等待的操作前，必须先告知在做什么、为什么。
+  - **性格与语气**：简洁、直接、友好，始终让用户清楚知道正在进行的动作，不带多余细节；单个简单动作或确认可跳过格式直接回答。
+  - 逐条对应 Codex `codex-rs/protocol/src/prompts/base_instructions/default.md` 第 15、31–48、173–179 行；替换掉此前 Orbit 自写的「开始任务 / 执行过程中 / 阶段完成…」分段模板与「不要逐个播报 Tool Call」「汇报之后必须继续 Agent Loop」规则；`STEERING_GUIDELINE`（插话先回应再继续）保持不变。
+
 ## v1.0.190
 
 - **桌面更新改为后台静默下载，「新版本就绪，重启打开」（[`desktop-update.ts`](src/lib/desktop-update.ts)、[`UpdateChecker.tsx`](src/components/UpdateChecker.tsx)、[`UpdateReadyBanner.tsx`](src/components/UpdateReadyBanner.tsx)、[`ProjectRail.tsx`](src/features/shell/project/ProjectRail.tsx)、[`GeneralSettingsPage.tsx`](src/features/settings/pages/GeneralSettingsPage.tsx)）**：
