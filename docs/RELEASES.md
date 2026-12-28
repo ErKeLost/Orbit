@@ -6,6 +6,12 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.192
+
+- **聊天流式输出两处修正（[`Transcript.tsx`](src/features/chat/Transcript.tsx)、[`markdown.css`](src/styles/markdown.css)、[`orbit.css`](src/styles/orbit.css)）**：
+  - **思考阶段图标常驻**：`PhaseIcon` 此前对 `think` 阶段返回 `null`，「已思考 / 正在思考」行的图标位平时为空、只有 hover 时才浮出展开箭头；现在改为显示 `Brain` 图标，与编辑 / 搜索 / 运行等阶段一致——平时常驻，hover 时切换为箭头。
+  - **移除流式末尾的呼吸光标**：删掉 `.chat-markdown[data-streaming] …::after` 伪元素光标、`@keyframes orbit-stream-caret` 及低配 / 减少动效下的对应覆盖；新段落上浮淡入、逐词淡入与思考中的文字脉动保持不变。
+
 ## v1.0.191
 
 - **用户沟通规范逐条对齐 Codex 的 system prompt（[`steering.ts`](src-tauri/resources/steering.ts)）**：
