@@ -122,5 +122,28 @@
     ],
     "createdAt": 1797845601738,
     "verifiedAt": 1797851543027
+  },
+  {
+    "id": "lesson-my4anodg",
+    "title": "发版前核对被撤回的版本号是否曾真正对外发布过",
+    "rule": "Orbit 发版 = 功能提交 + 单独的 `release: Orbit vX.Y.Z` 提交（只动 docs/RELEASES.md、package.json、src-tauri/Cargo.toml、src-tauri/Cargo.lock、src-tauri/tauri.conf.json 五个文件），再 `git push origin main` 和 `git push origin vX.Y.Z` 触发 release.yml（四平台并行约 30 分钟，之后用 gh release view + latest.json 核对已发布且 Latest）。选版本号前不要只看 `git tag`/`git log` 的 revert：v1.0.189 曾于 2026-12-25 真正发布约 11 小时后才被删 tag、删 Release 并 revert，期间用户的自动更新已把机器升到 1.0.189。先用 `gh run list --workflow=release.yml --limit 6` 看该版本号的 run 是否 push 触发且 success（Publish release 成功即对外发布过），发布过的号必须跳过（所以下一次是 1.0.190 而不是复用 1.0.189），否则停在旧号上的用户永远比对不到更新。",
+    "anchors": [
+      {
+        "path": "docs/RELEASES.md",
+        "line": 17,
+        "lineHash": "c60b373baea40339",
+        "prevHash": "311f2b5e53b725a2",
+        "nextHash": "888e0769010608ea"
+      },
+      {
+        "path": "package.json",
+        "line": 4,
+        "lineHash": "9f87d1943930c999",
+        "prevHash": "3aa57759f9e4c037",
+        "nextHash": "005620c2c048308e"
+      }
+    ],
+    "createdAt": 1798281975076,
+    "verifiedAt": 1798281975076
   }
 ]

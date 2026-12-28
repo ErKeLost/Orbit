@@ -453,52 +453,6 @@
   }
 }
 
-/*
- * 流式正文末尾的呼吸光标。只在 `data-streaming` 的最后一个文本块上出现；
- * 纯伪元素 + 单点 opacity 动画，不增加 DOM 也不触发布局。
- * 低配 / 降级 / 减少动效时由 --stream-caret-animation 关掉闪烁，光标仍留在原位。
- */
-.chat-markdown[data-streaming] {
-  --stream-caret-animation: orbit-stream-caret 1.15s ease-in-out infinite;
-}
-
-.chat-markdown[data-streaming]
-  > :is(p, h1, h2, h3, h4, h5, h6):last-child:not(:empty)::after,
-.chat-markdown[data-streaming]
-  > :is(ul, ol):last-child
-  > li:last-child:not(:has(> p))::after,
-.chat-markdown[data-streaming]
-  > :is(ul, ol):last-child
-  > li:last-child
-  > p:last-child:not(:empty)::after {
-  content: "";
-  display: inline-block;
-  width: 2px;
-  height: 1.05em;
-  margin-left: 0.28em;
-  border-radius: 999px;
-  vertical-align: -0.16em;
-  background: color-mix(in srgb, var(--color-accent) 75%, var(--ink-1));
-  opacity: 0.8;
-  animation: var(--stream-caret-animation, orbit-stream-caret 1.15s ease-in-out infinite);
-}
-
-@keyframes orbit-stream-caret {
-  0%,
-  100% {
-    opacity: 0.25;
-  }
-  50% {
-    opacity: 0.95;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .chat-markdown[data-streaming] {
-    --stream-caret-animation: none;
-  }
-}
-
 /* ---- 表格 ---------------------------------------------------------- */
 
 .chat-markdown .md-table-scroll {

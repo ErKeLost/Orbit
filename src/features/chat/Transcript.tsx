@@ -24,6 +24,7 @@ import { ParallaxImage } from "../../shared/ui/ParallaxImage";
 import { Shimmer } from "../../shared/ui/Shimmer";
 import {
   Bot,
+  Brain,
   Check,
   ChevronRight,
   CodeSimple,
@@ -269,7 +270,8 @@ function PhaseIcon({ kind, className = "" }: { kind: Phase["kind"]; className?: 
   if (kind === "run") return <Terminal {...props} />;
   if (kind === "agent") return <Bot {...props} />;
   if (kind === "computer") return <CursorMagicSelection {...props} />;
-  if (kind === "think") return null;
+  // 思考阶段也有自己的图标，和其它阶段一样常驻；hover 时才换成展开箭头。
+  if (kind === "think") return <Brain {...props} />;
   if (kind === "other") return <Wrench {...props} />;
   return <Minus {...props} />;
 }
