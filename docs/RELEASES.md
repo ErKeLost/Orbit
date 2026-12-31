@@ -6,6 +6,18 @@ artifacts, then uploads `latest.json` for the desktop updater. The workflow
 creates one draft before parallel platform jobs start and checks every package
 and updater platform before publishing it.
 
+## v1.0.193
+
+- **输入框四季装饰（[`seasons/`](src/features/chat/seasons)、[`ComposerPrimitives.tsx`](src/features/chat/ComposerPrimitives.tsx)、[`AppearancePage.tsx`](src/features/settings/AppearancePage.tsx)）**：新会话首页的输入框上边缘随季节长出东西，所有季节都是「边上一样东西 + 几个会动的 + 框基本不动」，全部 `pointer-events: none`。
+  - **冬**：SVG 雪盖严格沿 bezel 的 24px 圆角走、两端顺着圆角收薄，冰锥只在角上；玻璃卡两下角 + 右上角一层淡淡的霜花；稀疏柔焦的雪。
+  - **春**：左右两片三层草地（后面高花、中间中等花、前面一整层草和叶子，共 56 株，确定性布局），每株根部锚在边缘上各自摇摆；藤蔓垂进框里；蜂蝶在上面飞；玻璃顶边一排露珠闪光。
+  - **夏**：和雪盖对称的「水盖」——半透明浅青的一层水沿圆角盖在边上，表面微波浪 + 白色顶脊 + 几道流动闪光；框里只留一点水色和紧贴水面下的三条小鱼。
+  - **秋**：26 片单叶散落在边上（左右两堆、中间几片，红 / 橙 / 黄），落叶打着旋往下落。
+  - **交互**（[`seasonBus.ts`](src/features/chat/seasons/seasonBus.ts)）：打字时花草轻抖、发送时起一阵风（花弯腰、叶吹散、蜂群和小鱼惊散）、鼠标划过输入框花草往反方向躲、聚焦时摆幅放大；贴底（会话中）只留静态装饰不开粒子。
+  - **设置**：外观 → 输入框 → 季节装饰，跟随季节（北半球日历）/ 春 / 夏 / 秋 / 冬 / 关闭；`?season=spring` 可临时覆盖。首页标题按季节给装饰让位。
+  - **实现**：three.js 原生场景（[`seasonScene.ts`](src/features/chat/seasons/seasonScene.ts)），相机为 y 向下的翻转投影——所有材质 `DoubleSide`、面片贴图 `flipY=false`，否则整个平面会被背面剔除或贴图倒置；SVG 雪盖 / 水盖按实测宽度生成路径。素材是 Seedream 生成的黑底写实单体，[`scripts/season-key-assets.mjs`](scripts/season-key-assets.mjs) 按亮度阈值抠成 alpha PNG（共 1.2MB）。
+- **Composer 支持多条引用（[`quoteStore.ts`](src/features/chat/quoteStore.ts)、[`quote.ts`](src/features/chat/quote.ts)、[`QuoteCard.tsx`](src/features/chat/QuoteCard.tsx)、[`TranscriptSelectionMenu.tsx`](src/features/chat/TranscriptSelectionMenu.tsx)）**：引用从单条扩成多条——`setQuotes` / `useQuotes` / `removeQuote` / `addQuoteToActive`，发送时 `encodeQuotes` 合并进消息、失败时整组放回；选区菜单与 Transcript 的引用卡片同步支持多条。
+
 ## v1.0.192
 
 - **聊天流式输出两处修正（[`Transcript.tsx`](src/features/chat/Transcript.tsx)、[`markdown.css`](src/styles/markdown.css)、[`orbit.css`](src/styles/orbit.css)）**：
