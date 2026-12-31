@@ -6,6 +6,7 @@ import { updateComposerDraft, useComposerDraft } from "./composerDrafts";
 import { draftKeyIntent } from "./composerModel";
 import { resizeComposer } from "./composerResize";
 import type { MentionFile } from "./fileMentions";
+import { seasonPulse } from "./seasons/seasonBus";
 import {
   PROMPT_SUGGESTION_DEBOUNCE_MS,
   PROMPT_SUGGESTION_STATUS,
@@ -206,6 +207,7 @@ export const DraftField = memo(
             onChange={(event) => {
               setDraft(event.currentTarget.value);
               syncCaret(event.currentTarget);
+              seasonPulse();
             }}
             onKeyDown={(event) => {
               const intent = draftKeyIntent(

@@ -13,6 +13,8 @@ import { encodeBlobToBase64 } from "../../lib/image-encode";
 import { shouldFocusComposer, shouldSubmitComposer } from "../../lib/composer";
 import { normalizeProjectPath } from "../../lib/projects";
 import { useSteerMode } from "../../lib/steer-mode";
+import { useComposerSeason } from "./seasons/composerSeason";
+import { seasonGust } from "./seasons/seasonBus";
 import { withInboxAsk } from "../../lib/inbox-ask";
 import { useMetrics } from "../../hooks/use-metrics";
 import { Popover } from "../../shared/ui/Popover";
@@ -63,9 +65,9 @@ import { expandMentionLabels } from "./fileMentions";
 import { ContextMeter } from "./ContextMeter";
 import { stepInputHistory, inputHistoryEntries } from "./input-history";
 import { loadPromptSuggestion, savePromptSuggestion, transcriptTurn } from "./promptSuggestion";
-import { encodeQuote } from "./quote";
-import { ComposerQuote } from "./QuoteCard";
-import { setQuote, useQuote } from "./quoteStore";
+import { encodeQuotes } from "./quote";
+import { ComposerQuotes } from "./QuoteCard";
+import { removeQuote, setQuotes, useQuotes } from "./quoteStore";
 import { userText } from "./turnModel";
 import { SpeechInput } from "../../components/ai-elements/speech-input";
 import { ProjectPicker } from "./ProjectPicker";
@@ -135,7 +137,7 @@ export const Composer = memo(function Composer(props: ComposerProps) {
 });
 
 function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_PANE_ID, visible = true }: ComposerProps & { owner: DraftOwner }) {
-  const quote = useQuote();
+  const quotes = useQuotes(owner.key);
   const workspace = useWorkspaceStore();
   const project = useWorkspace((state) => state.cwd);
   const homeDir = useWorkspace((state) => state.homeDir);
@@ -331,6 +333,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
     async (streamingBehavior: "steer" | "followUp") => {
       const { text: draftText, attachments: attachmentsAtSend } = readComposerDraft(owner.key);
       if (!canSubmitPrompt(draftText, attachmentsAtSend.length)) return;
+      seasonGust(1);
       // `/btw <问题>`：不打断主回合、不污染主上下文，直接开独立只读分叉面板回答。
       const btwMatch = /^\/btw(?:\s+([\s\S]+))?$/i.exec(draftText.trim());
       if (btwMatch && attachmentsAtSend.length === 0) {
@@ -403,9 +406,9 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
       perfMarkSend();
       const { images, files: fileChips, pastes } = splitAttachments(attachmentsAtSend);
       const previewId = `queued-${crypto.randomUUID()}`;
-      const message = encodeQuote(quote ?? { role: "assistant", text: "" }, buildPromptMessage(text, fileChips, pastes));
-      const sentQuote = quote;
-      if (sentQuote) setQuote(null);
+      const message = encodeQuotes(quotes, buildPromptMessage(text, fileChips, pastes));
+      const sentQuotes = quotes;
+      if (sentQuotes.length) setQuotes(owner.key, null);
       // The first prompt can remount the composer at the bottom of the transcript.
       updateComposerDraft(owner.key, () => ({ text: "", attachments: [] }));
       applyLocalEvent(sendTarget, { type: "prompt_submitted" });
@@ -473,7 +476,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
         if (stillOwnsTarget()) {
           applyLocalEvent(sendTarget, { type: "queued_preview_revert", id: previewId });
           applyLocalEvent(sendTarget, { type: "prompt_settled" });
-          if (sentQuote) setQuote(sentQuote);
+          if (sentQuotes.length) setQuotes(owner.key, sentQuotes);
         }
         updateComposerDraft(owner.key, (draft) => ({
           text: draftText + draft.text,
@@ -482,7 +485,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
         report(error);
       }
     },
-    [canStartConnection, mentionLabels, online, onSubmitted, owner, quote, running, scopeCwd, scopeMode, target, workspace],
+    [canStartConnection, mentionLabels, online, onSubmitted, owner, quotes, running, scopeCwd, scopeMode, target, workspace],
   );
 
   // Intelligent UI 的 `<button prompt={...}>`：把用户调好参数后的指令送回当前会话。
@@ -552,10 +555,12 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
   // 已经在会话里画成气泡的那几条不再占着这一行（否则同一句话出现两次）。
   const shownQueueKey = useWorkspace((state) => queuedPreviewTexts(state.transcript));
   const shownQueue = useMemo(() => (shownQueueKey ? shownQueueKey.split("\u0000") : EMPTY_TEXTS), [shownQueueKey]);
+  const season = useComposerSeason();
 
   return (
     <ComposerBox
       centered={centered}
+      season={season}
       hidden={asking}
       beforeBox={asking && dialog ? <ExtensionDialog key={dialog.id} dialog={dialog} /> : null}
       palette={
@@ -590,7 +595,7 @@ function SessionComposer({ owner, onSubmitted, centered = false, paneId = CHAT_P
             </div>
           </div>
 
-          {quote ? <ComposerQuote text={quote.text} role={quote.role} onClear={() => setQuote(null)} /> : null}
+          <ComposerQuotes quotes={quotes} onRemove={(index) => removeQuote(owner.key, index)} />
 
           {attachments.length ? (
             <div className="flex flex-wrap gap-1.5 px-3 pt-2">

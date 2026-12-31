@@ -145,5 +145,28 @@
     ],
     "createdAt": 1798281975076,
     "verifiedAt": 1798281975076
+  },
+  {
+    "id": "lesson-myb85vmb",
+    "title": "Tailwind vite 插件 CSS 语法错时静默用旧 CSS，改完要查 dev log",
+    "rule": "改任何 CSS 后必须看 dev log（/tmp/orbit-dev.log 或 tauri dev 输出）有没有 \"Internal server error: Missing opening {\" / \"@tailwindcss/vite:generate:serve\"——Tailwind v4 的 vite 插件遇到语法错误（比如脚本批量删规则留下孤立的 `}` 或 `to {}`）不会让页面报错，而是**静默继续 serve 上一份能编译的 CSS**，只在校验日志里留一行。症状是新加的 class 完全不生效、`var()` 解析不到、SVG 渐变变黑，很容易误判成代码逻辑 bug 浪费时间。用 edit 工具改没问题，用 python/sed 批量改完后一定要 `touch` 一下并检查日志。",
+    "anchors": [
+      {
+        "path": "src/index.css",
+        "line": 10,
+        "lineHash": "4b0fd353d4841c3a",
+        "prevHash": "52c314225d09ccf7",
+        "nextHash": "3c66f2f3a84ba727"
+      },
+      {
+        "path": "src/features/chat/seasons/composer-season.css",
+        "line": 130,
+        "lineHash": "f5ab84b92c787e9b",
+        "prevHash": "bcffc590346493e3",
+        "nextHash": "52dd2014cee4f43a"
+      }
+    ],
+    "createdAt": 1798701048659,
+    "verifiedAt": 1798701048659
   }
 ]

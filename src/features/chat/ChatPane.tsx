@@ -1,7 +1,8 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useWorkspace } from "../../lib/store";
-import { getSessionTurnDurations, persistedSessionFile } from "../../lib/rpc";
+import { getSessionTurnDurations, persistedSessionFile, report } from "../../lib/rpc";
+import { forkSession } from "../../lib/fork";
 import type { AgentNode } from "../../lib/agents";
 import { isQueuedPreview, transcriptLayout } from "../../lib/protocol";
 import { readTurnDurations, saveTurnDurations, turnDurationId } from "../../lib/turn-duration";
@@ -19,6 +20,9 @@ import { GoalBanner } from "./GoalBanner";
 import { PlanGateBanner } from "./PlanGateBanner";
 import { openSubagentTab } from "./subagentTab";
 import { useBtwStore } from "./btwStore";
+import { sessionComposerKey } from "./composerModel";
+import { setQuotes } from "./quoteStore";
+import { workspaceTabs } from "../shell/use-workspace-tabs";
 import { GalaxyDotBackground } from "../background/GalaxyDotBackground";
 import { TerminalDock } from "../terminal/TerminalDock";
 import { CHAT_PANE_ID, useShell } from "../shell/shellStore";
@@ -442,15 +446,20 @@ export const ChatPane = memo(function ChatPane({
               <TranscriptSelectionMenu
                 selection={textSelection}
                 onDismiss={dismissTextSelection}
-                onAskBtw={
-                  runtimeTarget === "desktop" && project
-                    ? (quotedText) => {
-                        useBtwStore.getState().openBtw(paneId, {
-                          question: "请结合当前代码和上下文解释这段内容并给出关键位置。",
-                          quotedText,
-                          sourceSessionPath: sessionFile,
-                          cwd: project,
-                        });
+                onAskInSideChat={
+                  runtimeTarget === "desktop" && project && sessionFile
+                    ? async (quotedText) => {
+                        // 侧边追问是父会话在当前目录的一份分叉，带已完成的上下文；引用挂在它自己的
+                        // 草稿上，再开成新 tab。分叉失败时胶囊留在原处，选区不丢。
+                        try {
+                          const forked = await forkSession({ sourcePath: sessionFile, cwd: project, mode: "same_cwd", title: "侧边追问" });
+                          setQuotes(sessionComposerKey(forked.sessionPath), [{ role: "assistant", text: quotedText }]);
+                          await workspaceTabs.openSession({ path: forked.sessionPath, cwd: forked.cwd });
+                          return true;
+                        } catch (error) {
+                          report(error);
+                          return false;
+                        }
                       }
                     : undefined
                 }

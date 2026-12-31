@@ -10,7 +10,9 @@ const SELECTABLE_AGENT_RESPONSE_ATTR = "data-selectable-agent-response";
 
 export type TranscriptSelection = {
   text: string;
-  rect: DOMRect;
+  /** The line the selection ends on when drawn forward, starts on when drawn back. */
+  edge: DOMRect;
+  backward: boolean;
 };
 
 type SelectionCandidate = {
@@ -35,10 +37,21 @@ function validateTranscriptSelection(candidate: SelectionCandidate): string | nu
   return text;
 }
 
-function firstRangeRect(range: Range): DOMRect | null {
+/** Forward selections end where the pointer was released; backward ones start there. */
+function selectionIsBackward(selection: Selection): boolean {
+  const { anchorNode, focusNode } = selection;
+  if (!anchorNode || !focusNode) return false;
+  if (anchorNode === focusNode) return selection.focusOffset < selection.anchorOffset;
+  const position = anchorNode.compareDocumentPosition(focusNode);
+  return Boolean(position & Node.DOCUMENT_POSITION_PRECEDING);
+}
+
+/** The visible box at the selection's end (forward) or start (backward). */
+function edgeRect(range: Range, backward: boolean): DOMRect | null {
   const rects = range.getClientRects();
-  for (let index = 0; index < rects.length; index += 1) {
-    const rect = rects.item(index);
+  const count = rects.length;
+  for (let step = 0; step < count; step += 1) {
+    const rect = rects.item(backward ? step : count - 1 - step);
     if (rect && (rect.width > 0 || rect.height > 0)) return rect;
   }
   const rect = range.getBoundingClientRect();
@@ -83,8 +96,9 @@ export function useTranscriptSelection(
         anchorResponseId: responseIdForNode(nativeSelection.anchorNode, root),
         focusResponseId: responseIdForNode(nativeSelection.focusNode, root),
       });
-      const rect = text ? firstRangeRect(nativeSelection.getRangeAt(0)) : null;
-      setSelection(text && rect ? { text, rect } : null);
+      const backward = selectionIsBackward(nativeSelection);
+      const edge = text ? edgeRect(nativeSelection.getRangeAt(0), backward) : null;
+      setSelection(text && edge ? { text, edge, backward } : null);
     };
     const scheduleReport = () => {
       cancelFrame();

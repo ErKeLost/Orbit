@@ -10,6 +10,9 @@ import { applyFileDrag } from "../../lib/file-drag";
 import { encodeBlobToBase64 } from "../../lib/image-encode";
 import { invoke } from "../../lib/native";
 import { useWorkspace } from "../../lib/store";
+import type { Season } from "./seasons/seasonAssets";
+import { SeasonEdge, SeasonGlass, SeasonSky } from "./seasons/SeasonDecor";
+import { seasonFocus } from "./seasons/seasonBus";
 import { ImageLightbox } from "../../shared/ui/ImageLightbox";
 import { Modal } from "../../shared/ui/Modal";
 import { ParallaxImage } from "../../shared/ui/ParallaxImage";
@@ -334,6 +337,7 @@ export function ComposerBox({
   fileDrag = false,
   boxRef,
   onPaste,
+  season,
   children,
 }: {
   centered?: boolean;
@@ -343,12 +347,15 @@ export function ComposerBox({
   fileDrag?: boolean;
   boxRef?: Ref<HTMLDivElement>;
   onPaste?: (event: ClipboardEvent<HTMLDivElement>) => void;
+  /** 四季装饰：null / 不传 = 关。新会话居中时全量（边缘条 + 粒子），会话中贴底只留静态边缘条。 */
+  season?: Season | null;
   children: ReactNode;
 }) {
   return (
     <div
       className={`relative mx-auto w-full max-w-3xl ${centered ? "" : "px-4 pb-3.5 pt-1"}`}
       data-session-composer
+      data-season={season ?? undefined}
     >
       {beforeBox}
       <div
@@ -361,6 +368,7 @@ export function ComposerBox({
             {palette}
           </div>
         ) : null}
+        {season ? <SeasonSky season={season} lively={centered} /> : null}
         <div
           className={`composer-bezel relative z-10 rounded-shell border p-1 backdrop-blur-md transition-[border-color,background-color] duration-150 ${
             fileDrag
@@ -368,16 +376,23 @@ export function ComposerBox({
               : "border-bezel-line bg-bezel"
           }`}
         >
+          {season && season !== "summer" ? (
+            <div className="season-edge" aria-hidden="true">
+              <SeasonEdge season={season} />
+            </div>
+          ) : null}
           <div
             ref={boxRef}
             data-composer-box
             onPaste={onPaste}
-            className={`relative rounded-composer border bg-surface-card shadow-composer transition-[border-color,box-shadow] duration-150 ${
+            onFocus={season ? () => seasonFocus(true) : undefined}
+            onBlur={season ? () => seasonFocus(false) : undefined}            className={`relative rounded-composer border bg-surface-card shadow-composer transition-[border-color,box-shadow] duration-150 ${
               fileDrag
                 ? "border-accent/60"
                 : "border-line has-focus:border-hover-line"
             }`}
           >
+            {season ? <SeasonGlass season={season} /> : null}
             {fileDrag ? (
               <div className="pointer-events-none absolute inset-0 z-20 grid place-items-center rounded-composer bg-accent/8 text-xs text-ink-2">
                 拖放文件以附加

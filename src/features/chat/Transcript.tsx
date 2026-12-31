@@ -66,7 +66,7 @@ import {
   type TimelineSegment,
   type TurnStep,
 } from "./turnModel";
-import { splitQuote } from "./quote";
+import { splitQuotes } from "./quote";
 import { QuoteCard } from "./QuoteCard";
 import { setQuote } from "./quoteStore";
 import { isTodoStep } from "./todos";
@@ -989,9 +989,10 @@ function visualTextWidth(value: string): number {
 /** Orbit `UserMessageBlock` in its chat layout. */
 const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }) {
   const timestamp = messageTime(item.message);
-  const split = splitQuote(userText(item.message));
+  const split = splitQuotes(userText(item.message));
   const text = split.body;
-  const quote = split.quote;
+  const quotes = split.quotes;
+  const quotedText = quotes.map((quote) => quote.text).join("\n");
   const photos = userImages(item.message);
   const [expanded, setExpanded] = useState(false);
   const [clamped, setClamped] = useState(false);
@@ -1002,15 +1003,18 @@ const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }
   const shown = huge && !expanded ? `${text.slice(0, HUGE_USER_MESSAGE_PREVIEW_CHARS)}\n…` : text;
   const userMenuItems = useCallback((): ContextMenuEntry[] => {
     const items: ContextMenuEntry[] = [];
-    if (text || quote) {
+    // 解析放回调里：打开菜单才做一次，且不让 memo 依赖 render 期新建的数组。
+    const { quotes: sent, body } = splitQuotes(userText(item.message));
+    const quoted = sent.map((quote) => quote.text).join("\n");
+    if (body || quoted) {
       items.push({
         label: "引用这条消息",
         icon: <Quote strokeWidth={1.75} />,
-        onSelect: () => setQuote({ role: "user", text: quote ? `${quote.text}\n${text}` : text }),
+        onSelect: () => setQuote({ role: "user", text: [quoted, body].filter(Boolean).join("\n") }),
       });
     }
     return items;
-  }, [quote, text]);
+  }, [item]);
   useLayoutEffect(() => {
     const el = textRef.current;
     if (el) setClamped(el.scrollHeight > el.clientHeight + 1);
@@ -1018,7 +1022,13 @@ const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }
   return (
     <div data-prompt-anchor={item.id} className="user-message-row group/usermsg flex flex-col items-end overflow-visible pl-14 pr-4 pt-4">
       <div className="user-message-hover-zone flex w-fit min-w-0 max-w-full flex-col items-end overflow-visible">
-        {quote ? <QuoteCard text={quote.text} lines={4} className="mb-1.5" /> : null}
+        {quotes.length ? (
+          <div className="mb-1.5 flex max-w-full flex-wrap justify-end gap-1.5">
+            {quotes.map((quote, index) => (
+              <QuoteCard key={`${index}:${quote.text}`} text={quote.text} lines={4} />
+            ))}
+          </div>
+        ) : null}
         {photos.length ? (
           <div className="mb-1 flex max-w-full flex-wrap justify-end gap-1.5">
             {photos.map((photo, index) => (
@@ -1070,13 +1080,13 @@ const UserMessage = memo(function UserMessage({ item }: { item: DisplayMessage }
           </div>
         ) : null}
         <div className="user-message-actions flex h-6 shrink-0 items-center gap-1 pt-1 text-ink-3">
-          {text || quote ? (
+          {text || quotedText ? (
             <button
               type="button"
               title="引用"
               aria-label="引用"
               className="rounded-sm p-1 transition-[background-color,color] duration-150 hover:bg-hover hover:text-ink-1 active:bg-hover-strong"
-              onClick={() => setQuote({ role: "user", text: quote ? `${quote.text}\n${text}` : text })}
+              onClick={() => setQuote({ role: "user", text: [quotedText, text].filter(Boolean).join("\n") })}
             >
               <Quote className="size-3.5" strokeWidth={1.75} />
             </button>

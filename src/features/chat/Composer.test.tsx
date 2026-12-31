@@ -7,7 +7,9 @@ import { patchConnectionSnapshot, primeConnectionSnapshot } from "../../lib/rpc"
 import { workspaceStore } from "../../lib/store";
 import { SessionScope } from "../shell/session-scope";
 import { HOME_WORKSPACE_ID, newHomeWorkspace, useShell } from "../shell/shellStore";
+import { sessionComposerKey } from "./composerModel";
 import { Composer } from "./Composer";
+import { setQuotes } from "./quoteStore";
 
 type NativeDrop = { payload: { type: "drop"; position: { x: number; y: number }; paths: string[] } };
 const bridge = vi.hoisted(() => ({
@@ -363,4 +365,36 @@ test("placeholder lazy tab shows the user's message immediately without a skelet
     ready.resolve(placeholderId);
   });
   expect(bridge.sendPrompt).toHaveBeenCalledOnce();
+});
+
+test("引用按会话各自堆叠、保持顺序，全部走在正文前；移除一张只少一张", async () => {
+  const a = { id: "first", connection: "quotes-1" };
+  const b = { id: "split", connection: "quotes-2" };
+  [a, b].forEach(({ connection }) => bind(connection, connection));
+  await render(a, b);
+  const cards = (id: string) => Array.from(pane(id).querySelectorAll("[data-composer-quote] > div"), (card) => card.textContent);
+
+  await act(async () => {
+    setQuotes(sessionComposerKey("/sessions/quotes-1.jsonl"), [
+      { role: "assistant", text: "先看 diff" },
+      { role: "user", text: "为什么这里改了" },
+      { role: "assistant", text: "第三处" },
+    ]);
+  });
+  expect(cards(a.id)).toEqual(["先看 diff", "为什么这里改了", "第三处"]);
+  expect(cards(b.id)).toEqual([]);
+
+  await act(async () => pane(a.id).querySelectorAll<HTMLButtonElement>('button[aria-label="移除引用"]')[1]!.click());
+  expect(cards(a.id)).toEqual(["先看 diff", "第三处"]);
+
+  await type(a.id, "这两处有关联吗");
+  await pressEnter(a.id);
+  expect(bridge.sendPrompt).toHaveBeenCalledOnce();
+  const prompt = JSON.stringify(bridge.sendPrompt.mock.calls[0]?.[0]);
+  expect(prompt.indexOf("先看 diff")).toBeLessThan(prompt.indexOf("第三处"));
+  expect(prompt.indexOf("第三处")).toBeLessThan(prompt.indexOf("这两处有关联吗"));
+  expect(prompt).toContain('<<<orbit-quote role=\\"assistant\\">>>');
+  // 另一个 pane 的草稿不受影响；发出去的引用从草稿上摘掉。
+  expect(cards(b.id)).toEqual([]);
+  expect(cards(a.id)).toEqual([]);
 });

@@ -1,0 +1,228 @@
+/*
+ * 输入框四季装饰。挂在 ComposerBox 里；所有层级 pointer-events 关掉，不碰输入。
+ *
+ * 层级（从下到上）：bezel(10) < 垂进框里的藤蔓(在 bezel 里, 20) = 天空区(20) < palette(30)。
+ * 卡片内：背景 < 玻璃层(-1, 文字之下) < 内容。
+ * 整体原则：克制。装饰是配角，不能盖住字。
+ */
+
+/* ---------- 天空区 ---------- */
+.season-sky {
+  position: absolute;
+  inset-inline: 0;
+  top: 0;
+  height: 0;
+  z-index: 20;
+  pointer-events: none;
+}
+.season-canvas {
+  position: absolute;
+  left: 0;
+  right: 0;
+  display: block;
+  pointer-events: none;
+}
+
+/* ---------- 首页：标题要给装饰让位（原标题离框只有 20px，花草有 200px 高） ---------- */
+.orbit-galaxy-surface div:has(+ div [data-session-composer][data-season]) {
+  position: relative;
+  z-index: 21;
+  margin-bottom: 3rem;
+}
+.orbit-galaxy-surface div:has(+ div [data-session-composer][data-season="spring"]) {
+  margin-bottom: 8.5rem;
+}
+
+/* ---------- 冬天：SVG 雪盖，颜色跟主题 ---------- */
+.season-snowcap {
+  position: absolute;
+  left: 0;
+  overflow: visible;
+  pointer-events: none;
+  --snow-top: #f3f7fd;
+  --snow-bottom: #bfd2f3;
+  --snow-line: rgba(255, 255, 255, 0.92);
+  --ice-top: rgba(238, 247, 255, 0.85);
+  --ice-bottom: rgba(190, 218, 255, 0.1);
+  filter: drop-shadow(0 3px 6px rgb(0 0 0 / 0.35));
+}
+html.theme-light .season-snowcap {
+  --snow-top: #f7faff;
+  --snow-bottom: #bfd3f4;
+  --snow-line: #ffffff;
+  --ice-top: rgba(225, 238, 255, 0.95);
+  --ice-bottom: rgba(180, 208, 246, 0.2);
+  filter: drop-shadow(0 1.5px 2.5px rgb(40 70 130 / 0.28));
+}
+
+/* ---------- 冬天：霜花只在三个角 ---------- */
+.season-frost-corner {
+  position: absolute;
+  width: 44%;
+  height: 88%;
+  background-size: 260% 260%;
+  background-repeat: no-repeat;
+  mix-blend-mode: screen;
+  opacity: 0.36;
+}
+.season-frost-corner.bl {
+  left: 0;
+  bottom: 0;
+  background-position: 0% 100%;
+  -webkit-mask-image: radial-gradient(ellipse 100% 100% at 0% 100%, #000 0%, transparent 68%);
+  mask-image: radial-gradient(ellipse 100% 100% at 0% 100%, #000 0%, transparent 68%);
+}
+.season-frost-corner.br {
+  right: 0;
+  bottom: 0;
+  background-position: 100% 100%;
+  -webkit-mask-image: radial-gradient(ellipse 100% 100% at 100% 100%, #000 0%, transparent 68%);
+  mask-image: radial-gradient(ellipse 100% 100% at 100% 100%, #000 0%, transparent 68%);
+}
+.season-frost-corner.tr {
+  right: 0;
+  top: 0;
+  opacity: 0.26;
+  background-position: 100% 0%;
+  -webkit-mask-image: radial-gradient(ellipse 100% 100% at 100% 0%, #000 0%, transparent 62%);
+  mask-image: radial-gradient(ellipse 100% 100% at 100% 0%, #000 0%, transparent 62%);
+}
+html.theme-light .season-frost-corner {
+  mix-blend-mode: multiply;
+  filter: invert(1);
+  opacity: 0.26;
+}
+html.theme-light .season-frost-corner.tr {
+  opacity: 0.18;
+}
+
+/* ---------- 春天：玻璃顶边上的露珠 ---------- */
+.season-dew {
+  position: absolute;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 0 4px rgb(255 255 255 / 0.8);
+  animation: season-dew 3s ease-in-out infinite;
+}
+html.theme-light .season-dew {
+  background: rgb(255 255 255 / 0.95);
+  box-shadow: 0 0 3px rgb(120 180 230 / 0.9), 0 0 0 0.5px rgb(120 180 230 / 0.5);
+}
+@keyframes season-dew {
+  0%, 100% { opacity: 0.15; transform: scale(0.8); }
+  50% { opacity: 0.9; transform: scale(1); }
+}
+
+/* ---------- 春天：垂进框里的藤蔓（在 bezel 里，被圆角裁） ---------- */
+.season-edge {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+}
+.season-vine {
+  position: absolute;
+  top: -2px;
+  width: auto;
+  transform-origin: top center;
+  animation: season-vine 5.5s ease-in-out infinite alternate;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+@keyframes season-vine {
+  from { transform: rotate(-2.5deg); }
+  to { transform: rotate(2.5deg); }
+}
+
+/* ---------- 夏天：SVG 水盖，和雪盖对称 ---------- */
+.season-watercap {
+  position: absolute;
+  left: 0;
+  overflow: visible;
+  pointer-events: none;
+  --water-top: rgba(200, 242, 250, 0.92);
+  --water-mid: rgba(120, 210, 235, 0.6);
+  --water-under: rgba(70, 170, 210, 0.18);
+  --water-line: rgba(255, 255, 255, 0.95);
+  --water-underside: rgba(30, 110, 150, 0.35);
+  --water-shine: rgba(255, 255, 255, 0.95);
+  filter: drop-shadow(0 2px 5px rgb(0 0 0 / 0.3));
+}
+html.theme-light .season-watercap {
+  --water-top: rgba(255, 255, 255, 0.98);
+  --water-mid: rgba(150, 220, 240, 0.8);
+  --water-under: rgba(90, 190, 220, 0.32);
+  --water-line: #ffffff;
+  --water-underside: rgba(40, 130, 170, 0.45);
+  --water-shine: #ffffff;
+  filter: drop-shadow(0 1.5px 2.5px rgb(40 70 130 / 0.25));
+}
+.season-watercap-glint {
+  animation: season-glint 3.6s ease-in-out infinite;
+}
+@keyframes season-glint {
+  0%, 100% { opacity: 0.25; }
+  50% { opacity: 1; }
+}
+
+/* ---------- 卡片里的玻璃层 ---------- */
+[data-season] [data-composer-box] {
+  isolation: isolate;
+}
+[data-season="summer"] .composer-bezel {
+  border-color: color-mix(in srgb, #2dd4bf 15%, var(--bezel-border));
+}
+/* 和其他三季同一套：框基本不动，只留一点青味 */
+[data-season="summer"] [data-composer-box] {
+  background: color-mix(in srgb, #0e7490 6%, var(--surface-card));
+}
+[data-season="winter"] [data-composer-box] {
+  background: color-mix(in srgb, #38bdf8 4%, var(--surface-card));
+}
+html.theme-light [data-season="summer"] [data-composer-box] {
+  background: color-mix(in srgb, #a5f3fc 45%, var(--surface-card));
+}
+.season-glass {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  overflow: hidden;
+  pointer-events: none;
+}
+.season-texture {
+  position: absolute;
+  inset: 0;
+  background-size: cover;
+  background-position: center;
+  mix-blend-mode: screen;
+}
+html.theme-light .season-texture {
+  mix-blend-mode: multiply;
+  filter: invert(1);
+}
+/* 夏天：只在水面以下薄薄一层浅光，慢慢淡下去 */
+.season-water-tint {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(to bottom, rgb(120 220 235 / 0.09) 0%, rgb(60 170 190 / 0.03) 40%, transparent 70%);
+}
+html.theme-light .season-water-tint {
+  background: linear-gradient(to bottom, rgb(255 255 255 / 0.5) 0%, rgb(255 255 255 / 0) 50%);
+}
+.season-fish {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .season-vine,
+  .season-watercap-glint,
+  .season-dew {
+    animation: none;
+  }
+}

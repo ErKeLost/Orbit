@@ -7,6 +7,7 @@
 @import "./styles/tokens.css";
 @import "./styles/orbit-theme.css";
 @import "./styles/orbit.css";
+@import "./features/chat/seasons/composer-season.css";
 @import "./styles/model-menu.css";
 /* 聊天 markdown 的外观，必须排在 orbit.css 之后：它按 t3code 的 .chat-markdown
    覆盖同优先级的 .agent-markdown 规则。 */

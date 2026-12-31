@@ -1,37 +1,49 @@
 import { Quote, X } from "../../shared/ui/icons";
-import { quoteExcerpt } from "./quote";
+import { quoteExcerpt, type Quote as QuoteData } from "./quote";
 
 /**
- * A quote attached to the draft. Same column as the field — same inset, same
- * type size — not a card, a rule, or a hairline inside the box. `ink-3` / `ink-2`
- * is what marks it as context; the draft stays `ink-1`.
+ * The quotes attached to the draft, as reply strips in the composer's chip
+ * row: a thin accent rule on the left (the universal "quoted" mark), the
+ * words in `ink-2` on the field's soft fill, one line, and a small `×`.
+ * Same height and radius family as attachment chips, so files and quotes
+ * read as one row. No card, no shadow: context is marked by the rule and the
+ * ink, never by a box.
  */
-export function ComposerQuote({
-  text,
-  role,
-  onClear,
+export function ComposerQuotes({
+  quotes,
+  onRemove,
 }: {
-  text: string;
-  role: "user" | "assistant";
-  onClear: () => void;
+  quotes: readonly QuoteData[];
+  onRemove: (index: number) => void;
 }) {
-  const excerpt = quoteExcerpt(text, 220);
+  if (quotes.length === 0) return null;
   return (
-    <div role="group" aria-label="引用" data-composer-quote className="flex items-start gap-1 px-3 pt-2">
-      <span className="min-w-0 flex-1">
-        <span className="block text-2xs leading-4 text-ink-3">{role === "assistant" ? "引用回复" : "引用消息"}</span>
-        <span className="block line-clamp-2 break-words font-sans text-sm leading-5.5 text-ink-2" title={excerpt.endsWith("\u2026") ? text : undefined}>
-          {excerpt}
-        </span>
-      </span>
+    <div role="group" aria-label="引用" data-composer-quote className="flex flex-wrap gap-1.5 px-3 pt-2">
+      {quotes.map((quote, index) => (
+        <ComposerQuoteStrip key={`${index}:${quote.text}`} quote={quote} onRemove={() => onRemove(index)} />
+      ))}
+    </div>
+  );
+}
+
+function ComposerQuoteStrip({ quote, onRemove }: { quote: QuoteData; onRemove: () => void }) {
+  const excerpt = quoteExcerpt(quote.text, 160);
+  return (
+    <div
+      className={`group flex h-7 min-w-0 max-w-[min(100%,24rem)] items-center gap-2 rounded-r-sm border-l-2 bg-fill/70 pl-2.5 pr-1 transition-colors duration-150 hover:bg-fill ${
+        quote.role === "assistant" ? "border-l-accent/70" : "border-l-ink-3/60"
+      }`}
+      title={`引用：${quoteExcerpt(quote.text, 400)}`}
+    >
+      <span className="min-w-0 flex-1 truncate font-sans text-xs leading-4 text-ink-2">{excerpt}</span>
       <button
         type="button"
-        title="取消引用"
-        aria-label="取消引用"
-        onClick={onClear}
-        className="-mr-1 grid size-6 shrink-0 place-items-center rounded-full text-ink-3 transition-colors duration-150 hover:bg-hover hover:text-ink-1 focus-visible:bg-hover focus-visible:text-ink-1"
+        title="移除引用"
+        aria-label="移除引用"
+        onClick={onRemove}
+        className="grid size-4.5 shrink-0 place-items-center rounded-full text-ink-3 transition-[background-color,color] duration-150 hover:bg-hover-strong hover:text-ink-1"
       >
-        <X className="size-3.5" strokeWidth={1.75} />
+        <X className="size-3" strokeWidth={2} />
       </button>
     </div>
   );

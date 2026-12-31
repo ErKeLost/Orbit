@@ -5,6 +5,7 @@ import { ImagePlus } from "../../shared/ui/icons";
 import { ParallaxImage } from "../../shared/ui/ParallaxImage";
 import { SecondaryButton, Segmented, Select, Slider, Toggle } from "../../shared/ui/controls";
 import { UI_SCALE_PERCENTS, WALLPAPER_PARALLAX_RANGE, useAppearance, type DiffPalette, type ThemePreference } from "../../lib/appearance";
+import { SEASON_LABELS, useComposerSeasonPref, type SeasonPref } from "../chat/seasons/composerSeason";
 import { WorkspaceThemePicker } from "./ui/WorkspaceThemePicker";
 import { useShell } from "../shell/shellStore";
 
@@ -27,6 +28,8 @@ function hueName(hue: number) {
 const ACCENT_SWATCHES = ["#4da3f5", "#6fbf73", "#f08a4b", "#b57cf0", "#e7798f", "#d9b25c", "#3fc1b5", "#7aa7ff"] as const;
 
 type ThemeCard = ThemePreference | "high-contrast";
+
+const SEASON_ORDER: SeasonPref[] = ["auto", "spring", "summer", "autumn", "winter", "off"];
 
 function Section({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
   return (
@@ -102,6 +105,7 @@ export function AppearancePage() {
   const lightScheme = appearance.scheme === "light";
   const namedTheme = appearance.workspaceTheme !== "default";
   const collapsedRailMode = useShell((state) => state.collapsedRailMode);
+  const [seasonPref, setSeasonPref] = useComposerSeasonPref();
   const setCollapsedRailMode = useShell((state) => state.setCollapsedRailMode);
   const customRef = useRef<HTMLInputElement>(null);
   const selected: ThemeCard = appearance.diffPalette === "high-contrast" ? "high-contrast" : appearance.preference;
@@ -379,6 +383,23 @@ export function AppearancePage() {
               <p className="mt-1 text-sm text-ink-3">在资源管理器中显示 Git 忽略的文件与目录。</p>
             </div>
             <Toggle label="Show excluded files" on={appearance.showExcludedFiles} onChange={appearance.setShowExcludedFiles} />
+          </div>
+        </Surface>
+      </Section>
+
+      <Section title="输入框" description="输入框上边缘的四季装饰：新会话首页全量显示（含粒子），会话进行中只留静态边缘条。">
+        <Surface className="divide-y divide-line px-4">
+          <div data-setting-id="composer-season" className="flex items-center justify-between gap-4 py-3.5">
+            <div className="min-w-0">
+              <h3 className="text-sm font-medium text-ink-1">季节装饰</h3>
+              <p className="mt-1 text-sm text-ink-3">跟随季节按日历切换（北半球）；打字轻抖、发送起风、鼠标划过花草会让路。</p>
+            </div>
+            <Select
+              label="Composer season"
+              value={seasonPref}
+              options={SEASON_ORDER.map((value) => ({ value, label: SEASON_LABELS[value] }))}
+              onChange={(value) => setSeasonPref(value as SeasonPref)}
+            />
           </div>
         </Surface>
       </Section>
